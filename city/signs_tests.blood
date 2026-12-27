@@ -20,18 +20,53 @@ test "signs never cover each other and can be clicked" {
                 let (a, b) = (all[i].clone(), all[j].clone())
                 assert a.x >= b.x + b.w || b.x >= a.x + a.w || a.y >= b.y + b.h || b.y >= a.y + a.h
             } }
-            for s in all { assert sign_at(all, s.x + s.w * 0.5, s.y + s.h * 0.5) == .Some(s.pick) }
+            for s in all {
+                assert s.y >= SIGN_TOP
+                assert sign_at(all, s.x + s.w * 0.5, s.y + s.h * 0.5) == .Some(s.pick)
+            }
         }
         let all = signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, 0)
         assert all.any({ s => s.board == .Waits && s.text == "137" })
     }
 }
 
-test "every connected building has its name in the whole city" {
-    let w = made_crowd()
+test "a dense overview keeps alerts and reveals both ends of a selected route" {
+    let w = stress_world(50)
     let c = City.new(w)
-    let all = signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, 0)
-    for b in c.blocks { assert !b.fixed || all.any({ s => s.pick == .House(b.place) }) }
+    let view = c.fit(VIEW)
+    let all = signs(c, w, view, VIEW, .Line(45), .Nothing, 0)
+    assert all[0].pick == .Line(45) && all[0].board == .Waits
+    for i in 0..w.lines.len() {
+        if w.lines[i].failed > 0 { assert all.any({ s => s.pick == .Line(i) && s.board == .Waits }) }
+        if w.lines[i].held() > 0 { assert all.any({ s => s.pick == .Line(i) && s.board == .Count }) }
+    }
+    assert all.count({ s => s.board == .Name }) == 2
+    for p in [w.lines[45].from, w.lines[45].to] { assert all.any({ s => s.pick == .House(p) }) }
+}
+
+test "the overview keeps the type on the wall and hovering reveals its exact source name" {
+    let w = made_pair()
+    let c = City.new(w)
+    let cam = c.fit(VIEW)
+    assert !signs(c, w, cam, VIEW, .Nothing, .Nothing, 0).any({ s => s.board == .Name })
+    assert !c.far.engravings.is_empty()
+    for e in c.far.engravings {
+        let b = c.blocks[e.block]
+        assert b.fixed && !e.lines.is_empty()
+        let pick = Pick.House(b.place)
+        let all = signs(c, w, cam, VIEW, .Nothing, pick, 0)
+        assert all.any({ s => s.pick == pick && s.text.starts_with(w.towns[b.place.town].houses[b.place.house].name) })
+        // Unproject both endpoints onto the front wall and check the lintel.
+        let s = b.body
+        for line in e.lines {
+            for p in [line.a,line.b] {
+                let x = p.x / KX + s.y1
+                let z = (x + s.y1) * KY - p.y
+                assert x > s.x0 && x < s.x1 && z < s.z1 && z > s.z1 - 0.64
+            }
+        }
+    }
+    assert letters_width("StoreFront") == letters_width("STOREFRONT")
 }
 
 test "names that can't be painted go on a sign" {
@@ -41,6 +76,24 @@ test "names that can't be painted go on a sign" {
     assert signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, 0).any({ s => s.board == .Plot && s.text == "注文管理" })
     assert paintable("api-v2_x.y") && !paintable("été")
     assert shortened("àbcd", 2) == "àb…" && shortened("ab", 2) == "ab"
+}
+
+test "a narrow empty district keeps the whole status on its board" {
+    let w = World { towns: [made_town("io", [])], lines: [] }
+    let c = City.new(w)
+    assert c.far.names.is_empty()
+    let all = signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, 0)
+    assert all.any({ s => s.board == .Plot && s.text == "io · no types found" })
+}
+
+test "a long technical name fits a narrow city and still opens the correct building" {
+    let w = made_pair()
+    w.towns[0].houses[0].name = "注文管理FulfilmentRequestForInternationalCustomers"
+    let c = City.new(w)
+    let size = ui.Size { w: 240.0, h: 500.0 }
+    let pick = Pick.House(w.lines[0].from)
+    let all = signs(c, w, c.fit(size), size, pick, .Nothing, 0)
+    assert all.any({ s => s.pick == pick && s.text.ends_with("…") && s.x + s.w <= size.w })
 }
 
 test "pointing at a building moves no other sign" {

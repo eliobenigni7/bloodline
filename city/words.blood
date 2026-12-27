@@ -53,6 +53,18 @@ fn Line.title(l: Line) -> str {
     "${app_name(l.contract.from.app)} to ${app_name(l.contract.to.app)}"
 }
 
+fn Line.route_name(l: Line) -> str {
+    if l.contract.name.is_empty() { l.title() } else { bloodline.shown(l.contract.name) }
+}
+
+/// Shorten a directory for display only. Copy always uses the complete path.
+fn Line.short_dir(l: Line) -> str {
+    if l.dir.len() <= 20 { return bloodline.shown(l.dir) }
+    let tail = app_name(l.dir)
+    let parent = app_name(std.path.parent_in(std.path.host_flavor(), l.dir) ?? "")
+    if parent.is_empty() || parent.len() + tail.len() > 19 { "…/$tail" } else { "…/$parent/$tail" }
+}
+
 fn Line.state(l: Line) -> str {
     let out = if l.live { "Running, ${grouped(l.sent)} delivered" } else { "Not running" }
     if l.pending > 0 { out.push(if l.live && !l.slow { ", ${grouped(l.pending)} on the way" } else { ", ${many(l.pending, "event waits", "events wait")}" }) }

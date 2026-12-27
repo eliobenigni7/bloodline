@@ -1,0 +1,158 @@
+/// A read-only replay. No filesystem, network or clock capabilities. Times are
+/// supplied by the window, and the same sequence can be stepped through in tests.
+namespace city
+
+fn Line.replay(l: Line) -> bool { l.dir.is_empty() }
+
+priv fn example_house(name: str, fields: str) -> House {
+    let file = "$name.ts"
+    let h = House { name: name.clone(), file: file.clone(), line: 1, floors: [] }
+    for path in fields.split(" ") {
+        let kind = if path is "cents" | "amount" | "quantity" | "weight" { "number" } else { "text" }
+        h.floors.push(Floor { path: path.clone(), kind, required: true, file: file.clone(), line: 2 + h.floors.len() })
+    }
+    h
+}
+
+priv fn example_app(name: str, move houses: Vec<House>) -> Town {
+    Town { name: name.clone(), root: "showcase/$name", houses: move houses }
+}
+
+/// A contract from a subset of the source record. The example values go
+/// through exactly the same operations as the inspector uses for real orders.
+priv fn example_line(w: World, a: u64, b: u64, sent: i64, body: str) -> Line {
+    let src = w.towns[a].houses[0]
+    let dst = w.towns[b].houses[0]
+    let name = w.towns[b].name
+    let c = bloodline.Contract {
+        name: "${w.towns[a].name}-$name"
+        from: bloodline.End { app: w.towns[a].root.clone(), type: src.name.clone() }
+        to: bloodline.End { app: w.towns[b].root.clone(), type: dst.name.clone(), method: "POST", url: "https://$name.invalid/records" }
+        fields: []
+    }
+    for f in dst.floors {
+        let review = f.path == "reference"
+        let amount = f.path == "amount" && src.floors.any({ x => x.path == "cents" })
+        let path = if review { "orderId" } else if amount { "cents" } else { f.path.clone() }
+        let i = src.floors.find_index({ x => x.path == path }) ?? 0
+        c.fields.push(bloodline.Rule {
+            to: f.path.clone(), status: if review { "confirm" } else { "ok" }, kind: f.kind.clone(), required: true, from: [path]
+            steps: if review { [bloodline.Step { op: "upper" }] } else if amount { [bloodline.Step { op: "scale", arg: "0.01" }] } else { [] }
+            why: if review { "The archive indexes orders by their original identifier in upper case. Check that this is the reference you use." } else { "" }
+            seen: ["from ${src.file}:${src.floors[i].line}", "to ${f.file}:${f.line}"]
+        })
+    }
+    let examples = samples(c, body)
+    Line {
+        dir: "", from: Place { town: a, house: 0 }, to: Place { town: b, house: 0 }
+        live: c.fields.all({ r => r.status == "ok" }), sent, samples: move examples, contract: move c
+    }
+}
+
+const PURCHASE: str = "{\"orderId\":\"bl-042\",\"sku\":\"BN-16\",\"quantity\":2,\"weight\":500,\"cents\":2450,\"currency\":\"EUR\",\"email\":\"ada@example.invalid\",\"customer\":\"Ada\",\"street\":\"Via Roma 7\",\"city\":\"Milano\",\"country\":\"IT\",\"postcode\":\"20121\",\"service\":\"night\",\"warehouse\":\"MI-2\",\"channel\":\"web\",\"placed\":\"2026-12-27\"}"
+
+/// One fixture order, split into fulfilment and billing.
+fn showcase_world() -> World {
+    let w = World { towns: [
+        example_app("market", [example_house("Order", "orderId sku quantity weight cents currency email customer street city country postcode service warehouse channel placed"), example_house("Cart", "customer sku quantity")]),
+        example_app("depot", [example_house("Manifest", "orderId sku quantity weight customer street city country postcode service warehouse"), example_house("Bin", "sku warehouse aisle shelf quantity")]),
+        example_app("billing", [example_house("Invoice", "orderId amount currency customer email street city country postcode placed"), example_house("Account", "customer email currency country")]),
+        example_app("courier", [example_house("Parcel", "orderId weight customer street city country postcode service")]),
+        example_app("mail", [example_house("Receipt", "orderId email amount currency")]),
+        example_app("archive", [example_house("Entry", "reference amount currency placed customer country")]),
+    ] }
+    let order = std.json.Value.parse(PURCHASE) ?? .Null
+    let depot = example_line(w, 0, 1, 142, PURCHASE)
+    let billing = example_line(w, 0, 2, 142, PURCHASE)
+    let manifest = (bloodline.transform(depot.contract, order) ?? .Null).encode()
+    let invoice = (bloodline.transform(billing.contract, order) ?? .Null).encode()
+    let parcel = example_line(w, 1, 3, 137, manifest)
+    let mail = example_line(w, 2, 4, 142, invoice)
+    let archive = example_line(w, 2, 5, 0, invoice)
+    w.lines = [move depot, move billing, move parcel, move mail, move archive]
+    w
+}
+
+@derive(Copy) struct Showcase { epoch: u64 = 0, next: u64 = 0 }
+// Dispatch an answer while the first leg is still in flight. The ordinary
+// event sequencer holds that answer until the drop reaches its checkpoint.
+const BEAT_NS: u64 = 1000000000
+const BEATS: u64 = 18
+
+/// A poll can miss beats or even whole loops. Rewind to the current loop, then
+/// feed the ordinary renderer each change at its original time, never in advance.
+fn Showcase.advance(mut s: Showcase, mut w: World, mut c: City, now: u64, reduced: bool) -> bool {
+    if s.next == 0 { s.epoch = now }
+    let beat = (now - s.epoch) / BEAT_NS
+    if beat < s.next { return false }
+    let first = beat - beat % BEATS
+    let changes = w.changes
+    if first > 0 && s.next <= first {
+        w = showcase_world()
+        w.changes = changes
+        c.flights.clear()
+        c.crowds.clear()
+        s.next = first
+    }
+    while s.next <= beat {
+        let news = replay_step(mut w, s.next % BEATS)
+        if !reduced && !news.is_empty() { c.tell(news, s.epoch + s.next * BEAT_NS) }
+        s.next += 1
+    }
+    w.changes != changes
+}
+
+priv fn replay_step(mut w: World, beat: u64) -> Vec<News> {
+    let news: Vec<News> = []
+    // The automatic retry and the operator's retry are separate. A requeue
+    // changes counters only, the second leg waits for a successful response.
+    match beat {
+        0 => news.push(.Arrived { line: 0, key: "stock-042" })
+        1 => {
+            news.push(.Delivered { line: 0, key: "stock-042" })
+            news.push(.Arrived { line: 1, key: "bill-042" })
+        }
+        2 => {
+            w.lines[1].slow = true
+            w.lines[1].stuck = [Stuck { key: "bill-042", waiting: true, tries: 1, why: "no answer", received_ms: 1798384001000, body: PURCHASE }]
+        }
+        3 => news.push(.Arrived { line: 2, key: "ship-042" })
+        4 => {
+            let body = bloodline.transform(w.lines[0].contract, std.json.Value.parse(PURCHASE) ?? .Null) ?? .Null
+            w.lines[2].stuck = [Stuck {
+                key: "ship-042", waiting: false, tries: 1, received_ms: 1798384003000, body: body.encode()
+                why: "the destination answered 422: service: Night delivery is disabled for this account\n{\"service\":\"night\",\"error\":\"service disabled\"}"
+            }]
+            news.push(.Refused { line: 2, key: "ship-042" })
+        }
+        6 => { w.lines[1].stuck[0].tries += 1 }
+        8 => news.push(.Delivered { line: 1, key: "bill-042" })
+        10 => news.push(.Arrived { line: 3, key: "receipt-042" })
+        11 => news.push(.Delivered { line: 3, key: "receipt-042" })
+        12 => {
+            // The operator enabled night service and requested a retry.
+            w.lines[2].stuck.clear()
+            w.lines[2].failed -= 1
+            w.lines[2].pending += 1
+        }
+        13 => news.push(.Delivered { line: 2, key: "ship-042" })
+        _ => return []
+    }
+    w.changes += 1
+    for n in news {
+        match n {
+            .Arrived { line, .. } => { w.lines[line].pending += 1 }
+            .Delivered { line, .. } => {
+                w.lines[line].pending -= 1
+                w.lines[line].sent += 1
+                w.lines[line].slow = false
+                w.lines[line].stuck.clear()
+            }
+            .Refused { line, .. } => {
+                w.lines[line].pending -= 1
+                w.lines[line].failed += 1
+            }
+        }
+    }
+    news
+}

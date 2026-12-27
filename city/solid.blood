@@ -9,7 +9,7 @@ namespace city
 @derive(Copy, Eq) pub struct Solid { x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32 }
 
 /// A triangle as it is seen. `ink` is one of the `INK_*`; `sharp` marks the edges it shares with its neighbour (8 ab, 16 bc, 32 ca).
-@derive(Copy) pub struct Tri { a: P2, b: P2, c: P2, ink: u64, sharp: u32 }
+@derive(Copy) pub struct Tri { a: P2, b: P2, c: P2, ink: u64, sharp: u32, fade: u64 = 0, corner: bool = false }
 
 const KX: f32 = 0.8660254
 const KY: f32 = 0.5
@@ -20,6 +20,12 @@ fn seen(x: f32, y: f32, z: f32) -> P2 { P2 { x: (x - y) * KX, y: (x + y) * KY - 
 fn quad(mut m: Vec<Tri>, a: P2, b: P2, c: P2, d: P2, ink: u64, joined: u32 = 0) {
     m.push(Tri { a, b, c, ink, sharp: 32 | joined & 8 })
     m.push(Tri { a, b: c, c: d, ink, sharp: 8 | joined & 16 })
+}
+
+/// Vertex colour interpolates from the first edge towards the opposite edge.
+fn wash(mut m: Vec<Tri>, a: P2, b: P2, c: P2, d: P2, ink: u64, fade: u64) {
+    m.push(Tri { a, b, c, ink, fade, sharp: 32 })
+    m.push(Tri { a, b: c, c: d, ink, fade, corner: true, sharp: 8 })
 }
 
 /// The marks of the edges that piece `k` of a band of `n` points shares with the pieces beside it.

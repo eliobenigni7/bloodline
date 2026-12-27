@@ -1,23 +1,80 @@
-/// The few colours and sizes everything is made of: an architect's model in daylight, where only the blood has a colour,
-/// and the yellow of roadworks marks what waits for a person.
+/// Living Infrastructure. Limestone, ash, blackened steel, vermilion glass. Amber belongs to the operator.
 namespace city
 
-fn hex(n: u32) -> ui.Color { ui.Color.srgb((n >> 16u32 & 255u32).to_u8(), (n >> 8u32 & 255u32).to_u8(), (n & 255u32).to_u8(), 1.0) }
+fn hex(n: u32) -> ui.Color { rgba(n, 1.0) }
+fn rgba(n: u32, a: f32) -> ui.Color { ui.Color.srgb((n >> 16u32 & 255u32).to_u8(), (n >> 8u32 & 255u32).to_u8(), (n & 255u32).to_u8(), a) }
 
-const GROUND: u32 = 0xDCE3E6
-const PLOT: u32 = 0xCBD5DA
-const ROOF: u32 = 0xF7F9FA
-const WALL: u32 = 0xB9C6CD
-const SHADE: u32 = 0x93A5AF
-const PANEL: u32 = 0xFFFFFF
-const RULE: u32 = 0xD5DDE1
-const INK: u32 = 0x16303D
-const QUIET: u32 = 0x4F6672
-const BLOOD: u32 = 0xC4162F
-const WORKS: u32 = 0xF2B705
-
-/// Bahnschrift, the lettering of road signs. Other systems fall back to their own.
+const GROUND: u32 = 0x0C0D0E
+const PLOT: u32 = 0x434648
+const ROOF: u32 = 0xF5F1E5
+const WALL: u32 = 0xC5C3BA
+const SHADE: u32 = 0x747573
+const PANEL: u32 = 0x121314
+const RAISED: u32 = 0x1E2021
+const RULE: u32 = 0x36383A
+const INK: u32 = 0xF5F2E9
+const QUIET: u32 = 0xB7B7B1
+const MUTED: u32 = 0x949692
+const BLOOD: u32 = 0xE00923
+const HOT: u32 = 0xFF3C42
+const TRACE: u32 = 0xFFF3D9
+const CORE: u32 = 0xFFF0E1
+const WORKS: u32 = 0xFFB32C
+const BRIGHT: u32 = 0xFFDA74
 const SIGN: u8 = 16
 const SIGN_BOLD: u8 = 17
+const MONO: u8 = 18
 
-const PANEL_W: f32 = 420.0
+fn panel_width(total: f32) -> f32 { std.f32.clamp(std.f32.round(total * 0.28), 328.0, 432.0) }
+
+/// Faces are consecutive in top, sunward, shaded order. State changes remap materials without rebuilding geometry.
+const INK_PLOT: u64 = 0
+const INK_PAD: u64 = 3
+const INK_NAME: u64 = 4
+const INK_NOTE: u64 = 5
+const INK_FIXED: u64 = 6
+const INK_HOUSE: u64 = 9
+const INK_STOREY: u64 = 12
+const INK_PIER: u64 = 13
+const INK_TUBE: u64 = 16
+const INK_DRY: u64 = 21
+const INK_SLOW: u64 = 26
+const INK_GATE: u64 = 31
+const INK_WAITS: u64 = 35
+const INK_DECK: u64 = 39
+const STEEL: u64 = 41
+const BASE: u64 = 44
+const GLASS: u64 = 47
+const RIM: u64 = 50
+const RECESS: u64 = 51
+const STRIP: u64 = 52
+const JOINT: u64 = 53
+const SHADOW: u64 = 54
+const CONTACT: u64 = 55
+const SPILL: u64 = 56
+const PICKED: u64 = 57
+const BACKLIGHT: u64 = 58
+const LOUVRE: u64 = 59
+const AIR: u64 = 60
+const VERMILION: u64 = 61
+const INKS: u64 = 64
+
+fn colours() -> Vec<ui.Color> {
+    [
+        hex(PLOT), hex(0x2A2C2E), hex(0x17191A), hex(0x35383A), hex(0xF0EDDF), hex(QUIET),
+        hex(ROOF), hex(WALL), hex(SHADE), hex(0xB9B8AF), hex(0x93938F), hex(0x535655),
+        hex(0x333637), hex(0x999A95), hex(0x555857), hex(0x242829),
+        hex(0x1B080A), hex(0x870516), hex(BLOOD), hex(0xFF4342), hex(0xFFE0C7),
+        hex(0x110D0E), hex(0x656765), hex(0x3D0C12), hex(0x991726), hex(0xD29D96),
+        hex(0x301317), hex(0x6E2021), hex(0xB63034), hex(0xFF6555), hex(CORE),
+        hex(0xD6D3C7), hex(0x817F76), hex(0x494A46), ui.Color.clear(),
+        hex(BRIGHT), hex(WORKS), hex(0xB06717), hex(0x211B15),
+        hex(0x626664), hex(0xB4B5AF),
+        hex(0x989C99), hex(0x4C504F), hex(0x212424),
+        hex(0x242627), hex(0x161719), hex(0x08090A),
+        hex(0x191B1C), hex(0x2D3435), hex(0x090D0F),
+        hex(0xECEADE), hex(0x101212), hex(0xFFF8DE), hex(0x434744),
+        rgba(0x030404, 0.60), rgba(0x020303, 0.81), rgba(0xFF1821, 0.115), hex(TRACE), hex(0xA29F92), hex(0x62645E),
+        ui.Color.clear(), hex(0xFF3639), hex(0xC4071C), hex(0x680717)
+    ]
+}

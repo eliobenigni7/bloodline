@@ -1,0 +1,312 @@
+/// Geometry in model units. Light falls from the left, so shadows recede along +x.
+namespace city
+
+fn box(x: f32, y: f32, z: f32, w: f32, d: f32, h: f32) -> Solid {
+    Solid { x0: x, y0: y, z0: z, x1: x + w, y1: y + d, z1: z + h }
+}
+
+fn tile(mut m: Vec<Tri>, x: f32, y: f32, z: f32, w: f32, d: f32, ink: u64) {
+    slab(mut m, box(x, y, z, w, d, 0.0), ink)
+}
+
+fn inset(s: Solid, by: f32) -> Solid { Solid { x0: s.x0 + by, x1: s.x1 - by, y0: s.y0 + by, y1: s.y1 - by, ..s } }
+
+/// The shared plinth also carries the outermost lane. Wide, shallow steps catch light along the cut edge.
+fn foundation(c: City, paths: Vec<Vec<P2>>, detail: bool) -> Vec<Tri> {
+    let m: Vec<Tri> = []
+    let (a, b, x, y) = (1000000.0f32, 1000000.0f32, 0.0f32, 0.0f32)
+    for i in 0..c.plots.len() {
+        let s = c.plot_body(i)
+        a = std.num.min(s.x0, a); b = std.num.min(s.y0, b)
+        x = std.num.max(s.x1, x); y = std.num.max(s.y1, y)
+    }
+    for path in paths { for p in path { x = std.num.max(p.x + 0.42, x); y = std.num.max(p.y + 0.42, y) } }
+    let base = box(a - 0.65, b - 0.65, -0.75, x - a + 1.3, y - b + 1.3, 0.75)
+    if detail {
+        // The casting rests on a smaller graphite foot. Its shadow softens
+        // towards the back of the table, away from the grazing key light.
+        for k in 0..4 {
+            let r = 0.19 * k.to_f32()
+            slab(mut m, Solid { x0: base.x0 - r, x1: base.x1 + r + 0.65, y0: base.y0 - r - 0.2, y1: base.y1 + r, z1: -0.87, ..base }, SHADOW)
+        }
+        block(mut m, Solid { z0: -0.85, z1: -0.54, ..inset(base, 0.18) }, GLASS, [true; 3])
+    }
+    block(mut m, Solid { z0: -0.61, ..base }, BASE, [true; 3])
+    if !detail { return m }
+    slab(mut m, inset(base, 0.06), STEEL + 1)
+    let top = inset(base,0.12)
+    wash(mut m, seen(top.x0,top.y0,0.0),seen(top.x0,top.y1,0.0),seen(top.x1,top.y1,0.0),seen(top.x1,top.y0,0.0), INK_PAD, BASE + 1)
+    // Keep the bevel distinct from the face of the concrete cap.
+    for down in [false,true] {
+        let span = if down { base.y1 - base.y0 } else { base.x1 - base.x0 }
+        facade(mut m,base,down,0.0,span,-0.56,0.0,if down { STEEL + 1 } else { LOUVRE },STEEL+2)
+        facade(mut m,base,down,0.0,span,-0.06,0.0,if down { STEEL + 1 } else { STEEL },0)
+        facade(mut m,base,down,0.0,span,-0.56,-0.43,BASE+2,0)
+    }
+    // Seams, recessed perimeter strips and the fasteners of the retaining wall.
+    for down in [false, true] {
+        let length = if down { base.y1 - base.y0 } else { base.x1 - base.x0 }
+        let count = std.num.min((length / 2.4).to_u64(), 28)
+        for k in 1..count {
+            let u = length * k.to_f32() / count.to_f32()
+            if down { tile(mut m, a - 0.52, base.y0 + u, 0.0, x - a + 1.04, 0.035, BASE + 1) }
+            else { tile(mut m, base.x0 + u, b - 0.52, 0.0, 0.035, y - b + 1.04, BASE + 1) }
+            facade(mut m, base, down, u - 0.03, u + 0.03, -0.6, -0.01, BASE + 2, 0)
+            if k % 3 == 1 {
+                facade(mut m, base, down, u + 0.14, u + 1.04, -0.40, -0.12, BASE+2, 0)
+                for j in 0..3 {
+                    let p = u + 0.20 + j.to_f32()*0.16
+                    facade(mut m,base,down,p,p+0.07,-0.35,-0.17,if j == 0 { STRIP } else { STEEL },0)
+                }
+            }
+        }
+    }
+    // Ground-contact darkening and spill across the deck between districts.
+    for b in c.blocks {
+        let s = b.body
+        let r = std.num.min(s.z1 * 0.82, base.x1 - s.x1 - 0.16)
+        let h = std.num.min(r * 0.27, s.y0 - base.y0 - 0.15)
+        wash(mut m, seen(s.x1,s.y1,0.0), seen(s.x1,s.y0,0.0), seen(s.x1+r,s.y0-h,0.0), seen(s.x1+r,s.y1-h,0.0), CONTACT, SHADOW)
+        wash(mut m, seen(s.x1,s.y0,0.0), seen(s.x0,s.y0,0.0), seen(s.x0+r,s.y0-h,0.0), seen(s.x1+r,s.y0-h,0.0), CONTACT, SHADOW)
+    }
+    for i in 0..c.plots.len() {
+        let s = c.plot_body(i)
+        let h = std.num.min(s.y1 + 1.15, base.y1 - 0.2)
+        wash(mut m, seen(s.x0,s.y1,0.0), seen(s.x1,s.y1,0.0), seen(s.x1,h,0.0), seen(s.x0,h,0.0), SHADOW, AIR)
+    }
+    m
+}
+
+fn yard(mut m: Vec<Tri>, c: City, i: u64, detailed: bool) {
+    let s = c.plot_body(i)
+    let (x, y, z, w, d) = (s.x0, s.y0, s.z1, s.x1 - s.x0, s.y1 - s.y0)
+    if detailed {
+        slab(mut m, inset(s, -0.19), SHADOW)
+        slab(mut m, inset(s, -0.08), CONTACT)
+    }
+    block(mut m, s, INK_PLOT, [true; 3])
+    if !detailed { return }
+    let q = inset(s, 0.08)
+    wash(mut m, seen(q.x0, q.y0, z), seen(q.x0, q.y1, z), seen(q.x1, q.y1, z), seen(q.x1, q.y0, z), STEEL + 1, BASE)
+    tile(mut m, x + 0.15, y + 0.16, z, w - 0.3, 0.045, STEEL)
+    tile(mut m, x + 0.15, y + 0.16, z, 0.045, d - 0.32, STEEL)
+    tile(mut m, x + 0.17, y + d - 0.21, z, w - 0.34, 0.06, LOUVRE)
+    for k in 1..w.to_u64() { tile(mut m, x + k.to_f32(), y + 0.23, z, 0.025, d - 0.45, INK_PAD) }
+    for k in 1..d.to_u64() { tile(mut m, x + 0.22, y + k.to_f32(), z, w - 0.44, 0.025, INK_PAD) }
+    for b in c.plots[i].pads { tile(mut m, x + b.x0, y + b.y0, z, b.x1 - b.x0, b.y1 - b.y0, INK_PAD) }
+    // Cable access and paired louvred covers in the service strip.
+    if d > 3.5 {
+        for k in 0..3 {
+            let at = x + 0.58 + k.to_f32() * (w - 1.16) / 3.0
+            let length = (w - 1.16) / 3.0 - 0.09
+            tile(mut m, at, s.y1 - 1.98, z, length, 0.31, RECESS)
+            tile(mut m, at + 0.04, s.y1 - 1.95, z, length - 0.08, 0.07, STEEL)
+            tile(mut m, at + 0.04, s.y1 - 1.84, z, length - 0.08, 0.11, JOINT)
+        }
+    }
+    for b in c.plots[i].blocks {
+        let h = b.body
+        let r = std.num.min(h.z1 * 0.54, w - h.x1 + 0.36)
+        let (l, top, end, front) = (x + h.x0, y + h.y0, x + h.x1, y + h.y1)
+        wash(mut m, seen(l, front, z), seen(l, top, z), seen(end + r, top - r * 0.22, z), seen(end + r, front - r * 0.22, z), CONTACT, SHADOW)
+        slab(mut m, inset(box(l, top, z, end - l, front - top, 0.0), -0.14), SHADOW)
+        slab(mut m, inset(box(l, top, z, end - l, front - top, 0.0), -0.06), CONTACT)
+    }
+    // Static edge lights recessed at the four corners.
+    for u in [x + 0.16,s.x1 - 0.22] {
+        for v in [y + 0.32,s.y1 - 0.84] { tile(mut m,u,v,z,0.075,0.55,BACKLIGHT) }
+    }
+    // Sunken identification plate with one edge of bare metal and engraved tick marks.
+    tile(mut m, x + 0.32, s.y1 - 1.52, z, w - 0.64, 1.16, BASE + 1)
+    tile(mut m, x + 0.37, s.y1 - 1.48, z, w - 0.74, 1.06, INK_PAD)
+    tile(mut m, x + 0.51, s.y1 - 1.29, z, 0.065, 0.68, STRIP)
+    for k in 0..5 { tile(mut m, x + w - 0.58, y + 0.56 + k.to_f32() * 0.21, z, 0.27, 0.086, STEEL) }
+}
+
+/// A panel on either visible face, 'u' measured from the left or back edge.
+fn facade(mut m: Vec<Tri>, s: Solid, right: bool, u: f32, v: f32, a: f32, b: f32, ink: u64, fade: u64) {
+    let (x, y, h, k) = if right { (s.x1, s.y0 + u, s.x1, s.y0 + v) } else { (s.x0 + u, s.y1, s.x0 + v, s.y1) }
+    if fade == 0 { quad(mut m, seen(x,y,b), seen(h,k,b), seen(h,k,a), seen(x,y,a), ink) }
+    else { wash(mut m, seen(x,y,b), seen(h,k,b), seen(h,k,a), seen(x,y,a), ink, fade) }
+}
+
+@overflow(wrap)
+priv fn identity(text: str) -> u64 {
+    let n: u64 = 0
+    for ch in text.chars() { n = n * 31 + ch.to_u64() }
+    n
+}
+
+/// Directional shading over the full length of a pour, with a much darker return.
+priv fn casting(mut m: Vec<Tri>, s: Solid, stone: u64) {
+    facade(mut m,s,false,0.0,s.x1-s.x0,s.z0,s.z1,stone+1,INK_HOUSE+1)
+    facade(mut m,s,true,0.0,s.y1-s.y0,s.z0,s.z1,stone+2,STEEL+1)
+    slab(mut m,s,stone)
+}
+
+/// A bay of cast concrete on the sunlit face. The return is in permanent shade.
+priv fn pier(mut m: Vec<Tri>, s: Solid, start: f32, end: f32, back: f32, lo: f32, hi: f32, stone: u64) {
+    let w = s.x1 - s.x0
+    let d = s.y1 - s.y0
+    let bay = box(s.x0 + start*w, s.y1 - d*back, lo, (end-start)*w, d*back, hi-lo)
+    casting(mut m,bay,stone)
+    facade(mut m,bay,false,0.0,bay.x1-bay.x0,hi-0.18,hi,SHADOW,AIR)
+}
+
+/// A type determines the spacing of the joints. The app determines the family
+/// of the building. Keep the setback and the beam in the coarser model too.
+fn architecture(mut m: Vec<Tri>, b: Block, t: Town) -> u64 {
+    let s = b.body
+    let (x,y,z,w,d) = (s.x0,s.y0,s.z1,s.x1-s.x0,s.y1-s.y0)
+    let seed = if b.place.house < t.houses.len() { identity(t.houses[b.place.house].name) % 5 } else { 0u64 }
+    let id = (identity(t.name) % 5 + seed) % 5
+    let stone = if b.fixed { INK_FIXED } else { INK_HOUSE }
+    let foot = s.z0 + std.num.min(0.86,(z-s.z0)*0.55)
+    let crown = z - (if z-s.z0 < 1.6 { 0.29 } else { 0.64 })
+    let rise = crown - foot
+    let compact = rise < 1.0
+    block(mut m, Solid { z1: foot, ..s }, STEEL, [true;3])
+    let body = box(x + w*0.04, y + d*0.02, foot, w*0.84, d*0.80, rise)
+    block(mut m, body, BASE, [false,true,true])
+
+    // Four massing systems. The reinforced end of the slab always remains
+    // directly above the loading bay, even on very narrow lots.
+    if compact || id == 2 {
+        // Deep cantilevers, anchored to a continuous service core.
+        let n = if compact { 1u64 } else { std.num.min(4, 2 + b.floors/10) }
+        let step = rise/n.to_f32()
+        for k in 0..n {
+            let at = foot + k.to_f32()*step
+            let offset = if (k+seed)%2 == 0 || compact { 0.0f32 } else { 0.085 }
+            let ledge = box(x + w*offset, y, at + step*0.25, w*(1.0-offset), d*(1.0-offset), step*0.63)
+            casting(mut m,ledge,stone)
+            slab(mut m,ledge,CONTACT)
+            facade(mut m,ledge,false,w*0.075,ledge.x1-ledge.x0,ledge.z0,ledge.z0+step*0.10,stone+2,0)
+            facade(mut m,ledge,false,0.0,w*0.075,ledge.z0,ledge.z1,stone+2,0)
+        }
+    } else if id == 4 || id == 1 {
+        // Brutalist stair tower supporting two offset projecting galleries.
+        for k in 0..2 {
+            let at = if k == 0 { 0.12f32 } else { 0.54 }
+            let gallery = box(x+w*0.08,y,foot+rise*at,w*0.92,d*(if k==0 { 0.94 } else { 1.0 }),rise*0.32)
+            casting(mut m,gallery,stone)
+            slab(mut m,gallery,CONTACT)
+            let slot = gallery.z0 + rise*0.08
+            facade(mut m,gallery,false,w*0.33,w*0.92,slot,slot+0.12,BASE+2,GLASS)
+            facade(mut m,gallery,true,d*0.32,gallery.y1-y,slot,slot+0.12,BASE+2,GLASS)
+            facade(mut m,gallery,false,w*0.33,w*0.54,slot,slot+0.047,BACKLIGHT,0)
+        }
+        pier(mut m,s,0.04,0.34,0.18,foot,crown,stone)
+        facade(mut m,s,false,w*0.29,w*0.34,foot,crown,stone+2,0)
+        facade(mut m,s,false,w*0.17,w*0.22,foot+0.12*rise,foot+0.87*rise,BASE,0)
+    } else {
+        // A monumental portico or a single, full-height cleft in the mass.
+        let side = box(s.x1 - w*0.18,y,foot+rise*0.06,w*0.18,d*0.69,rise*0.94)
+        casting(mut m,side,stone)
+        facade(mut m,side,true,d*0.16,d*0.22,foot+rise*0.16,foot+rise*0.92,BASE,0)
+        let n = if id == 0 { 4u64 } else { 2u64 }
+        for k in 0..n {
+            let u = k.to_f32()/n.to_f32()
+            let left = if n == 4 { u } else if k == 0 { 0.0f32 } else { 0.51 }
+            let right = if n == 4 { u + 0.12 } else if k == 0 { 0.24f32 } else { 1.0 }
+            pier(mut m,s,left,right,0.24,foot,crown,stone)
+        }
+        if id == 3 {
+            facade(mut m,s,false,w*0.73,w*0.76,foot+rise*0.09,crown,BASE+2,0)
+            facade(mut m,s,false,w*0.735,w*0.75,foot+rise*0.61,foot+rise*0.87,STRIP,0)
+        }
+    }
+
+    // Deep continuous lintel for the type inscription. Ventilation trenches
+    // break up the roof, with raised flues extending the vertical cores.
+    block(mut m, Solid { z0: crown, ..s }, stone, [true;3])
+    let deck = inset(s,0.064*w)
+    slab(mut m,deck,RECESS)
+    slab(mut m,inset(deck,0.06),INK_DECK)
+    let flue = box(x+w*0.11,y+d*0.13,z,w*(if id==0 { 0.64 } else { 0.25 }),d*(if id==0 { 0.26 } else { 0.58 }),if compact { 0.21 } else if id==2 { 0.34 } else if id==4 { 0.97 } else { 0.72 })
+    let stack = !compact && id == 3
+    if !stack {
+        casting(mut m,flue,stone)
+        slab(mut m,inset(flue,std.num.min(0.065,w*0.06)),BASE+2)
+    }
+    let cover = box(x+w*0.48,y+d*(if id==0 { 0.5 } else { 0.20 }),z,w*0.38,d*(if id==0 { 0.34 } else { 0.58 }),0.08)
+    slab(mut m,cover,BASE+2)
+    let fine = m.len()
+    // The intake faces the street. The black chamber leaves room for more
+    // than one terminal, their exact positions come from the routes.
+    for right in [false,true] {
+        let span = if right { d } else { w }
+        let socket = b.fixed && right != b.ahead
+        let a = span*(if socket { 0.095f32 } else { 0.18 })
+        let v = span*(if socket { 0.905f32 } else { 0.6 })
+        facade(mut m,s,right,0.0,span,foot-0.21,foot,CONTACT,AIR)
+        facade(mut m,s,right,a,v,s.z0,foot,BASE+2,RECESS)
+        facade(mut m,s,right,a,v,foot-0.085,foot-0.045,if socket { STRIP } else { STEEL },0)
+        if !socket {
+            for j in 1..4 {
+                let h = s.z0 + (foot-s.z0)*0.17*j.to_f32()
+                facade(mut m,s,right,a,v,h,h+0.035,STEEL+1,0)
+            }
+        }
+        facade(mut m,s,right,0.0,span,crown,crown+0.036,if right { STEEL+2 } else { STEEL+1 },0)
+        facade(mut m,s,right,0.0,span,z-0.032,z,if right { stone+1 } else { RIM },0)
+    }
+    // A recessed vertical register on the return wall. Very tall buildings
+    // pack several fields into a band in the city, never in the section.
+    if !compact {
+        let at = if id == 3 || id == 0 { 0.42f32 } else { 0.10 }
+        let r = d*at
+        let width = d*(if id == 3 || id == 0 { 0.16 } else { 0.17 })
+        facade(mut m,s,true,r,r+width,foot,crown,BASE+2,GLASS)
+        facade(mut m,s,true,r+width,r+width+0.035,foot,crown,STEEL,0)
+        let n = std.num.min(b.floors,MOST_FLOORS)
+        if id == 3 {
+            facade(mut m,s,false,w*0.34,w*0.44,foot,crown,BASE+2,RECESS)
+            facade(mut m,s,false,w*0.34,w*0.35,foot,crown,LOUVRE,0)
+        }
+        for k in 0..n {
+            let v = foot + rise*k.to_f32()/n.to_f32()
+            facade(mut m,s,true,r,r+width,v,v+rise*0.38/n.to_f32(),if (k+seed)%5 == 1 { BACKLIGHT } else { STEEL+1 },0)
+            if id == 3 {
+                let x = w*0.355
+                facade(mut m,s,false,x,x+w*0.07,v,v+rise*0.46/n.to_f32(),if (k+seed)%7 == 1 { STRIP } else { STEEL+1 },0)
+            }
+        }
+        if id == 3 || id == 0 {
+            // Light grazes the cold joints and form ties of the outer wall.
+            let span = if id == 3 { 0.49f32 } else { 0.12 }
+            let u = if id == 3 { 0.51f32 } else { 0.75 }
+            let count = std.num.min(5,1 + b.floors/7)
+            for k in 1..count {
+                let h = foot + rise*k.to_f32()/count.to_f32()
+                facade(mut m,s,false,w*u,w*(u+span),h,h+0.021,stone+2,0)
+                if id == 3 {
+                    for q in [0.57f32,0.93] { facade(mut m,s,false,w*q,w*q+0.045,h+0.10,h+0.145,STEEL+1,0) }
+                }
+            }
+        }
+    }
+    block(mut m,cover,STEEL,[true;3])
+    slab(mut m,inset(cover,0.045),BASE+2)
+    for k in 1..7 {
+        let at = cover.y0 + (cover.y1-cover.y0)*k.to_f32()/7.0
+        tile(mut m,cover.x0+0.075,at,z+0.08,w*0.38-0.15,0.056,LOUVRE)
+    }
+    slab(mut m,Solid { x0: flue.x1, x1: std.num.min(s.x1,flue.x1+(flue.z1-z)*0.52), z1: z, ..flue },SHADOW)
+    if stack {
+        for j in 0..3 {
+            let chimney = box(flue.x0,y+d*(0.14+j.to_f32()*0.26),z,w*0.21,d*0.16,1.02-0.19*j.to_f32())
+            casting(mut m,chimney,stone)
+            facade(mut m,chimney,true,0.042,0.1,z+0.04,chimney.z1-0.09,BASE+1,0)
+            slab(mut m,inset(chimney,std.num.min(0.06,w*0.08)),BASE+2)
+        }
+    } else {
+        slab(mut m,inset(flue,std.num.min(0.11,w*0.10)),STEEL+1)
+        if !compact && id != 2 {
+            let chimney = box(x+w*0.12,y+d*0.75,z,w*0.17,d*0.11,(flue.z1-z)*0.75)
+            block(mut m,chimney,STEEL,[true;3])
+            slab(mut m,inset(chimney,std.num.min(0.04,w*0.06)),BASE+2)
+        }
+    }
+    fine
+}

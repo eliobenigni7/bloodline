@@ -1,42 +1,29 @@
 /// Draws the city.
 namespace city
 
-/// The colours of the inks, all made of the few in `look.blood`: light from above, the left side a step darker, the right side two.
-fn colours() -> Vec<ui.Color> {
-    let out: Vec<ui.Color> = [
-        hex(PLOT), hex(WALL), hex(SHADE), hex(GROUND), hex(INK), hex(INK),
-        hex(ROOF), hex(WALL), hex(SHADE),
-        tint(hex(ROOF), hex(PLOT), 0.5), tint(hex(WALL), hex(PLOT), 0.35), tint(hex(SHADE), hex(PLOT), 0.42),
-        tint(hex(SHADE), hex(INK), 0.25), hex(WALL), hex(SHADE), tint(hex(SHADE), hex(INK), 0.35),
-        tint(hex(BLOOD), hex(INK), 0.5), hex(BLOOD), tint(hex(BLOOD), hex(ROOF), 0.5),
-        tint(hex(QUIET), hex(INK), 0.35), tint(hex(ROOF), hex(PLOT), 0.25), hex(ROOF),
-        hex(ROOF), hex(WALL), hex(SHADE), ui.Color.clear(),
-        hex(WORKS), hex(WORKS), tint(hex(WORKS), hex(INK), 0.2), hex(INK),
-        tint(hex(ROOF), hex(PLOT), 0.75), tint(hex(ROOF), hex(PLOT), 0.12),
-    ]
-    out
-}
-
-priv fn tint(a: ui.Color, b: ui.Color, t: f32) -> ui.Color { ui.Color.mix_srgb(a, b, t) }
-
 /// Seen from closer than this, the storeys of the buildings with an artery show.
-const CLOSE: f32 = 26.0
+const CLOSE: f32 = 14.0
 
 /// The triangles of one view, on their way to the screen.
-struct Brush { out: Vec<ui.engine.TriInst>, inks: Vec<ui.engine.TriInst>, zoom: f32, dx: f32, dy: f32 }
+struct Brush { out: Vec<ui.engine.TriInst>, inks: Vec<ui.engine.TriInst>, zoom: f32, dx: f32, dy: f32, subdued: bool = false }
 
 fn Brush.new(cam: Camera, size: ui.Size) -> Brush {
     let o = cam.show(size, P2 { x: 0.0, y: 0.0 })
-    Brush { out: [], inks: [ui.engine.tri_solid(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, k, 1.0, ui.engine.NO_CLIP, 0) for k in colours()], zoom: cam.zoom, dx: o.x, dy: o.y }
+    let palette = colours()
+    for i in 0..INKS { palette.push(ui.Color.mix_srgb(palette[i], hex(GROUND), 0.39)) }
+    Brush { out: [], inks: [ui.engine.tri_solid(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, k, 1.0, ui.engine.NO_CLIP, 0) for k in palette], zoom: cam.zoom, dx: o.x, dy: o.y }
 }
 
 fn Brush.tri(mut b: Brush, t: Tri, ink: u64) {
+    let offset = if b.subdued { INKS } else { 0u64 }
     b.out.push(ui.engine.TriInst {
         a: std.simd.f32x2.from_array([t.a.x * b.zoom + b.dx, t.a.y * b.zoom + b.dy])
         b: std.simd.f32x2.from_array([t.b.x * b.zoom + b.dx, t.b.y * b.zoom + b.dy])
         c: std.simd.f32x2.from_array([t.c.x * b.zoom + b.dx, t.c.y * b.zoom + b.dy])
+        ink_b: b.inks[offset + (if t.corner { t.fade } else { ink })].ink_b
+        ink_c: b.inks[offset + (if t.fade > 0 { t.fade } else { ink })].ink_c
         meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, t.sharp, 0, 0])
-        ..b.inks[ink]
+        ..b.inks[offset + ink]
     })
 }
 
@@ -46,61 +33,104 @@ fn Brush.all(mut b: Brush, m: Vec<Tri>) { for t in m { b.tri(t, t.ink) } }
 priv fn Brush.sees(b: Brush, s: Solid, size: ui.Size) -> bool {
     let (left, right) = ((s.x0 - s.y1) * KX * b.zoom + b.dx, (s.x1 - s.y0) * KX * b.zoom + b.dx)
     let (top, foot) = (((s.x0 + s.y0) * KY - s.z1) * b.zoom + b.dy, ((s.x1 + s.y1) * KY - s.z0) * b.zoom + b.dy)
-    right > -8.0 && left < size.w + 8.0 && foot > -8.0 && top < size.h + 8.0
+    right > -12.0 && left < size.w + 12.0 && foot > -12.0 && top < size.h + b.zoom + 12.0
 }
 
 /// A window draws this many triangles at a time and leaves out the rest without a word.
 const WINDOW_TRIS: u64 = 4096
-/// How many of them the detailed model takes at most: the others are for drops and for what is chosen.
-const MOST_TRIS: u64 = 3350
+const SKY: u64 = 24
+const MODEL_TRIS: u64 = WINDOW_TRIS - SKY
+/// D3D12 partitions a whole window into one ring slot. Canvas strokes and UI quads
+/// have independent buffers. Reserve them for alerts, moving drops and very dense maps.
+struct Painted { ground: Vec<ui.engine.TriInst>, things: Vec<ui.engine.TriInst>, dense: bool }
 
-/// How many triangles the ground, or all that stands on it, takes in this view.
-priv fn Brush.cost(b: Brush, c: City, m: Model, size: ui.Size, ground: bool) -> u64 {
+fn Tube.linked(t: Tube, c: City, p: Pick) -> bool {
+    p == .Line(t.line) || p == .House(c.blocks[t.ends.0].place) || p == .House(c.blocks[t.ends.1].place)
+}
+
+priv fn Brush.cost(b: Brush, c: City, m: Model, size: ui.Size, pick: Pick, hover: Pick, detailed: bool) -> u64 {
     let n: u64 = 0
-    if ground { for i in 0..c.plots.len() { if b.sees(c.plot_body(i), size) { n += m.plots[i].1 - m.plots[i].0 } } }
-    else { for g in m.things { if b.sees(g.body, size) { n += (if b.zoom >= CLOSE { g.to } else { g.fine }) - g.from } } }
+    for g in m.things {
+        if !b.sees(g.body, size) { continue }
+        n += (if detailed { g.to } else { g.fine }) - g.from
+        match g.part {
+            .Building(i) => if c.lit_by(i, pick) || c.lit_by(i, hover) { n += 14 }
+            .Pipe { tube, .. } => if m.tubes[tube].linked(c, pick) || m.tubes[tube].linked(c, hover) { n += 2 }
+            _ => {}
+        }
+    }
     n
 }
 
-/// The triangles of a view: the ground, then what stands on it. `names` are to be written between the two when the ground hasn't got them.
-struct Painted { ground: Vec<ui.engine.TriInst>, things: Vec<ui.engine.TriInst>, names: bool }
-
-/// How many triangles the lines around what is chosen take at most.
-priv fn choice_cost(m: Model, p: Pick) -> u64 {
-    if p == .Nothing { return 0 }
-    let n: u64 = 90
-    for t in m.tubes { if p == .Line(t.line) { n += t.path.len() * 2 } }
+priv fn Brush.land(b: Brush, c: City, m: Model, size: ui.Size) -> u64 {
+    let n = m.base.len()
+    for i in 0..c.plots.len() { if b.sees(c.plot_body(i), size) { n += m.plots[i].1 - m.plots[i].0 } }
+    for q in m.troughs { n += q.1 - q.0 }
     n
 }
 
-fn paint(w: World, c: City, cam: Camera, pick: Pick, hover: Pick, size: ui.Size, now_ns: u64) -> Painted {
+fn paint(w: World, c: City, cam: Camera, pick: Pick, hover: Pick, size: ui.Size, _now_ns: u64, lifting: bool = false) -> Painted {
+    let limit = if lifting { MODEL_TRIS - SECTION_TRIS } else { MODEL_TRIS }
     let ground = Brush.new(cam, size)
-    let cost = ground.cost(c, c.near, size, false)
-    let near = cost <= MOST_TRIS
-    let painted = near && cost + ground.cost(c, c.near, size, true) <= MOST_TRIS
-    let g = if painted { c.near } else { c.far }
-    for i in 0..c.plots.len() { if ground.sees(c.plot_body(i), size) { for k in g.plots[i].0..g.plots[i].1 { ground.tri(g.ground[k], g.ground[k].ink) } } }
+    let b = ground.clone()
+    let base = b.land(c, c.far, size)
+    let land = b.land(c, c.near, size)
+    let detail = b.zoom >= CLOSE && b.cost(c, c.near, size, pick, hover, true) + land <= limit
+    let near = detail || b.cost(c, c.near, size, pick, hover, false) + base <= limit
     let m = if near { c.near } else { c.far }
-    let left = WINDOW_TRIS - std.num.min(WINDOW_TRIS, ground.out.len() + ground.cost(c, m, size, false) + choice_cost(m, pick) + choice_cost(m, hover))
-    let b = Brush.new(cam, size)
-    paint_things(mut b, w, c, m, near, left, size, pick, hover, now_ns)
-    Painted { ground: move ground.out, things: move b.out, names: !painted }
+    let used = b.cost(c, m, size, pick, hover, detail)
+    let dense = used + base > limit || b.zoom < 4.2
+    let full = !dense && used + land <= limit
+    let g = if full { c.near } else { c.far }
+    if base <= limit {
+        ground.all(g.base)
+        for i in 0..c.plots.len() {
+            if ground.sees(c.plot_body(i), size) { for k in g.plots[i].0..g.plots[i].1 { ground.tri(g.ground[k], g.ground[k].ink) } }
+        }
+        for i in 0..g.troughs.len() {
+            let q = g.troughs[i]
+            for k in q.0..q.1 {
+                let t = g.ground[k]
+                if t.ink != SPILL || w.lines[g.tubes[i].line].live { ground.tri(t, t.ink) }
+            }
+        }
+    }
+    if dense {
+        // A whole route is a stroke chain in this view. Only the silhouettes use triangles.
+        let room = limit - ground.out.len()
+        for g in c.far.things {
+            if g.part is .Building(i) && !(lifting && c.lit_by(i,pick)) && b.sees(g.body, size) && b.out.len() + g.to - g.from <= room {
+                let lit = c.lit_by(i,pick) || c.lit_by(i,hover)
+                for k in g.from..g.to { b.tri(c.far.tris[k], if lit { PICKED } else { c.far.tris[k].ink }) }
+            }
+        }
+    } else { paint_things(mut b, w, c, m, near, detail, limit - used - ground.out.len(), size, pick, hover,lifting) }
+    Painted { ground: move ground.out, things: move b.out, dense }
 }
 
-fn draw_city(w: World, c: City, cam: Camera, pick: Pick, hover: Pick, size: ui.Size, mut v: ui.View<Msg>) {
+fn draw_city(w: World, c: City, cam: Camera, pick: Pick, hover: Pick, section: Option<Section>, size: ui.Size, mut v: ui.View<Msg>) {
     let clip = v.style(ui.Style { clip_children: true })
     v.stack("city", ui.Box { style: clip, ..ui.Box.fill() }) { mut v =>
-        let p = paint(w, c, cam, pick, hover, size, v.now_ns)
-        v.tris(p.ground.view_of())
-        if p.names { write_names(Brush.new(cam, size), c.far.names, size, mut v) }
-        v.stack("things", ui.Box.fill()) { mut v => v.tris(p.things.view_of()) }
-        v.stack("signs", ui.Box.fill()) { mut v =>
-            let all = signs(c, w, cam, size, pick, hover, v.now_ns)
-            // The poles first, so that none crosses a board.
-            for x in all { paint_pole(x, mut v) }
-            for x in all { paint_sign(x, x.pick != .Nothing && (x.pick == pick || x.pick == hover), mut v) }
+        let u = if section is .Some(a) { a.progress(v.now_ns) } else { 0.0f32 }
+        v.stack("survey", ui.Box.fill()) { mut v => backdrop(size, mut v) }
+        if u < 0.46 {
+            let p = paint(w, c, cam, pick, hover, size, v.now_ns, u > 0.19)
+            v.stack("terrain", ui.Box.fill()) { mut v => v.tris(p.ground.view_of()) }
+            if ground_names(c, cam) { write_names(Brush.new(cam, size), c.far.names, size, mut v) }
+            v.stack("things", ui.Box.fill()) { mut v => v.tris(p.things.view_of()) }
+            if p.dense { schematic(c, w, cam, size, pick, hover, mut v) }
+            else { fittings(c,w,cam,size,pick,hover,mut v) }
+            if !p.dense && u <= 0.19 { facade_names(c,w,cam,size,pick,hover,mut v) }
+            draw_motion(c, w, cam, size, v.now_ns, mut v)
+            v.stack("signs", ui.Box.fill()) { mut v =>
+                let all = signs(c, w, cam, size, pick, hover, v.now_ns)
+                // The poles first, so that none crosses a board.
+                for x in all { if section.is_some() && x.board == .Name { continue }; paint_pole(x, mut v) }
+                for x in all { if section.is_some() && x.board == .Name { continue }; paint_sign(x, x.pick != .Nothing && (x.pick == pick || x.pick == hover), mut v) }
+            }
+            if c.plots.is_empty() { say_empty(mut v) }
         }
-        if c.plots.is_empty() { say_empty(mut v) }
+        if section is .Some(a) { a.draw_section(c,w,cam,size,v.now_ns,mut v) }
     }
     v.on_input({ move e => match e.kind {
         .Down { button, .. } => if button == .Left { .Send(.Press { x: e.x, y: e.y }) } else { .Pass }
@@ -130,46 +160,54 @@ priv fn write_names(b: Brush, names: Vec<Curve>, size: ui.Size, mut v: ui.View<M
     }
 }
 
-priv fn paint_things(mut b: Brush, w: World, c: City, m: Model, near: bool, left: u64, size: ui.Size, pick: Pick, hover: Pick, now_ns: u64) {
-    let shift = [if w.lines[t.line].live { 0u64 } else { INK_DRY - INK_TUBE } for t in m.tubes]
-    let waits = [if gate_count(w.lines[t.line]) > 0 || !w.lines[t.line].issue.is_empty() { INK_WAITS - INK_GATE } else { 0u64 } for t in m.tubes]
-    // With no room for all the drops in flight, some of each artery's are left out; the numbers are on its sign.
-    let held = held_drops(w, m, b.zoom)
-    let drops = thinned(held, left, b.zoom)
-    for d in thinned(drops_now(c, m, now_ns), left - std.num.min(left, drops.len() * drop_cost(b.zoom)), b.zoom) { drops.push(d) }
-    drops.sort_by_key({ x => x.thing })
-    let next: u64 = 0
-    for i in 0..m.things.len() {
-        let g = m.things[i]
-        let s = g.body
-        if b.sees(s, size) {
-            match g.part {
-                .Building(n) => {
-                    let chosen = c.lit_by(n, pick)
-                    if chosen || c.lit_by(n, hover) { outline(mut b, s, if chosen { 3.0 } else { 2.0 }) }
-                    for k in g.from..if b.zoom >= CLOSE && c.blocks[n].fixed { g.to } else { g.fine } { b.tri(m.tris[k], m.tris[k].ink) }
-                    if pick == .House(c.blocks[n].place) { roof(mut b, s) }
-                }
-                .Pipe { tube, piece } => {
-                    let me = Pick.Line(m.tubes[tube].line)
-                    if me == pick || me == hover { casing(mut b, m.tubes[tube], piece, if me == pick { 3.0 } else { 2.0 }, INK_NAME) }
-                    if !near && shift[tube] == 0 && s.z1 < TUBE_Z + TUBE_R + 0.02 { for k in g.from..g.from + 2 { b.tri(m.tris[k], INK_TUBE + 1) } }
-                    else {
-                        // A dry tube is told from the ground by its edge alone, which from afar would be thinner than a point.
-                        let more = if shift[tube] > 0 { 1.4 - 0.053 * b.zoom } else { 0.0f32 }
-                        if more > 0.0 { casing(mut b, m.tubes[tube], piece, more, INK_DRY) }
-                        for k in g.from + (if more > 0.0 { 2u64 } else { 0 })..g.to { b.tri(m.tris[k], m.tris[k].ink + (if m.tris[k].ink >= INK_TUBE { shift[tube] } else { 0 })) }
-                    }
-                }
-                .Pier(_) => { for k in g.from..g.to { b.tri(m.tris[k], m.tris[k].ink) } }
-                .Gate(tube) => {
-                    let me = Pick.Line(m.tubes[tube].line)
-                    if me == pick || me == hover { outline(mut b, s, if me == pick { 2.5 } else { 1.5 }) }
-                    for k in g.from..g.to { b.tri(m.tris[k], m.tris[k].ink + waits[tube]) }
+priv fn paint_things(mut b: Brush, w: World, c: City, m: Model, near: bool, detail: bool, spare: u64, size: ui.Size, pick: Pick, hover: Pick,lifting: bool) {
+    let shift = [if !w.lines[t.line].live { INK_DRY } else if w.lines[t.line].slow || w.lines[t.line].held() > 0 { INK_SLOW } else { INK_TUBE } for t in m.tubes]
+    let waits = [gate_count(w.lines[t.line]) > 0 || !w.lines[t.line].issue.is_empty() for t in m.tubes]
+    let selected = [t.linked(c, pick) || t.linked(c, hover) for t in m.tubes]
+    // Spend any remaining space one complete facade at a time, selection first.
+    let extra = Vec.filled<bool>(c.blocks.len(),false)
+    if near && !detail && b.zoom >= CLOSE {
+        let room = spare
+        for pass in 0..3 {
+            for g in m.things {
+                if g.part is .Building(i) && g.to - g.fine <= room && b.sees(g.body,size) {
+                    let priority = if c.lit_by(i,pick) { 0 } else if c.blocks[i].fixed { 1 } else { 2 }
+                    if pass == priority { extra[i] = true; room -= g.to - g.fine }
                 }
             }
         }
-        while next < drops.len() && drops[next].thing <= i { paint_drop(mut b, drops[next]); next += 1 }
+    }
+    for g in m.things {
+        let s = g.body
+        if !b.sees(s, size) { continue }
+        b.subdued = false
+        match g.part {
+            .Building(n) => {
+                let chosen = c.lit_by(n, pick)
+                if lifting && chosen { continue }
+                let lit = chosen || c.lit_by(n, hover)
+                if lit { outline(mut b, s, if chosen { 2.4 } else { 1.4 }) }
+                b.subdued = !lit && pick != .Nothing
+                for k in g.from..if detail || extra[n] { g.to } else { g.fine } { b.tri(m.tris[k], m.tris[k].ink) }
+            }
+            .Pipe { tube, piece } => {
+                if selected[tube] { casing(mut b, m.tubes[tube], piece, 2.1, PICKED) }
+                b.subdued = pick != .Nothing && !selected[tube]
+                for k in g.from..g.to {
+                    let t = m.tris[k]
+                    let ink = if !near && shift[tube] == INK_DRY { INK_DRY + 4 } else { t.ink - INK_TUBE + shift[tube] }
+                    b.tri(t, ink)
+                }
+            }
+            .Pier(i) => {
+                b.subdued = pick != .Nothing && !selected[i]
+                for k in g.from..g.to { b.tri(m.tris[k], m.tris[k].ink) }
+            }
+            .Gate(tube) => {
+                let delta = if waits[tube] { INK_WAITS - INK_GATE } else { 0u64 }
+                for k in g.from..g.to { b.tri(m.tris[k], m.tris[k].ink + delta) }
+            }
+        }
     }
 }
 
@@ -179,13 +217,7 @@ priv fn outline(mut b: Brush, s: Solid, wide: f32) {
     path.push(path[0])
     path.push(path[1])
     let m: Vec<Tri> = []
-    band(mut m, path, -wide / b.zoom, wide / b.zoom, INK_NAME)
-    b.all(m)
-}
-
-priv fn roof(mut b: Brush, s: Solid) {
-    let m: Vec<Tri> = []
-    slab(mut m, s, INK_NAME)
+    band(mut m, path, -wide / b.zoom, wide / b.zoom, PICKED)
     b.all(m)
 }
 
@@ -194,99 +226,174 @@ priv fn casing(mut b: Brush, t: Tube, piece: u64, wide: f32, ink: u64) {
     let path = [t.path[k].seen() for k in from..std.num.min(piece + 3, t.path.len())]
     let side = sideways(path)
     let k = piece - from
-    let r = TUBE_R + wide / b.zoom
+    let r = TUBE_R * 1.12 + wide / b.zoom
     let m: Vec<Tri> = []
     quad(mut m, path[k].off(side[k], -r), path[k].off(side[k], r), path[k + 1].off(side[k + 1], r), path[k + 1].off(side[k + 1], -r), ink, 24)
     b.all(m)
 }
 
-/// A drop as it is now. It is painted right after `thing`, the last piece of tube it touches.
-@derive(Copy) struct Falling { thing: u64, at: P2, size: f32, refused: bool }
-
-fn drops_now(c: City, m: Model, now_ns: u64) -> Vec<Falling> {
-    let out: Vec<Falling> = []
-    for f in c.flights {
-        let .Some(stage) = f.now(now_ns) else { continue }
-        let t = m.tubes[f.tube]
-        // It swells as it leaves and shrinks as it goes in; one that is refused stays full until it sinks before the gate.
-        let u = (now_ns - f.start).to_f32() / FLIGHT_NS.to_f32()
-        out.push(t.falling(t.stage(stage), std.num.min(std.num.min(u, 1.0 - u) * 9.0, 1.0), f.kind == 2))
-    }
-    out
-}
-
-priv fn Tube.falling(t: Tube, far: f32, size: f32, refused: bool) -> Falling {
-    let (p, _) = t.point(far)
-    let (_, first) = t.point(far - 0.45)
-    let (_, last) = t.point(far + 0.45)
-    let thing: u64 = 0
-    for k in first..=last { thing = std.num.max(thing, t.turns[k]) }
-    Falling { thing, at: p.seen(), size, refused }
-}
-
-/// How many of the events held before a gate are shown; the number is on the sign.
-const MOST_HELD: u64 = 3
-
-fn held_drops(w: World, m: Model, zoom: f32) -> Vec<Falling> {
-    let out: Vec<Falling> = []
-    for t in m.tubes {
-        for k in 0..std.num.min(w.lines[t.line].held(), MOST_HELD) { if t.queued(k, zoom) > 0.3 { out.push(t.falling(t.queued(k, zoom), 1.0, false)) } }
-    }
-    out
-}
-
-/// As many of these drops, evenly chosen, as there are triangles left for.
-priv fn thinned(all: Vec<Falling>, left: u64, zoom: f32) -> Vec<Falling> {
-    let every = all.len() * drop_cost(zoom) / std.num.max(left, 1) + 1
-    [all[i] for i in 0..all.len() if i % every == 0]
-}
-
-priv fn paint_drop(mut b: Brush, d: Falling) {
-    let r = drop_size(b.zoom) * d.size
-    disc(mut b, d.at, r + 2.2 / b.zoom * d.size, if d.refused { INK_WAITS } else { INK_FIXED })
-    disc(mut b, d.at, r, INK_TUBE + 1)
-    if b.zoom >= SHINY { disc(mut b, P2 { x: d.at.x - r * 0.3, y: d.at.y - r * 0.38 }, r * 0.24, INK_TUBE + 2) }
-}
-
-/// Never too small to be seen from far away.
-fn drop_size(zoom: f32) -> f32 { std.num.max(0.34, 5.0 / zoom) }
-
-const SHINY: f32 = 18.0
-
-/// How many triangles a drop takes at most.
-priv fn drop_cost(zoom: f32) -> u64 { disc_sides(zoom) * (if zoom >= SHINY { 3u64 } else { 2 }) }
-
-priv fn disc_sides(zoom: f32) -> u64 { if zoom > 22.0 { 20 } else { 10 } }
-
-priv fn disc(mut b: Brush, at: P2, r: f32, ink: u64) {
-    let n = disc_sides(b.zoom)
-    for k in 0..n {
-        let (p, q) = (std.f32.sin_cos(k.to_f32() * std.f32.TAU / n.to_f32()), std.f32.sin_cos((k + 1).to_f32() * std.f32.TAU / n.to_f32()))
-        b.tri(Tri { a: at, b: P2 { x: at.x + r * p.1, y: at.y + r * p.0 }, c: P2 { x: at.x + r * q.1, y: at.y + r * q.0 }, ink, sharp: 40 }, ink)
-    }
-}
-
 priv fn paint_pole(s: Sign, mut v: ui.View<Msg>) {
     let (x, below) = (std.f32.round(s.foot.x), s.foot.y - s.y - s.h)
-    if x > s.x && x < s.x + s.w && below > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, s.y + s.h, if s.board == .Name { 1.0 } else { 2.0 }, below), fill: hex(INK) }) }
+    if x > s.x && x < s.x + s.w && below > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, s.y + s.h, if s.board == .Name { 1.0 } else { 2.0 }, below), fill: hex(if s.board == .Waits { WORKS } else { MUTED }) }) }
 }
 
-/// The board of a sign and its words: white for a name, roadworks yellow with an ink edge for what waits, ink for a count.
-/// The name of an app opens nothing, so it is a plate of the ground's own colour, without the edge of what can be clicked.
 priv fn paint_sign(s: Sign, chosen: bool, mut v: ui.View<Msg>) {
-    let fill = match s.board { .Waits => hex(WORKS), .Count => hex(INK), .Plot => hex(PLOT), .Name => hex(PANEL) }
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(s.x, s.y, s.w, s.h), fill, border_w: if s.board == .Plot { 0.0 } else if s.board == .Waits || chosen { 2.0 } else { 1.0 }, border_color: if s.board == .Name && !chosen { hex(QUIET) } else { hex(INK) } })
-    let pt: f32 = if s.board == .Waits { 16.0 } else { SIGN_PT }
+    let bright = s.board == .Waits || s.board == .Count
+    let fill = match s.board { .Waits => hex(WORKS), .Count => hex(INK), .Plot => hex(PLOT), .Name => hex(if chosen { RULE } else { PANEL }) }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(s.x, s.y + 2.0, s.w, s.h), fill: rgba(GROUND,0.62), radius: 0.0 })
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(s.x, s.y, s.w, s.h), fill, radius: 0.0
+        border_w: 1.0, border_color: if s.board == .Waits { hex(BRIGHT) } else if chosen { hex(TRACE) } else { hex(0x595A56) }
+    })
+    let pt: f32 = if s.board == .Waits { 15.0 } else { SIGN_PT }
     let _ = v.paint_text(s.text, ui.PaintText {
         at: ui.Rect.new(s.x, s.y + (s.h - pt * 1.3) * 0.5, s.w, pt * 1.3)
-        color: if s.board == .Count { hex(PANEL) } else { hex(INK) }
-        font: ui.Font.aligned(pt, if s.board == .Name { SIGN } else { SIGN_BOLD }, .Center)
+        color: if bright { hex(PANEL) } else { hex(INK) }
+        font: ui.Font.aligned(pt, if s.board == .Waits { MONO } else if s.board == .Name && !chosen { SIGN } else { SIGN_BOLD }, .Center)
     })
+}
+
+priv fn backdrop(size: ui.Size, mut v: ui.View<Msg>) {
+    // Broad light on a continuous graphite table, falling away to near black at the perimeter.
+    let sky: Vec<ui.engine.TriInst> = []
+    let (a,b) = (size.w * 0.38,size.h * 0.33)
+    for k in 0..SKY {
+        let t = std.f32.TAU / SKY.to_f32()
+        let (p,q) = (std.f32.sin_cos(k.to_f32() * t),std.f32.sin_cos(((k+1)%SKY).to_f32() * t))
+        sky.push(ui.engine.tri_inst(a,b,a + p.0 * size.w * 0.76,b + p.1 * size.h * 0.79,a + q.0 * size.w * 0.76,b + q.1 * size.h * 0.79,hex(0x373837),hex(GROUND),hex(GROUND),1.0,ui.engine.NO_CLIP,40))
+    }
+    v.tris(sky.view_of())
 }
 
 priv fn say_empty(mut v: ui.View<Msg>) {
     let words = v.style(ui.Style { color: .Some(hex(INK)), font: ui.Font.aligned(17.0, SIGN, .Center) })
     v.col("empty", ui.Box { justify: .Center, align: .Center, ..ui.Box.fill() }) { mut v =>
         v.text("say", "No integration here yet. Make one with the command bloodline make, then open its folder.", words)
+    }
+}
+
+/// With hundreds of visible elbows, use stroke batches instead of bands. The
+/// checkpoint and two endpoint sockets use the independent UI rectangle stream.
+priv fn schematic(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick, mut v: ui.View<Msg>) {
+    let order = [i for i in 0..c.far.tubes.len()]
+    order.sort_by_key({ i => if c.far.tubes[i].linked(c,pick) || c.far.tubes[i].linked(c,hover) { 1u64 } else { 0 } })
+    let segments: Vec<(ui.canvas.Pt, ui.canvas.Pt, u64)> = []
+    let detailed = c.far.tubes.fold(0u64, { (a: u64, t: Tube) -> u64 => a + t.path.len() }) <= 3200
+    for i in order {
+        let t = c.far.tubes[i]
+        let prev = cam.show(size, t.path[0].seen())
+        let n = if detailed { t.path.len() } else { c.axes[i].len() }
+        for j in 1..n {
+            let p = cam.show(size, if detailed { t.path[j].seen() } else { seen(c.axes[i][j].x, c.axes[i][j].y, TUBE_Z) })
+            if std.num.max(prev.x,p.x) >= 0.0 && std.num.max(prev.y,p.y) >= 0.0 && std.num.min(prev.x,p.x) <= size.w && std.num.min(prev.y,p.y) <= size.h {
+                segments.push((ui.canvas.Pt.new(prev.x,prev.y),ui.canvas.Pt.new(p.x,p.y),i))
+            }
+            prev = p
+        }
+    }
+    let from: u64 = 0
+    while from < segments.len() {
+        let to = std.num.min(segments.len(), from + ui.canvas.CTX_STROKES)
+        v.canvas_static("map$from", size) { mut x =>
+            for k in from..to {
+                let (a,b,i) = segments[k]
+                let t = c.far.tubes[i]
+                let chosen = t.linked(c,pick) || t.linked(c,hover)
+                let live = w.lines[t.line].live
+                x.line(a,b,ui.canvas.StrokeStyle { width: if chosen { 4.0 } else { 2.0 }, ink: hex(if chosen { INK } else if live { HOT } else { MUTED }), caps: 1, dash_period: if live { 0.0 } else { 6.0 }, dash_duty: if live { 1.0 } else { 0.6 } })
+            }
+        }
+        from = to
+    }
+    v.stack("nodes", ui.Box.fill()) { mut v =>
+        for i in order {
+            let t = c.far.tubes[i]
+            let l = w.lines[t.line]
+            let chosen = t.linked(c,pick) || t.linked(c,hover)
+            for j in 0..3 {
+                let p = cam.show(size, (if j == 0 { t.path[0] } else if j == 1 { t.path[t.path.len()-1] } else { t.gate_at }).seen())
+                let r: f32 = if chosen { 5.0 } else if j == 2 { 3.5 } else { 2.5 }
+                let color = if j == 2 && (gate_count(l) > 0 || !l.issue.is_empty()) { WORKS } else if chosen { INK } else if l.live { BLOOD } else { QUIET }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x-r,p.y-r,2.0*r,2.0*r), fill: hex(color), border_w: 1.0, border_color: hex(GROUND), radius: if j == 2 { 0.0 } else { r } })
+            }
+        }
+    }
+}
+
+/// Pipe hardware follows the true centreline, including the first bend out of each port.
+/// Kept in a separate stroke stream so fittings never displace a route or an event.
+priv fn fittings(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick, mut v: ui.View<Msg>) {
+    if cam.zoom < 10.0 { return }
+    let palette = colours()
+    let used: u64 = 0
+    for i in 0..c.near.tubes.len() {
+        let t = c.near.tubes[i]
+        let l = w.lines[t.line]
+        let chosen = t.linked(c,pick) || t.linked(c,hover)
+        if c.near.tubes.len() > 10 && !chosen { continue }
+        if used > 10 { break }
+        used += 1
+        let live = l.live && l.issue.is_empty()
+        let stop = l.failed > 0 || !l.issue.is_empty()
+        let length = t.far[t.far.len()-1]
+        let radius = TUBE_R * cam.zoom
+        v.canvas_static("ports$i",size) { mut x =>
+            if pick != .Nothing && !chosen { x.set_alpha(0.52) }
+            for n in 0..2 {
+                let far = if n == 0 { 0.13f32 } else { length - 0.13 }
+                let (p,j) = t.point(far)
+                let q = cam.show(size,p.seen())
+                let down = (t.path[j].x - t.path[j+1].x).abs() < 0.01
+                let side: f32 = if down { 1.0 } else { -1.0 }
+                // Bolt flange, machined lip, gasket, then the recessed light.
+                for (offset,wide,ink) in [(0.01f32,1.48f32,BASE+2),(0.12,1.33,STEEL),(0.25,1.18,BASE+1),(0.32,1.04,if live { INK_TUBE+3 } else if chosen { PICKED } else { INK_DRY+4 })] {
+                    let a = ui.canvas.Pt.new(q.x - side*offset*radius,q.y + offset*radius*0.52)
+                    x.line(a.translate(-side*wide*radius*0.72,-wide*radius*0.41),a.translate(side*wide*radius*0.72,wide*radius*0.41),ui.canvas.StrokeStyle { width: radius * wide, ink: palette[ink], caps: 1 })
+                }
+            }
+            // Offline sleeves break up the reflection. Retrying routes carry paired marks.
+            for k in 0..std.num.min((length / 2.8).to_u64(),18) {
+                let far = 1.4 + k.to_f32() * 2.8
+                if far > length - 0.55 || (far-t.gate).abs() < 1.1 { continue }
+                let pt = cam.show(size,t.point(far).0.seen())
+                let q = cam.show(size,t.point(far+0.04).0.seen())
+                let scale = radius / std.num.max(0.001,flat_distance(pt,q))
+                let (dx,dy) = ((q.y-pt.y)*scale,(pt.x-q.x)*scale)
+                let a = ui.canvas.Pt.new(pt.x,pt.y)
+                let wide = std.num.max(1.3, radius * (if live { 0.29 } else { 0.56 }))
+                x.line(a.translate(-dx*1.14,-dy*1.14),a.translate(dx*1.14,dy*1.14),ui.canvas.StrokeStyle { width: wide+1.6, ink: hex(PANEL) })
+                x.line(a.translate(-dx*1.08,-dy*1.08),a.translate(dx*1.08,dy*1.08),ui.canvas.StrokeStyle { width: wide, ink: hex(if live { 0x831118 } else { SHADE }) })
+                x.line(a.translate(-dx*0.86,-dy*0.86),a.translate(dx*0.86,dy*0.86),ui.canvas.StrokeStyle { width: wide*0.59, ink: hex(if live { HOT } else { WALL }) })
+                if l.slow || l.held() > 0 {
+                    let b = a.translate(-dy*0.52,dx*0.52)
+                    x.line(b.translate(-dx,-dy),b.translate(dx,dy),ui.canvas.StrokeStyle { width: wide, ink: hex(INK) })
+                }
+            }
+            // Static chevrons indicate the actual direction even when the pipe is idle.
+            if live || chosen {
+                for part in [0.27f32,0.73] {
+                    let at = length * part
+                    if (at-t.gate).abs() < 1.24 { continue }
+                    let a = cam.show(size,t.point(at).0.seen())
+                    let b = cam.show(size,t.point(at+0.12).0.seen())
+                    let d = radius * 0.59 / std.num.max(flat_distance(a,b),0.01)
+                    let (u,h) = ((b.x-a.x)*d,(b.y-a.y)*d)
+                    for dir in [-1.0f32,1.0] {
+                        x.line(ui.canvas.Pt.new(a.x-h*dir,a.y+u*dir),ui.canvas.Pt.new(a.x+u,a.y+h),ui.canvas.StrokeStyle { width: std.num.max(1.7,radius*0.25), ink: hex(if live { CORE } else { INK }),caps: 1 })
+                    }
+                }
+            }
+            let g = cam.show(size, t.gate_at.seen())
+            let a = ui.canvas.Pt.new(g.x,g.y-0.44*cam.zoom)
+            let sign: f32 = if t.gate_down { 1.0 } else { -1.0 }
+            let wide = cam.zoom * 0.56
+            if stop {
+                let (l,r) = (a.translate(-wide,-sign*wide*0.58),a.translate(wide,sign*wide*0.58))
+                x.line(l,r,ui.canvas.StrokeStyle { width: 0.21 * cam.zoom, ink: hex(GROUND) })
+                x.line(l,r,ui.canvas.StrokeStyle { width: 0.13 * cam.zoom, ink: hex(BRIGHT), dash_period: 0.31*cam.zoom, dash_duty: 0.58 })
+            } else if live {
+                x.line(a.translate(-wide*0.63,-sign*wide*0.37),a.translate(wide*0.63,sign*wide*0.37),ui.canvas.StrokeStyle { width: 0.09 * cam.zoom, ink: hex(TRACE) })
+            }
+        }
     }
 }

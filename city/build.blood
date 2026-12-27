@@ -1,42 +1,29 @@
 /// Makes the triangles of a city once it is settled where everything stands.
 namespace city
 
-// What a triangle is made of. The painter gives each its colour, which for tubes and gates depends on how the line is doing:
-// the inks of a dry tube come after those of a live one, those of a gate that waits for a person after those of a free one.
-const INK_PLOT: u64 = 0
-const INK_PAD: u64 = 3
-const INK_NAME: u64 = 4
-const INK_NOTE: u64 = 5
-const INK_FIXED: u64 = 6
-const INK_HOUSE: u64 = 9
-const INK_STOREY: u64 = 12
-const INK_PIER: u64 = 13
-const INK_TUBE: u64 = 16
-const INK_DRY: u64 = 19
-const INK_GATE: u64 = 22
-const INK_WAITS: u64 = 26
-const INK_DECK: u64 = 30
-const INKS: u64 = 32
-
-const NAME_SIZE: f32 = 1.25
+const NAME_SIZE: f32 = 0.76
 const NOTE_SIZE: f32 = 0.6
 /// The part of a painted name that may be behind a building.
 const NAME_HIDDEN: f32 = 0.03
-const PARAPET: f32 = 0.09
 
 /// The triangles of the whole city, made twice: `near` with every detail, `far` with as few as can be, because a window draws at most
 /// 4096 triangles at a time (and leaves out the rest without a word).
 pub struct Model {
+    base: Vec<Tri> = []
     ground: Vec<Tri> = []
     /// Where the ground of each plot starts and ends in `ground`, and the names as they are written from far away.
     plots: Vec<(u64, u64)> = []
     names: Vec<Curve> = []
+    engravings: Vec<Engraving> = []
     /// Points that signs shouldn't cover, and how much it matters: names, arteries, gates, the roofs of connected buildings.
     busy: Vec<(P2, f32)> = []
+    /// Top of each building in projection, including the equipment on its roof.
+    peaks: Vec<f32> = []
     tris: Vec<Tri> = []
     /// From the back to the front.
     things: Vec<Thing> = []
     tubes: Vec<Tube> = []
+    troughs: Vec<(u64, u64)> = []
 }
 
 fn build(mut c: City, w: World, r: Roads) {
@@ -55,7 +42,14 @@ fn build(mut c: City, w: World, r: Roads) {
     c.near = c.model(w, r, paths, humps, gates, true)
     c.far = c.model(w, r, paths, humps, gates, false)
 
+    c.axes = move paths
     c.measure([g.body for g in c.near.things])
+    for tri in c.near.base {
+        for p in [tri.a, tri.b, tri.c] {
+            c.low.x = std.num.min(c.low.x, p.x); c.low.y = std.num.min(c.low.y, p.y)
+            c.high.x = std.num.max(c.high.x, p.x); c.high.y = std.num.max(c.high.y, p.y)
+        }
+    }
 }
 
 /// Finds the bounds of the plots, the buildings and these other things.
@@ -74,8 +68,8 @@ fn City.measure(mut c: City, others: Vec<Solid>) {
 }
 
 priv fn City.model(mut c: City, w: World, r: Roads, paths: Vec<Vec<P2>>, humps: Vec<Vec<P2>>, gates: Vec<(P2, bool)>, near: bool) -> Model {
-    let m = Model {}
-    for i in 0..c.plots.len() { 
+    let m = Model { base: foundation(c, paths, near) }
+    for i in 0..c.plots.len() {
         c.plots[i].named = build_plot(mut m, c, i, w.towns[i], paths, near)
         c.plots[i].post = c.post(i)
     }
@@ -84,16 +78,19 @@ priv fn City.model(mut c: City, w: World, r: Roads, paths: Vec<Vec<P2>>, humps: 
         let b = c.blocks[i]
         let s = b.body
         let from = m.tris.len()
-        let faces = if near { [true; 3] } else { c.faces_seen(i) }
-        block(mut m.tris, s, if b.fixed { INK_FIXED } else { INK_HOUSE }, faces)
-        // The roof lies inside a parapet, which tells apart buildings that stand one behind the other.
-        if faces[0] { slab(mut m.tris, Solid { x0: s.x0 + PARAPET, x1: s.x1 - PARAPET, y0: s.y0 + PARAPET, y1: s.y1 - PARAPET, ..s }, INK_DECK + (if b.fixed { 1 } else { 0 })) }
-        let fine = m.tris.len()
-        if near && b.fixed {
-            for f in 1..=std.num.min(b.floors, MOST_FLOORS) {
-                let z = s.z1 - f.to_f32() * STOREY
-                band(mut m.tris, [seen(s.x0, s.y1, z), seen(s.x1, s.y1, z), seen(s.x1, s.y0, z)], -0.018, 0.018, INK_STOREY)
+        let fine = if near {
+            architecture(mut m.tris, b, w.towns[b.place.town])
+        } else {
+            block(mut m.tris, s, if b.fixed { INK_FIXED } else { INK_HOUSE }, c.faces_seen(i))
+            m.tris.len()
+        }
+        if near {
+            let peak = c.roof(i).y
+            for k in from..m.tris.len() {
+                let t = m.tris[k]
+                peak = std.num.min(peak, std.num.min(t.a.y, std.num.min(t.b.y, t.c.y)))
             }
+            m.peaks.push(peak)
         }
         if b.fixed { m.busy.push((c.roof(i), 3.0)) }
         things.push(Thing { part: .Building(i), body: s, from, fine, to: m.tris.len() })
@@ -106,19 +103,34 @@ priv fn City.model(mut c: City, w: World, r: Roads, paths: Vec<Vec<P2>>, humps: 
         let (g, down) = gates[i]
         let t = Tube {
             line: r.routes[i].line, path: move path, far: move far, gate: 0.0, gate_at: P3 { x: g.x, y: g.y, z: TUBE_Z }, gate_down: down
-            ends: (c.block_of(l.from) ?? 0, c.block_of(l.to) ?? 0), turns: []
+            ends: (c.block_of(l.from) ?? 0, c.block_of(l.to) ?? 0)
         }
         t.gate = t.nearest(g)
         for k in 0..(t.far[t.far.len() - 1] / 0.6).to_u64() { m.busy.push((t.point(k.to_f32() * 0.6).0.seen(), 1.0)) }
         for z in [0.1f32, 0.9, GATE_TOP] { m.busy.push((seen(g.x, g.y, z), 4.0)) }
+        let trench = m.ground.len()
+        if near {
+            let floor = [seen(p.x, p.y, 0.06) for p in t.path]
+            band(mut m.ground, floor, -0.46, 0.46, CONTACT)
+            band(mut m.ground, floor, -0.37, 0.37, RECESS)
+            let side = sideways(floor)
+            for k in 1..floor.len() {
+                for dir in [-1.0f32,1.0] {
+                    wash(mut m.ground, floor[k-1],floor[k],floor[k].off(side[k],dir * 0.92),floor[k-1].off(side[k-1],dir * 0.92),SPILL,AIR)
+                }
+            }
+            for k in 0..(t.far[t.far.len() - 1] / 2.8).to_u64() {
+                let (p, _) = t.point(1.4 + k.to_f32() * 2.8)
+                tile(mut m.ground, p.x - 0.23, p.y - 0.23, 0.02, 0.65, 0.46, CONTACT)
+            }
+        }
+        m.troughs.push((trench, m.ground.len()))
         build_tube(mut m.tris, mut things, t, i, near)
         if near { build_piers(mut m.tris, mut things, t, i) }
         build_gate(mut m.tris, mut things, t, i, near)
         m.tubes.push(move t)
     }
     m.things = [things[i].clone() for i in painters_order([x.body for x in things])]
-    for t in 0..m.tubes.len() { m.tubes[t].turns = Vec.filled<u64>(m.tubes[t].path.len(), 0) }
-    for i in 0..m.things.len() { if m.things[i].part is .Pipe { tube, piece } { m.tubes[tube].turns[piece] = i } }
     m
 }
 
@@ -153,31 +165,29 @@ fn City.lettering(c: City, i: u64, t: Town, paths: Vec<Vec<P2>>) -> Lettering {
     for path in paths {
         for p in [path[0], path[path.len() - 1]] { if p.x > s.x0 && p.x < s.x1 - EDGE - 0.01 && p.y > s.y0 && p.y < s.y1 { end = std.num.min(end, p.x - TUBE_Z - 0.35) } }
     }
-    let at = P3 { x: s.x0 + EDGE, y: s.y1 - 0.62, z: PLOT_Z }
-    let size = std.num.min(NAME_SIZE, (end - at.x - note_w) / std.num.max(letters_width(t.name), 0.1))
-    let long = letters_width(t.name) * size
+    let at = P3 { x: s.x0 + EDGE, y: s.y1 - 0.56, z: PLOT_Z }
+    let width = letters_width(t.name)
+    let size = std.f32.clamp((end - at.x - note_w) / std.num.max(width, 0.1), 0.0, NAME_SIZE)
+    let long = width * size
     Lettering { at, size, long, under: [P3 { x: at.x + long * (k / 2).to_f32() / 19.0, y: at.y - size * (if k % 2 == 0 { 0.0f32 } else { 0.7 }), z: PLOT_Z } for k in 0u64..40] }
 }
 
 /// Builds the ground of a plot; says whether the name of the app could be painted on it.
 priv fn build_plot(mut m: Model, c: City, i: u64, t: Town, paths: Vec<Vec<P2>>, near: bool) -> bool {
     let p = c.plots[i].clone()
-    let o = c.at[i]
     let from = m.ground.len()
-    block(mut m.ground, c.plot_body(i), INK_PLOT, [true; 3])
-    for b in p.pads { slab(mut m.ground, Solid { x0: b.x0 + o.x, x1: b.x1 + o.x, y0: b.y0 + o.y, y1: b.y1 + o.y, ..b }, INK_PAD) }
+    yard(mut m.ground, c, i, near)
     let l = c.lettering(i, t, paths)
     // A name behind tall buildings of the next plot, too small or with characters that can't be painted, goes on a sign.
     let named = l.size >= 0.55 && paintable(t.name) && c.hidden_part(l) <= NAME_HIDDEN
     if named { for q in l.under { m.busy.push((q.seen(), 0.6)) } }
-    let note = plot_note(t, p.hidden)
-    let after = P3 { x: l.at.x + (if named { l.long + 0.7 } else { 0.0 }), ..l.at }
-    if near {
-        if named { paint_letters(mut m.ground, t.name, l.at, l.size, INK_NAME) }
-        paint_letters(mut m.ground, note, after, NOTE_SIZE, INK_NOTE)
-    } else {
-        if named { pen_letters(mut m.names, t.name, l.at, l.size, INK_NAME) }
-        pen_letters(mut m.names, note, after, NOTE_SIZE, INK_NOTE)
+    if !near {
+        engrave(mut m, c, p.town, t)
+        if named {
+            pen_letters(mut m.names, t.name, l.at, l.size, INK_NAME)
+            let after = P3 { x: l.at.x + l.long + 0.7, ..l.at }
+            pen_letters(mut m.names, plot_note(t, p.hidden), after, NOTE_SIZE, INK_NOTE)
+        }
     }
     m.plots.push((from, m.ground.len()))
     named
@@ -216,7 +226,7 @@ const RISE: f32 = 1.5
 
 /// Rounds the corners of a path and lifts it over what it crosses, with as many points as that takes.
 priv fn lay(corners: Vec<P2>, humps: Vec<P2>, fine: bool) -> Vec<P3> {
-    let round = rounded([P3 { x: p.x, y: p.y, z: TUBE_Z } for p in corners], 0.75, if fine { 6 } else { 3 })
+    let round = rounded([P3 { x: p.x, y: p.y, z: TUBE_Z } for p in corners], 0.94, if fine { 7 } else { 2 })
     let step: f32 = if fine { 0.25 } else { 0.5 }
     let out: Vec<P3> = [round[0]]
     for k in 1..round.len() {
@@ -293,7 +303,10 @@ priv fn gate_spot(c: City, paths: Vec<Vec<P2>>, gates: Vec<(P2, bool)>, i: u64) 
 
 /// The bands a tube is made of: from, to, how far they lean to the light, and the ink after `INK_TUBE`.
 /// From far away the edge of a live tube takes the colour of its middle and the rest is left out.
-const BANDS: [(f32, f32, f32, u64); 3] = [(-1.0, 1.0, 0.0, 0), (-0.56, 0.56, 0.12, 1), (-0.12, 0.12, 0.36, 2)]
+const BANDS: [(f32, f32, f32, u64); 5] = [
+    (-1.27, 1.27, 0.0, 0), (-1.14, 1.14, 0.0, 1), (-0.88, 0.88, 0.11, 2),
+    (-0.53, 0.53, 0.25, 3), (-0.081, 0.081, 0.64, 4)
+]
 
 priv fn build_tube(mut m: Vec<Tri>, mut things: Vec<Thing>, t: Tube, index: u64, near: bool) {
     let path = [p.seen() for p in t.path]
@@ -302,7 +315,7 @@ priv fn build_tube(mut m: Vec<Tri>, mut things: Vec<Thing>, t: Tube, index: u64,
         let (a, b) = (t.path[k], t.path[k + 1])
         let from = m.len()
         for (lo, hi, lean, ink) in BANDS {
-            if !near && ink == 2 { continue }
+            if !near && ink != 2 { continue }
             // Light comes from above: the inner bands lean that way wherever the tube turns.
             let (la, lb) = (lit(side[k]) * lean, lit(side[k + 1]) * lean)
             quad(mut m, path[k].off(side[k], TUBE_R * (lo + la)), path[k].off(side[k], TUBE_R * (hi + la)), path[k + 1].off(side[k + 1], TUBE_R * (hi + lb)), path[k + 1].off(side[k + 1], TUBE_R * (lo + lb)), INK_TUBE + ink, joined(k, path.len()))
@@ -318,41 +331,60 @@ priv fn build_tube(mut m: Vec<Tri>, mut things: Vec<Thing>, t: Tube, index: u64,
 
 /// Posts under the tube every few steps, so that it is seen to run above the ground.
 priv fn build_piers(mut m: Vec<Tri>, mut things: Vec<Thing>, t: Tube, index: u64) {
+    // A flanged steel coupling on each wall and a retaining strap across the conduit.
+    let length = t.far[t.far.len() - 1]
+    for end in [0.0f32, length] {
+        let (p, k) = t.point(end)
+        let down = (t.path[k].x - t.path[k + 1].x).abs() < 0.01
+        let (w,d) = if down { (0.94f32, 0.17f32) } else { (0.17f32, 0.94f32) }
+        let s = box(p.x - w * 0.5, p.y - d * 0.5, PLOT_Z, w, d, 1.03)
+        let from = m.len()
+        block(mut m, s, STEEL, [true;3])
+        let a = inset(s, 0.033)
+        block(mut m, Solid { z0: s.z1, z1: s.z1 + 0.085, ..a }, INK_HOUSE, [true;3])
+        things.push(Thing { part: .Pier(index), body: s, from, fine: m.len(), to: m.len() })
+    }
     let far: f32 = 1.4
     while far < t.far[t.far.len() - 1] - 0.6 {
         let (p, _) = t.point(far)
         if (far - t.gate).abs() > 0.8 && p.z < TUBE_Z + 0.01 {
-            let s = Solid { x0: p.x - 0.07, x1: p.x + 0.07, y0: p.y - 0.07, y1: p.y + 0.07, z0: 0.0, z1: p.z - TUBE_R }
+            let s = box(p.x - 0.105, p.y - 0.105, 0.0, 0.21, 0.21, p.z - TUBE_R)
             let from = m.len()
+            block(mut m, Solid { z1: 0.14, ..inset(s,-0.1) }, STEEL, [true;3])
             block(mut m, s, INK_PIER, [false, true, true])
             things.push(Thing { part: .Pier(index), body: s, from, fine: m.len(), to: m.len() })
         }
-        far += 2.6
+        far += 2.8
     }
 }
 
 /// How much a sideways direction looks up at the light, from -1 to 1.
 priv fn lit(side: P2) -> f32 { std.f32.clamp(-0.94 * side.y - 0.34 * side.x, -1.0, 1.0) }
 
-const GATE_TOP: f32 = 1.75
+const GATE_TOP: f32 = 1.94
 
 /// Two posts and a beam over the tube. The stripes on the beam are seen only when the gate waits for a person.
 priv fn build_gate(mut m: Vec<Tri>, mut things: Vec<Thing>, t: Tube, index: u64, near: bool) {
     let p = t.gate_at
-    let half: f32 = 0.5
-    let thick: f32 = 0.13
+    let half: f32 = 0.79
+    let thick: f32 = 0.19
     for sign in [-1.0f32, 1.0] {
         let (dx, dy) = if t.gate_down { (sign * half * 0.86, 0.0f32) } else { (0.0f32, sign * half * 0.86) }
-        let s = Solid { x0: p.x + dx - 0.09, x1: p.x + dx + 0.09, y0: p.y + dy - 0.09, y1: p.y + dy + 0.09, z0: 0.0, z1: GATE_TOP - 0.5 }
+        let s = Solid { x0: p.x + dx - 0.13, x1: p.x + dx + 0.13, y0: p.y + dy - 0.13, y1: p.y + dy + 0.13, z0: 0.0, z1: GATE_TOP - 0.5 }
         let from = m.len()
         // A little into the beam, so that the tube doesn't shine through the joint.
         block(mut m, Solid { z1: s.z1 + 0.06, ..s }, INK_GATE, [false, true, true])
+        if near {
+            block(mut m, Solid { z1: 0.43, ..inset(s, -0.09) }, INK_GATE, [true; 3])
+            block(mut m, Solid { z0: 1.25, z1: 1.37, ..inset(s, -0.06) }, INK_GATE, [true; 3])
+        }
         things.push(Thing { part: .Gate(index), body: s, from, fine: m.len(), to: m.len() })
     }
     let (rx, ry) = if t.gate_down { (half, thick) } else { (thick, half) }
     let s = Solid { x0: p.x - rx, x1: p.x + rx, y0: p.y - ry, y1: p.y + ry, z0: GATE_TOP - 0.5, z1: GATE_TOP }
     let from = m.len()
     block(mut m, s, INK_GATE, [true; 3])
+    if near { slab(mut m, inset(s, 0.086), INK_GATE + 2); slab(mut m, inset(s, 0.12), INK_GATE) }
     for k in 0..if near { 3u64 } else { 0 } {
         let u0 = 0.08 + k.to_f32() * 0.32
         let put = [(u0, s.z0), (u0 + 0.16, s.z0), (u0 + 0.28, s.z1), (u0 + 0.12, s.z1)]

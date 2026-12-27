@@ -67,3 +67,19 @@ test "an event sent again says how it ended" {
     s.follow_up([.Delivered { line: 0, key: "a" }, .Refused { line: 0, key: "b" }])
     assert s.notice.starts_with("Sent again, but not all")
 }
+
+test "camera easing anchors the pointer and reduced motion snaps to the same target" {
+    let s = made_state()
+    s.now = 1
+    let a = s.view(VIEW)
+    let p = a.back(VIEW, 273.0, 332.0)
+    let target = a.zoomed(VIEW, 273.0, 332.0, 1.5)
+    s.move_to(target, 100)
+    assert s.ease(51)
+    let q = s.cam.show(VIEW, p)
+    assert (q.x - 273.0).abs() < 0.01 && (q.y - 332.0).abs() < 0.01
+    assert s.ease(101) && s.cam == target && s.pan.is_none()
+    s.reduced = true
+    s.move_to(a, 100)
+    assert s.cam == a && !s.ease(120)
+}

@@ -35,6 +35,16 @@ fn Seating.full(s: Seating, n: u64) -> bool {
 
 /// Good seatings of `n` towns on grids of every shape: those with something between them are close, some cells may stay empty.
 fn seatings(n: u64, links: Vec<(u64, u64)>) -> Vec<Seating> {
+    // Bound the search on large graphs. Fold consecutive neighbours back along each row.
+    if n > 12 || links.len() > 24 {
+        let cols: u64 = 1
+        while cols * cols < n { cols += 1 }
+        let seat = [i for i in 0..cols * ((n + cols - 1) / cols)]
+        for row in 0..seat.len() / cols {
+            if row % 2 == 1 { for j in 0..cols / 2 { seat.swap(row * cols + j, (row + 1) * cols - 1 - j) } }
+        }
+        return [Seating { seat: move seat, cols }]
+    }
     let out: Vec<Seating> = []
     for cols in 1..=n {
         for rows in 1..=n {
@@ -168,6 +178,7 @@ fn Roads.take_lanes(mut r: Roads) -> Vec<(u64, u64)> {
 /// The same, with as few crossings as swapping lanes can give.
 fn Roads.share_lanes(mut r: Roads) {
     let rides = r.take_lanes()
+    if rides.len() > 60 { return }
     let crossings = r.crossings()
     for _pass in 0..4 {
         let before = crossings

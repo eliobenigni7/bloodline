@@ -1,0 +1,100 @@
+namespace city
+
+test "showcase replays without I/O, preserves the approval and waits for each response" {
+    let w = showcase_world()
+    let c = City.new(w)
+    let replay = Showcase {}
+    assert w.towns.len() == 6 && w.lines.len() == 5 && c.near.tubes.len() == 5
+    for l in w.lines {
+        assert l.replay() && trouble(l.contract).is_empty()
+        assert l.samples.len() == l.contract.fields.len()
+        assert l.samples.all({ s => s.why.is_empty() && !s.becomes.is_empty() })
+    }
+    assert w.lines[4].samples[0].becomes == "\"BL-042\""
+    assert replay.advance(mut w, mut c, 0, false)
+    assert !replay.advance(mut w, mut c, BEAT_NS - 1, false)
+    assert c.moving(0) && w.lines[0].pending == 1
+    assert replay.advance(mut w, mut c, BEAT_NS, false)
+    assert c.flights.any({ f => f.tube == 0 && f.kind == 1 && f.start == FLIGHT_NS })
+    assert replay.advance(mut w, mut c, 4 * BEAT_NS, false)
+    assert w.lines[0].sent == 143 && w.lines[0].pending == 0
+    assert w.lines[1].held() == 1 && w.lines[1].slow && gate_count(w.lines[1]) == 0
+    assert w.lines[2].failed == 1 && gate_count(w.lines[2]) == 1
+    assert replay.advance(mut w, mut c, 12 * BEAT_NS, false)
+    assert w.lines[1].sent == 143 && !w.lines[1].slow && w.lines[1].stuck.is_empty()
+    assert w.lines[2].pending == 1 && w.lines[2].failed == 0 && w.lines[2].sent == 137
+    assert replay.advance(mut w, mut c, 13 * BEAT_NS, false)
+    assert w.lines[2].pending == 0 && w.lines[2].sent == 138
+    assert !w.lines[4].live && w.lines[4].count("confirm") == 1
+    assert !replay.advance(mut w, mut c, 17 * BEAT_NS, false)
+    assert replay.advance(mut w, mut c, (3 * BEATS + 4) * BEAT_NS, true)
+    assert c.flights.is_empty() && w.lines[1].held() == 1 && w.lines[2].failed == 1
+    // Even a directly dispatched mutation must not reach the queue or contract.
+    let s = State { demo: true, world: move w, city: move c }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Open(.Line(4)), mut cmds)
+    on(mut s, .Approve { line: 4, to: "reference" }, mut cmds)
+    on(mut s, .ApproveAll { line: 4 }, mut cmds)
+    on(mut s, .SendAgain { line: 2, key: "ship-042" }, mut cmds)
+    on(mut s, .SendAgain { line: 2, key: "" }, mut cmds)
+    assert s.pick == .Line(4) && s.todo.is_empty()
+}
+
+/// A chain with short branches, three endpoint types per app. The larger cases
+/// exercise overlapping flows, long names and several simultaneous failures.
+fn stress_world(routes: u64) -> World {
+    let w = World {}
+    let apps = std.num.min(routes + 1, 4 + routes / 3)
+    for i in 0..apps {
+        let name = if i == 0 { "international-orders-and-fulfilment" } else { "app-$i" }
+        w.towns.push(made_town(name, [3 + i % 8, 7 + i % 15, if i == 0 { 1000 } else { 5 }]))
+    }
+    for i in 0..routes {
+        let a = i % apps
+        let b = (a + 1 + i / apps) % apps
+        let l = made_line(a, i / apps, b, (i / apps + 1) % 3)
+        if i % 5 == 0 { l.failed = 1234567 }
+        if i % 7 == 1 { l.stuck = made_held(2); l.pending = 2; l.slow = true }
+        w.lines.push(move l)
+    }
+    w
+}
+
+test "stress worlds keep every endpoint and gate within the rendering budget" {
+    let size = ui.Size { w: 982.0, h: 768.0 }
+    for n in [1u64, 2, 10, 50, 100] {
+        let w = stress_world(n)
+        let c = City.new(w)
+        assert c.near.tubes.len() == n && c.far.tubes.len() == n
+        for t in c.near.tubes {
+            let l = w.lines[t.line]
+            assert c.blocks[t.ends.0].place == l.from && c.blocks[t.ends.1].place == l.to
+            assert t.gate > 0.0 && t.gate < t.far[t.far.len() - 1]
+        }
+        let cam = c.fit(size)
+        let news: Vec<News> = [.Arrived { line: i, key: "event-$i" } for i in 0..n]
+        c.tell(news, 0)
+        assert drops_now(c, c.near, FLIGHT_NS / 2).len() == n
+        let p = paint(w, c, cam, .Line(n - 1), .Nothing, size, FLIGHT_NS / 2)
+        assert p.ground.len() + p.things.len() <= WINDOW_TRIS
+        // Check the actual encoded frame, including the independent stroke
+        // stream used for complete routes in the dense view.
+        let s = State { world: move w, city: move c, pick: .Line(n - 1), size }
+        let scene = ui.Scene.open<Msg>(64, size.w, size.h)
+        scene.rebase_clock(FLIGHT_NS / 2)
+        let sh = ui.Window.headless(.Dark)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { a, mut v => draw_city(a.world, a.city, a.view(a.size), a.pick, .Nothing, a.section, a.size, mut v) })
+        assert sh.core.fb.tris.len() <= WINDOW_TRIS && sh.core.fb.strokes.len() <= 4096
+        if p.dense {
+            assert sh.core.fb.quads.len() >= 3 * n
+            let starts = [std.simd.f32x4.to_array(line.ctrl) for line in sh.core.fb.strokes]
+            let ends = [std.simd.f32x4.to_array(line.end_w) for line in sh.core.fb.strokes]
+            for t in s.city.far.tubes {
+                let a = cam.show(size, t.path[0].seen())
+                let b = cam.show(size, t.path[t.path.len() - 1].seen())
+                assert starts.any({ p => (p[0] - a.x).abs() < 0.01 && (p[1] - a.y).abs() < 0.01 })
+                assert ends.any({ p => (p[0] - b.x).abs() < 0.01 && (p[1] - b.y).abs() < 0.01 })
+            }
+        }
+    }
+}

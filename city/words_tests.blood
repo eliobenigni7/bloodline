@@ -74,6 +74,9 @@ test "a folder with spaces is quoted in the command" {
     assert w.lines[0].start_said() == "Start it from a terminal:" && w.lines[1].start_said().starts_with("It can't start yet: 1 required value has no rule and 9 required rules aren't approved. When that is done")
     w.lines[0].dir = "my demo"
     assert w.lines[0].command() == (if std.os.windows() { "bloodline run \"my demo\"" } else { "bloodline run 'my demo'" })
+    w.lines[0].dir = "one/long/path/to/demo/integration"
+    assert w.lines[0].short_dir() == "…/demo/integration"
+    assert w.lines[0].command() == "bloodline run one/long/path/to/demo/integration"
 }
 
 test "a value says which integration uses it, and whether it does yet" {

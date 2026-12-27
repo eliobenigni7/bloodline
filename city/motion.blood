@@ -1,0 +1,169 @@
+/// The two legs of a drop use the same event key, even across separate queue reads.
+/// An arrival on its own can only reach the near side of the checkpoint.
+namespace city
+
+const FLIGHT_NS: u64 = 1200000000
+const MOST_DROPS: u64 = 6
+const MOST_HELD: u64 = 3
+
+fn City.moving(c: City, now_ns: u64) -> bool {
+    c.flights.any({ f => now_ns < f.start + FLIGHT_NS }) || c.crowds.any({ x => now_ns < x.until })
+}
+
+fn City.tell(mut c: City, news: Vec<News>, now_ns: u64) {
+    c.flights.retain({ f => now_ns < f.start + FLIGHT_NS })
+    c.crowds.retain({ x => now_ns < x.until })
+    // Bound the number in flight across polls, not just the size of one batch.
+    let limit = std.f32.clamp(60.0 / std.num.max(c.near.tubes.len(), 1).to_f32(), 1.0, MOST_DROPS.to_f32()).to_u64()
+    for t in 0..c.near.tubes.len() {
+        let line = c.near.tubes[t].line
+        let counts: [u64; 3] = [0, 0, 0]
+        let active: [u64; 3] = [0, 0, 0]
+        let last = now_ns
+        for f in c.flights {
+            if f.tube != t { continue }
+            active[f.kind.to_u64()] += 1
+            last = std.num.max(last, f.start + FLIGHT_NS)
+        }
+        let grouped = false
+        for n in news {
+            let (l, kind) = match n {
+                .Arrived { line, .. } => (line, 0u64)
+                .Delivered { line, .. } => (line, 1u64)
+                .Refused { line, .. } => (line, 2u64)
+            }
+            if l != line { continue }
+            counts[kind] += 1
+            if counts[kind] + active[kind] > limit { grouped = true; continue }
+            let key = match n { .Arrived { key, .. } | .Delivered { key, .. } | .Refused { key, .. } => key.clone() }
+            let start = now_ns + (counts[kind] - 1) * 145000000
+            // A retry can recover while its refusal is still animating. Finish
+            // earlier observations of this key before showing the next outcome.
+            for f in c.flights {
+                if f.tube == t && f.key == key { start = std.num.max(start, f.start + FLIGHT_NS) }
+            }
+            last = std.num.max(last, start + FLIGHT_NS)
+            c.flights.push(Flight { tube: t, kind: kind.to_u8(), start, key: move key })
+        }
+        if counts == [0, 0, 0] { continue }
+        if c.crowds.find_index({ x => x.tube == t }) is .Some(k) {
+            for i in 0u64..3 { c.crowds[k].counts[i] += counts[i] }
+            c.crowds[k].until = std.num.max(c.crowds[k].until, last + 600000000)
+        } else if grouped {
+            for i in 0u64..3 { counts[i] += active[i] }
+            c.crowds.push(Crowd { tube: t, until: last + 600000000, counts })
+        }
+    }
+}
+
+/// 0 is the source, 1 the gate, 2 the destination. Reserve the last part of
+/// a delivery for a response at the port. A refusal stays at the stop line.
+fn Flight.now(f: Flight, now_ns: u64) -> Option<f32> {
+    if now_ns < f.start || now_ns >= f.start + FLIGHT_NS { return .None }
+    let u = (now_ns - f.start).to_f32() / FLIGHT_NS.to_f32()
+    let t = std.num.min(u / (if f.kind == 1 { 0.8f32 } else { 1.0 }), 1.0)
+    let eased = t * t * (3.0 - 2.0 * t)
+    .Some(if f.kind == 0 { 0.95 * eased } else if f.kind == 1 { 0.95 + 1.05 * eased } else { 0.95 })
+}
+
+@derive(Copy)
+struct Falling { tube: u64, far: f32, kind: u8, phase: f32 }
+
+fn drop_size(zoom: f32) -> f32 { std.f32.clamp(zoom * 0.38, 5.0, 19.0) / zoom }
+
+fn drops_now(c: City, m: Model, now_ns: u64, zoom: f32 = 20.0) -> Vec<Falling> {
+    let out: Vec<Falling> = []
+    for f in c.flights {
+        let .Some(stage) = f.now(now_ns) else { continue }
+        let t = m.tubes[f.tube]
+        let stop = std.num.max(t.queued(0, zoom), 0.0)
+        let far = if stage <= 0.95 { stop * (stage / 0.95) } else { stop + (t.far[t.far.len() - 1] - stop) * ((stage - 0.95) / 1.05) }
+        out.push(Falling { tube: f.tube, far, kind: f.kind, phase: (now_ns - f.start).to_f32() / FLIGHT_NS.to_f32() })
+    }
+    out
+}
+
+/// The queue may already report the first failed attempt while a drop is
+/// still leaving its source. Don't also draw that key standing at the gate.
+fn held_drops(w: World, m: Model, zoom: f32, flights: Vec<Flight> = [], now_ns: u64 = 0) -> Vec<Falling> {
+    let out: Vec<Falling> = []
+    for i in 0..m.tubes.len() {
+        let t = m.tubes[i]
+        let l = w.lines[t.line]
+        if !l.live { continue }
+        let k: u64 = 0
+        for s in l.stuck {
+            if !s.waiting || flights.any({ f => f.tube == i && f.key == s.key && now_ns < f.start + FLIGHT_NS }) { continue }
+            let far = t.queued(k, zoom)
+            if far < 0.3 || k == MOST_HELD { break }
+            out.push(Falling { tube: i, far, kind: 3, phase: 0.0 })
+            k += 1
+        }
+    }
+    out
+}
+
+/// Paint marks use no triangles. At very high density keep a core per
+/// sampled event, leaving the gate boards and inspector to carry counts.
+fn draw_motion(c: City, w: World, cam: Camera, size: ui.Size, now_ns: u64, mut v: ui.View<Msg>) {
+    let drops = held_drops(w, c.near, cam.zoom, c.flights, now_ns)
+    for d in drops_now(c, c.near, now_ns, cam.zoom) { drops.push(d) }
+    if drops.is_empty() { return }
+    v.stack("motion", ui.Box.fill()) { mut v =>
+        let r = drop_size(cam.zoom) * cam.zoom
+        for d in drops {
+            let t = c.near.tubes[d.tube]
+            let p = cam.show(size, t.point(d.far).0.seen())
+            let margin = 4.0 * r
+            if p.x < -margin || p.y < -margin || p.x > size.w + margin || p.y > size.h + margin { continue }
+            let ink = if d.kind == 2 { BRIGHT } else if d.kind == 3 { QUIET } else { CORE }
+            if drops.len() > 80 { bead(mut v, p, r, hex(ink)); continue }
+            if d.kind == 3 {
+                // A quiet pause mark means automatic retry, never human intervention.
+                bead(mut v, p, r + 1.0, hex(QUIET))
+                bead(mut v, p, r, hex(PANEL))
+                for x in [-0.36f32, 0.12] {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x + r * x, p.y - r * 0.48, r * 0.24, r * 0.96), fill: hex(INK) })
+                }
+                continue
+            }
+            let u = d.phase
+            if d.kind == 0 { pulse(mut v, cam.show(size, t.path[0].seen()), r, u * 3.6, HOT) }
+            if d.kind == 1 {
+                pulse(mut v, cam.show(size, t.gate_at.seen()), r, u * 3.0, CORE)
+                pulse(mut v, cam.show(size, t.path[t.path.len() - 1].seen()), r, (u - 0.8) * 5.0, CORE)
+            }
+            if d.kind == 2 { pulse(mut v, cam.show(size, seen(t.gate_at.x, t.gate_at.y, GATE_TOP)), r, u * 1.6, WORKS) }
+            let strength = if d.kind == 0 { std.num.min(u * 7.0, 1.0) } else { std.num.min((1.0 - u) * 5.0, 1.0) }
+            if d.kind < 2 && drops.len() <= 24 {
+                // Sample along the actual rounded pipe so the tail bends at elbows.
+                let speed = std.num.min(1.0, std.num.min(u, (if d.kind == 1 { 0.8f32 } else { 1.0 }) - u) * 6.0)
+                if speed > 0.0 {
+                    for k in 0u64..4 {
+                        let f = k.to_f32() * 0.25
+                        let tail = t.point(d.far - (1.0 - f) * 2.8 * r * speed / cam.zoom).0
+                        bead(mut v, cam.show(size, tail.seen()), (0.32 + f * 0.5) * r, hex(CORE).with_alpha(0.18 + 0.64 * f))
+                    }
+                }
+            }
+            let body = if d.kind == 2 { WORKS } else { HOT }
+            bead(mut v, p, r * 1.72, hex(body).with_alpha(0.17 * strength))
+            bead(mut v, p, r, hex(body).with_alpha(strength))
+            bead(mut v, p, r * 0.65, hex(ink).with_alpha(strength))
+        }
+    }
+}
+
+priv fn bead(mut v: ui.View<Msg>, p: P2, r: f32, ink: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x - r, p.y - r, r * 2.0, r * 2.0), fill: ink, radius: r })
+}
+
+priv fn pulse(mut v: ui.View<Msg>, p: P2, r: f32, phase: f32, ink: u32) {
+    if phase < 0.0 || phase >= 1.0 { return }
+    let edge = (1.0 + phase * 1.9) * r
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(p.x - edge, p.y - edge, edge * 2.0, edge * 2.0)
+        radius: edge, fill: hex(ink).with_alpha(0.18 * (1.0 - phase))
+        border_w: 1.6, border_color: hex(ink).with_alpha(1.0 - phase)
+    })
+}

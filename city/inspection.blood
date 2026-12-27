@@ -1,0 +1,170 @@
+/// Indexes in this drawing are the indexes in House.floors, including fields
+/// that share a facade band at city scale. No values are inferred from height.
+namespace city
+
+@derive(Copy, Eq)
+struct Level { block: u64, index: u64 }
+
+struct Section {
+    first: Level
+    second: Option<Level> = .None
+    // A many-to-one transformation can be inspected one input at a time.
+    inputs: Vec<u64> = []
+    route: u64 = 0
+    opened: u64 = 0
+    changed: u64 = 0
+    previous: u64 = 0
+    closing: bool = false
+}
+
+const LIFT_NS: u64 = 920000000
+const CLOSE_NS: u64 = 360000000
+const SHIFT_NS: u64 = 330000000
+
+fn State.show_floor(mut s: State, place: Place, index: u64) {
+    let .Some(i) = s.city.block_of(place) else { return }
+    if index >= s.city.blocks[i].floors { return }
+    if s.section is .Some(a) && !a.closing && a.first.block == i && a.second.is_none() {
+        if a.first.index == index { return }
+        s.section = .Some(Section { first: Level { block: i, index }, previous: a.first.index, changed: if s.reduced { 0u64 } else { s.now }, ..a.clone() })
+    } else {
+        s.section = .Some(Section { first: Level { block: i, index }, opened: if s.reduced { 0u64 } else { s.now }, previous: index })
+    }
+    s.open = [k.clone() for k in s.open if !k.starts_with("floor ")]
+    s.open.push("floor $index")
+}
+
+fn trace_field(w: World, c: City, line: u64, to: str, now: u64) -> Option<Section> {
+    if line >= w.lines.len() { return .None }
+    let l = w.lines[line]
+    let .Some(a) = c.block_of(l.from) else { return .None }
+    let .Some(b) = c.block_of(l.to) else { return .None }
+    let .Some(r) = l.contract.fields.find_index({ r => r.to == to }) else { return .None }
+    let rule = l.contract.fields[r]
+    if rule.from.is_empty() || !w.has_field(l.to,to) || rule.from.any({ f => !w.has_field(l.from,f) }) { return .None }
+    let from = w.towns[l.from.town].houses[l.from.house]
+    let target = w.towns[l.to.town].houses[l.to.house]
+    let inputs: Vec<u64> = []
+    for field in rule.from {
+        let .Some(k) = from.floors.find_index({ f => f.path == field }) else { return .None }
+        if !inputs.contains(k) { inputs.push(k) }
+    }
+    let .Some(k) = target.floors.find_index({ f => f.path == to }) else { return .None }
+    .Some(Section { first: Level { block: a, index: inputs[0] }, second: .Some(Level { block: b, index: k }), route: line, previous: inputs[0], inputs: move inputs, opened: now })
+}
+
+fn State.step_floor(mut s: State, up: bool, mut cmds: ui.Cmds<Msg>) {
+    let .Some(a) = s.section else { return }
+    if a.closing { return }
+    let i = a.first.index
+    if a.second.is_some() {
+        let n = a.inputs.len()
+        if n < 2 { return }
+        let k = a.inputs.find_index({ v => v == i }) ?? 0
+        let index = a.inputs[(k + (if up { 1 } else { n - 1 })) % n]
+        s.section = .Some(Section { first: Level { index, ..a.first }, previous: i, changed: if s.reduced { 0u64 } else { s.now }, ..a.clone() })
+    } else {
+        let b = s.city.blocks[a.first.block]
+        if up && i + 1 < b.floors { s.show_floor(b.place, i + 1) }
+        if !up && i > 0 { s.show_floor(b.place, i - 1) }
+        if !s.collapsed && s.section is .Some(next) { cmds.focus(floor_row_id(next.first.index)) }
+    }
+}
+
+fn State.fold_section(mut s: State) {
+    s.open = [k.clone() for k in s.open if !k.starts_with("mapping ")]
+    if s.section is .Some(a) && !s.reduced && !a.closing {
+        s.section = .Some(Section { closing: true, opened: s.now, ..a.clone() })
+    } else { s.section = .None }
+}
+
+fn State.articulating(s: State, now: u64) -> bool {
+    let .Some(a) = s.section else { return false }
+    a.closing || a.opened != 0 && now < a.opened + LIFT_NS || a.changed != 0 && now < a.changed + SHIFT_NS
+}
+
+fn travel(now: u64, since: u64, duration: u64) -> f32 {
+    if since == 0 || now >= since + duration { return 1.0 }
+    if now <= since { return 0.0 }
+    (now - since).to_f32() / duration.to_f32()
+}
+
+fn ramp(x: f32, low: f32, high: f32) -> f32 {
+    let t = std.f32.clamp((x - low) / (high - low),0.0,1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn Section.progress(a: Section, now: u64) -> f32 {
+    if a.closing { 1.0 - travel(now,a.opened,CLOSE_NS) } else { travel(now,a.opened,LIFT_NS) }
+}
+
+/// The plate projection is also the hit region. Nearest visible lip wins.
+@derive(Copy)
+struct Plate { k: u64, x: f32, y: f32, width: f32, thickness: f32, pull: f32 }
+
+struct Rack {
+    plates: Vec<Plate> = []
+    origin: P2
+    width: f32
+    pitch: f32
+    step: f32
+    first: u64
+    count: u64
+    total: u64
+}
+
+fn Section.rack(a: Section, c: City, cam: Camera, size: ui.Size, now: u64, dest: bool) -> Rack {
+    let id = if dest { a.second ?? a.first } else { a.first }
+    let two = a.second.is_some()
+    let b = c.blocks[id.block]
+    let s = b.body
+    let total = b.floors
+    let count = std.num.min(total, if size.h < 542.0 { 3u64 } else if two || size.h < 650.0 { 5 } else { 7 })
+    let index = id.index
+    let first = std.num.min(index - std.num.min(index,count / 2), total - count)
+    let prev = if dest { index } else { a.previous }
+    let was = std.num.min(prev - std.num.min(prev,count / 2), total - count)
+    let u = a.progress(now)
+    let f = ramp(u,0.07,0.68)
+    let shift = ramp(travel(now,a.changed,SHIFT_NS),0.0,1.0)
+    let target = if two { std.num.min(size.w * 0.285,size.h * 0.42) } else { std.num.min(size.w * 0.342,size.h * 0.410) }
+    let w = KX * (s.x1-s.x0+s.y1-s.y0) * cam.zoom
+    let width = w + (target-w)*f
+    let pitch = 0.57735 - 0.13*f
+    let stride = std.f32.clamp((size.h - (if two { 342.0 } else { 242.0 }) - width * pitch) / (count.to_f32() - 0.4),18.0,std.num.max(18.0,width * 0.245))
+    let anchor = cam.show(size,seen((s.x0+s.x1)*0.5,(s.y0+s.y1)*0.5,(s.z1+s.z0)*0.5))
+    let tx: f32 = if two { if dest { 0.782 } else { 0.218 } } else { 0.363 }
+    let origin = P2 { x: anchor.x + (size.w*tx-anchor.x)*f, y: anchor.y + (size.h*0.511-anchor.y)*f }
+    let rack = Rack { origin,width,pitch,step: stride,first,count,total }
+    for j in 0..count {
+        let k = j + first
+        let loaded = if k == index { shift } else { 0.0f32 }
+        let pull = (loaded + (if k == prev { 1.0 - shift } else { 0.0 })) * ramp(u,0.54,0.98)
+        let slide = std.f32.clamp(first.to_f32()-was.to_f32(),-1.0,1.0)*(1.0-shift)
+        let at = j.to_f32() + slide - (count.to_f32()-1.0)*0.5
+        let lift = ramp(u,0.13 + (count-j).to_f32()*0.017,0.78 + (count-j).to_f32()*0.018)
+        let reach: f32 = if two { if dest { -0.21 } else { 0.21 } } else { 0.315 }
+        let drift = if two { 0.0f32 } else { -at * width * 0.016 }
+        let x = origin.x + width * pull * reach + drift * lift
+        let thick = width * 0.059
+        let closed = std.num.min((s.z1 - s.z0)*cam.zoom/count.to_f32(),width*0.094)
+        let before: f32 = if k > prev { -1.0 } else if k < prev { 1.0 } else { 0.0 }
+        let after: f32 = if k > index { -1.0 } else if k < index { 1.0 } else { 0.0 }
+        let side = before + (after-before)*shift
+        let y = origin.y - at * (closed + (stride-closed)*lift) + side*lift*stride*0.12 + pull*width*0.012
+        rack.plates.push(Plate { k,x,y,width,thickness: thick,pull })
+    }
+    rack
+}
+
+fn Rack.at(r: Rack, size: ui.Size, x: f32, y: f32) -> Option<u64> {
+    let j = r.plates.len()
+    while j > 0 {
+        j -= 1
+        let p = r.plates[j]
+        if x > size.w * 0.665 && x < size.w - 8.0 && (y-p.y).abs() <= r.step*0.48 { return .Some(p.k) }
+        let h = (p.width * 0.5 - (x-p.x).abs()) * r.pitch
+        if h >= 0.0 && y >= p.y - h && y <= p.y + h + p.thickness { return .Some(p.k) }
+    }
+    .None
+}

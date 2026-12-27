@@ -1,0 +1,353 @@
+/// Exploded axonometric view. The stone cap, exposed trays and plinth use the
+/// same face ordering and materials as the city. Each tray is one real field.
+namespace city
+
+// At most two sets of five trays and their housings during camera transitions.
+const SECTION_TRIS: u64 = 2220
+
+/// Project a four-unit square module at its own elevation. Varying the view
+/// angle during the lift makes the separating joints visible from above.
+priv fn install(mut b: Brush, mesh: Vec<Tri>, center: P2, width: f32, pitch: f32) {
+    b.zoom = width / (8.0 * KX)
+    b.dx = center.x
+    b.dy = center.y - width*pitch*0.5
+    let scale = pitch * 2.0 * KX
+    for t in mesh {
+        b.tri(Tri { a: P2 { y: t.a.y*scale, ..t.a }, b: P2 { y: t.b.y*scale, ..t.b }, c: P2 { y: t.c.y*scale, ..t.c }, ..t },t.ink)
+    }
+}
+
+/// A rebated floor plate with a dark core, bearing pads, vents, bus bars
+/// and a raised cartridge. Its front edge remains legible between levels.
+priv fn tray(hot: bool) -> Vec<Tri> {
+    let m: Vec<Tri> = []
+    let s = box(0.0,0.0,-0.43,4.0,4.0,0.43)
+    let stone = if hot { VERMILION } else { INK_FIXED }
+    let lip = if hot { INK_TUBE+4 } else { RIM }
+    block(mut m,box(0.16,0.16,-0.64,3.68,3.68,0.23),BASE,[true;3])
+    block(mut m,s,stone,[true;3])
+    for right in [false,true] {
+        let face = if right { 2u64 } else { 1u64 }
+        facade(mut m,s,right,0.0,4.0,-0.43,-0.05,stone+face,if hot { INK_TUBE+1 } else { STEEL + face })
+        facade(mut m,s,right,0.0,4.0,-0.043,0.0,lip,0)
+        facade(mut m,s,right,0.0,4.0,-0.43,-0.38,if hot { INK_TUBE+2 } else { GLASS },0)
+        facade(mut m,s,right,0.16,0.25,-0.36,-0.1,BASE+2,0)
+        facade(mut m,s,right,3.72,3.81,-0.36,-0.1,BASE+2,0)
+        if right {
+            facade(mut m,s,right,0.6,3.45,-0.29,-0.125,RECESS,0)
+            facade(mut m,s,right,0.64,3.41,-0.24,-0.16,if hot { INK_TUBE+4 } else { LOUVRE },0)
+            for k in 0..5 {
+                let v = 0.79+0.54*k.to_f32()
+                facade(mut m,s,right,v,v+0.08,-0.3,-0.114,stone+face,0)
+            }
+        } else {
+            for k in 0..8 {
+                let v = 2.34+0.128*k.to_f32()
+                facade(mut m,s,right,v,v+0.066,-0.32,-0.106,if hot { INK_TUBE } else { GLASS+2 },0)
+            }
+        }
+    }
+    slab(mut m,inset(s,0.115),if hot { INK_TUBE+1 } else { BASE+2 })
+    slab(mut m,inset(s,0.18),if hot { INK_TUBE+2 } else { STEEL+1 })
+    slab(mut m,inset(s,0.26),if hot { VERMILION+2 } else { RECESS })
+    for right in [false,true] {
+        let c = if hot { INK_TUBE+3 } else { STEEL }
+        if right { tile(mut m,3.56,0.38,0.0,0.071,3.20,c) }
+        else { tile(mut m,0.38,3.56,0.0,3.20,0.071,c) }
+    }
+    block(mut m,box(0.52,0.52,0.0,2.96,2.96,0.25),if hot { VERMILION } else { STEEL },[true;3])
+    if !hot {
+        tile(mut m,0.64,0.64,0.25,2.72,2.72,BASE+1)
+        for k in 0..7 {
+            let x = 0.75 + k.to_f32()*0.37
+            tile(mut m,x,0.76,0.25,0.25,2.45,STEEL+1)
+        }
+        // The underside of the next tray casts a soft shadow into the recess.
+        wash(mut m,seen(0.52,0.52,0.26),seen(0.52,3.48,0.26),seen(3.48,3.48,0.26),seen(3.48,0.52,0.26),CONTACT,AIR)
+    } else {
+        // A ruby glass aperture over the exposed circuit. Edge to edge
+        // gradients carry the light from the cut edge into the recess.
+        tile(mut m,0.60,0.60,0.25,2.80,2.80,INK_TUBE+4)
+        wash(mut m,seen(0.64,0.64,0.25),seen(0.64,3.36,0.25),seen(3.36,3.36,0.25),seen(3.36,0.64,0.25),INK_TUBE+1,INK_TUBE+3)
+        wash(mut m,seen(0.64,0.64,0.25),seen(3.36,0.64,0.25),seen(3.36,3.36,0.25),seen(0.64,3.36,0.25),SPILL,AIR)
+        for k in 0..11 {
+            let x = 0.82+k.to_f32()*0.24
+            tile(mut m,x,0.76,0.25,0.052,if k%5 == 0 { 0.37 } else { 0.19 },INK_TUBE+4)
+        }
+        for k in 0..3 {
+            tile(mut m,0.82,1.3+k.to_f32()*0.16,0.25,0.88,0.068,INK_TUBE+3)
+        }
+        for (x,y) in [(0.23f32,0.23f32),(3.50,0.23),(0.23,3.50),(3.50,3.50)] {
+            block(mut m,box(x,y,0.0,0.27,0.27,0.14),if hot { INK_FIXED } else { INK_HOUSE },[true;3])
+        }
+    }
+    m
+}
+
+priv fn casing_plate(lid: bool) -> Vec<Tri> {
+    let m: Vec<Tri> = []
+    if !lid {
+        for j in 0..5 {
+            let r = j.to_f32()*0.14
+            slab(mut m,inset(box(0.045+r*0.48,0.0,-0.95,4.0,4.0,0.0),-r),SHADOW)
+        }
+        block(mut m,box(-0.15,-0.15,-0.91,4.3,4.3,0.27),STEEL,[true;3])
+        block(mut m,box(0.06,0.06,-0.64,3.88,3.88,0.6),BASE,[true;3])
+
+        let cap = box(-0.11,-0.11,-0.23,4.22,4.22,0.23)
+        block(mut m,cap,INK_HOUSE,[true;3])
+        slab(mut m,inset(cap,0.16),RECESS)
+        block(mut m,box(0.21,0.21,0.0,3.58,3.58,0.16),STEEL,[true;3])
+        slab(mut m,box(0.28,0.28,0.16,3.44,3.44,0.0),BASE)
+        for j in 0..8 {
+            let a = 0.48 + j.to_f32()*0.42
+            tile(mut m,a,0.33,0.16,0.024,3.34,STEEL+1)
+        }
+        return m
+    }
+    block(mut m,box(0.08,0.08,-0.52,3.84,3.84,0.38),BASE,[true;3])
+    let cap = box(-0.035,-0.035,-0.4,4.07,4.07,0.4)
+    block(mut m,cap,INK_FIXED,[true;3])
+    for edge in [false,true] {
+        facade(mut m,cap,edge,0.12,3.95,-0.29,-0.16,RECESS,0)
+        for k in 0..5 {
+            let v = 0.45+k.to_f32()*0.75
+            facade(mut m,cap,edge,v,v+0.095,-0.31,-0.12,if edge { INK_FIXED+2 } else { INK_FIXED+1 },0)
+        }
+    }
+    slab(mut m,inset(cap,0.13),STEEL)
+    slab(mut m,inset(cap,0.17),INK_FIXED)
+    for j in 0..3 {
+        let v = 0.88+j.to_f32()*1.04
+        tile(mut m,v,0.16,0.0,0.018,3.68,INK_HOUSE)
+    }
+    tile(mut m,0.24,0.20,0.0,3.46,1.20,CONTACT)
+    block(mut m,box(0.26,0.24,0.0,3.32,1.02,0.31),STEEL,[true;3])
+    tile(mut m,0.31,0.29,0.31,3.22,0.92,BASE+2)
+    for k in 0..14 {
+        let x = 0.38+k.to_f32()*0.22
+        block(mut m,box(x,0.34,0.31,0.085,0.83,0.048),INK_HOUSE,[true;3])
+    }
+    for k in 0..4 {
+        tile(mut m,3.5,2.55+k.to_f32()*0.31,0.0,0.22,0.13,BASE+1)
+    }
+    m
+}
+
+fn Rack.install(r: Rack, mut b: Brush, active: u64, progress: f32) {
+    let bottom = r.plates[0]
+    let top = r.plates[r.count-1]
+    let air = ramp(progress,0.2,0.88)
+    let gap = r.width * 0.089 + air * (r.step * 0.92 - r.width*0.089)
+    install(mut b,casing_plate(false),P2 { x:r.origin.x,y:bottom.y+gap },r.width,r.pitch)
+    let normal = tray(false)
+    let shade: Vec<Tri> = []
+    // Taper the light spill at both corners of the red shell.
+    let near = seen(4.0,4.0,-0.41)
+    let under = seen(4.0,4.0,-1.7)
+    for (tip,mid,shadow) in [(seen(4.0,0.0,-0.38),seen(4.0,1.8,-0.42),seen(4.0,1.8,-1.4)),
+        (seen(0.0,4.0,-0.38),seen(1.8,4.0,-0.42),seen(1.8,4.0,-1.4))] {
+        wash(mut shade,near,mid,shadow,under,SPILL,AIR)
+        shade.push(Tri { a:mid,b:shadow,c:tip,ink:SPILL,fade:AIR,corner:true,sharp:8 })
+    }
+    for p in r.plates {
+        let mid = P2 { x:p.x, y:p.y }
+        if p.k == active {
+            for s in [1.0f32,1.012,1.024] { install(mut b,shade,mid,r.width*s,r.pitch) }
+            install(mut b,tray(true),mid,r.width,r.pitch)
+        }
+        else { install(mut b,normal,mid,r.width,r.pitch) }
+    }
+    install(mut b,casing_plate(true),P2 { x:r.origin.x,y:top.y-gap },r.width,r.pitch)
+}
+
+/// The outer registration lines identify where a tray returns when closed.
+priv fn guides(r: Rack, dest: bool, size: ui.Size, mut v: ui.View<Msg>) {
+    let a = r.plates[0]
+    let z = r.plates[r.count-1]
+    let x = r.origin.x
+    v.canvas_static(if dest { "axes B" } else { "axes A" },size) { mut ctx =>
+        let pin = ui.canvas.StrokeStyle { width: 1.0, ink: rgba(INK,0.41), dash_period: 7.0,dash_duty: 0.6 }
+        for side in [-1.0f32,1.0] {
+            let at = x + side*r.width*0.49
+            ctx.line(ui.canvas.Pt.new(at,z.y-r.step*1.52),ui.canvas.Pt.new(at,a.y+r.step*1.8),pin)
+            for y in [z.y-r.step*1.52,a.y+r.step*1.8] {
+                ctx.line(ui.canvas.Pt.new(at-4.0,y),ui.canvas.Pt.new(at+4.0,y),ui.canvas.StrokeStyle { width: 1.0,ink: hex(MUTED) })
+            }
+        }
+    }
+}
+
+priv fn engraving(r: Rack, name: str, index: u64, dest: bool, size: ui.Size, mut v: ui.View<Msg>) {
+    let tread = r.width * 0.14
+    let rise = tread * r.pitch
+    let dir = P2 { x: 1.0, y: r.pitch }
+    let top = r.plates[r.count-1]
+    let gap = r.step * 0.92
+    v.canvas_static(if dest { "stamps B" } else { "stamps A" },size) { mut ctx =>
+        for p in r.plates {
+            let base = P2 { x:p.x-p.width*0.44, y:p.y+p.width*r.pitch*0.06 + p.width*r.pitch*0.084 }
+            if p.k == index {
+                let digits = serial(p.k)
+                let h = std.num.min(p.width*0.108,p.width*0.215/letters_width(digits))
+                let q = P2 { x:p.x-p.width*0.021, y:p.y+p.width*r.pitch*0.169 }
+                stencil(mut ctx,q,P2 { x:1.0,y:-r.pitch },P2 { x:-1.0,y:-r.pitch },digits,h,INK)
+            } else {
+                stencil(mut ctx,base,dir,P2 { x:0.0,y:-1.0 },serial(p.k),p.width*r.pitch*0.062,GROUND)
+            }
+        }
+        let label = if paintable(name) && name.len() < 18 { name } else { "TYPE" }
+        let height = std.num.min(tread*0.48,r.width*0.309/std.num.max(letters_width(label),1.0))
+        stencil(mut ctx,P2 { x:r.origin.x-r.width*0.36, y:top.y-gap+rise*0.245 },dir,P2 { x:1.0,y:-r.pitch },label,height,GROUND)
+    }
+}
+
+priv fn plate_text(mut v: ui.View<Msg>, s: str, x: f32, y: f32, width: f32, pt: f32, font: u8, ink: u32) {
+    if width < pt { return }
+    let _ = v.paint_text(s,ui.PaintText { at:ui.Rect.new(x,y,width,pt*1.45), color:hex(ink),font:ui.Font.aligned(pt,font,.Left) })
+}
+
+priv fn annotate(r: Rack, h: House, focus: u64, size: ui.Size, mut v: ui.View<Msg>) {
+    let x = size.w * 0.704
+    let room = size.w - x - 16.0
+    let pt = std.f32.clamp(room/17.0,12.0,16.0)
+    let top = r.plates[r.count-1].y
+    let bottom = r.plates[0].y
+    v.canvas_static("leaders",size) { mut ctx =>
+        for p in r.plates {
+            let chosen = p.k == focus
+            let a = std.num.min(p.x + p.width * 0.5, x-18.0)
+            let style = ui.canvas.StrokeStyle { width: if chosen { 2.0 } else { 1.0 },ink: if chosen { hex(HOT) } else { rgba(INK,0.33) } }
+            ctx.line(ui.canvas.Pt.new(a,p.y),ui.canvas.Pt.new(x-16.0,p.y),style)
+            ctx.line(ui.canvas.Pt.new(x-16.0,p.y-2.0),ui.canvas.Pt.new(x-16.0,p.y+2.0),ui.canvas.StrokeStyle { caps:1,width:4.0,ink:if chosen { hex(HOT) } else { hex(MUTED) } })
+        }
+    }
+    v.stack("index",ui.Box.fill()) { mut v =>
+        if size.w > 610.0 {
+            let title = std.f32.clamp(size.w * 0.038,24.0,52.0)
+            let digit = std.num.min(title*1.40, size.w*0.157/std.num.max(1.0,serial(focus).len().to_f32()*0.58))
+            plate_text(mut v,"FLOOR",28.0,78.0,size.w*0.17,13.0,MONO,QUIET)
+            plate_text(mut v,serial(focus),25.0,91.0,size.w*0.17,digit,SIGN_BOLD,INK)
+            plate_text(mut v,"OF ${r.total}",28.0,100.0+digit*1.37,size.w*0.17,13.0,MONO,QUIET)
+        }
+        if top > 115.0 {
+            let last = r.first + r.count
+            let more = if last < r.total { "+ ${r.total-last} ABOVE" } else { "TOP FLOOR" }
+            plate_text(mut v,more,x,top-52.0,room,12.0,MONO,MUTED)
+        }
+        for p in r.plates {
+            let selected = p.k == focus
+            let f = h.floors[p.k]
+            let n = if f.required { "REQUIRED" } else { "OPTIONAL" }
+            let k = bloodline.shown(f.kind)
+            let label = if room > 158.0 { "${serial(p.k)}   " } else { "" }
+            let text = "$label${bloodline.shown(f.path)}"
+            let name = shortened(text,std.f32.clamp(room/(pt*0.57)-1.0,2.0,96.0).to_u64())
+            plate_text(mut v,name,x,p.y-pt*0.75,room,pt,MONO,if selected { INK } else { QUIET })
+            if selected && r.step > 40.0 && room > 146.0 {
+                let details = if f.kind == "unknown" { "TYPE UNKNOWN" } else { "$n  /  $k" }
+                plate_text(mut v,shortened(details,(room/7.5).to_u64()),x,p.y+12.0,room,12.0,MONO,HOT)
+            }
+        }
+        if bottom+68.0 < size.h {
+            let left = if r.first > 0 { "+ ${r.first} BELOW" } else { "GROUND FLOOR" }
+            plate_text(mut v,left,x,bottom+38.0,room,12.0,MONO,MUTED)
+        }
+    }
+}
+
+/// A rule trace is a static path between two extracted plates. No queue
+/// activity is implied. Arrowheads show the direction of the transformation.
+priv fn bridge(a: Plate, b: Plate, size: ui.Size, u: f32, mut v: ui.View<Msg>) {
+    let x = (a.x+b.x)*0.5
+    let reach = std.num.max(40.0,b.x-a.x-a.width)
+    let t = ramp(u,0.63,1.0)
+    let rise = b.y-a.y
+    // Smooth tangent at both ferrules. The little chevron is static.
+    let points: Vec<P2> = [P2 {x:a.x,y:a.y}]
+    for k in 0..=17 {
+        let q = k.to_f32()/17.0
+        points.push(P2 { x:x+reach*(q-0.5), y:a.y+rise*ramp(q,0.10,0.90) })
+    }
+    points.push(P2 { x:b.x, y:b.y })
+    v.canvas_static("path",size) { mut ctx =>
+        ctx.set_alpha(t)
+        for (width,ink) in [(31.0f32,rgba(HOT,0.055)),(20.0,hex(0x41080F)),(15.0,hex(BLOOD)),(8.0,hex(HOT)),(1.7,hex(CORE))] {
+            for j in 1..points.len() {
+                let (s,e) = (points[j-1],points[j])
+                ctx.line(ui.canvas.Pt.new(s.x,s.y),ui.canvas.Pt.new(e.x,e.y),ui.canvas.StrokeStyle { width,ink,caps:1 })
+            }
+        }
+        for side in [-1.0f32,1.0] {
+            let y = if side < 0.0 { a.y } else { b.y }
+            for (dx,width,ink) in [(0.0f32,14.0f32,GROUND),(2.0,7.0,SHADE),(4.5,2.0,WALL)] {
+                let at = x + side*(reach*0.50-dx)
+                ctx.line(ui.canvas.Pt.new(at,y-11.0),ui.canvas.Pt.new(at,y+11.0),ui.canvas.StrokeStyle { width,ink:hex(ink),caps:1 })
+            }
+        }
+        let length = std.f32.hypot(reach,1.875*rise)
+        let (dx,dy) = (reach/length,rise*1.875/length)
+        let y = (a.y+b.y)*0.5
+        for sign in [-1.0f32,1.0] {
+            ctx.line(ui.canvas.Pt.new(x-dx*5.0+sign*dy*8.0,y-dy*5.0-sign*dx*8.0),ui.canvas.Pt.new(x+dx*4.0,y+dy*4.0),ui.canvas.StrokeStyle { width:3.0,ink:hex(INK),caps:1 })
+        }
+    }
+}
+
+priv fn legend(l: Level, dest: bool, c: City, w: World, size: ui.Size, mut v: ui.View<Msg>) {
+    let p = c.blocks[l.block].place
+    let h = w.towns[p.town].houses[p.house]
+    let x = if dest { size.w*0.57 } else { size.w*0.058 }
+    let room = size.w*0.395
+    let n = if dest { "TARGET" } else { "SOURCE" }
+    let path = bloodline.shown(h.floors[l.index].path)
+    let title = "$n  /  ${serial(l.index)}  ${bloodline.shown(h.name)}"
+    let pt = std.f32.clamp(size.w*0.022,14.0,25.0)
+    plate_text(mut v,shortened(title,(room/8.0).to_u64()),x,67.0,room,13.0,MONO,QUIET)
+    plate_text(mut v,shortened(path,(room/(pt*0.61)).to_u64()),x,86.0,room,pt,MONO,INK)
+}
+
+fn Section.draw_section(a: Section,c: City,w: World,cam: Camera,size: ui.Size,now: u64,mut v: ui.View<Msg>) {
+    if size.w < 110.0 || size.h < 160.0 { return }
+    let u = a.progress(now)
+    let alpha = ramp(u,0.025,0.46) - 0.58*ramp(u,0.46,0.80)
+    let r = a.rack(c,cam,size,now,false)
+    let b = Brush.new(Camera {},size)
+    v.stack("cutaway",ui.Box.fill()) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at:ui.Rect.new(0.0,0.0,size.w,size.h),fill:rgba(GROUND,alpha) })
+    }
+    if u <= 0.19 { return }
+    let place = c.blocks[a.first.block].place
+    let h = w.towns[place.town].houses[place.house]
+    if u > 0.45 { guides(r,false,size,mut v) }
+    r.install(mut b,a.first.index,u)
+    if a.second is .Some(target) {
+        let q = a.rack(c,cam,size,now,true)
+        let src = r.plates[a.first.index-r.first]
+        let dst = q.plates[target.index-q.first]
+        if u > 0.45 { guides(q,true,size,mut v) }
+        bridge(src,dst,size,u,mut v)
+        q.install(mut b,target.index,u)
+    }
+    v.stack("assembly",ui.Box.fill()) { mut v => v.tris(b.out.view_of()) }
+    if u < 0.91 { return }
+    engraving(r,h.name,a.first.index,false,size,mut v)
+    if a.second is .Some(target) {
+        let z = c.blocks[target.block].place
+        let house = w.towns[z.town].houses[z.house]
+        let q = a.rack(c,cam,size,now,true)
+        engraving(q,house.name,target.index,true,size,mut v)
+        v.stack("keys",ui.Box.fill()) { mut v =>
+            legend(a.first,false,c,w,size,mut v)
+            legend(target,true,c,w,size,mut v)
+            let k = a.inputs.find_index({ i => i == a.first.index }) ?? 0
+            let msg = if a.inputs.len()>1 { "   /   INPUT ${k+1} OF ${a.inputs.len()}   /   WHEEL TO CHANGE" } else { "" }
+            plate_text(mut v,"ROUTE #${serial(a.route)}   /   FIELD TRACE$msg",26.0,size.h-41.0,size.w-44.0,13.0,MONO,QUIET)
+        }
+    } else {
+        annotate(r,h,a.first.index,size,mut v)
+        v.stack("guide",ui.Box.fill()) { mut v =>
+            plate_text(mut v,"SELECT A PLATE    /    WHEEL OR UP & DOWN",26.0,size.h-40.0,size.w-44.0,12.0,MONO,QUIET)
+        }
+    }
+}

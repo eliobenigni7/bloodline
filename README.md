@@ -1,10 +1,12 @@
-# Bloodline
+# <img src="docs/bloodline.svg" width="32" height="32" alt=""> Bloodline
 
-Bloodline connects two apps you wrote yourself by reading their code. Point it at both repositories and it works out how a record of one becomes a request to the other, writes the integration, and runs it on your machine. You approve every rule that isn't certain before it's used.
+**Connect two apps by pointing Bloodline at their source code.** It works out how a record in one app becomes a request to the other, writes the integration and runs it on your machine. You approve every uncertain rule before it takes effect.
 
-![Two integrations as a city: orders flow from the shop to the warehouse, and two of them stopped at the gate](docs/city.png)
+![The Order building opens into individual floors. Floor 07 holds customer.email. Two other buildings open together to trace a rule from report_no to supportingDoc.](docs/exploded.gif)
 
-Each app is a district and each data type a building. An integration is an artery between two of them: red while it runs, with a drop for every real event. Yellow marks what waits for a person.
+One district per app, one building per type, one floor per field. Open `Order` and pull out floor 07 to see where `customer.email` goes. Follow an artery to see which orders arrived. **Amber means a person needs to act.**
+
+[Watch the exploded view in full resolution](docs/exploded.mp4) · [18-second simulation](docs/showcase.mp4) · [Build and run](#try-it) · [Explore the city](#explore-the-city) · [Connect your own apps](#connect-your-own-apps)
 
 > [!WARNING]
 > Bloodline is an early prototype, written in [Blood](https://github.com/anomalyco/blood), a language that is itself pre-alpha. Try it on copies of your apps, not in production.
@@ -18,6 +20,10 @@ blood pkg fetch
 blood build bloodline.main
 blood build city.main -o bloodline-city
 ```
+
+For a quick look, run `./bloodline-city --showcase`. This read-only simulation loops through a delivery, an unavailable destination, a refusal and a recovery. One rule stays open for review. It uses six in-memory apps, makes no network requests and never opens integration folders or queues.
+
+### Send a real order
 
 The demo is a coffee shop's backend in TypeScript and a warehouse in Python that know nothing of each other. Their integration is already made and approved, in `demo/integration`. See what an order becomes, without sending it:
 
@@ -50,6 +56,38 @@ The shipment is now at <http://127.0.0.1:8001/shipments>. Send the same key agai
 
 The other integration in the window, `demo/invoicing`, isn't finished on purpose. It has 18 rules to approve and three values that Bloodline says it can't work out.
 
+## Explore the city
+
+[![An order travels from the storefront to the warehouse. Two orders have stopped at one gate. The other route needs 18 approvals and three missing rules.](docs/city.png)](docs/city.png)
+
+Select an artery to see both endpoints and the counts reported by the runtime. A drop waits before the gate until Bloodline observes an outcome. A destination that doesn't answer gets another attempt automatically. A refusal needs a decision. A burst of events can share a count.
+
+[![The selected Order to ShipmentIn route and its delivery history](docs/route.png)](docs/route.png)
+
+| Inspect a field | Review a rule |
+|---|---|
+| [![Order floor 07 highlights customer.email](docs/architecture.png)](docs/architecture.png) | [![Tracing report_no to supportingDoc with both source locations](docs/approve.png)](docs/approve.png) |
+| Select a building. Click a plate, its label or a row in the **Floor index**. The wheel and **↑ / ↓** move between fields. Up to seven floors open at once. The index follows your selection in pages of 40. | Choose **Review rules** to see the change, reasoning and source locations. When both ends are known, **Locate fields in city** opens the two buildings side by side. The red line shows the rule. Use the wheel to cycle through its inputs. |
+
+| Before retry | After delivery |
+|---|---|
+| [![The service rule has no case for express, with three orders stopped](docs/stopped.png)](docs/stopped.png) | [![The recovered order brings the delivered count to seven. Two unrelated orders still need attention.](docs/recovered.png)](docs/recovered.png) |
+| In a copy of the demo we removed the `express` case. After correcting the rule we chose **Retry event** for that order alone. | The retry put the order back in the queue. The delivered count rose from six to seven when the warehouse accepted it. |
+
+| Control | Action |
+|---|---|
+| Drag or scroll over the city | Pan or zoom around the pointer |
+| **F2** | Frame the selected route or reopen the selected building |
+| **Home** or **Ctrl/Cmd+0** | Close the exploded view and fit the city |
+| **Esc** | Clear the selection and return to the overview |
+| **F4** | Show or hide the inspector and keep that choice |
+| **F6** or **Shift+F6** | Select the next or previous route |
+| **Tab** | Move through controls |
+
+In the live overview, the inspector retracts after five quiet seconds when all routes are healthy. A selection or incident brings it back. Pressing **F4** takes over that behavior.
+
+Add `--reduced-motion` to either launch command to open floors instantly and turn off camera transitions and drop animations. Counts, gate states and decisions remain visible.
+
 ## Connect your own apps
 
 **1. Find the types.** `types` lists the data that goes in and out of an app's endpoints.
@@ -78,8 +116,6 @@ Your apps aren't touched. The new folder holds:
 
 **3. Approve the rules.** Open the window, or use `./bloodline approve my-integration --all`. Each rule shows where the value comes from, how it changes, why, and the lines of code behind it.
 
-<img src="docs/approve.png" width="420" alt="A rule waiting for approval, with its reason and the line of code it comes from">
-
 A required value left empty needs a rule of yours in `contract.json`. This one turns the shop's delivery method into the warehouse's service code:
 
 ```json
@@ -102,8 +138,6 @@ The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`,
 - **No lost events.** The sender writes to disk before it returns, so the source app doesn't wait for Bloodline or fail when it's down. Accepted events are in SQLite before they are acknowledged.
 - **At least one delivery.** After a crash an event may go out twice, always with the same `Idempotency-Key`. The destination has to recognise it, and `once_per_key.py` does that.
 - **Errors you can act on.** When the destination is down, Bloodline tries again for about a day. When it refuses an event, the event stops, and the window says which value was wrong and lets you send it again.
-
-<img src="docs/stopped.png" width="420" alt="Two stopped events, each with the reason and what to add to the contract">
 
 A contract holds no code: rules can only use the operations above, and their arithmetic is exact. The running process picks up a changed `contract.json` by itself. If the file breaks or disappears, it goes on with the last rules it could use, so stop the process to stop deliveries.
 
@@ -148,7 +182,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `run DIR` | Receives and delivers events until you stop it |
 | `status DIR`, `retry DIR` | Counts events, and sends the stopped ones again |
 
-`bloodline-city DIR...` opens the window on one or more integrations. Drag to move, use the wheel to zoom, and press Home to see everything again.
+`bloodline-city [--reduced-motion] (DIR... | --showcase)` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation.
 
 ## Development
 
@@ -160,7 +194,34 @@ blood lint
 
 `node demo/test.mjs` connects copies of the demo apps and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check.exe`. Both are written for Windows and use ports 3001, 8001 and 8787.
 
-The root package has no graphics, so it can run on a server. The window is the separate package in `city/`.
+### How the city is drawn
+
+The root package stays graphics-free and can run on a server. [The window](city/main.blood) uses Blood's existing UI package and system fonts. No new graphics dependency or font download is required.
+
+- [Layout](city/plan.blood) places districts and routes. [Construction](city/build.blood) builds two levels of geometry including [facades, rooftop equipment and shadows](city/architecture.blood). Camera moves reuse that geometry.
+- [Inspection](city/inspection.blood) uses the field order from each type and the source and target paths from the contract. The [exploded view](city/plates.blood) draws the same plate geometry used for hit testing. Its conduit shows a field mapping even when the integration is offline.
+- [Painting](city/paint.blood) budgets for the Windows backend's 4,096 triangles per window frame. It culls objects outside the view and spends spare triangles on selected buildings first. Dense views switch to stroke paths and endpoint markers. Very large maps simplify bends and omit secondary labels.
+- [The feed](city/feed.blood) reads changes from the integration folders. [Motion](city/motion.blood) tracks arrivals and outcomes by event key. An idle city polls for changes without rendering a decorative loop. [Showcase](city/showcase.blood) supplies scripted events to the same renderer.
+
+Run `blood test -k "stress worlds"` to check the encoded city at 1, 2, 10, 50 and 100 routes, including a type with 1,000 fields.
+
+<details>
+<summary>Rendering measurements on Windows</summary>
+
+One instrumented run on a Ryzen 5 5600X with Blood 0.0.25. We forced 50 redraws of each fitted city at 982 × 768 with the last route selected and one arrival per route. The demo row uses the two demo contracts. The other rows use [synthetic test cities](city/showcase_tests.blood).
+
+| Scene | Mean CPU time per draw | Allocated per draw | Triangles | Strokes | Quads |
+|---|---:|---:|---:|---:|---:|
+| 1 route | 2.95 ms | 403 KiB | 1,552 | 61 | 19 |
+| 2 routes | 4.91 ms | 696 KiB | 2,508 | 139 | 37 |
+| 2 routes, demo | 5.69 ms | 720 KiB | 2,686 | 466 | 26 |
+| 10 routes | 2.59 ms | 391 KiB | 674 | 409 | 116 |
+| 50 routes | 5.83 ms | 1,225 KiB | 510 | 1,640 | 413 |
+| 100 routes | 5.40 ms | 2,478 KiB | 918 | 348 | 539 |
+
+These are headless measurements of `draw_city` through the UI command encoder with outline text. They exclude initial layout, the inspector, GPU rendering and presentation. Allocation measures cumulative heap bytes during the run divided by 50. The 100-route view uses simplified paths, which explains the drop in stroke count.
+
+</details>
 
 **If the window doesn't build on Windows.** With Visual Studio on another drive, Blood 0.0.25 stops with "resolves outside package root". Installing the 2022 Build Tools on `C:` and pointing `VCINSTALLDIR` and `VCToolsInstallDir` at them solved it for us. Set the two variables only for the `city` builds: `bloodline.main` needs them unset.
 

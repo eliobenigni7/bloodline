@@ -10,7 +10,7 @@ namespace city
 pub struct Plot { town: u64, w: f32, d: f32, blocks: Vec<Block>, pads: Vec<Solid>, hidden: u64, named: bool = false, post: P2 = P2 { x: 0.0, y: 0.0 } }
 
 const BLOCK_W: f32 = 5.6
-const ROW_D: f32 = 1.95
+const ROW_D: f32 = 2.45
 const ALLEY: f32 = 0.3
 const STREET: f32 = 1.05
 const EDGE: f32 = 0.8
@@ -20,10 +20,10 @@ const PLOT_Z: f32 = 0.22
 /// How many buildings a plot shows, and how many the whole city. The rest is told in words.
 const MOST_HOUSES: u64 = 60
 const MOST_IN_CITY: u64 = 300
-const MOST_FLOORS: u64 = 20
-const STOREY: f32 = 0.18
+const MOST_FLOORS: u64 = 32
+const STOREY: f32 = 0.17
 
-fn height_of(floors: u64) -> f32 { if floors == 0 { 0.12 } else { 0.55 + std.num.min(floors, MOST_FLOORS).to_f32() * STOREY } }
+fn height_of(floors: u64) -> f32 { if floors == 0 { 0.78 } else { 1.03 + std.num.min(floors, MOST_FLOORS).to_f32() * STOREY } }
 
 /// A lot in a row of a block. `right` and `front` say whether an artery can leave from it.
 @derive(Copy) struct Lot { x0: f32, x1: f32, y: f32, back: bool, right: bool, front: bool }
@@ -48,7 +48,7 @@ fn plot_of(town: u64, t: Town, rights: Vec<u64>, fronts: Vec<u64>, most: u64) ->
     let block_d = if single { ROW_D } else { 2.0 * ROW_D + ALLEY }
     // The name of the app fits on the plot too, and the blocks take all the width there is.
     let least = if single { std.num.max(shown.len(), 1).to_f32() * 2.5 } else { BLOCK_W }
-    let w = std.num.max(2.0 * EDGE + across.to_f32() * (least + STREET) - STREET, std.num.min(2.0 * EDGE + letters_width(t.name) * 1.05 + (if fronts.is_empty() { 0.0 } else { 2.2 }), 14.0))
+    let w = std.num.max(2.0 * EDGE + across.to_f32() * (least + STREET) - STREET, std.num.min(2.0 * EDGE + letters_width(t.name) * 0.76 + (if fronts.is_empty() { 0.0 } else { 2.2 }), 14.0))
     let block_w = (w - 2.0 * EDGE + STREET) / across.to_f32() - STREET
     let d = EDGE + APRON + deep.to_f32() * (block_d + STREET) - STREET
     let pads: Vec<Solid> = []
@@ -70,7 +70,7 @@ fn plot_of(town: u64, t: Town, rights: Vec<u64>, fronts: Vec<u64>, most: u64) ->
         let gap: f32 = 0.24
         for i in 0..k {
             let share = (block_w - gap * (k - 1).to_f32()) * weights[i] / total
-            let wide = std.num.min(share, 2.7)
+            let wide = std.num.min(share, if single { 4.2 } else { 2.7 })
             // A lone house keeps to the side of its street.
             let x1 = if i + 1 == k { x + block_w } else { left + wide }
             lots.push(Lot { x0: x1 - wide, x1, y: if front { y + block_d - ROW_D } else { y }, back: !front, right: col + 1 == across && i + 1 == k, front: front && line + 1 == deep })
@@ -96,7 +96,7 @@ fn plot_of(town: u64, t: Town, rights: Vec<u64>, fronts: Vec<u64>, most: u64) ->
     let rest = [i for i in 0..lots.len() if free[i]]
     rest.sort_by_key({ i => (centre_distance(lots[i], w, d) * 512.0 + 90.0 * chance(i + town * 31)).to_i64() })
     let tall = [h for h in shown.view_of()[linked..shown.len()]]
-    tall.sort_by_key({ h => std.u64.MAX - t.houses[h].floors.len() * 1000 + h })
+    tall.sort_by_key({ h => std.u64.MAX - t.houses[h].floors.len() })
     for n in 0..std.num.min(rest.len(), tall.len()) { out.build(t, tall[n], lots[rest[n]], .None) }
     out
 }

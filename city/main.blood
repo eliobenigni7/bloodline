@@ -4,9 +4,19 @@ namespace city
 @derive(Copy, Eq) pub enum Win { Main }
 
 struct State {
+    demo: bool = false
+    reduced: bool = false
+    replay: Showcase = Showcase {}
+    collapsed: bool = false
+    pinned: bool = false
+    quiet_since: u64 = 0
+    section: Option<Section> = .None
     world: World
     city: City
     cam: Camera = Camera {}
+    pan: Option<(Camera, Camera, u64, u64)> = .None
+    now: u64 = 0
+    last: Option<(Pick, u64)> = .None
     /// Whether the person moved the camera. Until then it always shows the whole city.
     moved: bool = false
     /// The room the city has in the window.
@@ -32,9 +42,10 @@ fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
     let ground = v.style(ui.Style { bg: .Some(hex(GROUND)) })
     v.row("window", ui.Box { h: .Fill, style: ground }) { mut v =>
         // Not `v.vp()`: only these two have the frame drawn anew when the window changes size.
-        let size = ui.Size { w: std.num.max(v.width() - PANEL_W, 1.0), h: v.height() }
+        let size = ui.Size { w: std.num.max(v.width() - (if s.collapsed { 0.0 } else { panel_width(v.width()) }), 1.0), h: v.height() }
         v.stack("left", ui.Box.fill()) { mut v =>
-            draw_city(s.world, s.city, s.view(size), s.pick, s.hover, size, mut v)
+            draw_city(s.world, s.city, s.view(size), s.pick, s.hover, s.section, size, mut v)
+            tools(s, size, mut v)
             // The city is a stop of the Tab key: it shows it like everything else.
             let ring = v.style(ui.Style { focus_for: v.scope_id().child("city") })
             v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
@@ -43,14 +54,57 @@ fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
             }
             if !s.notice.is_empty() { draw_notice(s.notice, s.pick, size.w, mut v) }
         }
-        draw_panel(s.world, s.pick, s.open, s.sheet, mut v)
+        if !s.collapsed { draw_panel(s.world, s.pick, s.open, s.sheet, mut v) }
     }
     v.key(.Char { ch: 48 }, ui.Mods { cmd: true }, .Fit)
+    if s.collapsed { v.key(ui.KeyIn.Escape, ui.Mods {}, .Choose(.Nothing)) }
+    if s.section.is_some() {
+        v.key(.Up,ui.Mods {},.StepFloor { up: true })
+        v.key(.Down,ui.Mods {},.StepFloor { up: false })
+    }
     v.key(.Home, ui.Mods {}, .Fit)
+    v.key(.F { n: 2 }, ui.Mods {}, .Focus)
+    v.key(.F { n: 4 }, ui.Mods {}, .Toggle)
+    v.key(.F { n: 6 }, ui.Mods {}, .Next { back: false })
+    v.key(.F { n: 6 }, ui.Mods { shift: true }, .Next { back: true })
 }
 
 fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
+    if s.demo && m is .Approve { .. } | .ApproveAll { .. } | .SendAgain { .. } {
+        s.notice = "Showcase is read-only."
+        return
+    }
     match move m {
+        .Toggle => { s.collapsed = !s.collapsed; s.pinned = true }
+        .Next { back } => {
+            let n = s.world.lines.len()
+            if n > 0 {
+                let i = if s.pick is .Line(k) { (k + (if back { n - 1 } else { 1 })) % n } else if back { n - 1 } else { 0u64 }
+                s.choose(.Line(i))
+            }
+        }
+        .Focus => s.focus()
+        .StepFloor { up } => s.step_floor(up,mut c)
+        .Review { line } => if s.pick == .Line(line) { c.focus(first_rule_id()) }
+        .FloorAt { place, index } => {
+            s.choose(.House(place))
+            s.show_floor(place,index)
+            if !s.collapsed { c.focus(floor_row_id(index)) }
+        }
+        .Mapping { line, to } => {
+            s.choose(.Line(line))
+            if s.open.contains("mapping $to") {
+                s.fold_section()
+            } else {
+                let cut = trace_field(s.world,s.city,line,to,if s.reduced { 0u64 } else { s.now })
+                if cut.is_some() {
+                    s.open = [k.clone() for k in s.open if !k.starts_with("mapping ")]
+                    s.open.push("mapping $to")
+                    s.section = move cut
+                    s.focus()
+                }
+            }
+        }
         .Choose(p) => s.choose(p)
         .Open(p) => {
             // Back in the list, the keyboard is on the integration it left.
@@ -63,36 +117,93 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
         .Copy { text } => { s.clip = move text }
         .Press { x, y } => { s.drag = .Some((x, y, x, y)) }
         .Hover { x, y } | .Drag { x, y } => {
+            if s.section.is_some() { return }
             if s.drag is .Some(d) {
                 // A click with an unsteady hand isn't a drag.
                 if (d.0, d.1) == (d.2, d.3) && std.f32.hypot(x - d.0, y - d.1) < 4.0 { return }
+                s.pan = .None
                 s.cam = s.city.kept(s.view(s.size).dragged(x - d.2, y - d.3), s.size)
                 s.moved = true
                 s.drag = .Some((d.0, d.1, x, y))
             } else { s.hover = s.at(x, y) }
         }
         .Drop => {
-            if s.drag is .Some(d) && (d.0, d.1) == (d.2, d.3) { s.choose(s.at(d.0, d.1)) }
+            if s.drag is .Some(d) && (d.0, d.1) == (d.2, d.3) {
+                if s.section is .Some(a) && !a.closing {
+                    s.drag = .None
+                    let r = a.rack(s.city,s.view(s.size),s.size,s.now,false)
+                    if a.second.is_none() && r.at(s.size,d.0,d.1) is .Some(i) {
+                        s.show_floor(s.city.blocks[a.first.block].place,i)
+                        if !s.collapsed { c.focus(floor_row_id(i)) }
+                    } else if a.inputs.len() > 1 && d.0 < s.size.w*0.45 {
+                        s.step_floor(true,mut c)
+                    } else { s.fold_section() }
+                    return
+                }
+                let p = s.at(d.0, d.1)
+                s.choose(p)
+                if s.last is .Some((old, stamp)) && old == p && s.now - stamp < 420000000 {
+                    s.focus()
+                    s.last = .None
+                } else { s.last = .Some((p, s.now)) }
+            }
             s.drag = .None
         }
         .Zoom { x, y, by } => {
-            s.cam = s.city.kept(s.view(s.size).zoomed(s.size, x, y, by), s.size)
-            s.moved = true
+            if s.section.is_some() { s.step_floor(by > 1.0,mut c); return }
+            let cam = if s.pan is .Some((_, target, _, _)) { target } else { s.view(s.size) }
+            s.move_to(s.city.kept(cam.zoomed(s.size, x, y, by, std.num.min(s.city.fit(s.size).zoom, 3.0)), s.size), 115000000)
         }
-        .Fit => { s.moved = false }
+        .Fit => { s.fold_section(); s.pan = .None; s.moved = false }
         .Approve { line, to } => s.todo.push(.Approve { line, to: move to })
         .ApproveAll { line } => s.todo.push(.ApproveAll { line })
         .SendAgain { line, key } => s.todo.push(.SendAgain { line, key: move key })
     }
 }
 
+fn State.focus(mut s: State) {
+    if s.pick is .House(place) {
+        let n = s.open.find_index({ k => k.starts_with("floor ") })
+        let i = if n is .Some(k) { std.num.parse_u64(s.open[k][6..s.open[k].len()]) ?? 0 } else { 0u64 }
+        s.show_floor(place,i)
+    }
+    s.move_to(s.city.focused(s.pick, s.size), if s.section.is_some() { 540000000u64 } else { 310000000 })
+}
+
+fn State.move_to(mut s: State, target: Camera, duration: u64) {
+    let a = s.view(s.size)
+    s.moved = true
+    s.cam = if s.reduced || s.now == 0 { target } else { a }
+    s.pan = if s.cam == target { .None } else { .Some((a, target, s.now, duration)) }
+}
+
+/// Interpolate the projected origin, not world coordinates, so a zoom keeps the cursor fixed.
+fn State.ease(mut s: State, now: u64) -> bool {
+    let .Some((a,b,start,duration)) = s.pan else { return false }
+    if now >= start + duration { s.cam = b; s.pan = .None; return true }
+    let u = 1.0 - (now - start).to_f32() / duration.to_f32()
+    let k = u * u * u
+    let zoom = a.zoom * k + b.zoom * (1.0 - k)
+    let mix = a.zoom * k / zoom
+    s.cam = Camera { zoom, x: b.x + (a.x - b.x) * mix, y: b.y + (a.y - b.y) * mix }
+    true
+}
+
 fn State.choose(mut s: State, p: Pick) {
     s.notice = ""
     s.again = .None
-    if p == s.pick { return }
+    if p == s.pick {
+        if p is .House(_) && s.section.is_none() && s.now > 0 { s.focus() }
+        return
+    }
+    if s.section.is_some() { s.fold_section() }
+    s.hover = .Nothing
+    if !s.pinned { s.collapsed = false; s.quiet_since = 0 }
     s.pick = p
     s.open = []
     s.sheet = Sheet {}
+    if (p is .House(_) || p is .Line(_) && s.moved) && s.now > 0 { s.focus() }
+    if p == .Nothing { s.pan = .None; s.moved = false }
 }
 
 /// Carries out what the person decided; whether there was anything.
@@ -167,15 +278,44 @@ fn State.catch_up(mut s: State, live: Vec<bool>, now: u64) -> bool needs { std.s
     let news = refresh(mut s.world)
     tell_live(mut s.world, live)
     if s.world.shape != shape {
+        s.section = .None
         s.city = City.new(s.world)
+        s.moved = false
+        s.pan = .None
         s.choose(.Nothing)
         s.hover = .Nothing
+    } else if s.world.changes != changes && s.section is .Some(a) && !a.closing && a.second is .Some(target) {
+        // A contract edit can change the source fields without moving either building.
+        let p = s.city.blocks[target.block].place
+        let to = s.world.towns[p.town].houses[p.house].floors[target.index].path
+        let fresh = trace_field(s.world,s.city,a.route,to,0)
+        if fresh is .Some(next) {
+            if next.inputs != a.inputs { s.section = .Some(next.clone()) }
+        } else {
+            s.fold_section()
+            s.section = .None
+        }
     }
     if !news.is_empty() {
         s.follow_up(news)
-        s.city.tell(news, now)
+        if !s.reduced { s.city.tell(news, now) }
     }
-    done || s.world.changes != changes
+    let tucked = s.auto_hide(now)
+    done || s.world.changes != changes || tucked
+}
+
+/// After a quiet spell leave the city in view. A manual F4 choice always
+/// wins, and an incident or a selection reopens an automatically hidden desk.
+fn State.auto_hide(mut s: State, now: u64) -> bool {
+    if s.pinned || s.demo { return false }
+    let before = s.collapsed
+    if s.pick != .Nothing || !s.notice.is_empty() || s.world.lines.is_empty() ||
+        s.world.lines.any({ l => !l.live || l.slow || !l.issue.is_empty() || l.held() > 0 || gate_count(l) > 0 }) {
+        s.quiet_since = 0
+        s.collapsed = false
+    } else if s.quiet_since == 0 { s.quiet_since = now }
+    else if now >= s.quiet_since + 5000000000 && !s.moved && s.drag.is_none() { s.collapsed = true }
+    before != s.collapsed
 }
 
 /// The folders are looked at between one turn of the window and the next, not from a message: every message draws the window
@@ -183,26 +323,33 @@ fn State.catch_up(mut s: State, live: Vec<bool>, now: u64) -> bool needs { std.s
 fn show(mut s: State, live: std.sync.Mutex<Vec<bool>>) needs { std.sys.Clock, std.sys.Fs, ui.WindowHost } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
-    r.font(SIGN, "Bahnschrift")
-    r.font(SIGN_BOLD, "Bahnschrift", 1)
+    r.font(SIGN, "Segoe UI")
+    r.font(SIGN_BOLD, "Segoe UI", 1)
+    r.font(MONO, "Consolas")
     r.set_idle_wait_ms(LOOK_EVERY_NS / 1000000)
     let now: u64 = 0
     let looked: u64 = 0
+    let moving = false
     while r.next(mut s,
         { s, mut sh => {
-            sh.window_with(.Main, "Bloodline", ui.app.WindowSpec { theme: .Light, ..ui.app.WindowSpec.standard(1360.0, 820.0) })
-            if s.city.moving(now) { sh.frame() }
+            sh.window_with(.Main, "Bloodline", ui.app.WindowSpec { theme: .Dark, motion: if s.reduced { .Instant } else { .Full }, ..ui.app.WindowSpec.standard(1360.0, 820.0) })
+            if s.city.moving(now) || s.pan.is_some() || s.articulating(now) { sh.frame() }
         } },
         draw,
         { mut s, move m, mut c => on(mut s, move m, mut c) },
     ) {
         now = r.now_ns()
-        if r.window(.Main) is .Some(i) { s.size = ui.Size { w: std.num.max(i.w - PANEL_W, 1.0), h: i.h } }
+        s.now = now
+        if r.window(.Main) is .Some(i) { s.size = ui.Size { w: std.num.max(i.w - (if s.collapsed { 0.0 } else { panel_width(i.w) }), 1.0), h: i.h } }
         if !s.todo.is_empty() || now - looked >= LOOK_EVERY_NS {
             looked = now
-            if s.catch_up(live.with { mut v => v.clone() }, now) { r.invalidate(.Main) }
+            let changed = if s.demo { s.replay.advance(mut s.world, mut s.city, now, s.reduced) } else { s.catch_up(live.with { mut v => v.clone() }, now) }
+            if changed { r.invalidate(.Main) }
         }
-        if s.city.moving(now) { r.invalidate(.Main) }
+        if s.section is .Some(a) && a.closing && now >= a.opened + CLOSE_NS { s.section = .None }
+        let animate = s.ease(now) || s.city.moving(now) || s.articulating(now)
+        if moving || animate { r.invalidate(.Main) }
+        moving = animate
         if !s.clip.is_empty() {
             let done = ui.engine.host_clipboard_write(r.window_handle(.Main), s.clip)
             s.notice = if done { "Copied." } else { "The clipboard didn't take it. Try again." }
@@ -213,23 +360,51 @@ fn show(mut s: State, live: std.sync.Mutex<Vec<bool>>) needs { std.sys.Clock, st
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
-    let dirs = std.os.args()
-    if dirs.is_empty() {
-        std.sys.Stdio.eprintln("usage: bloodline-city DIR...\nDIR is a folder made by `bloodline make`")
+    let args = std.os.args()
+    let demo = args.contains("--showcase")
+    let reduced = args.contains("--reduced-motion")
+    let dirs = [a.clone() for a in args if a != "--showcase" && a != "--reduced-motion"]
+    if demo != dirs.is_empty() {
+        std.sys.Stdio.eprintln("usage: bloodline-city [--reduced-motion] (DIR... | --showcase)\nDIR is a folder made by `bloodline make`")
         return 2
     }
-    let world = open_world(dirs)
+    let world = if demo { showcase_world() } else { open_world(dirs) }
     let city = City.new(world)
-    let s = State { world: move world, city: move city }
-    let asked = [l.dir.clone() for l in s.world.lines]
+    let s = State { demo, reduced, world: move world, city: move city }
+    let asked = [l.dir.clone() for l in s.world.lines if !demo]
     let live = std.sync.Mutex.new([false for _ in asked])
     provide { ui.WindowHost, std.tasks.PoolTasks } {
-        scope {
+        if demo { show(mut s, live) } else { scope {
             let t = fork { bloodline.watch(asked, live) }
             show(mut s, live)
             std.tasks.Task.cancel(move t)
-        }
+        } }
     }
     let _ = std.sync.Mutex.into_inner(move live)
     0
+}
+
+/// Keyboard shortcuts also work when the inspector is hidden.
+fn tools(s: State, size: ui.Size, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { color: .Some(hex(QUIET)), font: ui.Font.aligned(12.0, MONO, .Left) })
+    let button = v.style(ui.Style {
+        bg: .Some(hex(PANEL)), hover_bg: .Some(hex(RULE)), pressed_bg: .Some(hex(RAISED))
+        border: .Some(hex(RULE)), border_w: 1.0, color: .Some(hex(INK)), font: ui.Font.aligned(13.0, SIGN, .Center), radius: 0.0
+    })
+    let ratio = std.f32.round(100.0 * s.view(size).zoom / s.city.fit(size).zoom).to_u64()
+    v.row("tools", ui.Box { align: .Center, gap: 7.0, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
+        if s.demo || size.w > 670.0 {
+            let backing = v.style(ui.Style { bg: .Some(rgba(GROUND,0.92)), radius: 0.0 })
+            v.col("caption", ui.Box { w: .Hug, pad: ui.Insets.xy(7.0,5.0), style: backing }) { mut v =>
+                let caption = if s.demo { if size.w > 670.0 { "SHOWCASE  /  SIMULATED  /  READ ONLY" } else { "SIMULATION" } }
+                    else if s.section is .Some(a) { if a.second.is_some() { "FIELD TRACE" } else { "EXPLODED VIEW" } } else if s.pick is .House(_) { "FIELD INSPECTION" } else if s.pick is .Line(_) { "ROUTE INSPECTION" } else if s.collapsed && !s.pinned { "ALL ROUTES RUNNING" } else { "CITY OVERVIEW" }
+                v.text("mode", caption, title)
+            }
+        }
+        v.space()
+        if size.w > 650.0 && s.section.is_none() { v.text("zoom", "$ratio%  ", title) }
+        if s.pick != .Nothing && s.section.is_none() && size.w > 510.0 { v.button_box("focus", "Focus  F2", .Fixed(82.0), .Fixed(30.0), button, .Focus) }
+        if size.w > 410.0 { v.button_box("reset", if s.section.is_some() { "City  Home" } else { "Fit  Home" }, .Fixed(82.0), .Fixed(30.0), button, .Fit) }
+        v.button_box("toggle", if s.collapsed { "Inspector  F4" } else { "Hide panel  F4" }, .Fixed(112.0), .Fixed(30.0), button, .Toggle)
+    }
 }

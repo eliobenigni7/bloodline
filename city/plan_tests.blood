@@ -121,7 +121,9 @@ test "drops start, stop before the gate when refused, and end" {
     assert !c.moving(5)
     c.tell([.Arrived { line: 0, key: "a" }, .Delivered { line: 0, key: "a" }, .Refused { line: 0, key: "b" }, .Arrived { line: 7, key: "c" }], 1000)
     assert c.flights.len() == 3 && c.crowds.is_empty()
-    let (came, went, refused) = (c.flights[0], c.flights[1], c.flights[2])
+    let came = c.flights[0]
+    let went = c.flights[1]
+    let refused = c.flights[2]
     assert came.now(999) is .None && (came.now(1000) ?? 9.0) == 0.0
     // An event that did both parts does them one after the other.
     assert went.start == came.start + FLIGHT_NS

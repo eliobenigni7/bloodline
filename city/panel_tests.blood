@@ -226,3 +226,61 @@ test "two hundred rules are drawn some at a time, and approved all at once" {
         assert [o.clone() for o in k.s.open if o.starts_with("approved ")].len() == 218
     }
 }
+
+test "only verified field paths can be located, without approving a proposal" {
+    provide { std.sys.Clock.Test, std.sys.SystemFs } {
+        let w = fixture()
+        w.towns[2].houses[0].floors[0].path = "deliveryAddress.line_0"
+        w.towns[3].houses[4].floors[2].path = "consignee.line_0"
+        assert source_value(w, Place { town: 2, house: 0 }, "deliveryAddress.line_0") == "deliveryAddress.line_0  (text)"
+        let k = desktop(move w, .Line(1), 768.0)
+        let rules = page_id().child("rules").child("in").child("body")
+        assert k.w.rect_of(rules.index(1).child("trace link").child("trace")).is_none()
+        assert k.reach(rules.index(0).child("trace link").child("trace"))
+        k.key(.Enter)
+        assert k.s.open == ["mapping consignee.line_0"] && k.s.world.lines[1].contract.fields[2].status == "confirm"
+        let house = desktop(k.s.world.clone(), .House(Place { town: 2, house: 0 }), 768.0)
+        assert house.reach(page_id().child("values").child("in").child("body").index(0))
+        house.key(.Enter)
+        assert house.s.open == ["floor 0"]
+    }
+}
+
+test "a long technical name and large totals do not hide the next decision" {
+    provide { std.sys.Clock.Test, std.sys.SystemFs } {
+        let w = fixture()
+        w.lines[1].contract.name = "purchases_by_warehouse_calculated_from_order_delivery_reference_number_reconciliation"
+        w.lines[1].sent = std.i64.MAX
+        w.lines[1].pending = 9900000
+        let k = desktop(move w, .Line(1), 768.0)
+        assert k.reach(rule_button(0)) && in_view(k, rule_button(0), 768.0)
+    }
+}
+
+test "review jumps to the first proposal and never applies it" {
+    provide { std.sys.Clock.Test, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Line(1), 768.0)
+        k.does(.Activate { id: page_id().child("review").child("go") })
+        assert k.w.focused() == first_rule_id() && in_view(k, first_rule_id(), 768.0)
+        assert in_view(k, rule_button(0), 768.0)
+        assert k.s.world.lines[1].count("confirm") == 18 && k.s.notice.is_empty()
+    }
+}
+
+test "the floor index tracks a jump from the exploded building beyond the first page" {
+    provide { std.sys.Clock.Test, std.sys.SystemFs } {
+        let w = World { towns: [town("plant", [1000])] }
+        let place = Place { town: 0, house: 0 }
+        let k = desktop(move w, .House(place), 768.0)
+        let list = page_id().child("values").child("in").child("body")
+        assert k.w.rect_of(floor_row_id(0)).is_some() && k.w.rect_of(floor_row_id(40)).is_none()
+        k.does(.Activate { id: list.child("next link").child("next") })
+        assert k.s.open.contains("floor 40") && k.w.rect_of(floor_row_id(40)).is_some()
+        k.does(.Activate { id: list.child("previous link").child("previous") })
+        assert k.s.open.contains("floor 39") && k.w.rect_of(floor_row_id(39)).is_some()
+        k.s.open = ["floor 999"]
+        k.w.invalidate()
+        k.look()
+        assert k.w.rect_of(floor_row_id(999)).is_some() && k.w.rect_of(floor_row_id(0)).is_none()
+    }
+}

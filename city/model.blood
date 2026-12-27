@@ -90,6 +90,13 @@ pub enum Msg {
     Hover { x: f32, y: f32 }
     Zoom { x: f32, y: f32, by: f32 }
     Fit
+    Focus
+    Review { line: u64 }
+    Toggle
+    Next { back: bool }
+    StepFloor { up: bool }
+    FloorAt { place: Place, index: u64 }
+    Mapping { line: u64, to: str }
     Approve { line: u64, to: str }
     ApproveAll { line: u64 }
     SendAgain { line: u64, key: str }

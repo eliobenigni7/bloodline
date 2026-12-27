@@ -1,14 +1,16 @@
 /// The page of an integration: what goes where, what stopped, and the rules to judge.
 namespace city
 
-fn draw_line(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
-    // How it is and what it needs come before what it joins.
-    v.col("head", ui.Box { gap: 4.0, pad: ui.Insets { left: SIDE, top: 12.0, right: SIDE, bottom: 0.0 } }) { mut v =>
-        heading(mut v, "title", l.title(), d.title)
-        v.text_box("state", l.state(), .Fill, .Hug, d.section)
-        draw_needs(l, d, mut v)
+fn draw_line(w: World, i: u64, d: Desk, mut v: ui.View<Msg>) {
+    let l = w.lines[i]
+    let named = !l.contract.from.app.is_empty()
+    v.col("head", ui.Box { gap: 6.0, pad: ui.Insets { left: SIDE, top: 12.0, right: SIDE, bottom: 0.0 } }) { mut v =>
+        heading(mut v, "title", l.route_name(), d.title)
+        if named {
+            let status = if !l.live { "Not running" } else if l.slow { "Running   /   Waiting for an answer" } else { "Running" }
+            v.text_box("state", std.text.upper(status), .Fill, .Hug, if l.live { d.code } else { d.meta })
+        }
     }
-    if !l.contract.from.app.is_empty() { draw_route(l, d, mut v) }
     if !l.issue.is_empty() {
         part(mut v, "issue", true) { mut v =>
             heading(mut v, "title", l.issue_title(), d.section)
@@ -19,56 +21,65 @@ fn draw_line(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
                 v.text_box("meanwhile", "The running process goes on with the last rules it could use.", .Fill, .Hug, d.body)
             }
             space(mut v, "gap 2", 6.0)
-            v.text_box("where", bloodline.shown(l.dir), .Fill, .Hug, d.quiet)
+            v.text_box("where", bloodline.shown(l.dir), .Fill, .Hug, d.meta)
         }
     }
-    // With a folder or a contract that can't be used, the command would only fail.
-    if !l.live && l.look.wrong.is_empty() { draw_start(l, d, mut v) }
+    if named { draw_route(l, d, mut v) }
+    if named || l.pending > 0 || l.sent > 0 || l.failed > 0 {
+        v.col("delivery", ui.Box { pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
+            space(mut v, "over", 16.0)
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: d.line })
+            space(mut v, "gap", 14.0)
+            counts(mut v, d, ["Delivered", "Pending", "Stopped"], [l.sent, l.pending, l.failed])
+            if !l.blocked().is_empty() {
+                space(mut v, "wait gap", 10.0)
+                v.text_box("wait", l.blocked(), .Fill, .Hug, d.quiet)
+            }
+        }
+    }
     draw_stopped(l, i, d, mut v)
     // Nobody can say what the rules are now, nor approve them.
     if l.look.lost { return }
+    let pending = l.count("confirm")
+    if pending > 0 {
+        space(mut v, "review gap", 16.0)
+        v.row("review", ui.Box { pad: ui.Insets.xy(SIDE, 0.0), align: .Center, gap: 12.0 }) { mut v =>
+            hazard(mut v)
+            v.text_box("summary", many(pending, "rule to approve", "rules to approve"), .Fill, .Hug, d.amber)
+            press(mut v, d, "go", "Review rules", l.route_name(), d.act, .Review { line: i })
+        }
+    }
+    // With a folder or a contract that can't be used, the command would only fail.
+    if !l.replay() && !l.live && l.look.wrong.is_empty() { draw_start(l, d, mut v) }
     draw_missing(l, d, mut v)
-    draw_waiting(l, i, d, mut v)
-    draw_approved(l, d, mut v)
+    draw_waiting(w, i, d, mut v)
+    draw_approved(w, i, d, mut v)
 }
 
-/// The two types, one above the other, and the artery between them.
+/// Read top to bottom. The rail joins the exact endpoints that open in the model.
 fn draw_route(l: Line, d: Desk, mut v: ui.View<Msg>) {
-    let plot = filled(mut v, INK)
-    let gate = filled(mut v, WORKS)
-    let stop = ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: plot }
-    let rail = ui.Box { w: .Fixed(14.0), h: .Fill, align: .Center }
-    v.col("route", ui.Box { pad: ui.Insets { left: SIDE, top: 24.0, right: SIDE, bottom: 0.0 } }) { mut v =>
-        v.row("from", ui.Box { gap: 14.0 }) { mut v =>
-            v.col("rail", rail) { mut v =>
-                space(mut v, "top", 3.0)
-                v.rect("plot", stop)
-                pipe(mut v, "pipe", l.live, .Fill)
+    v.col("route", ui.Box { pad: ui.Insets { left: SIDE, top: 18.0, right: SIDE, bottom: 0.0 } }) { mut v =>
+        for source in [true, false] {
+            if !source {
+                v.row("between", ui.Box {}) { mut v => checkpoint(mut v, l) }
             }
-            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
-                heading(mut v, "type", type_said(l.contract.from.type), d.name)
-                v.text_box("app", app_name(l.contract.from.app), .Fill, .Hug, d.body)
-                link(mut v, d, "values", "See its values", type_said(l.contract.from.type), 0u8, .Open(.House(l.from)))
-            }
-        }
-        v.col("between", ui.Box { w: .Fixed(14.0), h: .Fixed(28.0), align: .Center }) { mut v =>
-            pipe(mut v, "pipe", l.live, .Fill)
-            if !l.needs().is_empty() {
-                v.rect("gate", ui.Box { w: .Fixed(14.0), h: .Fixed(8.0), style: gate })
-                pipe(mut v, "rest", l.live, .Fill)
+            let end = if source { l.contract.from } else { l.contract.to }
+            let place = if source { l.from } else { l.to }
+            v.row(if source { "from" } else { "to" }, ui.Box { gap: 12.0 }) { mut v =>
+                terminal(mut v, l, source)
+                v.row("words", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.col("port", ui.Box { gap: 2.0 }) { mut v =>
+                        heading(mut v, "app", app_name(end.app), d.name)
+                        v.text_box("type", type_said(end.type), .Fill, .Hug, d.meta)
+                    }
+                    link(mut v, d, "values", if source { "Source fields" } else { "Target fields" }, type_said(end.type), 0u8, .Open(.House(place)))
+                }
             }
         }
-        v.row("to", ui.Box { gap: 14.0 }) { mut v =>
-            v.col("rail", rail) { mut v =>
-                pipe(mut v, "pipe", l.live, .Fixed(3.0))
-                v.rect("plot", stop)
-            }
-            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
-                heading(mut v, "type", type_said(l.contract.to.type), d.name)
-                v.text_box("app", app_name(l.contract.to.app), .Fill, .Hug, d.body)
-                wordy(mut v, d, "url", bloodline.shown("${l.contract.to.method} ${l.contract.to.url}"), 300, d.quiet, "address")
-                link(mut v, d, "values", "See its values", type_said(l.contract.to.type), 0u8, .Open(.House(l.to)))
-            }
+        let to = l.contract.to
+        if !to.url.is_empty() {
+            space(mut v, "gap", 12.0)
+            wordy(mut v, d, "url", bloodline.shown("${to.method} ${to.url}"), 300, d.meta, "address")
         }
     }
 }
@@ -80,8 +91,11 @@ fn draw_start(l: Line, d: Desk, mut v: ui.View<Msg>) {
         v.text_box("how", l.start_said(), .Fill, .Hug, d.body)
         space(mut v, "gap", 8.0)
         v.row("row", ui.Box { gap: 12.0, align: .Center, style: slab }) { mut v =>
-            v.text_box("command", bloodline.shown(command), .Fill, .Hug, d.code)
-            press(mut v, d, "copy", "Copy", "the command", d.act, .Copy { text: command.clone() })
+            v.text_box("command", if l.dir.len() <= 20 || d.open.contains("command") { bloodline.shown(command) } else { "bloodline run\n${l.short_dir()}" }, .Fill, .Hug, d.code)
+            press(mut v, d, "copy", "Copy", "the full command", d.act, .Copy { text: command.clone() })
+        }
+        if l.dir.len() > 20 {
+            fold(mut v, d, "command", Fold { what: "command", show: "Show full command", hide: "Shorten path", about: "start command" })
         }
     }
 }
@@ -93,9 +107,9 @@ fn draw_stopped(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
         part(mut v, "stopped", true) { mut v =>
             heading(mut v, "title", many(l.failed, "event stopped", "events stopped"), d.section)
             // Above the list, which may be long.
-            if l.failed > 1 {
+            if l.failed > 1 && !l.replay() {
                 space(mut v, "all gap", 12.0)
-                press(mut v, d, "all", "Send all ${grouped(l.failed)} again", "", d.works, .SendAgain { line: i, key: "" })
+                press(mut v, d, "all", "Retry all ${grouped(l.failed)}", "all stopped events", d.works, .SendAgain { line: i, key: "" })
                 space(mut v, "all under", 8.0)
             }
             draw_reasons(l, i, false, "events", d, mut v)
@@ -107,7 +121,11 @@ fn draw_stopped(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
     }
     if again > 0 {
         part(mut v, "again", false) { mut v =>
-            heading(mut v, "title", "${many(again.to_i64(), "event", "events")} being tried again", d.section)
+            heading(mut v, "title", "Automatic retry   /   ${grouped(again.to_i64())}", d.section)
+            if !l.live {
+                space(mut v, "gap", 6.0)
+                v.text_box("resume", "Retries resume when the integration runs.", .Fill, .Hug, d.quiet)
+            }
             draw_reasons(l, i, true, "tries", d, mut v)
         }
     }
@@ -131,12 +149,12 @@ fn draw_reasons(l: Line, i: u64, waiting: bool, what: str, d: Desk, mut v: ui.Vi
             }
             wordy(mut v, d, "why", why, 700, d.strong, why)
             space(mut v, "gap", 6.0)
-            v.text_box("tries", first.tries_said(groups[g].len()), .Fill, .Hug, d.body)
+            v.text_box("tries", first.tries_said(groups[g].len()), .Fill, .Hug, if waiting { d.quiet } else { d.amber })
             let raw = raw_answer(first.why)
             if !raw.is_empty() {
                 let answer = "answer $why"
                 space(mut v, "gap 2", 6.0)
-                fold(mut v, d, "answer", Fold { what: answer.clone(), show: "Show the whole answer", hide: "Hide the answer", about: "from the destination" })
+                fold(mut v, d, "answer", Fold { what: answer.clone(), show: "Show response", hide: "Hide response", about: "from the destination" })
                 if d.open.contains(answer) {
                     space(mut v, "gap 3", 6.0)
                     v.text_box("raw", raw, .Fill, .Hug, d.code)
@@ -145,7 +163,7 @@ fn draw_reasons(l: Line, i: u64, waiting: bool, what: str, d: Desk, mut v: ui.Vi
         }
         for k in groups[g] {
             if n >= drawn { break }
-            draw_event(i, l.stuck[k], n, d, mut v)
+            draw_event(i, l.stuck[k], n, l.replay(), d, mut v)
             n += 1
         }
     }
@@ -153,18 +171,18 @@ fn draw_reasons(l: Line, i: u64, waiting: bool, what: str, d: Desk, mut v: ui.Vi
 }
 
 /// Keyed by place, so that the keyboard stays on the list when an event leaves it.
-fn draw_event(i: u64, s: Stuck, n: u64, d: Desk, mut v: ui.View<Msg>) {
+fn draw_event(i: u64, s: Stuck, n: u64, replay: bool, d: Desk, mut v: ui.View<Msg>) {
     let slab = v.style(ui.Style { bg: .Some(hex(GROUND)), pad: ui.Insets.xy(12.0, 10.0) })
     let key = bloodline.shown(s.key)
     v.col_ix(n, ui.Box { pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        v.text_box("name", if s.name.is_empty() { key } else { s.name }, .Fill, .Hug, d.body)
+        v.text_box("name", if s.name.is_empty() { key } else { s.name }, .Fill, .Hug, d.code)
         space(mut v, "gap", 2.0)
         v.text_box("came", "Arrived ${moment(s.received_ms)}", .Fill, .Hug, d.quiet)
         space(mut v, "gap 2", 8.0)
         let what = "body ${s.key}"
         v.row("do", ui.Box { gap: 20.0, align: .Center }) { mut v =>
-            if !s.waiting { press(mut v, d, "send", "Send again", key, d.act, .SendAgain { line: i, key: s.key.clone() }) }
-            fold(mut v, d, "fold", Fold { what: what.clone(), show: "Show what it carries", hide: "Hide what it carries", about: key.clone() })
+            if !s.waiting && !replay { press(mut v, d, "send", "Retry event", key, d.act, .SendAgain { line: i, key: s.key.clone() }) }
+            fold(mut v, d, "fold", Fold { what: what.clone(), show: "Show payload", hide: "Hide payload", about: key.clone() })
         }
         if d.open.contains(what) {
             space(mut v, "gap 4", 12.0)
@@ -173,7 +191,7 @@ fn draw_event(i: u64, s: Stuck, n: u64, d: Desk, mut v: ui.View<Msg>) {
                 if !s.name.is_empty() { v.text_box("key", "Key $key", .Fill, .Hug, d.body) }
                 v.text_box("body", if head.is_empty() { "It's empty." } else { head }, .Fill, .Hug, d.code)
                 if left > 0 { v.text_box("left", "${many(left, "more character", "more characters")}. Copy it to read them all.", .Fill, .Hug, d.body) }
-                press(mut v, d, "copy", "Copy", "what the event $key carries", d.act, .Copy { text: s.body.clone() })
+                press(mut v, d, "copy", "Copy payload", "what the event $key carries", d.act, .Copy { text: s.body.clone() })
             }
         }
     }
@@ -193,7 +211,7 @@ fn item(mut v: ui.View<Msg>, d: Desk, n: u64, body: |mut ui.View<Msg>| -> ()) {
 /// A name in a narrow column and what it is beside it.
 fn fact(mut v: ui.View<Msg>, d: Desk, key: str, name: str, text: str, style: ui.StyleId) {
     v.row(key, ui.Box { gap: 8.0, align: .Baseline, pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        v.text_box("name", name, .Fixed(64.0), .Hug, d.quiet)
+        v.text_box("name", std.text.upper(name), .Fixed(70.0), .Hug, d.meta)
         v.col("text", ui.Box {}) { mut v => wordy(mut v, d, "$key text", text, 400, style, name) }
     }
 }
@@ -212,7 +230,10 @@ fn draw_missing(l: Line, d: Desk, mut v: ui.View<Msg>) {
         part(mut v, "missing", true) { mut v =>
             heading(mut v, "title", many(must.len().to_i64(), "required value has no rule", "required values have no rule"), d.section)
             space(mut v, "gap", 6.0)
-            v.text_box("how", bloodline.shown("It can't run without ${if must.len() == 1 { "it. Write the rule" } else { "them. Write the rules" }} in ${l.paper()}."), .Fill, .Hug, d.body)
+            v.text_box("how", if l.replay() { "The route needs a rule for each missing value." } else { "Write ${if must.len() == 1 { "the rule" } else { "these rules" }} in contract.json." }, .Fill, .Hug, d.quiet)
+            if !l.replay() {
+                link(mut v, d, "path", "Copy contract path", l.paper(), 0u8, .Copy { text: std.path.join(l.dir, "contract.json") })
+            }
             draw_lost(must, "missing", d, mut v)
         }
     }
@@ -241,49 +262,110 @@ fn draw_lost(rules: Vec<bloodline.Rule>, what: str, d: Desk, mut v: ui.View<Msg>
 /// A rule approved here a moment ago stays where it was, so that nothing moves under the pointer or the keyboard.
 fn Desk.just_approved(d: Desk, r: bloodline.Rule) -> bool { r.status == "ok" && d.open.contains("approved ${r.to}") }
 
-fn draw_waiting(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
+fn draw_waiting(w: World, i: u64, d: Desk, mut v: ui.View<Msg>) {
+    let l = w.lines[i]
     let rules = [r.clone() for r in l.contract.fields if r.status == "confirm" || d.just_approved(r)]
     if rules.is_empty() { return }
     let left = [r.to.clone() for r in rules if !d.just_approved(r)].len()
     part(mut v, "rules", left > 0) { mut v =>
-        heading(mut v, "title", if left == 0 { "Every rule is approved" } else { many(left.to_i64(), "rule to approve", "rules to approve") }, d.section)
+        heading(mut v, "title", if left == 0 { "All proposals approved" } else { many(left.to_i64(), "rule to approve", "rules to approve") }, d.section)
+        // A jump lands on the heading, never directly on a destructive control.
+        v.on_input({ move e => if e.kind is .Focus { d.scroll(d.sheet.at + e.rect.y - BAR_H - 16.0, d.sheet.tall) } else { d.follow(e) } })
         if left > 0 {
             space(mut v, "gap", 6.0)
-            v.text_box("how", "It can't start until the required ones are approved. An optional value isn't sent until its rule is.", .Fill, .Hug, d.body)
+            v.text_box("how", "Required rules block startup. Optional values stay out until you approve their rules.", .Fill, .Hug, d.quiet)
         }
         let drawn = d.batch("rules", rules.len())
         for n in 0..drawn {
             let r = rules[n]
             item(mut v, d, n) { mut v =>
-                draw_rule(l, r, d, mut v)
-                space(mut v, "gap", 12.0)
+                draw_rule(w, i, n, r, d, mut v)
                 // The same control before and after: the keyboard keeps its place, and a second press does nothing.
-                press(mut v, d, "approve", if d.just_approved(r) { "Approved" } else { "Approve" }, bloodline.shown(r.to), if d.just_approved(r) { d.done } else { d.act }, .Approve { line: i, to: r.to.clone() })
+                if !l.replay() {
+                    space(mut v, "gap", 12.0)
+                    let done = d.just_approved(r)
+                    press(mut v, d, "approve", if done { "Approved" } else { "Approve rule" }, bloodline.shown(r.to), if done { d.done } else { d.works }, .Approve { line: i, to: r.to.clone() }, done)
+                }
             }
         }
         more(mut v, d, "rules", drawn, rules.len())
-        if left > 1 || (left == 0 && rules.len() > 1) {
+        if !l.replay() && (left > 1 || (left == 0 && rules.len() > 1)) {
             space(mut v, "all gap", 28.0)
             if drawn < rules.len() { v.text_box("unseen", "${many((rules.len() - drawn).to_i64(), "rule isn't", "rules aren't")} shown above yet.", .Fill, .Hug, d.body) }
             space(mut v, "unseen gap", 8.0)
-            press(mut v, d, "all", if left == 0 { "All approved" } else { "Approve all $left" }, "", if left == 0 { d.done } else { d.works }, .ApproveAll { line: i })
+            press(mut v, d, "all", if left == 0 { "All approved" } else { "Approve all $left" }, "", if left == 0 { d.done } else { d.act }, .ApproveAll { line: i }, left == 0)
         }
     }
 }
 
-fn draw_rule(l: Line, r: bloodline.Rule, d: Desk, mut v: ui.View<Msg>) {
-    rule_title(mut v, d, r)
-    space(mut v, "facts", 6.0)
-    if !r.from.is_empty() { fact(mut v, d, "from", "From", listing([bloodline.shown(f) for f in r.from]), d.strong) }
-    fact(mut v, d, "does", "Change", capital(rule_does(r)), d.strong)
-    let cases = rule_cases(r)
-    if !cases.is_empty() { fact(mut v, d, "cases", "Cases", std.text.join(cases, "\n"), d.body) }
-    for s in l.samples { if s.to == r.to { fact(mut v, d, "sample", "Example", s.said(), d.body) } }
-    if !r.why.is_empty() { fact(mut v, d, "why", "Reason", bloodline.shown(r.why), d.body) }
-    if !r.seen.is_empty() { fact(mut v, d, "seen", "In code", rule_places(r), d.body) }
+/// Match the path exactly. A contract alone cannot prove the kind of its input.
+fn source_value(w: World, p: Place, path: str) -> str {
+    let name = bloodline.shown(path)
+    if p.town < w.towns.len() && p.house < w.towns[p.town].houses.len() {
+        for f in w.towns[p.town].houses[p.house].floors {
+            if f.path == path && !f.kind.is_empty() && f.kind != "unknown" { return "$name  (${bloodline.shown(f.kind)})" }
+        }
+    }
+    name
 }
 
-fn draw_approved(l: Line, d: Desk, mut v: ui.View<Msg>) {
+fn World.has_field(w: World, p: Place, path: str) -> bool {
+    p.town < w.towns.len() && p.house < w.towns[p.town].houses.len() && w.towns[p.town].houses[p.house].floors.any({ f => f.path == path })
+}
+
+/// The vertical rail connects the actual inputs, change and output. A constant
+/// begins at the change itself. The rail follows wrapped identifiers.
+priv fn transfer(mut v: ui.View<Msg>, d: Desk, stage: str, text: str, first: bool, active: bool) {
+    let source = stage == "Source"
+    let output = stage == "Target"
+    let ink = if active { HOT } else { QUIET }
+    let track = filled(mut v, ink)
+    let socket = v.style(ui.Style { border: .Some(hex(ink)), border_w: 2.0 })
+    v.row(stage, ui.Box { gap: 9.0 }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed(12.0), h: .Fill, align: .Center }) { mut v =>
+            if first { space(mut v, "top", 6.0) }
+            else { v.rect("in", ui.Box { w: .Fixed(1.0), h: .Fixed(6.0), style: track }) }
+            if source || output { v.rect("port", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: socket }) }
+            else { v.rect("gate", ui.Box { w: .Fixed(12.0), h: .Fixed(5.0), style: track }) }
+            if !output { v.rect("out", ui.Box { w: .Fixed(1.0), h: .Fill, style: track }) }
+        }
+        v.row("words", ui.Box { gap: 8.0, align: .Baseline, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: if output { 0.0 } else { 5.0 } } }) { mut v =>
+            v.text_box("label", std.text.upper(stage), .Fixed(49.0), .Hug, d.meta)
+            v.col("value", ui.Box {}) { mut v => wordy(mut v, d, "text", text, 400, if source || output { d.code } else { d.strong }, stage) }
+        }
+    }
+}
+
+fn draw_rule(w: World, i: u64, n: u64, r: bloodline.Rule, d: Desk, mut v: ui.View<Msg>) {
+    let l = w.lines[i]
+    let to = bloodline.shown(r.to)
+    let target = "$to  (${bloodline.shown(r.kind)})"
+    let active = d.open.contains("mapping ${r.to}")
+    let map = v.style(ui.Style { bg: .Some(hex(RAISED)), border: .Some(hex(if active { TRACE } else { RAISED })), border_w: 1.0, pad: ui.Insets.xy(11.0, 10.0) })
+    v.row("status", ui.Box { align: .Baseline, gap: 12.0 }) { mut v =>
+        v.text("ref", serial(n), d.meta)
+        v.text_box("state", if r.status == "ok" { "Approved" } else { "Pending review" }, .Fill, .Hug, if r.status == "ok" { d.quiet } else { d.amber })
+        v.text("required", if r.required { "REQUIRED" } else { "OPTIONAL" }, d.meta)
+    }
+    space(mut v, "above", 8.0)
+    v.col("map", ui.Box { style: map }) { mut v =>
+        if !r.from.is_empty() { transfer(mut v, d, "Source", std.text.join([source_value(w, l.from, f) for f in r.from], "\n"), true, active) }
+        transfer(mut v, d, "Change", capital(rule_does(r)), r.from.is_empty(), active)
+        transfer(mut v, d, "Target", target, false, active)
+    }
+    let cases = rule_cases(r)
+    if !cases.is_empty() { fact(mut v, d, "cases", "Cases", std.text.join(cases, "\n"), d.code) }
+    for s in l.samples { if s.to == r.to { fact(mut v, d, "sample", "Sample", s.said(), d.code) } }
+    if !r.why.is_empty() { fact(mut v, d, "why", "Reason", bloodline.shown(r.why), d.body) }
+    if !r.seen.is_empty() { fact(mut v, d, "seen", "Evidence", rule_places(r), d.meta) }
+    if !r.from.is_empty() && w.has_field(l.to, r.to) && !r.from.any({ f => !w.has_field(l.from, f) }) {
+        space(mut v, "trace gap", 8.0)
+        link(mut v, d, "trace", if active { "Hide field trace" } else { "Locate fields in city" }, to, if active { ui.EXPANDED } else { 0u8 }, .Mapping { line: i, to: r.to.clone() })
+    }
+}
+
+fn draw_approved(w: World, i: u64, d: Desk, mut v: ui.View<Msg>) {
+    let l = w.lines[i]
     let rules = [r.clone() for r in l.contract.fields if r.status == "ok" && !d.just_approved(r)]
     if rules.is_empty() { return }
     let more_now = l.count("ok") > rules.len().to_i64()
@@ -292,10 +374,10 @@ fn draw_approved(l: Line, d: Desk, mut v: ui.View<Msg>) {
         space(mut v, "gap", 6.0)
         v.text_box("use", if l.live { "The running process uses them." } else { "They are used as soon as it runs." }, .Fill, .Hug, d.body)
         space(mut v, "gap 2", 6.0)
-        fold(mut v, d, "fold", Fold { what: "approved", show: "Show them", hide: "Hide them", about: "approved rules" })
+        fold(mut v, d, "fold", Fold { what: "approved", show: "Show mappings", hide: "Hide mappings", about: "approved rules" })
         if !d.open.contains("approved") { return }
         let drawn = d.batch("approved", rules.len())
-        for n in 0..drawn { item(mut v, d, n) { mut v => draw_rule(l, rules[n], d, mut v) } }
+        for n in 0..drawn { item(mut v, d, n) { mut v => draw_rule(w, i, n, rules[n], d, mut v) } }
         more(mut v, d, "approved", drawn, rules.len())
     }
 }

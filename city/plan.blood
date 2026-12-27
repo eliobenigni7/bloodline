@@ -5,23 +5,24 @@ namespace city
 @derive(Eq, Copy)
 pub struct Camera { x: f32 = 0.0, y: f32 = 0.0, zoom: f32 = 1.0 }
 
-/// An artery as it lies: `far[i]` is how far along it the point `path[i]` is, `gate` how far its gate. `ends` are its two buildings,
-/// `turns[i]` is where in `Model.things` the piece after `path[i]` is.
-pub struct Tube { line: u64, path: Vec<P3>, far: Vec<f32>, gate: f32, gate_at: P3, gate_down: bool, ends: (u64, u64), turns: Vec<u64> }
+/// An artery as it lies: `far[i]` is how far along it the point `path[i]` is, `gate` how far its gate. `ends` are its two buildings.
+pub struct Tube { line: u64, path: Vec<P3>, far: Vec<f32>, gate: f32, gate_at: P3, gate_down: bool, ends: (u64, u64) }
 
 @derive(Copy, Eq) pub enum Part { Building(u64), Pipe { tube: u64, piece: u64 }, Gate(u64), Pier(u64) }
 
 /// Something to draw in its turn: the triangles `from..fine` always, `fine..to` when seen from close.
 pub struct Thing { part: Part, body: Solid, from: u64, fine: u64, to: u64 }
 
-/// An event on its way along a tube, between two of its stages: 0 is where it starts, 1 its gate, 2 its end. `kind` is 0 arrived, 1 delivered, 2 refused.
-@derive(Copy, Eq) pub struct Flight { tube: u64, kind: u8, start: u64, from: f32, to: f32 }
+/// An observed leg of an event. `kind` is 0 arrived, 1 delivered, 2 refused.
+@derive(Eq) pub struct Flight { tube: u64, kind: u8, key: str, start: u64 }
 
 /// What to say beside a gate while more events move than there are drops: how many arrived, were delivered, were refused.
 @derive(Copy, Eq) pub struct Crowd { tube: u64, until: u64, counts: [u64; 3] }
 
 /// The layout of a `World`, and the events on their way. The triangles are made once: a camera only moves and scales them.
 pub struct City {
+    axes: Vec<Vec<P2>> = []
+    anchors: Vec<P2> = []
     plots: Vec<Plot> = []
     /// The corner of each plot.
     at: Vec<P2> = []
@@ -34,11 +35,11 @@ pub struct City {
     crowds: Vec<Crowd> = []
 }
 
-const TUBE_Z: f32 = 0.62
-const TUBE_R: f32 = 0.19
-const HUMP: f32 = 0.52
+const TUBE_Z: f32 = 0.77
+const TUBE_R: f32 = 0.28
+const HUMP: f32 = 0.72
 /// Between a plot and the first lane: enough for the tallest building not to hide the name of the plot behind it.
-const VERGE: f32 = 1.6
+const VERGE: f32 = 2.12
 
 fn City.new(w: World) -> City {
     let c = City {}
@@ -49,11 +50,11 @@ fn City.new(w: World) -> City {
     let best = Seating { seat: [0], cols: 1 }
     let cost: f32 = 1000000.0
     for s in move all {
-        let now = seen_cost(w, lines, s.cells(n))
+        let now = if n > 12 || lines.len() > 24 { 0.0f32 } else { seen_cost(w, lines, s.cells(n)) }
         if now < cost { cost = now; best = move s }
     }
     // The best one is then bettered a swap at a time, for as long as nobody would notice.
-    let tries: u64 = 40 + 10000 / (n * n)
+    let tries: u64 = if n > 12 || lines.len() > 24 { 0 } else { 40 + 10000 / (n * n) }
     let better = true
     while better && tries > 0 {
         better = false
@@ -72,6 +73,13 @@ fn City.new(w: World) -> City {
     roads.share_lanes()
     c.settle(w, cells, mut roads)
     build(mut c, w, roads)
+    let some: Vec<P2> = []
+    for t in c.near.tubes { for k in 0..t.far[t.far.len() - 1].to_u64() { some.push(t.point(k.to_f32()).0.seen()) } }
+    for i in 0..c.plots.len() {
+        let s = c.plot_body(i)
+        for k in 0u64..81 { some.push(seen(s.x0 + (s.x1 - s.x0) * (k % 9).to_f32() / 8.0, s.y0 + (s.y1 - s.y0) * (k / 9).to_f32() / 8.0, PLOT_Z)) }
+    }
+    c.anchors = move some
     c
 }
 
@@ -115,6 +123,11 @@ priv fn seen_cost(w: World, lines: Vec<u64>, cells: Vec<Cell>) -> f32 {
     let (c, roads) = sketch(w, lines, cells)
     c.measure([])
     let cost = 130.0 * std.f32.ln(100.0 / c.fit(USUAL).zoom)
+    // Keep service corridors short and leave the fewest unoccupied plots.
+    let cols: u64 = 0
+    let rows: u64 = 0
+    for at in cells { cols = std.num.max(cols, at.col + 1); rows = std.num.max(rows, at.row + 1) }
+    cost += (cols * rows - cells.len()).to_f32() * 146.0 + apart(cols, rows).to_f32() * 75.0
     let paths = [roads.path(i) for i in 0..roads.routes.len()]
     // A connected building has a sign over it, that hides things as the building does.
     let tall = [Solid { z1: b.body.z1 + 1.3, ..b.body } for b in c.blocks if b.fixed]
@@ -133,7 +146,7 @@ priv fn seen_cost(w: World, lines: Vec<u64>, cells: Vec<Cell>) -> f32 {
             for n in 0..long.to_u64() {
                 let u = (n.to_f32() + 0.5) / long
                 let p = P3 { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, z: TUBE_Z }
-                if c.hides(p) { cost += 2.5 } else if tall.any({ s => s.hides(p) }) { cost += 1.0 }
+                if c.hides(p) { cost += 16.0 } else if tall.any({ s => s.hides(p) }) { cost += 2.0 }
             }
         }
         for j in 0..i { cost += 8.0 * crossings_of(paths[i], paths[j]).len().to_f32() }
@@ -195,7 +208,7 @@ priv fn City.settle(mut c: City, w: World, cells: Vec<Cell>, mut r: Roads) {
         // Plots stand against the avenue that their arteries use.
         for t in 0..cells.len() { if cells[t].col == col { c.at[t].x = x + wide - c.plots[t].w } }
         r.down[col] = x + wide + VERGE
-        x += wide + 2.0 * VERGE + (std.num.max(r.lanes_of(Way { down: true, at: col }), 1) - 1).to_f32() * LANE
+        x += wide + VERGE + c.clearance([i for i in 0..cells.len() if cells[i].col == col + 1], true) + (std.num.max(r.lanes_of(Way { down: true, at: col }), 1) - 1).to_f32() * LANE
     }
     let y: f32 = 0.0
     for row in 0..r.across.len() {
@@ -203,7 +216,7 @@ priv fn City.settle(mut c: City, w: World, cells: Vec<Cell>, mut r: Roads) {
         for t in 0..cells.len() { if cells[t].row == row { deep = std.num.max(deep, c.plots[t].d) } }
         for t in 0..cells.len() { if cells[t].row == row { c.at[t].y = y + deep - c.plots[t].d } }
         r.across[row] = y + deep + VERGE
-        y += deep + 2.0 * VERGE + (std.num.max(r.lanes_of(Way { down: false, at: row }), 1) - 1).to_f32() * LANE
+        y += deep + VERGE + c.clearance([i for i in 0..cells.len() if cells[i].row == row + 1], false) + (std.num.max(r.lanes_of(Way { down: false, at: row }), 1) - 1).to_f32() * LANE
     }
     c.blocks.clear()
     for t in 0..c.plots.len() {
@@ -230,6 +243,19 @@ priv fn City.settle(mut c: City, w: World, cells: Vec<Cell>, mut r: Roads) {
     }
 }
 
+/// A tower casts a screen-space occlusion back along both axes. Widen only the
+/// far side of the service lane to leave a clear view of the pipe from above.
+priv fn City.clearance(c: City, next: Vec<u64>, across: bool) -> f32 {
+    let extra = VERGE
+    for i in next {
+        for b in c.plots[i].blocks {
+            let setback = if across { b.body.x0 } else { b.body.y0 }
+            extra = std.num.max(extra, b.body.z1 - setback - TUBE_Z + TUBE_R)
+        }
+    }
+    extra
+}
+
 priv fn Roads.end_place(r: Roads, w: World, e: (u64, u64)) -> Place { let l = w.lines[r.routes[e.0].line]; if e.1 == 0 { l.from } else { l.to } }
 
 priv fn turn_key(r: Roads, cells: Vec<Cell>, w: World, e: (u64, u64)) -> i64 {
@@ -248,60 +274,28 @@ fn City.roof(c: City, i: u64) -> P2 { let s = c.blocks[i].body; seen((s.x0 + s.x
 
 fn City.block_of(c: City, p: Place) -> Option<u64> { c.blocks.find_index({ b => b.place == p }) }
 
-/// Whether something is still moving, so that the window has to draw again.
-fn City.moving(c: City, now_ns: u64) -> bool { c.flights.any({ f => now_ns < f.start + FLIGHT_NS }) || c.crowds.any({ x => now_ns < x.until }) }
-
-const FLIGHT_NS: u64 = 1200000000
-/// How many drops one look at the queue can set off on one artery. The rest is told by a number beside the gate.
-const MOST_DROPS: u64 = 12
-
-/// The part of its artery that each kind of drop does. One that is refused is seen coming up to the gate, and no further.
-const STAGES: [(f32, f32); 3] = [(0.0, 1.0), (1.0, 2.0), (0.6, 0.95)]
-
-/// Sets off what the news tell. An event that arrived and went on since the last look does the two parts one after the other.
-fn City.tell(mut c: City, news: Vec<News>, now_ns: u64) {
-    c.flights.retain({ f => now_ns < f.start + FLIGHT_NS })
-    c.crowds.retain({ x => now_ns < x.until })
-    for t in 0..c.near.tubes.len() {
-        let line = c.near.tubes[t].line
-        let counts: [u64; 3] = [0, 0, 0]
-        for n in news { let (l, kind) = n.sort(); if l == line { counts[kind] += 1 } }
-        let after = if counts[0] > 0 { FLIGHT_NS } else { 0 }
-        let last: u64 = 0
-        for kind in 0u64..3 {
-            let drops = std.num.min(counts[kind], MOST_DROPS)
-            for k in 0..drops {
-                let start = now_ns + (if kind > 0 { after } else { 0 }) + k * 110000000
-                last = std.num.max(last, start + FLIGHT_NS)
-                c.flights.push(Flight { tube: t, kind: kind.to_u8(), start, from: STAGES[kind].0, to: STAGES[kind].1 })
-            }
-        }
-        if last == 0 { continue }
-        // What follows a crowd is part of it until all is still: one artery never has two numbers.
-        if c.crowds.find_index({ x => x.tube == t }) is .Some(k) {
-            for kind in 0u64..3 { c.crowds[k].counts[kind] += counts[kind] }
-            c.crowds[k].until = std.num.max(c.crowds[k].until, last + 600000000)
-        } else if counts[0] > MOST_DROPS || counts[1] > MOST_DROPS || counts[2] > MOST_DROPS { c.crowds.push(Crowd { tube: t, until: last + 600000000, counts }) }
-    }
-}
-
-priv fn News.sort(n: News) -> (u64, u64) {
-    match n { .Arrived { line, .. } => (line, 0), .Delivered { line, .. } => (line, 1), .Refused { line, .. } => (line, 2) }
-}
-
-/// The stage where a flight is, or nothing when it hasn't left or is over.
-fn Flight.now(f: Flight, now_ns: u64) -> Option<f32> {
-    if now_ns < f.start || now_ns >= f.start + FLIGHT_NS { return .None }
-    let t = (now_ns - f.start).to_f32() / FLIGHT_NS.to_f32()
-    let eased = if t < 0.5 { 2.0 * t * t } else { 1.0 - 2.0 * (1.0 - t) * (1.0 - t) }
-    .Some(f.from + (f.to - f.from) * eased)
-}
-
 /// The camera that shows the whole city in a view of this size.
 fn City.fit(c: City, size: ui.Size) -> Camera {
     if c.plots.is_empty() { return Camera {} }
-    let zoom = std.num.min((size.w - 72.0) / (c.high.x - c.low.x), (size.h - 96.0) / (c.high.y - c.low.y))
-    Camera { zoom: std.f32.clamp(zoom, 2.0, 46.0) }.at(P2 { x: (c.low.x + c.high.x) * 0.5, y: (c.low.y + c.high.y) * 0.5 })
+    let zoom = std.num.min((size.w - 82.0) / (c.high.x - c.low.x), (size.h - 144.0) / (c.high.y - c.low.y))
+    Camera { zoom: std.f32.clamp(zoom, 0.15, 55.0) }.at(P2 { x: (c.low.x + c.high.x) * 0.5, y: (c.low.y + c.high.y) * 0.5 }).dragged(0.0, std.num.min(24.0, size.h * 0.06))
+}
+
+fn City.focused(c: City, pick: Pick, size: ui.Size) -> Camera {
+    let (a,b,x,y) = (1000000.0f32,1000000.0f32,-1000000.0f32,-1000000.0f32)
+    for thing in c.near.things {
+        if c.pick_of(thing.part) != pick && !(thing.part is .Building(i) && c.lit_by(i, pick)) { continue }
+        if thing.part is .Building(i) { b = std.num.min(b, c.near.peaks[i]) }
+        for point in thing.body.outline() {
+            a = std.num.min(a, point.x); b = std.num.min(b, point.y)
+            x = std.num.max(x, point.x); y = std.num.max(y, point.y)
+        }
+    }
+    if x <= a || y <= b { return c.fit(size) }
+    let house = pick is .House(_)
+    let room = if house { std.num.min(260.0, size.w * 0.31) } else { 0.0f32 }
+    let z = std.num.min((size.w - room - 90.0) / (x - a), (size.h - 184.0) / (y - b))
+    Camera { zoom: std.f32.clamp(z, 0.15, 110.0) }.at(P2 { x: (x + a) * 0.5, y: (y + b) * 0.5 }).dragged(-room * 0.5, 28.0)
 }
 
 /// The same zoom with this point, as `seen`, at the centre.
@@ -326,30 +320,25 @@ fn Camera.dragged(cam: Camera, dx: f32, dy: f32) -> Camera {
 }
 
 /// The camera after zooming by a factor, with the point under the pointer staying where it is.
-fn Camera.zoomed(cam: Camera, size: ui.Size, x: f32, y: f32, by: f32) -> Camera {
+fn Camera.zoomed(cam: Camera, size: ui.Size, x: f32, y: f32, by: f32, minimum: f32 = 3.0) -> Camera {
     let p = cam.back(size, x, y)
-    let zoom = std.f32.clamp(cam.zoom * by, 3.0, 110.0)
+    let zoom = std.f32.clamp(cam.zoom * by, minimum, 110.0)
     Camera { zoom }.at(P2 { x: p.x - (x - size.w * 0.5) / zoom, y: p.y - (y - size.h * 0.5) / zoom })
 }
 
 /// The camera moved by as little as it takes to keep some of the city in view: a point of a plot or of an artery, well inside the edges.
 fn City.kept(c: City, cam: Camera, size: ui.Size) -> Camera {
     let (mx, my) = (std.num.min(60.0, size.w * 0.25), std.num.min(60.0, size.h * 0.25))
-    let some: Vec<P2> = []
-    for t in c.near.tubes { for k in 0..t.far[t.far.len() - 1].to_u64() { some.push(t.point(k.to_f32()).0.seen()) } }
-    for i in 0..c.plots.len() {
-        let s = c.plot_body(i)
-        for k in 0u64..81 { some.push(seen(s.x0 + (s.x1 - s.x0) * (k % 9).to_f32() / 8.0, s.y0 + (s.y1 - s.y0) * (k / 9).to_f32() / 8.0, PLOT_Z)) }
-    }
     let best: Option<P2> = .None
-    for p in some {
+    for p in c.anchors {
         let q = cam.show(size, p)
         let d = P2 { x: std.f32.clamp(q.x, mx, size.w - mx) - q.x, y: std.f32.clamp(q.y, my, size.h - my) - q.y }
+        if d.x == 0.0 && d.y == 0.0 { return cam }
         if best is .Some(b) && std.f32.hypot(d.x, d.y) >= std.f32.hypot(b.x, b.y) { continue }
         best = .Some(d)
     }
     let .Some(d) = best else { return cam }
-    if d.x == 0.0 && d.y == 0.0 { cam } else { cam.dragged(d.x, d.y) }
+    cam.dragged(d.x, d.y)
 }
 
 /// What is at this point of the view. An artery can be missed by a few points.
@@ -390,9 +379,6 @@ priv fn off_segment(p: P2, a: P2, b: P2) -> f32 {
     let t = std.f32.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / std.num.max(dx * dx + dy * dy, 0.000001), 0.0, 1.0)
     std.f32.hypot(p.x - a.x - dx * t, p.y - a.y - dy * t)
 }
-
-/// How far along the tube a stage is.
-fn Tube.stage(t: Tube, s: f32) -> f32 { if s <= 1.0 { t.gate * s } else { t.gate + (t.far[t.far.len() - 1] - t.gate) * (s - 1.0) } }
 
 /// How far along the tube event number `k` of those held before the gate stands: at rest, one behind the other.
 fn Tube.queued(t: Tube, k: u64, zoom: f32) -> f32 { let r = drop_size(zoom); t.gate - 0.35 - r - k.to_f32() * r * 2.3 }

@@ -1,0 +1,40 @@
+/// Queue ordering and display sampling stay independent of frame rate.
+namespace city
+
+test "matching legs across polls never pass the gate on arrival or refusal" {
+    let c = City.new(made_pair())
+    c.tell([.Arrived { line: 0, key: "a" }], 0)
+    c.tell([.Refused { line: 0, key: "a" }, .Delivered { line: 0, key: "b" }], FLIGHT_NS / 4)
+    c.tell([.Delivered { line: 0, key: "a" }], FLIGHT_NS / 2)
+    assert c.flights[1].start == FLIGHT_NS
+    assert c.flights[2].start == FLIGHT_NS / 4
+    assert c.flights[3].start == FLIGHT_NS * 2
+    let tube = c.near.tubes[0]
+    for zoom in [5.0f32, 30.0, 110.0] {
+        let halted = drops_now(c, c.near, FLIGHT_NS * 2 - 1, zoom)
+        assert halted.len() == 1 && halted[0].kind == 2 && halted[0].far < tube.gate
+        let recovery = drops_now(c, c.near, FLIGHT_NS * 2, zoom)
+        assert recovery.len() == 1 && (recovery[0].far - halted[0].far).abs() < 0.001
+        let delivered = drops_now(c, c.near, FLIGHT_NS * 3 - 1, zoom)
+        assert (delivered[0].far - tube.far[tube.far.len() - 1]).abs() < 0.001
+    }
+    assert !c.moving(FLIGHT_NS * 3)
+}
+
+test "a waiting event never appears both at the gate and en route" {
+    let w = made_pair()
+    w.lines[0].stuck = made_held(1)
+    let c = City.new(w)
+    c.tell([.Arrived { line: 0, key: "k0" }], 0)
+    assert held_drops(w, c.near, 20.0, c.flights, FLIGHT_NS / 2).is_empty()
+    assert held_drops(w, c.near, 20.0, c.flights, FLIGHT_NS).len() == 1
+}
+
+test "successive bursts share a bounded sample and retain their counts" {
+    let c = City.new(made_pair())
+    for i in 0u64..5 {
+        c.tell([.Arrived { line: 0, key: "$i-$k" } for k in 0..MOST_DROPS], i * 100000000)
+    }
+    assert c.flights.len() == MOST_DROPS
+    assert c.crowds.len() == 1 && c.crowds[0].counts == [5 * MOST_DROPS, 0, 0]
+}

@@ -1,0 +1,103 @@
+namespace city
+
+test "a section follows the real floor index, including the last field of a tall type" {
+    let w = World { towns:[made_town("factory",[1000,0])] }
+    let s = State { world:w.clone(),city:City.new(w),size:VIEW,now:100 }
+    let cmds = ui.Cmds.new<Msg>()
+    let p = Place { town:0,house:0 }
+    on(mut s,.Choose(.House(p)),mut cmds)
+    assert s.articulating(100) && !s.articulating(100+LIFT_NS)
+    s.now += LIFT_NS
+    on(mut s,.FloorAt { place:p,index:999 },mut cmds)
+    let .Some(a) = s.section else { assert false; return }
+    assert a.previous == 0 && a.first.index == 999
+    let r = a.rack(s.city,s.view(VIEW),VIEW,s.now+SHIFT_NS,false)
+    assert r.count == 7 && r.first == 993 && r.plates[6].pull == 1.0
+    for p in r.plates {
+        assert r.at(VIEW,p.x,p.y+p.width*r.pitch*0.49) == .Some(p.k)
+        assert r.at(VIEW,VIEW.w*0.8,p.y) == .Some(p.k)
+    }
+    on(mut s,.StepFloor { up:true },mut cmds)
+    assert s.open.contains("floor 999")
+    on(mut s,.StepFloor { up:false },mut cmds)
+    assert s.open.contains("floor 998")
+    on(mut s,.Fit,mut cmds)
+    assert s.section is .Some(cut) && cut.closing
+    s.choose(.House(Place { town:0,house:1 }))
+    assert s.section.is_none()
+}
+
+test "a trace only joins known floors, can cycle inputs and never approves a rule" {
+    let w = showcase_world()
+    let c = City.new(w)
+    assert trace_field(w,c,4,"not-a-field",0).is_none()
+    w.lines[4].contract.fields[0].from.push("unknown")
+    assert trace_field(w,c,4,"reference",0).is_none()
+    w.lines[4].contract.fields[0].from = ["orderId","amount"]
+    let s = State { world:move w,city:move c,size:VIEW,now:1234,reduced:true }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Mapping { line:4,to:"reference" },mut cmds)
+    assert !s.articulating(1234)
+    let .Some(a) = s.section else { assert false; return }
+    assert a.inputs == [0,1] && a.second is .Some(target) && target.index == 0
+    on(mut s,.StepFloor { up:true },mut cmds)
+    assert s.section is .Some(next) && next.first.index == 1
+    on(mut s,.Mapping { line:4,to:"reference" },mut cmds)
+    assert s.section.is_none() && s.todo.is_empty() && s.world.lines[4].contract.fields[0].status == "confirm"
+}
+
+test "a field trace follows a changed rule and closes when its source disappears" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        let dir = "$root/link"
+        let w = open_world([dir.clone()])
+        let s = State { world:w.clone(),city:City.new(w),size:VIEW,now:1 }
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Mapping { line:0,to:"remark" },mut cmds)
+        assert s.section is .Some(a) && a.first.index == 1
+        let c = shop_contract("shop","store")
+        c.fields[2].from = ["id"]
+        bloodline.write_contract(dir,c)?
+        assert s.catch_up([false],2)
+        assert s.section is .Some(b) && b.first.index == 0
+        c.fields[2].from = ["unknown"]
+        bloodline.write_contract(dir,c)?
+        assert s.catch_up([false],3)
+        assert s.section.is_none() && !s.open.contains("mapping remark")
+    }
+}
+
+test "two exploded stacks and their casings fit alongside the city during the lift" {
+    let w = showcase_world()
+    let c = City.new(w)
+    let .Some(a) = trace_field(w,c,4,"reference",100) else { assert false; return }
+    let s = State { world:move w, city:move c, pick:.Line(4), section:.Some(a.clone()), size:VIEW }
+    let scene = ui.Scene.open<Msg>(128,VIEW.w,VIEW.h)
+    let sh = ui.Window.headless(.Dark)
+    for t in [100u64, LIFT_NS/3, LIFT_NS + 100] {
+        let b = Brush.new(Camera {},VIEW)
+        a.rack(s.city,s.view(VIEW),VIEW,t,false).install(mut b,0,a.progress(t))
+        a.rack(s.city,s.view(VIEW),VIEW,t,true).install(mut b,0,a.progress(t))
+        assert b.out.len() <= SECTION_TRIS
+        scene.rebase_clock(t)
+        scene.invalidate()
+        let _ = scene.step_with(s,mut sh,ui.OutlineText {},{ state,mut v =>
+            draw_city(state.world,state.city,state.view(VIEW),state.pick,.Nothing,state.section,VIEW,mut v)
+        })
+        assert sh.core.fb.tris.len() <= WINDOW_TRIS && sh.core.fb.strokes.len() <= 4096
+    }
+}
+
+test "a quiet city gives the inspector back on a fault and honours F4" {
+    let w = made_pair()
+    let s = State { world:w.clone(),city:City.new(w),size:VIEW }
+    let cmds = ui.Cmds.new<Msg>()
+    assert !s.auto_hide(1) && s.auto_hide(5000000001) && s.collapsed
+    s.world.lines[0].failed = 1
+    assert s.auto_hide(6000000000) && !s.collapsed
+    on(mut s,.Toggle,mut cmds)
+    assert s.collapsed && !s.auto_hide(7000000000)
+}
