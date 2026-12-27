@@ -1,0 +1,509 @@
+/// Turns a declared type into the flat list of values it carries.
+namespace bloodline
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Text, Number, Flag, Moment, Choice, Unknown }
+
+/// One value a type carries, such as `items[].unit_price`.
+/// `optional` holds when the value, or anything above it, may be left out.
+pub struct Leaf { path: str, sort: Sort, file: str, line: u64, doc: str = "", optional: bool = false }
+
+/// What a type expression comes down to once names, lists and wrappers are followed.
+/// `names` are the declarations it went through; `own` the ones it stands for: not what they are put together from, nor wrappers such as `Maybe<T>`.
+struct Shape {
+    sort: Sort = .Unknown
+    list: bool = false
+    optional: bool = false
+    doc: str = ""
+    fields: Vec<Field> = []
+    names: Vec<u64> = []
+    own: Vec<u64> = []
+}
+
+/// What following one type may cost, in tokens and fields. Real types take a small part of it.
+const FUEL: u64 = 5000000
+
+/// The way down to a type: the declarations being followed, so that a type inside itself ends, and what is left to spend.
+struct Trail { open: Vec<u64> = [], deep: u64 = 0, left: u64 = FUEL }
+
+fn Trail.spend(mut t: Trail, n: u64) { t.left = if n < t.left { t.left - n } else { 0 } }
+
+fn shared_prefix(a: str, b: str) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a.byte(i) != b.byte(i) { return i } }
+    n
+}
+
+/// The declaration `name` most likely means when written in `near`: same file, then where it is imported from, then nearest folder.
+pub fn App.find(a: App, name: str, near: str) -> Option<u64> { a.find_but(name, near, []) }
+
+fn App.find_but(a: App, name: str, near: str, seen: Vec<u64>) -> Option<u64> {
+    // `@Order` is what this file imports under another name: not an `Order` of its own.
+    let imported = name.starts_with("@")
+    let .Some(at) = a.by_name.get_view(if imported { name[1..name.len()] } else { name }) else { return .None }
+    let from = if at.len() > 1 { a.imports.get("$near $name") ?? "" } else { "" }
+    let best: Option<u64> = .None
+    let best_score: u64 = 0
+    let best_place: u64 = 0
+    let itself = false
+    for k in at {
+        let d = a.decls[k]
+        let own = d.file == near
+        if seen.contains(k) {
+            itself = itself || own && !"${d.alias} ${std.text.join(d.from_types, " ")}".contains(". $name")
+            continue
+        }
+        if own && imported { continue }
+        // An empty twin (such as a component of the same name) never beats one with content.
+        let content: u64 = if d.fields.is_empty() && d.alias.is_empty() && d.from_types.is_empty() && !d.choice { 0 } else { 10000 }
+        let place = shared_prefix(d.file, near)
+        if own { place = 9000 } else if !from.is_empty() && "/${d.file}".contains("/$from.") { place += 5000 } else if !from.is_empty() && "/${d.file}".contains("/$from/") { place += 3000 }
+        if 1 + content + place > best_score {
+            best_score = 1 + content + place
+            best_place = place
+            best = .Some(k)
+        }
+    }
+    // A type that mentions its own name means itself, not a namesake elsewhere.
+    if itself && best_place < 3000 { .None } else { best }
+}
+
+fn is_word(t: str) -> bool { !t.is_empty() && is_word_byte(t.byte(0)) }
+
+fn opens(t: str) -> bool { t is "<" | "[" | "(" }
+
+/// Whether the token at `i` closes a bracket; the `>` of `=>` doesn't.
+fn closes(ts: [str], i: u64) -> bool { ts[i] == "]" || ts[i] == ")" || (ts[i] == ">" && !(i > 0 && ts[i - 1] == "=")) }
+
+/// The parts between the `sep` tokens that sit outside every bracket; empty parts are left out.
+fn cut(ts: [str], sep: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let depth: u64 = 0
+    for i in 0..ts.len() {
+        if ts[i] == sep && depth == 0 {
+            if i > from { out.push((from, i)) }
+            from = i + 1
+        } else if opens(ts[i]) {
+            depth += 1
+        } else if closes(ts, i) && depth > 0 {
+            depth -= 1
+        }
+    }
+    if ts.len() > from { out.push((from, ts.len())) }
+    out
+}
+
+/// Splits on `sep` tokens that sit outside every bracket.
+pub fn split_top(s: str, sep: str) -> Vec<str> {
+    let ts = s.split_whitespace()
+    let out: Vec<str> = []
+    for r in cut(ts, sep) { out.push(std.text.join(ts.view_of()[r.0..r.1].to_vec(), " ")) }
+    out
+}
+
+/// The position of the bracket that the last token closes.
+fn opener(ts: [str]) -> u64 {
+    let depth: u64 = 0
+    let i = ts.len()
+    while i > 0 {
+        i -= 1
+        if closes(ts, i) { depth += 1 } else if opens(ts[i]) {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    0
+}
+
+fn builtin(name: str) -> Option<Sort> {
+    match name {
+        "string" | "str" => .Some(.Text)
+        "number" | "bigint" | "int" | "float" | "Decimal" => .Some(.Number)
+        "boolean" | "bool" | "true" | "false" => .Some(.Flag)
+        "Date" | "datetime" | "date" => .Some(.Moment)
+        "unknown" | "any" | "object" | "Any" => .Some(.Unknown)
+        _ => .None
+    }
+}
+
+/// Types of well-known libraries, for names the app itself doesn't declare.
+fn library(name: str) -> Sort {
+    match name {
+        "String" | "Text" | "Unicode" | "UUID" | "Uuid" | "UUID4" | "UUID1" | "UUID5" | "UUID7" | "EmailStr" | "NameEmail" | "HttpUrl" | "AnyUrl" | "AnyHttpUrl" | "SecretStr"
+            | "StrictStr" | "IPvAnyAddress" | "constr" => .Text
+        "Number" | "Int" | "Integer" | "BigInteger" | "SmallInteger" | "BigInt" | "Float" | "Numeric" | "PositiveInt" | "NonNegativeInt" | "PositiveFloat"
+            | "NonNegativeFloat" | "StrictInt" | "StrictFloat" | "conint" | "confloat" | "condecimal" => .Number
+        "Boolean" | "StrictBool" => .Flag
+        "DateTime" | "TIMESTAMP" | "AwareDatetime" | "NaiveDatetime" | "FutureDatetime" | "PastDatetime" | "Dayjs" => .Moment
+        _ => .Unknown
+    }
+}
+
+/// Adds fields in place of those with their names; what a new one doesn't say about itself stays.
+fn merge(mut out: Vec<Field>, more: Vec<Field>) {
+    let place: Map<str, u64> = Map.new()
+    for i in 0..out.len() { place.insert(out[i].name.clone(), i) }
+    for f in more {
+        if place.lookup(f.name) is .Some(i) {
+            let doc = if f.doc.is_empty() { out[i].doc.clone() } else { f.doc.clone() }
+            let ty = if f.ty is "unknown" | "unknown | None" { out[i].ty.clone() } else { f.ty.clone() }
+            out[i] = Field { doc, ty, ..f.clone() }
+        } else {
+            place.insert(f.name.clone(), out.len())
+            out.push(f.clone())
+        }
+    }
+}
+
+/// Adds what an intersection or a base type brings.
+fn Shape.join(mut s: Shape, more: Shape) {
+    merge(mut s.fields, more.fields)
+    if s.sort == .Unknown { s.sort = more.sort }
+    s.list = s.list || more.list
+    if s.doc.is_empty() { s.doc = more.doc.clone() }
+}
+
+/// `a & b`: everything that each part brings.
+fn both(app: App, ts: [str], parts: Vec<(u64, u64)>, near: str, mut seen: Trail) -> Shape {
+    let out = Shape {}
+    for p in parts {
+        let s = shape_of(app, ts[p.0..p.1], near, mut seen)
+        out.join(s)
+        out.names.append_copy(s.names)
+        out.own.append_copy(s.own)
+    }
+    out
+}
+
+/// `a | b`: the fields of every member; one that some member lacks is optional.
+fn either(app: App, ts: [str], parts: Vec<(u64, u64)>, near: str, mut seen: Trail) -> Shape {
+    let out = Shape {}
+    let shapes: Vec<Shape> = []
+    let number = false
+    for p in parts {
+        if p.1 == p.0 + 1 && (ts[p.0] is "null" | "undefined" | "None" | "never") {
+            out.optional = true
+            continue
+        }
+        let s = shape_of(app, ts[p.0..p.1], near, mut seen)
+        if s.fields.is_empty() && s.sort == .Number { number = true }
+        out.optional = out.optional || s.optional
+        out.list = out.list || s.list
+        if out.sort == .Unknown { out.sort = s.sort }
+        if out.doc.is_empty() { out.doc = s.doc.clone() }
+        out.names.append_copy(s.names)
+        out.own.append_copy(s.own)
+        shapes.push(move s)
+    }
+    // What may be a plain number is a number, whatever richer forms it also takes.
+    if number { return Shape { sort: .Number, ..move out } }
+    let place: Map<str, u64> = Map.new()
+    let times: Vec<u64> = []
+    for s in shapes {
+        for f in s.fields {
+            if place.lookup(f.name) is .Some(i) {
+                times[i] += 1
+                if f.optional { out.fields[i].optional = true }
+            } else {
+                place.insert(f.name.clone(), times.len())
+                times.push(1)
+                out.fields.push(f.clone())
+            }
+        }
+    }
+    for i in 0..times.len() { if times[i] < shapes.len() { out.fields[i].optional = true } }
+    out
+}
+
+/// The names in `'a | 'b | keyof Base | Keys`.
+fn names_in(app: App, ts: [str], near: str, mut seen: Trail) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in cut(ts, "|") {
+        let part = ts[p.0..p.1]
+        let texts = part.to_vec()
+        if part[0] == "keyof" {
+            for f in shape_of(app, part[1..part.len()], near, mut seen).fields { out.push(f.name.clone()) }
+        } else if part.len() == 1 && app.find(part[0], near) is .Some(k) {
+            texts = app.decls[k].alias.split_whitespace()
+        }
+        for t in texts { if (try std.text.strip_prefix(t, "'")) is .Ok(n) { out.push(n) } }
+    }
+    out
+}
+
+/// The shape of a type expression; unknown when it is too deep or too costly to follow.
+fn shape_of(app: App, ts: [str], near: str, mut seen: Trail) -> Shape {
+    if ts.len() == 0 || seen.deep > DEEPEST || seen.left == 0 { return Shape {} }
+    seen.spend(ts.len())
+    seen.deep += 1
+    let s = follow(app, ts, near, mut seen)
+    seen.deep -= 1
+    s
+}
+
+fn follow(app: App, ts: [str], near: str, mut seen: Trail) -> Shape {
+    let n = ts.len()
+    if n > 6 && cut(ts, "extends").len() > 1 {
+        // `T extends U ? A : B` may be either; what follows the last `?` of a part is no question.
+        let from = std.num.min(cut(ts, "?")[0].1 + 1, n)
+        let ways: Vec<(u64, u64)> = []
+        for p in cut(ts[from..n], ":") {
+            let asked = cut(ts[from + p.0..from + p.1], "?")
+            if !asked.is_empty() { ways.push((from + p.0 + asked[asked.len() - 1].0, from + p.1)) }
+        }
+        return either(app, ts, ways, near, mut seen)
+    }
+    let ors = cut(ts, "|")
+    if ors.len() > 1 { return either(app, ts, ors, near, mut seen) }
+    let ands = cut(ts, "&")
+    if ands.len() > 1 { return both(app, ts, ands, near, mut seen) }
+    if ts[0] is "|" | "&" | "readonly" | "typeof" { return shape_of(app, ts[1..n], near, mut seen) }
+    if ts[0] == "keyof" || ts[0].starts_with("'") && n == 1 { return Shape { sort: .Choice } }
+    if n > 2 && ts[1] == "." {
+        // `Kind.Paid` is one of the choices in `Kind`; `schemas.Order` is only an `Order`.
+        if app.find(ts[0], near) is .Some(k) { if app.decls[k].choice { return Shape { sort: .Choice } } }
+        return shape_of(app, ts[2..n], near, mut seen)
+    }
+    if closes(ts, n - 1) {
+        let at = opener(ts)
+        let inside = ts[at + 1..n - 1]
+        if at == 0 {
+            // `[A, B]` is a list, `(A | B)` only a group.
+            let s = shape_of(app, inside, near, mut seen)
+            s.list = s.list || ts[0] == "["
+            return s
+        }
+        if ts[n - 1] == "]" && ts[0] != "Literal" {
+            if inside.len() == 0 { return Shape { list: true, ..shape_of(app, ts[0..at], near, mut seen) } }
+            // `T[keyof T]` and `(typeof list)[number]` over constants are choices already.
+            if inside[0] == "keyof" { return Shape { sort: .Choice } }
+            if inside[0] == "number" && inside.len() == 1 { return Shape { list: false, ..shape_of(app, ts[0..at], near, mut seen) } }
+            if inside[0].starts_with("'") {
+                let of = shape_of(app, ts[0..at], near, mut seen)
+                for f in of.fields {
+                    if inside.len() == 1 && "'${f.name}" == inside[0] {
+                        // `type A = { a: A['a'] }` must end too.
+                        let depth = seen.open.len()
+                        for k in of.names { seen.open.push(k) }
+                        let s = shape_of(app, f.ty.split_whitespace(), f.file, mut seen)
+                        seen.open.truncate(depth)
+                        s.optional = s.optional || f.optional
+                        if !f.doc.is_empty() { s.doc = f.doc.clone() }
+                        // `Scalars['DateTime']['output']` says no more than its name.
+                        if s.sort == .Unknown && s.fields.is_empty() && ts[at - 1] == "]" { s.sort = library(std.text.strip_prefix(ts[at - 2], "'") ?? "") }
+                        return s
+                    }
+                }
+                return Shape {}
+            }
+        }
+        if at == 1 { return applied(app, ts[0], inside, near, mut seen) }
+        return Shape {}
+    }
+    if n > 1 { return Shape {} }
+    if builtin(ts[0]) is .Some(sort) { return Shape { sort } }
+    if std.text.is_ascii_digit(ts[0].byte(0)) { return Shape { sort: .Number } }
+    named(app, ts[0], [], near, mut seen)
+}
+
+/// `head<args>`, `head[args]` or `head(args)`.
+fn applied(app: App, head: str, args: [str], near: str, mut seen: Trail) -> Shape {
+    let parts = cut(args, ",")
+    if parts.is_empty() { return named(app, head, [], near, mut seen) }
+    let first = args[parts[0].0..parts[0].1]
+    match head {
+        "Literal" => return Shape { sort: .Choice }
+        "Record" | "Map" | "ReadonlyMap" | "dict" | "Dict" | "Mapping" | "MutableMapping" | "OrderedDict" | "defaultdict" | "DefaultDict" | "Callable" => return Shape {}
+        "Array" | "ReadonlyArray" | "Set" | "List" | "list" | "Sequence" | "Iterable" | "set" | "FrozenSet" | "frozenset" | "tuple" | "Tuple" =>
+            return Shape { list: true, ..shape_of(app, first, near, mut seen) }
+        "Optional" | "NotRequired" => return Shape { optional: true, ..shape_of(app, first, near, mut seen) }
+        "Union" => return either(app, args, parts, near, mut seen)
+        "infer" | "input" | "output" | "Readonly" | "NonNullable" | "Promise" | "Awaited" | "Mapped" | "Final" | "Exclude" | "Extract" | "@ref" =>
+            return shape_of(app, first, near, mut seen)
+        "IntersectionType" => return both(app, args, parts, near, mut seen)
+        "@keys" => {
+            // A serializer gives the key of a related row, not the row.
+            let s = shape_of(app, first, near, mut seen)
+            for f in mut s.fields {
+                let ty = f.ty.split_whitespace()
+                if ty.len() > 3 && ty[0] == "@ref" { f.ty = "${ty[2]} [ 'id ]${if f.ty.contains("[ ]") { " [ ]" } else { "" }}" }
+            }
+            return s
+        }
+        "Pick" | "PickType" | "Omit" | "OmitType" | "Partial" | "PartialType" | "Required" => {
+            let s = shape_of(app, first, near, mut seen)
+            let names = names_in(app, args[std.num.min(parts[0].1 + 1, args.len())..args.len()], near, mut seen)
+            if head.starts_with("Pick") {
+                // A name the base doesn't show, for instance from a library type, is a field all the same.
+                for name in names { if !s.fields.any({ f => f.name == name }) { s.fields.push(Field { name: name.clone(), ty: "unknown", file: "", line: 0 }) } }
+                s.fields.retain { f => names.contains(f.name) }
+            } else if head.starts_with("Omit") {
+                s.fields.retain { f => !names.contains(f.name) }
+            } else {
+                for f in mut s.fields {
+                    if names.is_empty() || names.contains(f.name) { f.optional = head != "Required" }
+                }
+                if head == "Required" { s.optional = false }
+            }
+            return s
+        }
+        _ => {}
+    }
+    named(app, head, args, near, mut seen)
+}
+
+/// Puts the arguments of a generic type in place of its parameters, which are unknown when not given.
+/// `#7:2` is declaration 7, whoever names it, as written inside the first 2 declarations being followed.
+fn fill(ty: str, params: Vec<str>, args: Vec<str>) -> str {
+    if params.is_empty() { return ty.clone() }
+    let out = ""
+    for t in ty.split_whitespace() {
+        let given = t.clone()
+        for i in 0..params.len() { if t == params[i] { given = args.get(i) ?? "unknown" } }
+        put(mut out, given)
+    }
+    out
+}
+
+/// The shape of a declared name, or of what an unknown wrapper such as `Nullable<T>` is given.
+fn named(app: App, name: str, args: [str], near: str, mut seen: Trail) -> Shape {
+    if (try std.text.strip_prefix(name, "#")) is .Ok(id) {
+        // `Maybe<Array<Maybe<T>>>` isn't a type inside itself: an argument is followed from where it was written.
+        let .Ok(p) = try id.split_once(":") else { return Shape {} }
+        let depth = std.num.min(std.num.parse_u64(p.after) ?? 0, seen.open.len())
+        let inner = seen.open.slice(depth, seen.open.len())
+        seen.open.truncate(depth)
+        let s = declared(app, std.num.parse_u64(p.before) ?? 0, args, near, mut seen)
+        seen.open.append_copy(inner)
+        return s
+    }
+    let found = app.find_but(name, near, seen.open)
+    if found is .None && (try std.text.strip_suffix(name, "Schema")) is .Ok(model) {
+        // The zod schemas generated from Prisma have a model's own columns, not its relations.
+        if app.find_but(model, near, seen.open) is .Some(k) {
+            let s = declared(app, k, [], near, mut seen)
+            s.fields.retain { f => if app.find(f.ty.split_whitespace().get(0) ?? "", f.file) is .Some(to) { app.decls[to].choice } else { true } }
+            return s
+        }
+    }
+    // Prisma names its own variants of a model: `UserGetPayload<..>`, `UserUncheckedCreateInput`.
+    for ending in ["GetPayload", "UncheckedCreateInput", "UncheckedUpdateInput", "CreateInput", "UpdateInput"] {
+        if found is .None && (try std.text.strip_suffix(name, ending)) is .Ok(model) { found = app.find_but(model, near, seen.open) }
+    }
+    let .Some(k) = found else {
+        let sort = library(name)
+        if sort != .Unknown || args.len() == 0 { return Shape { sort } }
+        let parts = cut(args, ",")
+        return shape_of(app, args[parts[0].0..parts[0].1], near, mut seen)
+    }
+    declared(app, k, args, near, mut seen)
+}
+
+/// The shape of declaration `k`, given `args`.
+fn declared(app: App, k: u64, args: [str], near: str, mut seen: Trail) -> Shape {
+    if seen.open.contains(k) { return Shape {} }
+    let d = app.decls[k]
+    seen.spend(d.fields.len())
+    if d.choice { return Shape { sort: .Choice, doc: d.doc.clone(), names: [k], own: [k] } }
+    let given: Vec<str> = []
+    if !d.params.is_empty() {
+        for p in cut(args, ",") {
+            let arg = ""
+            for t in args[p.0..p.1] {
+                let known = is_word(t) && builtin(t) is .None
+                put(mut arg, if known && app.find_but(t, near, seen.open) is .Some(i) { "#$i:${seen.open.len()}" } else { t.clone() })
+            }
+            given.push(whole(arg))
+        }
+    }
+    seen.open.push(k)
+    let depth = seen.open.len()
+    let out = Shape { names: [k], own: [k], doc: d.doc.clone() }
+    for b in d.from_types { out.join(shape_of(app, fill(b, d.params, given).split_whitespace(), d.file, mut seen)) }
+    if !d.only.is_empty() {
+        let kept = d.only.split_whitespace()
+        out.fields.retain { f => kept.contains("'${f.name}") }
+    }
+    if !d.alias.is_empty() {
+        let s = shape_of(app, fill(d.alias, d.params, given).split_whitespace(), d.file, mut seen)
+        out.join(s)
+        out.optional = s.optional
+        out.names.append_copy(s.names)
+        if cut(d.alias.split_whitespace(), "&").len() < 2 {
+            if !args.is_empty() { out.own.clear() }
+            out.own.append_copy(s.own)
+        }
+    }
+    merge(mut out.fields, d.fields.map { f => Field { ty: fill(f.ty, d.params, given), ..f.clone() } })
+    for f in mut out.fields {
+        if f.line == 0 {
+            f.file = d.file.clone()
+            f.line = d.line
+        }
+    }
+    seen.open.truncate(depth - 1)
+    out
+}
+
+fn walk(app: App, fields: Vec<Field>, path: str, depth: u64, optional: bool, mut open: Vec<u64>, mut trail: Trail, mut out: Vec<Leaf>) {
+    for f in fields {
+        let s = shape_of(app, f.ty.split_whitespace(), f.file, mut trail)
+        let at = "${if path.is_empty() { "" } else { "$path." }}${f.name}${if s.list { "[]" } else { "" }}"
+        let may_miss = optional || f.optional || s.optional
+        // A type inside itself (order -> customer -> orders) adds nothing new.
+        let again = s.own.any({ n => open.contains(n) })
+        let inside = !s.fields.is_empty() && depth < 4 && !again
+        // `string | Address` can be filled either way, so both are values.
+        if !inside || s.sort != .Unknown {
+            out.push(Leaf { path: at.clone(), sort: s.sort, file: f.file.clone(), line: f.line, doc: if f.doc.is_empty() { s.doc.clone() } else { f.doc.clone() }, optional: may_miss })
+        }
+        if inside {
+            let before = open.len()
+            for n in s.names { open.push(n) }
+            walk(app, s.fields, at, depth + 1, may_miss, mut open, mut trail, mut out)
+            open.truncate(before)
+        }
+    }
+}
+
+/// `spec` is a type name, or `path/to/file.ts:Name` when several share it.
+pub fn leaves(app: App, spec: str) -> Vec<Leaf> {
+    let near = ""
+    let name = spec.clone()
+    if (try std.text.rfind(spec, ":")) is .Ok(i) {
+        near = spec[0..i].clone()
+        name = spec[i + 1..spec.len()].clone()
+    }
+    let trail = Trail {}
+    let s = named(app, name, [], near, mut trail)
+    let out: Vec<Leaf> = []
+    let open = s.names.clone()
+    walk(app, s.fields, "", 0, false, mut open, mut trail, mut out)
+    out
+}
+
+/// A type that enters or leaves the app through an endpoint, and where it is declared.
+pub struct Endpoint { out: bool, name: str, file: str, line: u64, used: str }
+
+/// The data types named at the endpoints, each once per direction. A generic wrapper stands for what it holds.
+pub fn endpoint_types(app: App) -> Vec<Endpoint> {
+    let out: Vec<Endpoint> = []
+    let done = Set.new<(u64, bool)>()
+    for u in app.uses {
+        for t in u.ty.split_whitespace() {
+            if !is_word(t) || builtin(t) is .Some(_) { continue }
+            let .Some(k) = app.find(t, u.file) else { continue }
+            // An import under another name leads to the type itself.
+            while app.decls[k].fields.is_empty() && app.find_but(app.decls[k].alias, app.decls[k].file, [k]) is .Some(next) {
+                if next == k || app.decls[k].file != u.file { break }
+                k = next
+            }
+            let d = app.decls[k]
+            if !d.params.is_empty() && !d.makes && u.ty != t || !done.insert((k, u.out)) { continue }
+            if named(app, "#$k:0", [], d.file, mut Trail {}).fields.is_empty() { continue }
+            out.push(Endpoint { out: u.out, name: d.name.replace("~", ""), file: d.file.clone(), line: d.line, used: "${u.file}:${u.line}" })
+        }
+    }
+    out
+}

@@ -1,0 +1,554 @@
+/// Reads the apps, the contracts and the queues, and carries out what the person decides.
+namespace city
+
+/// What is looked at in one app, so that a folder that isn't one, such as a whole disk, can't hold the window up.
+const MAX_ENTRIES: u64 = 20000
+const MAX_HOUSES: u64 = 300
+const MAX_FLOORS: u64 = 1000
+const HOUSES_NS: u64 = 3000000000
+
+/// More rules than this are no real contract, and checking them against each other would take too long.
+const MAX_RULES: u64 = 500
+
+const MAX_STUCK: u64 = 50
+const MAX_NEWS: u64 = 5000
+const BODY_SHOWN: u64 = 20000
+const VALUE_SHOWN: u64 = 2000
+const MAX_SAMPLED: u64 = 200000
+
+/// A look stops loading bodies after this time and goes on at the next one.
+const BODIES_NS: u64 = 20000000
+
+const LOCKED_MS: i64 = 5000
+
+/// A destination that takes longer than this to answer is said not to have answered yet.
+const SLOW_MS: i64 = 1000
+
+/// How often a click tries a locked queue: every 10 ms, so it holds the window for 0.3 s at most.
+const CLICK_TRIES: u64 = 30
+
+// The world as it is at the start.
+
+/// The world of these integration folders. What can't be read becomes an `issue`, never a failure.
+fn open_world(dirs: Vec<str>) -> World needs { std.sys.Clock, std.sys.Fs } {
+    let w = World {}
+    let apps: Vec<bloodline.App> = []
+    let done: Vec<str> = []
+    for dir in dirs {
+        let full = std.sys.Fs.resolve(dir) ?? dir.clone()
+        if done.contains(full) { continue }
+        let l = open_line(mut w, mut apps, dir, full)
+        let _ = look_at_queue(mut l, 0, true, mut [])
+        l.tell_issue()
+        w.lines.push(move l)
+        done.push(move full)
+    }
+    name_apart(mut w.towns)
+    w
+}
+
+fn open_line(mut w: World, mut apps: Vec<bloodline.App>, dir: str, full: str) -> Line needs { std.sys.Clock, std.sys.Fs } {
+    let k = Look { contract: bloodline.settled(bloodline.stamp("$dir/contract.json")) }
+    let c = try { read_contract(dir)? } catch {
+        Unread { why } => {
+            // It has to stand somewhere, so that the person sees what is wrong.
+            w.towns.push(Town { name: last_part(full), root: full.clone(), houses: [House { name: "contract.json", file: "", line: 0, floors: [] }], issue: why.clone() })
+            apps.push(bloodline.App.new())
+            let here = Place { town: w.towns.len() - 1, house: 0 }
+            let none = bloodline.End { app: "", type: "" }
+            k.contract = .None
+            k.blank = true
+            k.lost = true
+            k.wrong = why.clone()
+            return Line { dir: full.clone(), contract: bloodline.Contract { name: last_part(full), from: none.clone(), to: none, fields: [] }, from: here, to: here, look: move k }
+        }
+    }
+    k.wrong = trouble(c)
+    let from = settle_end(mut w, mut apps, full, c.from, c, true)
+    let to = settle_end(mut w, mut apps, full, c.to, c, false)
+    // Whole, so that what the panel says of it holds wherever the person is.
+    Line { dir: full.clone(), contract: move c, from, to, look: move k }
+}
+
+/// Why there is no contract to show.
+@derive(Show)
+struct Unread { why: str }
+
+fn read_contract(dir: str) -> bloodline.Contract needs { std.sys.Fs } fails { Unread } {
+    let c = try { bloodline.load(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail Unread { why: if !(kind is .NotFound | .NotDir) { "contract.json can't be read." } else if bloodline.stamp(dir) is .None { "This folder can't be found. It was moved, renamed or deleted, or its name isn't right." } else { "There is no contract.json in this folder. The command bloodline make writes one." } }
+        std.Malformed { .. } => fail Unread { why: "contract.json isn't a contract: it isn't even text in UTF-8." }
+        b => fail Unread { why: misread(dir, b) }
+    }
+    if c.fields.len() > MAX_RULES { fail Unread { why: "contract.json has ${c.fields.len()} rules, more than the $MAX_RULES that can be shown." } }
+    c
+}
+
+/// Where in contract.json the reading stopped, and what was missing there.
+fn misread(dir: str, b: std.json.Bad) -> str needs { std.sys.Fs } {
+    let paper = std.sys.Fs.read_regular_bounded("$dir/contract.json", bloodline.MAX_CONTRACT) ?? return "contract.json can't be read."
+    let at = b.location(paper.view_of()[0..paper.len()])
+    let where = "line ${at.line}, column ${at.column}"
+    let field = bloodline.clean(b.path() ?? "", 100)
+    if b.found is .Missing { return "contract.json isn't a contract: ${if field.is_empty() { "something" } else { "\"$field\"" }} is missing from what ends at $where." }
+    if b.offset() >= paper.len() { return "contract.json isn't a contract: it breaks off at $where." }
+    "contract.json isn't a contract: at $where${if field.is_empty() { "" } else { ", in \"$field\"," }} there is something else than expected. The mistake may be just before."
+}
+
+/// What is wrong in a contract apart from what the person still has to decide, which the gate shows.
+fn trouble(c: bloodline.Contract) -> str {
+    let decided = c.clone()
+    for r in mut decided.fields {
+        if r.status == "confirm" { r.status = "ok" }
+        if r.status != "ok" { r.required = false }
+    }
+    let all = bloodline.problems(decided)
+    if all.is_empty() { return "" }
+    let first = [bloodline.clean(p, 200) for p in all.slice(0, std.num.min(all.len(), 3))]
+    "contract.json can't be used as it is: ${std.text.join(first, "; ")}${if all.len() > 3 { "; and ${all.len() - 3} more" } else { "" }}."
+}
+
+fn last_part(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() }
+
+/// The place of one end of a contract. Its town is there already, or is built.
+fn settle_end(mut w: World, mut apps: Vec<bloodline.App>, dir: str, end: bloodline.End, c: bloodline.Contract, source: bool) -> Place needs { std.sys.Clock, std.sys.Fs } {
+    let found = find_app(dir, end)
+    let root = found.clone() ?? end.app.clone()
+    let town = w.towns.find_index({ t => t.root == root }) ?? w.towns.len()
+    if town == w.towns.len() {
+        let t = Town { name: last_part(root), root: root.clone(), houses: [] }
+        let app = bloodline.App.new()
+        if found is .None { t.issue = "The folder ${bloodline.clean(end.app, 200)} can't be found. This shows only what the contract says of it." } else {
+            try {
+                let (a, cut) = bloodline.read_part(root, MAX_ENTRIES)?
+                app = move a
+                if !build_houses(mut t, app) || cut { t.issue = "This app is very large: only a part of it is shown." }
+            } catch { std.sys.IoError { .. } => { t.issue = "This folder can't be read. This shows only what the contract says of it." } }
+        }
+        w.towns.push(move t)
+        apps.push(move app)
+    }
+    Place { town, house: settle_type(mut w.towns[town], apps[town], end.type, c, source) }
+}
+
+/// The app's folder, whole. The contract has it as the person typed it for `make`, so it starts from where they were: here, perhaps,
+/// or somewhere above the contract. The file of the type tells the right one from another with the same name.
+fn find_app(dir: str, end: bloodline.End) -> Option<str> needs { std.sys.Fs } {
+    if end.app.trim().is_empty() { return .None }
+    let tries: Vec<str> = [end.app.clone()]
+    if !std.path.is_abs_in(std.path.host_flavor(), end.app) {
+        let up = dir.clone()
+        loop {
+            tries.push("$up/${end.app}")
+            up = std.path.parent_in(std.path.host_flavor(), up) ?? break
+        }
+    }
+    let file = if (try std.text.rfind(end.type, ":")) is .Ok(i) { end.type[0..i].clone() } else { "" }
+    let found: Option<str> = .None
+    for t in tries {
+        let root = std.sys.Fs.resolve(t) ?? continue
+        let s = std.sys.Fs.stat(root) ?? continue
+        if s.kind != .Dir { continue }
+        if file.is_empty() || bloodline.stamp("$root/$file") is .Some { return .Some(root) }
+        if found is .None { found = .Some(move root) }
+    }
+    found
+}
+
+/// A house for each type at the app's endpoints. `false` when they were too many.
+fn build_houses(mut t: Town, app: bloodline.App) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    for e in bloodline.endpoint_types(app) {
+        // The same type may go in and out.
+        if t.houses.any({ h => h.file == e.file && h.line == e.line }) { continue }
+        if t.houses.len() == MAX_HOUSES || std.sys.Clock.now() - start > HOUSES_NS { return false }
+        t.houses.push(House { name: e.name.clone(), file: e.file.clone(), line: e.line, floors: floors_of(app, "${e.file}:${e.name}") })
+    }
+    true
+}
+
+fn floors_of(app: bloodline.App, spec: str) -> Vec<Floor> {
+    let all = bloodline.leaves(app, spec)
+    all.truncate(MAX_FLOORS)
+    [Floor { path: l.path.clone(), kind: l.sort.name(), required: !l.optional, file: l.file.clone(), line: l.line } for l in all]
+}
+
+/// The house of a type that a contract names. When the app doesn't have it, it's made of what the contract says.
+fn settle_type(mut t: Town, app: bloodline.App, spec: str, c: bloodline.Contract, source: bool) -> u64 {
+    let name = bloodline.type_name(spec)
+    let near = if name.len() < spec.len() { spec[0..spec.len() - name.len() - 1].clone() } else { "" }
+    if app.find(name, near) is .Some(k) {
+        let d = app.decls[k]
+        if t.houses.find_index({ h => h.file == d.file && h.line == d.line }) is .Some(i) { return i }
+        t.houses.push(House { name, file: d.file.clone(), line: d.line, floors: floors_of(app, spec) })
+        return t.houses.len() - 1
+    }
+    if t.issue.is_empty() { t.issue = "The type ${bloodline.clean(spec, 200)} isn't in this app any more. Its values are those in the contract." }
+    let i = t.houses.find_index({ h => h.line == 0 && h.name == name }) ?? t.houses.len()
+    if i == t.houses.len() { t.houses.push(House { name, file: "", line: 0, floors: [] }) }
+    for r in c.fields {
+        let paths: Vec<str> = if source { r.from.clone() } else { [r.to.clone()] }
+        for p in paths {
+            if t.houses[i].floors.len() == MAX_FLOORS || t.houses[i].floors.any({ f => f.path == p }) { continue }
+            t.houses[i].floors.push(Floor { path: p.clone(), kind: if source { "unknown" } else { r.kind.clone() }, required: !source && r.required, file: "", line: 0 })
+        }
+    }
+    i
+}
+
+/// Towns with the same name say which folder they are in.
+fn name_apart(mut towns: Vec<Town>) {
+    let names = [t.name.clone() for t in towns]
+    for i in 0..towns.len() {
+        if names.count({ n => n == names[i] }) < 2 { continue }
+        let parent = std.path.parent_in(std.path.host_flavor(), towns[i].root) ?? ""
+        let name = "${names[i]} (${if parent.is_empty() { "${i + 1}" } else { last_part(parent) }})"
+        towns[i].name = if towns.any({ t => t.name == name }) { "${names[i]} (${i + 1})" } else { move name }
+    }
+}
+
+// What happens afterwards.
+
+/// Looks at the queues and contracts again; says what happened since the last time.
+fn refresh(mut w: World) -> Vec<News> needs { std.sys.Clock, std.sys.Fs } {
+    let news: Vec<News> = []
+    let moved = false
+    for i in 0..w.lines.len() {
+        let changed = false
+        match look_at_contract(mut w.lines[i]) {
+            .Same => ()
+            .Changed => { changed = true }
+            .Moved => { moved = true }
+        }
+        if look_at_queue(mut w.lines[i], i, false, mut news) { changed = true }
+        if w.lines[i].tell_slow(bloodline.now_ms()) { changed = true }
+        if w.lines[i].tell_issue() || changed { w.changes += 1 }
+    }
+    if moved { rebuild(mut w) }
+    news
+}
+
+/// Whether the process of each line answers, as `bloodline.watch` found out.
+fn tell_live(mut w: World, on: Vec<bool>) {
+    for i in 0..std.num.min(w.lines.len(), on.len()) {
+        if w.lines[i].live == on[i] { continue }
+        w.lines[i].live = on[i]
+        w.changes += 1
+    }
+}
+
+/// Writes `slow` again; whether it's another.
+fn Line.tell_slow(mut l: Line, now: i64) -> bool {
+    let done = l.sent + l.failed
+    if !l.live || l.pending == 0 || done != l.look.done {
+        l.look.done = done
+        l.look.moved_ms = now
+    }
+    let slow = now - l.look.moved_ms >= SLOW_MS
+    if slow == l.slow { return false }
+    l.slow = slow
+    true
+}
+
+/// Writes `issue` again; whether it's another.
+fn Line.tell_issue(mut l: Line) -> bool {
+    let all = "${l.look.wrong}${if l.look.wrong.is_empty() || l.look.off.is_empty() { "" } else { " " }}${l.look.off}"
+    if all == l.issue { return false }
+    l.issue = move all
+    true
+}
+
+/// The apps are read again because a contract now joins others. What was seen of the queues stays seen.
+fn rebuild(mut w: World) needs { std.sys.Clock, std.sys.Fs } {
+    let fresh = open_world([l.dir.clone() for l in w.lines])
+    if fresh.lines.len() == w.lines.len() {
+        for i in 0..w.lines.len() {
+            fresh.lines[i].live = w.lines[i].live
+            fresh.lines[i].look = Look { contract: fresh.lines[i].look.contract, blank: fresh.lines[i].look.blank, wrong: fresh.lines[i].look.wrong.clone(), lost: fresh.lines[i].look.lost, event: fresh.lines[i].look.event, again: true, ..w.lines[i].look.clone() }
+        }
+    }
+    fresh.changes = w.changes + 1
+    fresh.shape = w.shape + 1
+    w = move fresh
+}
+
+@derive(Copy)
+enum Paper { Same, Changed, Moved }
+
+fn look_at_contract(mut l: Line) -> Paper needs { std.sys.Clock, std.sys.Fs } {
+    let now = bloodline.stamp("${l.dir}/contract.json")
+    if now == l.look.contract && !(now is .None) { return .Same }
+    let was = l.look.wrong.clone()
+    // One that can't be read now is read again at the next look, even if it seems the same.
+    l.look.contract = .None
+    try {
+        let c = read_contract(l.dir)?
+        l.look.contract = bloodline.settled(now)
+        if l.look.blank || c.from.app != l.contract.from.app || c.from.type != l.contract.from.type || c.to.app != l.contract.to.app || c.to.type != l.contract.to.type { return .Moved }
+        l.take(move c)
+    } catch {
+        // The last one that could be read stays on show.
+        Unread { why } => {
+            l.look.wrong = why.clone()
+            l.look.lost = true
+            if why == was { return .Same }
+        }
+    }
+    .Changed
+}
+
+fn Line.take(mut l: Line, move c: bloodline.Contract) {
+    l.look.wrong = trouble(c)
+    l.look.lost = false
+    l.contract = move c
+    // The samples have to be made again.
+    l.look.event = 0
+    l.look.again = true
+}
+
+/// Reads the queue if it was written since the last time; whether there is something new to show. At the `first` look all is history.
+fn look_at_queue(mut l: Line, at: u64, first: bool, mut news: Vec<News>) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let path = "${l.dir}/events.db"
+    let now = bloodline.now_ms()
+    if l.look.back_until > 0 { l.go_on_sending(path) }
+    let found = bloodline.stamp(path)
+    let .Some(file) = found else {
+        l.look.since = now
+        if l.pending + l.sent + l.failed == 0 && l.look.off.is_empty() && l.stuck.is_empty() { return false }
+        l.pending = 0
+        l.sent = 0
+        l.failed = 0
+        l.stuck.clear()
+        l.look.off = ""
+        l.look.again = true
+        return true
+    }
+    if !first && !l.look.again && found == l.look.queue {
+        l.look.since = now
+        return false
+    }
+    // Later writes may leave the same time on the file.
+    let again = now - file.modified_ns / 1000000 < bloodline.SAME_TIME_MS
+    let off = ""
+    let changed = false
+    try {
+        l.look.again = again
+        changed = read_queue(mut l, path, file, at, first, mut news)?
+        l.look.busy_ms = 0
+    } catch {
+        bsqlite.Error.Busy => {
+            l.look.again = true
+            if l.look.busy_ms == 0 { l.look.busy_ms = now }
+            if now - l.look.busy_ms < LOCKED_MS { return false }
+            off = "Another program keeps events.db locked, so these numbers may be old."
+        }
+        bsqlite.Error.NotFound => { off = "This queue was made by an older Bloodline. Starting the integration brings it up to date." }
+        e => { off = "events.db can't be read: ${bsqlite.error_text(e)}." }
+    }
+    l.look.queue = found
+    l.look.since = now
+    l.look.off = move off
+    changed
+}
+
+/// All in one transaction, so that numbers and news agree, and only for reading: a process that wants to write waits a few milliseconds.
+fn read_queue(mut l: Line, path: str, file: bloodline.Stamp, at: u64, first: bool, mut news: Vec<News>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("begin")?
+    let counts = bloodline.counts_in(db.query("select state, n from tally")?)
+    let changed = counts.pending != l.pending || counts.sent != l.sent || counts.failed != l.failed
+    l.pending = counts.pending
+    l.sent = counts.sent
+    l.failed = counts.failed
+    let last = one_number(mut db, "select id from news order by id desc limit 1")?
+    let same_file = if l.look.queue is .Some(old) { old.file == file.file } else { false }
+    if first { l.look.seen = last } else if !same_file && !(l.look.queue is .None && l.look.seen == 0 && last == 0) || last < l.look.seen {
+        // Another queue took its place. If it was there before the last look, what it holds is history.
+        l.look.seen = if one_number(mut db, "select received from events order by id limit 1")? >= l.look.since { 0 } else { last }
+    }
+    // Reading what is stuck is the slow part. Whatever changes it leaves a piece of news.
+    let stuck = first || !same_file || l.stuck.any({ s => s.body.is_empty() })
+    if last > l.look.seen {
+        let rows = db.query("select id, state, key from news where id > ${l.look.seen} order by id limit $MAX_NEWS")?
+        for i in 0..rows.len() {
+            let key = bloodline.text_at(rows, i, 2)
+            match bloodline.text_at(rows, i, 1) {
+                "new" => news.push(.Arrived { line: at, key })
+                "sent" => {
+                    if l.stuck.any({ s => s.key == key }) { stuck = true }
+                    news.push(.Delivered { line: at, key })
+                }
+                "failed" => {
+                    stuck = true
+                    news.push(.Refused { line: at, key })
+                }
+                // Tried without an answer, or put back in the queue by a person.
+                _ => { stuck = true }
+            }
+            l.look.seen = bloodline.number_at(rows, i, 0)
+        }
+        if l.look.seen < last { l.look.again = true }
+        changed = true
+    }
+    if stuck && l.read_stuck(mut db)? { changed = true }
+    if l.read_samples(mut db)? { changed = true }
+    changed
+}
+
+fn one_number(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } { bloodline.number_at(db.query(sql)?, 0, 0) }
+
+fn Line.read_stuck(mut l: Line, mut db: bsqlite.Database) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let start = std.sys.Clock.now()
+    let rows = db.query("select id, key, state, error, tries, received from events indexed by events_stuck where state = 'failed' or state = 'pending' and tries > 0 order by id desc limit $MAX_STUCK")?
+    let out: Vec<Stuck> = []
+    for i in 0..rows.len() {
+        let id = bloodline.number_at(rows, i, 0)
+        let key = bloodline.text_at(rows, i, 1)
+        let body = ""
+        let name = ""
+        // A body never changes, and may be long.
+        if l.stuck.find_index({ s => s.id == id && s.key == key && !s.body.is_empty() }) is .Some(k) {
+            body = l.stuck[k].body.clone()
+            name = l.stuck[k].name.clone()
+        } else if std.sys.Clock.now() - start < BODIES_NS {
+            body = cut_at(bloodline.text_at(db.query("select substr(body, 1, ${BODY_SHOWN + 1}) from events where id = $id")?, 0, 0), BODY_SHOWN)
+            name = called(l.contract, body)
+        } else { l.look.again = true }
+        out.push(Stuck { id, key, body, name, why: bloodline.text_at(rows, i, 3), tries: bloodline.number_at(rows, i, 4), received_ms: bloodline.number_at(rows, i, 5), waiting: bloodline.text_at(rows, i, 2) == "pending" })
+    }
+    if out == l.stuck { return false }
+    l.stuck = move out
+    true
+}
+
+/// What people call an event: the first value that a rule copies as it is and whose name says that it's a number or a reference.
+fn called(c: bloodline.Contract, body: str) -> str {
+    let event: std.json.Value = std.json.Value.parse(body) ?? return ""
+    for r in c.fields {
+        if r.from.len() != 1 || !r.steps.is_empty() || r.from[0].contains(".") || r.from[0].contains("[") { continue }
+        let name = r.from[0].lower()
+        if !["number", "reference", "_ref", "_no"].any({ e => name.ends_with(e) }) || name.contains("phone") { continue }
+        let v = event.get_view(r.from[0]) ?? continue
+        let said = if v.is_number() { v.encode() } else { v.as_str() ?? "" }
+        if !said.trim().is_empty() { return bloodline.clean("${r.from[0]} $said", 80) }
+    }
+    ""
+}
+
+fn cut_at(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${s[0..s.floor_char_boundary(most)]}..." } }
+
+// Samples.
+
+fn Line.read_samples(mut l: Line, mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = one_number(mut db, "select id from events order by id desc limit 1")?
+    if id == l.look.event { return false }
+    let body = bloodline.text_at(db.query("select body from events where id = $id")?, 0, 0)
+    l.look.event = id
+    let out = if id == 0 { [] } else { samples(l.contract, body) }
+    if out == l.samples { return false }
+    l.samples = move out
+    true
+}
+
+/// What each rule, waiting or not, makes of an event by itself. Of a list it shows the first item.
+fn samples(c: bloodline.Contract, body: str) -> Vec<Sample> {
+    let event: std.json.Value = if body.len() > MAX_SAMPLED { .Null } else { std.json.Value.parse(body) ?? .Null }
+    let out: Vec<Sample> = []
+    for r in c.fields {
+        if r.status != "ok" && r.status != "confirm" { continue }
+        let s = Sample { to: r.to.clone(), was: "", becomes: "" }
+        if body.len() > MAX_SAMPLED { s.why = "The last event is too big to be tried here." } else {
+            try { try_rule(r, event, mut s)? } catch { bloodline.Unfit { why, .. } => { s.why = why.clone() } }
+        }
+        out.push(move s)
+    }
+    out
+}
+
+fn try_rule(r: bloodline.Rule, event: std.json.Value, mut s: Sample) fails { bloodline.Unfit } {
+    for step in r.steps { if step.problem() is .Some(why) { fail bloodline.Unfit { to: r.to.clone(), why } } }
+    // The lists that this rule goes through one item at a time, as `bloodline.build_list` does; the others it takes whole.
+    let spots: Vec<bloodline.Spot> = []
+    let empty = ""
+    for p in r.sources() {
+        if bloodline.depth(r.to) == 0 { break }
+        let inner = bloodline.lists(p)
+        if r.reduces() { inner.truncate(std.num.max(inner.len(), 1) - 1) }
+        for list in move inner {
+            if spots.any({ x => x.list == list }) { continue }
+            if first_items(event, bloodline.stops(list), 0) == 0 && empty.is_empty() { empty = list.clone() }
+            spots.push(bloodline.Spot { list, at: 0 })
+        }
+    }
+    if !empty.is_empty() { fail bloodline.Unfit { to: r.to.clone(), why: "$empty is empty or missing in the last event" } }
+    let found: Vec<std.json.Value> = []
+    for p in r.sources() {
+        let inner = bloodline.lists(p)
+        let own = if r.reduces() { inner.pop() ?? "" } else { "" }
+        found.push(bloodline.look(event, bloodline.stops(p), 0, [x.clone() for x in spots if x.list != own], r.to)?)
+    }
+    let missing = found.any({ v => v.is_null() }) || found.is_empty()
+    s.was = if found.is_empty() { "" } else { cut_at(if found.len() == 1 { found[0].encode() } else { bloodline.list_of(move found).encode() }, VALUE_SHOWN) }
+    if bloodline.made_by(r, spots, event)? is .Some(v) { s.becomes = cut_at(v.encode(), VALUE_SHOWN) } else {
+        s.why = if missing && !r.from.is_empty() { "${std.text.join(r.sources(), " or ")} is missing in the last event, so this is left out" } else { "the last event gives no value, so this is left out" }
+    }
+}
+
+/// How many items the last list of `path` has, going through the first item of the others.
+fn first_items(v: std.json.Value, path: Vec<str>, done: u64) -> u64 {
+    let stop = path[done]
+    if !bloodline.is_list(stop) { return if v.get_view(bloodline.last_name(stop)) is .Some(x) { first_items(x, path, done + 1) } else { 0 } }
+    if !v.is_array() || done + 1 == path.len() { return if v.is_array() { v.len() } else { 0 } }
+    if v.at_view(0) is .Some(x) { first_items(x, path, done + 1) } else { 0 }
+}
+
+// What the person decides.
+
+/// Says yes to one rule, or to all that wait when `to` is empty. Gives back what went wrong, or nothing.
+fn approve(mut w: World, line: u64, to: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if line >= w.lines.len() { return "This integration isn't here any more." }
+    let l = w.lines[line].contract.clone()
+    if !l.fields.any({ r => r.status == "confirm" && (to.is_empty() || r.to == to) }) { return if to.is_empty() { "No rule waits for you here." } else { "${bloodline.clean(to, 200)} doesn't wait for you any more." } }
+    let c = try { bloodline.confirm(w.lines[line].dir, if to.is_empty() { [] } else { [to.clone()] }, .Some(l))? } catch {
+        bloodline.NotNow { why } => return "Nothing was approved: ${bloodline.clean(why, 300)}. Look at it again."
+        std.sys.IoError { .. } => return if bloodline.stamp("${w.lines[line].dir}/contract.json") is .None { "Nothing was approved: contract.json isn't there any more." } else { "Nothing was approved: contract.json can't be written. Is it read-only, or open in another program?" }
+        std.json.Bad { .. } | std.Malformed { .. } => return "Nothing was approved: contract.json on disk isn't a contract now. Correct it first."
+    }
+    w.lines[line].take(move c)
+    w.changes += 1
+    ""
+}
+
+/// Puts one refused event back in the queue, or all when `key` is empty. Gives back what went wrong, or nothing.
+fn send_again(mut w: World, line: u64, key: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if line >= w.lines.len() { return "This integration isn't here any more." }
+    let path = "${w.lines[line].dir}/events.db"
+    // Opening a queue that isn't there would create it.
+    if bloodline.stamp(path) is .None { return "There is no queue yet: no event has arrived." }
+    let until = bloodline.now_ms()
+    let n = try { bloodline.put_back(path, key, until, CLICK_TRIES)? } catch {
+        bsqlite.Error.Busy => return "The queue is in use right now. Try again in a moment."
+        e => return "The queue can't be changed: ${bsqlite.error_text(e)}."
+    }
+    if n == 0 {
+        if key.is_empty() { return "No event is refused, so there is nothing to send again." }
+        return if w.lines[line].stuck.any({ s => s.key == key && s.waiting }) { "This event is already waiting: Bloodline tries it again by itself." } else { "This event isn't refused any more." }
+    }
+    if key.is_empty() && n == bloodline.BACK_AT_ONCE { w.lines[line].look.back_until = until }
+    ""
+}
+
+/// The rest of many refused events goes back a part at each look, so that neither the window nor the process waits long.
+fn Line.go_on_sending(mut l: Line, path: str) needs { std.sys.Clock, std.sys.Fs } {
+    if bloodline.stamp(path) is .None { l.look.back_until = 0 } else {
+        let n = try { bloodline.put_back(path, "", l.look.back_until, 1)? } catch {
+            bsqlite.Error.Busy => return
+            e => {
+                l.look.off = "Not all refused events could go back in the queue: ${bsqlite.error_text(e)}."
+                0
+            }
+        }
+        if n < bloodline.BACK_AT_ONCE { l.look.back_until = 0 }
+    }
+}

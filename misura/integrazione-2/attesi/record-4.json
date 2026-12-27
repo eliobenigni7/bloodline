@@ -1,0 +1,28 @@
+{
+  "job_type": "installation",
+  "customer": {
+    "code": "C01203",
+    "given_name": "Giorgio",
+    "family_name": "De Santis",
+    "fiscal_code": "DSNGRG58R03A944H",
+    "email": "desantis.costruzioni@example.com",
+    "home": { "street": "Via Stalingrado", "house_number": "71", "postal_code": "40128", "town": "Bologna" }
+  },
+  "site": { "street": "Via dei Tigli", "house_number": "5", "postal_code": "40033", "town": "Casalecchio di Reno" },
+  "appliance_serial": "CB-35-004518",
+  "customer_order_no": "2026/ODA/0098",
+  "technician": { "badge": "T11", "full_name": "Luca Gatti", "hourly_cost": 22.75 },
+  "started_at": "2026-10-20T07:00:00Z",
+  "finished_at": "2026-10-20T15:20:00Z",
+  "break_minutes": 45,
+  "labour_rate": 38.55,
+  "callout_fee": 32.3,
+  "parts": [
+    { "sku": "BLR-CB35", "name": "Condensing boiler 35 kW", "qty": 1, "purchase_price": 861.4, "list_price": 1249.95, "discount": 0.14 },
+    { "sku": "BRK-W2", "name": "Wall bracket", "qty": 3, "purchase_price": 1.9, "list_price": 4.35, "discount": 0.07 },
+    { "sku": "FLX-60", "name": "Flue pipe 60 mm", "qty": 1.1, "purchase_price": 9.8, "list_price": 19.99, "discount": 0.29 },
+    { "sku": "CBL-3G15", "name": "Cable 3x1.5", "qty": 8.2, "purchase_price": 0.55, "list_price": 1.15 }
+  ],
+  "vat_regime": "reverse_charge",
+  "payment_days": 60
+}

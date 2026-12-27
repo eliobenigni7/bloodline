@@ -1,0 +1,12 @@
+{
+  "customer": { "firstName": "Laura", "lastName": "Conti", "email": "laura.conti@example.com", "phone": "+39 347 123 4567" },
+  "deliveryAddress": {
+    "firstName": "Laura", "lastName": "Conti",
+    "street": "Via Garibaldi", "houseNumber": "8", "addressLine2": "Scala B, interno 5",
+    "city": "Parma", "postalCode": "43121", "province": "PR", "country": "IT"
+  },
+  "deliveryMethod": "standard",
+  "lines": [{ "sku": "TAZ-GRE-02", "quantity": 2 }],
+  "deliveryNote": "Suonare due volte, citofono Conti",
+  "payment": { "method": "card", "transactionId": "txn_5Rk20Qa1", "capturedAt": "2026-12-18T10:42:07Z" }
+}

@@ -1,0 +1,17 @@
+{
+  "customer": { "firstName": "Hans-Jürgen", "lastName": "von der Heide", "email": "hj.vonderheide@example.com", "phone": "+49 30 5550 1234" },
+  "deliveryAddress": {
+    "firstName": "Hans-Jürgen", "lastName": "von der Heide", "company": "Weiß & Söhne GmbH",
+    "street": "Große Hamburger Straße", "houseNumber": "17", "addressLine2": "Hinterhaus, 2. OG",
+    "city": "Berlin", "postalCode": "10115", "country": "DE"
+  },
+  "deliveryMethod": "express",
+  "lines": [
+    { "sku": "TAZ-GRE-02", "quantity": 3 },
+    { "sku": "CAF-ARA-250", "quantity": 3 },
+    { "sku": "CUC-OLI-30", "quantity": 9 },
+    { "sku": "PEN-GHI-28", "quantity": 7 },
+    { "sku": "TOV-LIN-180", "quantity": 10 }
+  ],
+  "payment": { "method": "card", "transactionId": "txn_4Lp09Xw8", "capturedAt": "2026-07-14T22:15:00Z" }
+}

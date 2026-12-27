@@ -1,0 +1,61 @@
+/// The data without the window, for `demo/prova-citta.mjs`: `check DIR...` answers each line it reads with one line of JSON.
+/// The lines are `look`, `approve LINE [VALUE]` and `again LINE [KEY]`.
+namespace city.check
+
+@derive(std.Json)
+struct Seen { live: bool, pending: i64, sent: i64, failed: i64, stuck: Vec<str>, waiting: u64, samples: Vec<str>, issue: str }
+
+/// `us` is how long the look took, in microseconds; `said` what `approve` or `again` gave back.
+@derive(std.Json)
+struct Answer { news: Vec<str>, us: u64, changes: u64, towns: Vec<str>, lines: Vec<Seen>, said: str }
+
+fn seen(l: city.Line) -> Seen {
+    Seen {
+        live: l.live, pending: l.pending, sent: l.sent, failed: l.failed, issue: l.issue.clone(), waiting: l.contract.fields.count { r => r.status == "confirm" }
+        stuck: ["${s.key}: ${s.why}" for s in l.stuck], samples: ["${s.to}: ${s.was} -> ${s.becomes}${s.why}" for s in l.samples]
+    }
+}
+
+fn answer(mut w: city.World, ask: str, live: Vec<bool>) -> Answer needs { std.sys.Clock, std.sys.Fs } {
+    let words = ask.trim().split(" ")
+    let line = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+    let what = if words.len() > 2 { words[2].clone() } else { "" }
+    let said = match words[0] {
+        "approve" => city.approve(mut w, line, what)
+        "again" => city.send_again(mut w, line, what)
+        _ => ""
+    }
+    let start = std.perf.now_ns()
+    let news = city.refresh(mut w)
+    city.tell_live(mut w, live)
+    let us = (std.perf.now_ns() - start) / 1000
+    let told = [match n {
+        .Arrived { key, .. } => "+$key"
+        .Delivered { key, .. } => ">$key"
+        .Refused { key, .. } => "!$key"
+    } for n in news]
+    Answer { news: told, us, changes: w.changes, towns: ["${t.name} ${t.houses.len()} ${t.issue}" for t in w.towns], lines: [seen(l) for l in w.lines], said }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let w = city.open_world(std.os.args())
+    let asked = [l.dir.clone() for l in w.lines]
+    let live = std.sync.Mutex.new([false for _ in asked])
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t = fork { bloodline.watch(asked, live) }
+            let got = std.bytes.Bytes.new()
+            loop {
+                let n = std.sys.Stdio.read_in(mut got) ?? 0
+                if n == 0 { break }
+                if !std.text.from_utf8_lossy(got.view_of()).ends_with("\n") { continue }
+                let a = answer(mut w, std.text.from_utf8_lossy(got.view_of()), live.with { mut v => v.clone() })
+                got.clear()
+                std.sys.Stdio.write_out("${std.json.encode(a)}\n") catch { std.sys.IoError { .. } => break }
+            }
+            std.tasks.Task.cancel(move t)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move live)
+    0
+}

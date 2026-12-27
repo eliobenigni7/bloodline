@@ -1,0 +1,10 @@
+{
+  "name": "bottega-levante",
+  "version": "1.4.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node src/server.ts"
+  }
+}

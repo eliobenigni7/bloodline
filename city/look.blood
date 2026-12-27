@@ -1,0 +1,23 @@
+/// The few colours and sizes everything is made of: an architect's model in daylight, where only the blood has a colour,
+/// and the yellow of roadworks marks what waits for a person.
+namespace city
+
+fn hex(n: u32) -> ui.Color { ui.Color.srgb((n >> 16u32 & 255u32).to_u8(), (n >> 8u32 & 255u32).to_u8(), (n & 255u32).to_u8(), 1.0) }
+
+const GROUND: u32 = 0xDCE3E6
+const PLOT: u32 = 0xCBD5DA
+const ROOF: u32 = 0xF7F9FA
+const WALL: u32 = 0xB9C6CD
+const SHADE: u32 = 0x93A5AF
+const PANEL: u32 = 0xFFFFFF
+const RULE: u32 = 0xD5DDE1
+const INK: u32 = 0x16303D
+const QUIET: u32 = 0x4F6672
+const BLOOD: u32 = 0xC4162F
+const WORKS: u32 = 0xF2B705
+
+/// Bahnschrift, the lettering of road signs. Other systems fall back to their own.
+const SIGN: u8 = 16
+const SIGN_BOLD: u8 = 17
+
+const PANEL_W: f32 = 420.0

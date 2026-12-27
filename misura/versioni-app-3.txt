@@ -1,0 +1,4 @@
+care https://github.com/ohcnetwork/care fdba830ba7181f3871b94bd3c5bf0fef6b13bd33
+inventree https://github.com/inventree/InvenTree 4f3e38c638365c5ba2d2c7695c624d54b23f0557
+midday https://github.com/midday-ai/midday 51587319f26a0ffaa9dfccab1920373cb65689b7
+vendure https://github.com/vendure-ecommerce/vendure d5e1732ac38a07c9eae79f959660837156954f16

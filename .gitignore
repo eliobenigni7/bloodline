@@ -1,0 +1,11 @@
+.blood/
+*.exe
+*.pdb
+*.db
+*.db-*
+running.lock
+contract.lock
+bloodline-unsent/
+__pycache__/
+/bloodline
+/bloodline-city

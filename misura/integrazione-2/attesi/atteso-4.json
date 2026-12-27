@@ -1,0 +1,25 @@
+{
+  "series": "AT",
+  "supportingDoc": "$SRC.report_no",
+  "clientOrder": "2026/ODA/0098",
+  "workKind": "NI",
+  "performedOn": "2026-10-20",
+  "payBy": "2026-12-19",
+  "vatCode": "N6",
+  "billTo": {
+    "holder": "De Santis Giorgio",
+    "taxCode": "DSNGRG58R03A944H",
+    "addressLine": "Via Stalingrado 71",
+    "zip": "40128",
+    "city": "Bologna"
+  },
+  "labour": { "minutes": 455, "hourlyRateCents": 3855 },
+  "callOutCents": 3230,
+  "materials": [
+    { "article": "BLR-CB35", "description": "Condensing boiler 35 kW", "quantity": 1, "unitPriceCents": 124995, "discountPercent": 14 },
+    { "article": "BRK-W2", "description": "Wall bracket", "quantity": 3, "unitPriceCents": 435, "discountPercent": 7 },
+    { "article": "FLX-60", "description": "Flue pipe 60 mm", "quantity": 1.1, "unitPriceCents": 1999, "discountPercent": 29 },
+    { "article": "CBL-3G15", "description": "Cable 3x1.5", "quantity": 8.2, "unitPriceCents": 115 }
+  ],
+  "taxableCents": 143678
+}

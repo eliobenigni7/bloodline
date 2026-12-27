@@ -1,0 +1,119 @@
+/// Lays out the plot of one app: blocks of houses with streets between them, the tall ones towards the middle, and the buildings
+/// with an artery on the side that the artery comes from.
+namespace city
+
+/// A building on its lot. `fixed` ones have an artery, on the front of the plot when `ahead`.
+@derive(Copy) pub struct Block { place: Place, body: Solid, floors: u64, fixed: bool, ahead: bool }
+
+/// A plot with its corner in the origin, `w` along `x` and `d` along `y`. `hidden` buildings have no room on it; `named` says
+/// whether the name of the app is painted on the ground, or needs a sign with its foot in `post`.
+pub struct Plot { town: u64, w: f32, d: f32, blocks: Vec<Block>, pads: Vec<Solid>, hidden: u64, named: bool = false, post: P2 = P2 { x: 0.0, y: 0.0 } }
+
+const BLOCK_W: f32 = 5.6
+const ROW_D: f32 = 1.95
+const ALLEY: f32 = 0.3
+const STREET: f32 = 1.05
+const EDGE: f32 = 0.8
+/// The strip in front of the houses, where the name of the app is painted.
+const APRON: f32 = 2.3
+const PLOT_Z: f32 = 0.22
+/// How many buildings a plot shows, and how many the whole city. The rest is told in words.
+const MOST_HOUSES: u64 = 60
+const MOST_IN_CITY: u64 = 300
+const MOST_FLOORS: u64 = 20
+const STOREY: f32 = 0.18
+
+fn height_of(floors: u64) -> f32 { if floors == 0 { 0.12 } else { 0.55 + std.num.min(floors, MOST_FLOORS).to_f32() * STOREY } }
+
+/// A lot in a row of a block. `right` and `front` say whether an artery can leave from it.
+@derive(Copy) struct Lot { x0: f32, x1: f32, y: f32, back: bool, right: bool, front: bool }
+
+/// `rights` and `fronts` are the buildings with an artery on each side, in the order they have to stand.
+fn plot_of(town: u64, t: Town, rights: Vec<u64>, fronts: Vec<u64>, most: u64) -> Plot {
+    let shown = [h for h in rights]
+    for h in fronts { shown.push(h) }
+    let linked = shown.len()
+    for h in 0..t.houses.len() { if shown.len() >= std.num.max(most, linked) { break }; if !shown.contains(h) { shown.push(h) } }
+    let hidden = t.houses.len() - std.num.min(shown.len(), t.houses.len())
+
+    // Three houses to a row on the average, two rows to a block, and enough of them on the sides where arteries leave.
+    // Up to three houses stand in one row.
+    let single = shown.len() <= 3 && rights.len() <= 1
+    let blocks = (std.num.max(shown.len(), 1) + 5) / 6
+    let across: u64 = 1
+    while across * across < blocks { across += 1 }
+    let deep = std.num.max((blocks + across - 1) / across, (rights.len() + 1) / 2)
+    if !single { across = std.num.max(across, (fronts.len() + 1) / 2) }
+    let per: u64 = if single { 1 } else { 2 }
+    let block_d = if single { ROW_D } else { 2.0 * ROW_D + ALLEY }
+    // The name of the app fits on the plot too, and the blocks take all the width there is.
+    let least = if single { std.num.max(shown.len(), 1).to_f32() * 2.5 } else { BLOCK_W }
+    let w = std.num.max(2.0 * EDGE + across.to_f32() * (least + STREET) - STREET, std.num.min(2.0 * EDGE + letters_width(t.name) * 1.05 + (if fronts.is_empty() { 0.0 } else { 2.2 }), 14.0))
+    let block_w = (w - 2.0 * EDGE + STREET) / across.to_f32() - STREET
+    let d = EDGE + APRON + deep.to_f32() * (block_d + STREET) - STREET
+    let pads: Vec<Solid> = []
+    let lots: Vec<Lot> = []
+    let rows = across * deep * per
+    for g in 0..rows {
+        let (col, line) = (g / per % across, g / per / across)
+        let x = EDGE + col.to_f32() * (block_w + STREET)
+        let y = EDGE + line.to_f32() * (block_d + STREET)
+        let front = g % per + 1 == per
+        if front { pads.push(Solid { x0: x - 0.18, y0: y - 0.18, z0: PLOT_Z, x1: x + block_w + 0.18, y1: y + block_d + 0.18, z1: PLOT_Z }) }
+        // The rows that arteries leave from fill first when there are few houses.
+        let need = (if col + 1 == across && rights.len() > 0 { 1u64 } else { 0 }) + (if front && line + 1 == deep { (fronts.len() + across - 1) / across } else { 0 })
+        let k = std.num.min(std.num.max(shown.len() / rows + (if (g * 7 + 3) % rows < shown.len() % rows { 1u64 } else { 0 }), need), 5)
+        if k == 0 { continue }
+        let weights = [0.75 + 0.6 * chance(town * 131 + g * 17 + i) for i in 0..k]
+        let total = weights.fold(0.0, { (a: f32, b: f32) -> f32 => a + b })
+        let left = x
+        let gap: f32 = 0.24
+        for i in 0..k {
+            let share = (block_w - gap * (k - 1).to_f32()) * weights[i] / total
+            let wide = std.num.min(share, 2.7)
+            // A lone house keeps to the side of its street.
+            let x1 = if i + 1 == k { x + block_w } else { left + wide }
+            lots.push(Lot { x0: x1 - wide, x1, y: if front { y + block_d - ROW_D } else { y }, back: !front, right: col + 1 == across && i + 1 == k, front: front && line + 1 == deep })
+            left += share + gap
+        }
+    }
+
+    let out = Plot { town, w, d, blocks: [], pads: move pads, hidden }
+    let free = Vec.filled<bool>(lots.len(), true)
+    // Arteries on the right spread over that side; the ones in front start from the right, away from the name.
+    let side = [i for i in 0..lots.len() if lots[i].right]
+    for n in 0..rights.len() {
+        let i = side[(2 * n + 1) * side.len() / (2 * rights.len())]
+        free[i] = false
+        out.build(t, rights[n], lots[i], .Some(.Right))
+    }
+    let ahead = [i for i in 0..lots.len() if lots[i].front && free[i]]
+    for n in 0..fronts.len() {
+        let i = ahead[ahead.len() - fronts.len() + n]
+        free[i] = false
+        out.build(t, fronts[n], lots[i], .Some(.Front))
+    }
+    let rest = [i for i in 0..lots.len() if free[i]]
+    rest.sort_by_key({ i => (centre_distance(lots[i], w, d) * 512.0 + 90.0 * chance(i + town * 31)).to_i64() })
+    let tall = [h for h in shown.view_of()[linked..shown.len()]]
+    tall.sort_by_key({ h => std.u64.MAX - t.houses[h].floors.len() * 1000 + h })
+    for n in 0..std.num.min(rest.len(), tall.len()) { out.build(t, tall[n], lots[rest[n]], .None) }
+    out
+}
+
+priv fn centre_distance(l: Lot, w: f32, d: f32) -> f32 {
+    ((l.x0 + l.x1) * 0.5 - w * 0.52).abs() / w + (l.y + ROW_D * 0.5 - (d - APRON) * 0.6).abs() / d
+}
+
+/// Puts a building on a lot: as deep as its row allows if an artery leaves from it, otherwise a bit less, against its street.
+priv fn Plot.build(mut p: Plot, t: Town, house: u64, l: Lot, side: Option<Side>) {
+    let floors = if house < t.houses.len() { t.houses[house].floors.len() } else { 0 }
+    let n = p.town * 1009 + house
+    let deep = if side is .Some(_) { ROW_D } else { ROW_D * (0.72 + 0.28 * chance(n)) }
+    let trim = if side is .Some(_) || l.right { 0.0 } else { (l.x1 - l.x0) * 0.12 * chance(n + 5) }
+    let y0 = if l.back && !(side is .Some(_)) { l.y } else { l.y + ROW_D - deep }
+    p.blocks.push(Block {
+        place: Place { town: p.town, house }, floors, fixed: side is .Some(_), ahead: side is .Some(.Front)
+        body: Solid { x0: l.x0, x1: l.x1 - trim, y0, y1: y0 + deep, z0: PLOT_Z, z1: PLOT_Z + height_of(floors) }
+    })
+}

@@ -1,0 +1,344 @@
+{
+  "format": 1,
+  "name": "storefront-warehouse",
+  "from": {
+    "app": "demo/storefront",
+    "type": "src/types.ts:Order",
+    "method": "",
+    "url": ""
+  },
+  "to": {
+    "app": "demo/warehouse",
+    "type": "models.py:ShipmentIn",
+    "method": "POST",
+    "url": "http://127.0.0.1:8001/shipments"
+  },
+  "port": 8787,
+  "fields": [
+    {
+      "to": "client_reference",
+      "status": "ok",
+      "required": true,
+      "kind": "text",
+      "from": ["orderNumber"],
+      "steps": [],
+      "why": "orderNumber (BL-2026-000042) is what the customer knows and matches the pattern ^[A-Z0-9][A-Z0-9/-]{2,19}$.",
+      "seen": ["to models.py:82","from src/types.ts:61"]
+    },
+    {
+      "to": "site_code",
+      "status": "ok",
+      "required": true,
+      "kind": "text",
+      "from": [],
+      "steps": [
+        {
+          "op": "const",
+          "arg": "\"VR2\"",
+          "cases": []
+        }
+      ],
+      "why": "The warehouse README says VR2 is the only open site and all goods leave from there; PD1 is closed and rejected.",
+      "seen": ["to models.py:86"]
+    },
+    {
+      "to": "service",
+      "status": "ok",
+      "required": true,
+      "kind": "choice",
+      "from": ["deliveryMethod"],
+      "steps": [
+        {
+          "op": "map",
+          "arg": "",
+          "cases": [
+            {
+              "is": "standard",
+              "then": "ECO"
+            },
+            {
+              "is": "express",
+              "then": "PRI"
+            }
+          ]
+        }
+      ],
+      "why": "ECO is 3 to 5 working days and PRI is next working day; pickup has no service so it is not mapped and nothing is sent, SDV is never used.",
+      "seen": ["to models.py:87","from src/types.ts:68"]
+    },
+    {
+      "to": "release_date",
+      "status": "ok",
+      "required": true,
+      "kind": "text",
+      "from": ["paidAt"],
+      "steps": [
+        {
+          "op": "date",
+          "arg": "dd/mm/yyyy Europe/Rome",
+          "cases": []
+        }
+      ],
+      "why": "paidAt is ISO UTC capture time and the warehouse wants dd/mm/yyyy on the Italian calendar.",
+      "seen": ["to models.py:88","from src/types.ts:86"]
+    },
+    {
+      "to": "consignee.name",
+      "status": "ok",
+      "required": true,
+      "kind": "text",
+      "from": ["deliveryAddress.lastName","deliveryAddress.firstName"],
+      "steps": [
+        {
+          "op": "join",
+          "arg": " ",
+          "cases": []
+        }
+      ],
+      "why": "Warehouse wants surname first; each part is at most 30 characters so the 70 limit holds.",
+      "seen": ["to models.py:37","from src/types.ts:25"]
+    },
+    {
+      "to": "consignee.company_name",
+      "status": "ok",
+      "required": false,
+      "kind": "text",
+      "from": ["deliveryAddress.company"],
+      "steps": [],
+      "why": "Storefront company is at most 60 characters, matching the warehouse limit of 60.",
+      "seen": ["to models.py:43","from src/types.ts:26"]
+    },
+    {
+      "to": "consignee.address",
+      "status": "ok",
+      "required": true,
+      "kind": "text",
+      "from": ["deliveryAddress.street","deliveryAddress.houseNumber"],
+      "steps": [
+        {
+          "op": "join",
+          "arg": " ",
+          "cases": []
+        }
+      ],
+      "why": "Street (max 60) plus house number (max 10) fits one line within 75 characters; house number is optional.",
+      "seen": ["to models.py:44","from src/types.ts:27"]
+    },
+    {
+      "to": "consignee.address_extra",
+      "status": "ok",
+      "required": false,
+      "kind": "text",
+      "from": ["deliveryAddress.addressLine2"],
+      "steps": [],
+      "why": "addressLine2 is at most 60 characters, matching the warehouse limit of 60.",
+      "seen": ["to models.py:47","from src/types.ts:31"]
+    },
+    {
+      "to": "consignee.postcode",
+      "status": "ok",
+      "required": true,
+      "kind": "text",
+      "from": ["deliveryAddress.postalCode"],
+      "steps": [],
+      "why": "Both sides require 4 or 5 digits.",
+      "seen": ["to models.py:48","from src/types.ts:33"]
+    },
+    {
+      "to": "consignee.town",
+      "status": "ok",
+      "required": true,
+      "kind": "text",
+      "from": ["deliveryAddress.city"],
+      "steps": [],
+      "why": "City is at most 60 characters, matching the warehouse limit of 60.",
+      "seen": ["to models.py:49","from src/types.ts:32"]
+    },
+    {
+      "to": "consignee.district",
+      "status": "ok",
+      "required": false,
+      "kind": "text",
+      "from": ["deliveryAddress.province"],
+      "steps": [],
+      "why": "Storefront already uppercases the province to two letters, matching ^[A-Z]{2}$.",
+      "seen": ["to models.py:50","from src/types.ts:35"]
+    },
+    {
+      "to": "consignee.country",
+      "status": "ok",
+      "required": true,
+      "kind": "choice",
+      "from": ["deliveryAddress.country"],
+      "steps": [
+        {
+          "op": "map",
+          "arg": "",
+          "cases": [
+            {
+              "is": "IT",
+              "then": "ITA"
+            },
+            {
+              "is": "FR",
+              "then": "FRA"
+            },
+            {
+              "is": "DE",
+              "then": "DEU"
+            },
+            {
+              "is": "AT",
+              "then": "AUT"
+            }
+          ]
+        }
+      ],
+      "why": "Warehouse takes alpha-3 codes ITA, FRA, DEU, AUT, ESP; CH has no equivalent so it is not mapped and nothing is sent.",
+      "seen": ["to models.py:51","from src/types.ts:36"]
+    },
+    {
+      "to": "consignee.phone",
+      "status": "ok",
+      "required": false,
+      "kind": "text",
+      "from": ["customer.phone"],
+      "steps": [],
+      "why": "Storefront phone is +, then 8 to 15 digits, which fits the warehouse pattern ^\\+\\d{8,15}$.",
+      "seen": ["to models.py:52","from src/types.ts:20"]
+    },
+    {
+      "to": "consignee.email",
+      "status": "ok",
+      "required": false,
+      "kind": "text",
+      "from": ["customer.email"],
+      "steps": [],
+      "why": "Both sides use the same email pattern and the storefront limit is 100, same as the warehouse.",
+      "seen": ["to models.py:53","from src/types.ts:18"]
+    },
+    {
+      "to": "rows[].article_code",
+      "status": "ok",
+      "required": true,
+      "kind": "text",
+      "from": ["lines[].sku"],
+      "steps": [
+        {
+          "op": "upper",
+          "arg": "",
+          "cases": []
+        }
+      ],
+      "why": "Catalog skus like CAF-ARA-250 are uppercase and fit ^[A-Z0-9][A-Z0-9-]{2,19}$.",
+      "seen": ["to models.py:69","from src/types.ts:43"]
+    },
+    {
+      "to": "rows[].description",
+      "status": "ok",
+      "required": true,
+      "kind": "text",
+      "from": ["lines[].title"],
+      "steps": [],
+      "why": "Catalog titles are well under the 80 character limit.",
+      "seen": ["to models.py:74","from src/types.ts:44"]
+    },
+    {
+      "to": "rows[].pieces",
+      "status": "ok",
+      "required": true,
+      "kind": "number",
+      "from": ["lines[].quantity"],
+      "steps": [],
+      "why": "Quantity is an integer from 1 to 99, within the warehouse range 1 to 999.",
+      "seen": ["to models.py:75","from src/types.ts:45"]
+    },
+    {
+      "to": "rows[].weight_kg",
+      "status": "ok",
+      "required": true,
+      "kind": "number",
+      "from": ["lines[].unitWeightGrams","lines[].quantity"],
+      "steps": [
+        {
+          "op": "multiply",
+          "arg": "",
+          "cases": []
+        },
+        {
+          "op": "scale",
+          "arg": "0.001",
+          "cases": []
+        }
+      ],
+      "why": "Warehouse wants the whole row weight in kilograms: grams per piece times pieces, times 0.001.",
+      "seen": ["to models.py:76","from src/types.ts:49"]
+    },
+    {
+      "to": "declared_value.amount",
+      "status": "ok",
+      "required": true,
+      "kind": "text",
+      "from": ["subtotalCents","discountCents"],
+      "steps": [
+        {
+          "op": "subtract",
+          "arg": "",
+          "cases": []
+        },
+        {
+          "op": "scale",
+          "arg": "0.01",
+          "cases": []
+        },
+        {
+          "op": "fixed",
+          "arg": "2",
+          "cases": []
+        }
+      ],
+      "why": "Declared value is VAT included, net of discount, without delivery, as text with two decimals.",
+      "seen": ["to models.py:64","from src/types.ts:72"]
+    },
+    {
+      "to": "declared_value.currency",
+      "status": "ok",
+      "required": true,
+      "kind": "choice",
+      "from": ["currency"],
+      "steps": [],
+      "why": "Both sides only allow EUR.",
+      "seen": ["to models.py:65","from src/types.ts:70"]
+    },
+    {
+      "to": "cash_on_delivery",
+      "status": "empty",
+      "required": false,
+      "kind": "text",
+      "from": [],
+      "steps": [],
+      "why": "Orders are always already paid (status 'paid'), so it is left out.",
+      "seen": ["to models.py:96"]
+    },
+    {
+      "to": "carrier_account",
+      "status": "empty",
+      "required": false,
+      "kind": "text",
+      "from": [],
+      "steps": [],
+      "why": "The depositor's carrier contract number is a connection setting, not in the order.",
+      "seen": ["to models.py:99"]
+    },
+    {
+      "to": "driver_notes",
+      "status": "ok",
+      "required": false,
+      "kind": "text",
+      "from": ["deliveryNote"],
+      "steps": [],
+      "why": "deliveryNote is at most 120 characters, within the warehouse limit of 140.",
+      "seen": ["to models.py:104","from src/types.ts:80"]
+    }
+  ]
+}

@@ -1,0 +1,356 @@
+{
+  "format": 1,
+  "name": "g3",
+  "from": {
+    "app": "misura/integrazione-2/app/caldaservice",
+    "type": "models.py:WorkReport",
+    "method": "",
+    "url": ""
+  },
+  "to": {
+    "app": "misura/integrazione-2/app/fatturaufficio",
+    "type": "src/types.ts:InvoiceDraftInput",
+    "method": "POST",
+    "url": "http://127.0.0.1:3002/invoice-drafts"
+  },
+  "port": 8787,
+  "fields": [
+    {
+      "to": "series",
+      "status": "confirm",
+      "required": true,
+      "kind": "choice",
+      "from": [],
+      "steps": [
+        {
+          "op": "const",
+          "arg": "\"AT\"",
+          "cases": []
+        }
+      ],
+      "why": "types.ts says AT is work at the client's premises, which is what these reports are; BN is shop counter sales.",
+      "seen": ["to src/types.ts:57"]
+    },
+    {
+      "to": "supportingDoc",
+      "status": "confirm",
+      "required": true,
+      "kind": "text",
+      "from": ["report_no"],
+      "steps": [],
+      "why": "report_no (RI-YYYY-NNNNN) is the printed document number and fits the 30-character limit.",
+      "seen": ["to src/types.ts:59","from models.py:103"]
+    },
+    {
+      "to": "clientOrder",
+      "status": "confirm",
+      "required": false,
+      "kind": "text",
+      "from": ["customer_order_no"],
+      "steps": [
+        {
+          "op": "trim",
+          "arg": "",
+          "cases": []
+        }
+      ],
+      "why": "Both are the customer's own order number, max 30 characters; the TO app rejects surrounding spaces.",
+      "seen": ["to src/types.ts:61","from models.py:75"]
+    },
+    {
+      "to": "workKind",
+      "status": "confirm",
+      "required": true,
+      "kind": "choice",
+      "from": ["job_type"],
+      "steps": [
+        {
+          "op": "map",
+          "arg": "",
+          "cases": [
+            {
+              "is": "annual_service",
+              "then": "MO"
+            },
+            {
+              "is": "breakdown",
+              "then": "MS"
+            },
+            {
+              "is": "installation",
+              "then": "NI"
+            }
+          ]
+        }
+      ],
+      "why": "WORK_KINDS has only MO, MS and NI; warranty has no code because it is not billed, so it is left unmapped and nothing is sent.",
+      "seen": ["to src/types.ts:62","from models.py:70"]
+    },
+    {
+      "to": "performedOn",
+      "status": "confirm",
+      "required": true,
+      "kind": "text",
+      "from": ["finished_at"],
+      "steps": [
+        {
+          "op": "date",
+          "arg": "yyyy-mm-dd Europe/Rome",
+          "cases": []
+        }
+      ],
+      "why": "finished_at is a UTC moment and performedOn is the Italian calendar day as YYYY-MM-DD.",
+      "seen": ["to src/types.ts:64","from models.py:80"]
+    },
+    {
+      "to": "payBy",
+      "status": "empty",
+      "required": true,
+      "kind": "text",
+      "from": [],
+      "steps": [],
+      "why": "It needs the Rome date of finished_at plus payment_days days, and no operation adds days to a date, so this can't be computed.",
+      "seen": ["to src/types.ts:66","from models.py:80"]
+    },
+    {
+      "to": "vatCode",
+      "status": "confirm",
+      "required": true,
+      "kind": "choice",
+      "from": ["vat_regime"],
+      "steps": [
+        {
+          "op": "map",
+          "arg": "",
+          "cases": [
+            {
+              "is": "ordinary",
+              "then": "V22"
+            },
+            {
+              "is": "reduced",
+              "then": "V10"
+            },
+            {
+              "is": "reverse_charge",
+              "then": "N6"
+            }
+          ]
+        }
+      ],
+      "why": "The rates match: 22%, 10% and reverse charge at 0%.",
+      "seen": ["to src/types.ts:67","from models.py:85"]
+    },
+    {
+      "to": "billTo.holder",
+      "status": "confirm",
+      "required": true,
+      "kind": "text",
+      "from": ["customer.family_name","customer.given_name"],
+      "steps": [
+        {
+          "op": "join",
+          "arg": " ",
+          "cases": []
+        }
+      ],
+      "why": "The holder is surname first, then first name, separated by a space.",
+      "seen": ["to src/types.ts:26","from models.py:43"]
+    },
+    {
+      "to": "billTo.taxCode",
+      "status": "confirm",
+      "required": false,
+      "kind": "text",
+      "from": ["customer.fiscal_code"],
+      "steps": [],
+      "why": "Both sides use the same 16-character uppercase alphanumeric pattern.",
+      "seen": ["to src/types.ts:28","from models.py:44"]
+    },
+    {
+      "to": "billTo.sdiCode",
+      "status": "empty",
+      "required": false,
+      "kind": "text",
+      "from": [],
+      "steps": [],
+      "why": "No SDI address in the work report; it would come from the customer's master data in the invoicing app.",
+      "seen": ["to src/types.ts:30"]
+    },
+    {
+      "to": "billTo.addressLine",
+      "status": "confirm",
+      "required": true,
+      "kind": "text",
+      "from": ["customer.home.street","customer.home.house_number"],
+      "steps": [
+        {
+          "op": "join",
+          "arg": " ",
+          "cases": []
+        }
+      ],
+      "why": "The address line is the street and number, like \"Via Roma 12\", taken from the home address.",
+      "seen": ["to src/types.ts:32","from models.py:34"]
+    },
+    {
+      "to": "billTo.zip",
+      "status": "confirm",
+      "required": true,
+      "kind": "text",
+      "from": ["customer.home.postal_code"],
+      "steps": [],
+      "why": "Both sides require 5 digits.",
+      "seen": ["to src/types.ts:33","from models.py:36"]
+    },
+    {
+      "to": "billTo.city",
+      "status": "confirm",
+      "required": true,
+      "kind": "text",
+      "from": ["customer.home.town"],
+      "steps": [],
+      "why": "The home town is the billing city, and it fits the 40-character limit on both sides.",
+      "seen": ["to src/types.ts:34","from models.py:37"]
+    },
+    {
+      "to": "labour.minutes",
+      "status": "empty",
+      "required": true,
+      "kind": "number",
+      "from": [],
+      "steps": [],
+      "why": "It needs finished_at minus started_at minus break_minutes, and the subtract operation can't take moments, so this can't be computed.",
+      "seen": ["to src/types.ts:39","from models.py:79"]
+    },
+    {
+      "to": "labour.hourlyRateCents",
+      "status": "confirm",
+      "required": true,
+      "kind": "number",
+      "from": ["labour_rate"],
+      "steps": [
+        {
+          "op": "scale",
+          "arg": "100",
+          "cases": []
+        },
+        {
+          "op": "round",
+          "arg": "0",
+          "cases": []
+        }
+      ],
+      "why": "labour_rate is euro per hour with VAT excluded, and the TO app wants whole euro cents.",
+      "seen": ["to src/types.ts:41","from models.py:82"]
+    },
+    {
+      "to": "callOutCents",
+      "status": "confirm",
+      "required": true,
+      "kind": "number",
+      "from": ["callout_fee"],
+      "steps": [
+        {
+          "op": "default",
+          "arg": "0",
+          "cases": []
+        },
+        {
+          "op": "scale",
+          "arg": "100",
+          "cases": []
+        },
+        {
+          "op": "round",
+          "arg": "0",
+          "cases": []
+        }
+      ],
+      "why": "callout_fee is in euro and missing when waived, while the TO app wants whole cents and 0 when not charged.",
+      "seen": ["to src/types.ts:71","from models.py:83"]
+    },
+    {
+      "to": "materials[].article",
+      "status": "confirm",
+      "required": true,
+      "kind": "text",
+      "from": ["parts[].sku"],
+      "steps": [],
+      "why": "The van stock code is the article code, max 20 characters on both sides.",
+      "seen": ["to src/types.ts:45","from models.py:57"]
+    },
+    {
+      "to": "materials[].description",
+      "status": "confirm",
+      "required": true,
+      "kind": "text",
+      "from": ["parts[].name"],
+      "steps": [],
+      "why": "The part name is the row description, max 80 characters on both sides.",
+      "seen": ["to src/types.ts:46","from models.py:58"]
+    },
+    {
+      "to": "materials[].quantity",
+      "status": "confirm",
+      "required": true,
+      "kind": "number",
+      "from": ["parts[].qty"],
+      "steps": [],
+      "why": "qty has up to 2 decimals and the TO app allows up to 3.",
+      "seen": ["to src/types.ts:48","from models.py:59"]
+    },
+    {
+      "to": "materials[].unitPriceCents",
+      "status": "confirm",
+      "required": true,
+      "kind": "number",
+      "from": ["parts[].list_price"],
+      "steps": [
+        {
+          "op": "scale",
+          "arg": "100",
+          "cases": []
+        },
+        {
+          "op": "round",
+          "arg": "0",
+          "cases": []
+        }
+      ],
+      "why": "list_price is the customer's euro price per unit before discount, and the TO app wants whole cents.",
+      "seen": ["to src/types.ts:50","from models.py:61"]
+    },
+    {
+      "to": "materials[].discountPercent",
+      "status": "confirm",
+      "required": false,
+      "kind": "number",
+      "from": ["parts[].discount"],
+      "steps": [
+        {
+          "op": "scale",
+          "arg": "100",
+          "cases": []
+        },
+        {
+          "op": "round",
+          "arg": "0",
+          "cases": []
+        }
+      ],
+      "why": "discount is a fraction in whole hundredths (0.15) and the TO app wants a whole percentage (15).",
+      "seen": ["to src/types.ts:52","from models.py:62"]
+    },
+    {
+      "to": "taxableCents",
+      "status": "empty",
+      "required": true,
+      "kind": "number",
+      "from": [],
+      "steps": [],
+      "why": "The control total must match the TO app's own sum of labour minutes, call-out and discounted rows. amount_due includes VAT and labour.minutes can't be computed, so a person or program must supply it.",
+      "seen": ["to src/types.ts:75"]
+    }
+  ]
+}

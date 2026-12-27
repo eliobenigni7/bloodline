@@ -1,0 +1,327 @@
+namespace bloodline
+
+priv fn rule(to: str, from: str, steps: Vec<Step>) -> Rule { Rule { to: to.clone(), status: "ok", required: true, kind: "unknown", from: from.split_whitespace(), steps: steps.clone() } }
+
+priv fn step(op: str, arg: str) -> Step { Step { op: op.clone(), arg: arg.clone() } }
+
+priv fn deal(fields: Vec<Rule>) -> Contract {
+    Contract { name: "t", from: End { app: "a", type: "A" }, to: End { app: "b", type: "B", method: "POST", url: "http://localhost:1/x" }, fields: fields.clone() }
+}
+
+/// What the rules make of `event`, or `to: why`.
+priv fn made_of(fields: Vec<Rule>, event: str) -> str fails { std.json.Bad } {
+    try { transform(deal(fields), std.json.Value.parse(event)?)?.encode() } catch {
+        Unfit { to, why } => "$to: $why"
+        _ => ?
+    }
+}
+
+/// One value put through one step.
+priv fn done(op: str, arg: str, v: str) -> str fails { std.json.Bad } { made_of([rule("v", "v", [step(op, arg)])], "{\"v\":$v}")? }
+
+priv fn dec(s: str) -> str { if Decimal.parse(s) is .Some(d) { d.text() } else { "no" } }
+
+test "decimals are exact and written plainly" {
+    for c in [("19.990", "19.99"), ("1.5e3", "1500"), ("1.5E-3", "0.0015"), ("-0.50", "-0.5"), ("-0", "0"), ("100", "100"), ("0.000", "0"), ("1e+2", "100"),
+        ("9223372036854775807", "9223372036854775807"), ("9223372036854775808", "no"), ("1e400", "no"), ("1e-400", "no"), ("0.1000000000000000000000", "0.1"),
+        ("", "no"), ("-", "no"), ("1.", "no"), (".5", "no"), ("1.2.3", "no"), ("1e", "no"), ("1e2e3", "no"), ("12a", "no"), ("--1", "no"), ("1e9223372036854775807", "no"), ("1e-9223372036854775808", "no")] {
+        assert dec(c.0) == c.1
+    }
+}
+
+test "scale, round and sum never touch a float" {
+    assert done("scale", "0.01", "1999")? == r#"{"v":19.99}"#
+    assert done("scale", "0.001", "335")? == r#"{"v":0.335}"#
+    assert done("scale", "100", "-19.99")? == r#"{"v":-1999}"#
+    assert done("scale", "3", "4000000000000000000")?.contains("too many digits")
+    assert done("round", "2", "2.345")? == r#"{"v":2.35}"#
+    assert done("round", "2", "-2.345")? == r#"{"v":-2.35}"#
+    assert done("round", "0", "2.4999")? == r#"{"v":2}"#
+    assert done("round", "0", "0.999999999999999999")? == r#"{"v":1}"#
+    assert made_of([rule("v", "v[]", [step("sum", "")])], r#"{"v":[0.1,0.2,-0.05]}"#)? == r#"{"v":0.25}"#
+    assert made_of([rule("v", "v[]", [step("sum", "")])], r#"{"v":[9223372036854775807,1]}"#)?.contains("too many digits")
+    assert made_of([rule("v", "v[].p", [step("sum", "")])], r#"{"v":[{"p":1},{}]}"#)?.starts_with("v: ")
+    assert done("trim", "", "1.5e3")? == "v: step trim can't work on a number"
+    assert made_of([rule("v", "v", [])], r#"{"v":1.5e3}"#)? == r#"{"v":1500}"#
+    assert made_of([rule("v", "v", [])], r#"{"v":1.50}"#)? == r#"{"v":1.50}"#
+}
+
+test "every other step" {
+    assert done("const", "{\"a\":1}", "2")? == r#"{"v":{"a":1}}"#
+    assert done("default", "7", "null")? == r#"{"v":7}"#
+    assert done("default", "7", "\"\"")? == r#"{"v":7}"#
+    assert done("default", "7", "0")? == r#"{"v":0}"#
+    assert done("text", "", "19.90")? == r#"{"v":"19.90"}"#
+    assert done("text", "", "2e2")? == r#"{"v":"200"}"#
+    assert done("text", "", "true")? == r#"{"v":"true"}"#
+    assert done("number", "", "\"19.990\"")? == r#"{"v":19.99}"#
+    assert done("number", "", "\"1,5\"")?.starts_with("v: ")
+    assert done("trim", "", "\" a \"")? == r#"{"v":"a"}"#
+    assert done("upper", "", "\"è\"")? == r#"{"v":"È"}"#
+    assert done("first_word", "", "\"Ada  King Lovelace\"")? == r#"{"v":"Ada"}"#
+    assert done("rest_words", "", "\"Ada  King Lovelace\"")? == r#"{"v":"King Lovelace"}"#
+    assert done("rest_words", "", "\"Ada\"")? == r#"{"v":""}"#
+    assert done("date", "", "\"2026-12-27T23:30:00-05:00\"")? == r#"{"v":"2026-12-27"}"#
+    assert done("date", "", "\"2026-13-27\"")?.starts_with("v: ")
+    assert done("date", "", "\"2026-12-271\"")?.starts_with("v: ")
+    assert done("unix_to_iso", "s", "1700000000")? == r#"{"v":"2023-11-14T22:13:20Z"}"#
+    assert done("unix_to_iso", "ms", "1700000000123")? == r#"{"v":"2023-11-14T22:13:20.123Z"}"#
+    assert done("unix_to_iso", "s", "1700000000000")?.starts_with("v: ")
+    assert done("iso_to_unix", "s", "\"2023-11-14T23:13:20.9+01:00\"")? == r#"{"v":1700000000}"#
+    assert done("iso_to_unix", "ms", "\"1969-12-31T23:59:59.9999Z\"")? == r#"{"v":-1}"#
+    assert done("iso_to_unix", "s", "\"2023-11-14T23:13:20\"")?.contains("time zone")
+    assert made_of([rule("v", "a b c", [step("join", " ")])], r#"{"a":"Ada","b":"","c":7}"#)? == r#"{"v":"Ada 7"}"#
+    assert made_of([rule("v", "a b", [step("join", " ")])], "{}")? == "v: a and b is missing in the event"
+    let map = Step { op: "map", cases: [Case { is: "paid", then: "PAID" }, Case { is: "1", then: "ONE" }] }
+    assert made_of([rule("v", "v", [map.clone()])], r#"{"v":1}"#)? == r#"{"v":"ONE"}"#
+    assert made_of([rule("v", "v", [map.clone()])], r#"{"v":"void"}"#)? == "v: no case for \"void\""
+    map.cases.insert(0, Case { is: "*", then: "OTHER" })?
+    assert made_of([rule("v", "v", [map.clone()])], r#"{"v":"void"}"#)? == r#"{"v":"OTHER"}"#
+    assert made_of([rule("v", "v", [map])], r#"{"v":"paid"}"#)? == r#"{"v":"PAID"}"#
+}
+
+priv fn of(kind: str, v: str) -> str fails { std.json.Bad } { made_of([Rule { kind: kind.clone(), ..rule("v", "v", []) }], "{\"v\":$v}")? }
+
+test "the result must be of the destination's kind" {
+    assert of("text", "5")? == "v: it must be a text, but the value is a number"
+    assert of("number", "\"5\"")?.starts_with("v: ")
+    assert of("flag", "\"true\"")?.starts_with("v: ")
+    assert of("moment", "1700000000")?.starts_with("v: ")
+    assert of("choice", "\"a\"")? == r#"{"v":"a"}"#
+    assert of("flag", "false")? == r#"{"v":false}"#
+}
+
+test "lists give one item per source item and repeat what is outside" {
+    let event = r#"{"id":"o1","lines":[{"sku":"A","tags":["x","y"]},{"sku":"B","note":"n","tags":[]}],"emails":[{"at":"e1"},{"at":"e2"}]}"#
+    let optional = Rule { required: false, ..rule("items[].extra.note", "lines[].note", []) }
+    assert made_of([rule("items[].sku", "lines[].sku", []), rule("items[].order", "id", []), optional, rule("items[].tags[]", "lines[].tags[]", [])], event)?
+        == r#"{"items":[{"sku":"A","order":"o1","tags":["x","y"]},{"sku":"B","order":"o1","extra":{"note":"n"},"tags":[]}]}"#
+    assert made_of([rule("items[].sku", "lines[].sku", []), rule("items[].tags", "lines[].tags[]", [step("join", "+"), step("default", "\"none\"")])], event)?
+        == r#"{"items":[{"sku":"A","tags":"x+y"},{"sku":"B","tags":"none"}]}"#
+    assert made_of([rule("mail", "emails[].at", [step("first", "")]), rule("n", "lines[].sku", [step("count", "")]), rule("skus[]", "lines[].sku", [])], event)?
+        == r#"{"mail":"e1","n":2,"skus":["A","B"]}"#
+    // A list inside one that no source fills goes to its only item; two levels into one are put one after the other.
+    assert made_of([rule("parcels[].items[].sku", "lines[].sku", []), rule("parcels[].ref", "id", [])], event)? == r#"{"parcels":[{"items":[{"sku":"A"},{"sku":"B"}],"ref":"o1"}]}"#
+    assert made_of([rule("all[]", "lines[].tags[]", [])], event)? == r#"{"all":["x","y"]}"#
+}
+
+test "what is missing" {
+    let soft = Rule { required: false, ..rule("a.b.c", "x.y", []) }
+    assert made_of([soft.clone(), rule("d", "d", [])], r#"{"d":1,"x":null}"#)? == r#"{"d":1}"#
+    assert made_of([soft], "{}")? == "{}"
+    assert made_of([rule("d", "x.y", [])], "{}")? == "d: x.y is missing in the event"
+    assert made_of([rule("d[].e", "x[].y", [])], "{}")? == "d[].e: x[] is missing in the event"
+    assert made_of([rule("d[].e", "x[].y", [])], r#"{"x":[]}"#)? == r#"{"d":[]}"#
+    assert made_of([rule("d[].e", "x[].y", [])], r#"{"x":[{"y":1},{}]}"#)? == "d[].e: x[].y is missing in the event"
+    assert made_of([rule("d[].e", "x[].y", [])], r#"{"x":{"y":1}}"#)?.contains("isn't a list")
+    assert made_of([Rule { required: false, ..rule("d[].e", "x[].y", []) }], "{}")? == "{}"
+}
+
+priv fn wrong(fields: Vec<Rule>) -> str { std.text.join(problems(deal(fields)), "\n") }
+
+test "problems: a sound contract has none, and the rest are named" {
+    let good = rule("a", "a", [])
+    assert wrong([good.clone(), Rule { required: false, status: "confirm", ..rule("z", "", []) }]) == ""
+    assert wrong([Rule { status: "confirm", ..good.clone() }, rule("b", "b", [])]) == "a is required but its rule is \"confirm\", not \"ok\""
+    assert wrong([rule("a", "a", [step("eval", "")])]) == "a: unknown step \"eval\""
+    for s in [step("scale", "x"), step("round", "-1"), step("round", "19"), step("const", "{"), step("const", "null"), step("default", ""), step("unix_to_iso", "us"), step("map", "")] {
+        assert wrong([rule("a", "a", [s.clone()])]).starts_with("a: step ")
+    }
+    assert wrong([good.clone(), good.clone()]) == "two rules fill a"
+    assert wrong([good.clone(), rule("a.b", "b", [])]) == "a and a.b can't both be filled"
+    assert wrong([rule("a.b", "b", []), rule("a[].b", "b", [])]) == "a.b and a[].b can't both be filled"
+    assert wrong([rule("ab", "b", []), good.clone(), rule("a[].b", "x[].b", [])]) == "a and a[].b can't both be filled"
+    assert wrong([rule("a[].b", "x[].b", []), rule("a[].c", "y[].c", [])]) == "a[] is filled from two different lists, x[] and y[]"
+    assert wrong([rule("a[].b", "x[].b", []), rule("a[].c[].d", "x[].y[].d", []), rule("a[].e", "e", [])]) == ""
+    assert wrong([rule("a", "x[].b", [])]) == "a is one value but x[].b is a list: add first, join, count or sum"
+    assert wrong([rule("a", "x[].b", [step("sum", "")]), rule("b", "x[].b c", [step("join", ",")])]) == ""
+    for p in ["a..b", "[].a", "a[0]", "a[]b", ".a", "a[", ""] { assert wrong([rule(p, "a", [])]) == "\"$p\" is not a path" }
+    assert wrong([Rule { kind: "date", ..good.clone() }]) == "a: unknown kind \"date\""
+    assert wrong([rule("a", "", [])]) == "a has neither a source nor a constant"
+    let c = deal([good])
+    c.format = 2
+    c.port = 0
+    c.to.method = "GET"
+    c.to.url = "ftp://x"
+    assert problems(c).len() == 4
+    for u in ["", "http://", "http:///x", "https://a b/", "HTTP//x", "javascript:1"] {
+        c.to.url = u.clone()
+        assert problems(c).len() == 4
+    }
+}
+
+test "what follows a try" {
+    assert after(200, 1) == .Sent && after(204, 9) == .Sent
+    for s in [0u16, 408, 425, 429, 500, 503] { assert after(s, 1) == .Again { wait_ms: 1000 } }
+    for s in [301u16, 302, 400, 401, 409, 422] { assert after(s, 1) == .Failed }
+    assert after(500, 4) == .Again { wait_ms: 8000 }
+    assert after(500, 10) == .Again { wait_ms: 300000 }
+    assert after(500, MAX_TRIES) == .Failed
+    let total: i64 = 0
+    for t in 1..MAX_TRIES { if after(0, t) is .Again { wait_ms } { total += wait_ms } }
+    assert total > 23 * 3600000 && total < 25 * 3600000
+}
+
+test "the queue keeps an event once and knows its state" {
+    let path = "events.db"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        assert store(path, "k1", "{}")? is .New
+        assert store(path, "k1", "{}")? is .Same
+        assert store(path, "k1", "{ }")? is .Other
+        assert text_at(next_due(path)?, 0, 0) == "k1"
+        settle(path, "k1", .Again { wait_ms: 60000 }, 1, Reached { status: 503, why: "busy" })?
+        assert next_due(path)?.is_empty()
+        assert store(path, "k2", "[1.0]")? is .New
+        assert text_at(next_due(path)?, 0, 1) == "[1.0]"
+        settle(path, "k2", .Failed, 1, Reached { status: 422, why: "no" })?
+        set_up(path)?
+        assert std.json.encode(queue(path, "'pending', 'failed'")?) == r#"{"counts":{"pending":1,"sent":0,"failed":1},"latest":[{"key":"k2","state":"failed","tries":1,"error":"no"},{"key":"k1","state":"pending","tries":1,"error":"busy"}]}"#
+    }
+}
+
+test "the tally and the news follow what happens, and failed events go back" {
+    let path = "events.db"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        for k in ["a", "b", "c"] { let _ = store(path, k, "{}")? }
+        settle(path, "a", .Sent, 1, Reached { status: 200, why: "" })?
+        settle(path, "b", .Failed, 1, Reached { status: 422, why: "no" })?
+        settle(path, "c", .Again { wait_ms: 1000 }, 1, Reached { status: 0, why: "no answer" })?
+        assert put_back(path, "a", 0, 1)? == 0 && put_back(path, "", now_ms(), 1)? == 1 && put_back(path, "", now_ms(), 1)? == 0
+        settle(path, "b", .Failed, 1, Reached { status: 422, why: "no" })?
+        assert put_back(path, "b", 0, 1)? == 1
+        let db = open(path, 1)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("delete from events where id = 3")?
+        let rows = db.query("select state, key from news order by id")?
+        assert std.text.join(["${text_at(rows, i, 0)} ${text_at(rows, i, 1)}" for i in 0..rows.len()], ", ") == "new a, new b, new c, sent a, failed b, again c, pending b, failed b, pending b"
+        let n = counts_in(db.query("select state, n from tally")?)
+        assert n.pending == 1 && n.sent == 1 && n.failed == 0
+    }
+}
+
+priv fn by_hand(path: str, sql: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, 1)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "every start counts the events again" {
+    let path = "events.db"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        let _ = store(path, "a", "{}")?
+        // As a set-up cut short, followed by a version that knows nothing of the tally.
+        for t in ["new", "moved", "tried", "gone"] { by_hand(path, "drop trigger events_$t")? }
+        let _ = store(path, "b", "{}")?
+        settle(path, "a", .Sent, 1, Reached { status: 200, why: "" })?
+        set_up(path)?
+        let n = queue(path, "'sent'")?.counts
+        assert n.pending == 1 && n.sent == 1 && n.failed == 0
+        let _ = store(path, "c", "{}")?
+        assert queue(path, "'sent'")?.counts.pending == 2
+    }
+}
+
+test "an event that takes the id of a deleted one isn't taken for sent" {
+    let path = "events.db"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        let _ = store(path, "gone", "{}")?
+        by_hand(path, "delete from events")?
+        let _ = store(path, "next", "{}")?
+        settle(path, "gone", .Sent, 1, Reached { status: 200, why: "" })?
+        assert text_at(next_due(path)?, 0, 0) == "next"
+    }
+}
+
+test "a contract that can't be used changes nothing and is read again" {
+    provide { std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let c = pair([step("join", " ")])
+        write_contract(dir, c)?
+        let f = InForce { contract: c.clone() }
+        // Long after the file was written.
+        std.sys.Clock.Test.advance(std.time.seconds(5000000000))
+        f.look_again(dir, 8787)
+        assert f.contract == c && f.seen is .Some && f.said == ""
+        std.sys.write_text("$dir/contract.json", "{\"format\":")?
+        f.look_again(dir, 8787)
+        assert f.contract == c && f.seen is .None && f.said.contains("can't be used")
+        c.fields[0].status = "empty"
+        c.fields[0].required = false
+        c.fields.push(rule("w", "a", []))
+        write_contract(dir, c)?
+        // Just written: another write could leave the same time.
+        std.sys.Clock.Test.reset()
+        f.look_again(dir, 8787)
+        assert f.contract == c && f.seen is .None && f.said == ""
+    }
+}
+
+test "what a running process says of the contract on disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        assert remark("d", 8787).contains("can't be used") && remark("d", 8787).contains("cannot read")
+        let c = pair([step("join", " ")])
+        write_contract("d", c)?
+        assert remark("d", 8787) == "" && usable("d")? == c
+        assert remark("d", 8000).contains("port 8787")
+        c.to.url = "x"
+        write_contract("d", c)?
+        assert remark("d", 8787).contains("can't be used") && remark("d", 8787).contains("to.url")
+    }
+}
+
+priv fn two(steps: Vec<Step>) -> Rule { rule("v", "a b", steps) }
+
+priv fn pair(steps: Vec<Step>) -> Contract {
+    Contract { name: "t", from: End { app: "a", type: "A" }, to: End { app: "b", type: "B", method: "POST", url: "http://127.0.0.1/b" }, fields: [two(steps)] }
+}
+
+test "arithmetic over several sources is exact and needs them all" {
+    assert made_of([two([step("multiply", "")])], r#"{"a":335,"b":3}"#)? == r#"{"v":1005}"#
+    assert made_of([two([step("subtract", "")])], r#"{"a":0.3,"b":0.1}"#)? == r#"{"v":0.2}"#
+    assert made_of([two([step("add", "")])], r#"{"a":0.1,"b":0.2}"#)? == r#"{"v":0.3}"#
+    assert made_of([two([step("subtract", "")])], r#"{"a":3998}"#)? == "v: a and b is missing in the event"
+    assert made_of([two([step("multiply", "")])], r#"{"a":4000000000000000000,"b":3}"#)?.contains("too many digits")
+    assert made_of([rule("r[].kg", "l[].g l[].n", [step("multiply", ""), step("scale", "0.001")])], r#"{"l":[{"g":335,"n":3},{"g":1,"n":2}]}"#)? == r#"{"r":[{"kg":1.005},{"kg":0.002}]}"#
+    assert done("fixed", "2", "19.9")? == r#"{"v":"19.90"}"# && done("fixed", "2", "5")? == r#"{"v":"5.00"}"# && done("fixed", "2", "-0.005")? == r#"{"v":"-0.01"}"# && done("fixed", "0", "2.5")? == r#"{"v":"3"}"#
+}
+
+test "a day is told where it's lived" {
+    let rome = "dd/mm/yyyy Europe/Rome"
+    for c in [("2026-07-14T23:30:00Z", "15/07/2026"), ("2026-12-18T10:42:07.000Z", "18/12/2026"), ("2026-12-31T23:00:00Z", "01/01/2027"), ("2026-12-31T22:59:59Z", "31/12/2026")
+        // Clocks change on 29 March and 25 October 2026, at 01:00 UTC.
+        , ("2026-03-28T22:59:59Z", "28/03/2026"), ("2026-03-28T23:00:00Z", "29/03/2026"), ("2026-03-29T22:00:00Z", "30/03/2026"), ("2026-10-24T22:00:00Z", "25/10/2026"), ("2026-10-25T22:30:00Z", "25/10/2026"), ("2026-10-25T23:00:00Z", "26/10/2026"), ("2026-07-14", "14/07/2026")] {
+        assert done("date", rome, "\"${c.0}\"")? == "{\"v\":\"${c.1}\"}"
+    }
+    assert done("date", "yyyy.mm.dd -03:30", "\"2026-01-01T03:29:00Z\"")? == r#"{"v":"2025.12.31"}"#
+    assert done("date", "mm/dd/yyyy", "\"2026-12-27T23:30:00Z\"")? == r#"{"v":"12/27/2026"}"#
+    assert done("date", rome, "\"2026-12-27T23:30:00\"")?.starts_with("v: its day") && done("date", rome, "\"1999-07-01T00:00:00Z\"")?.starts_with("v: its day")
+    for good in ["yyyy-mm-dd", "ddmmyyyy", rome, "dd.mm.yyyy +02:00", "yyyy-mm-dd UTC"] { assert is_day_form(good) }
+    for bad in ["dd/mm", "dd/mm/yyyy America/New_York", "dd/mm/yyyy hh", "dd/mm/yyyy  UTC", "dd/dd/mm/yyyy", "yyyy-mm-dd +25:00"] { assert !is_day_form(bad) }
+}
+
+test "several sources need a step that puts them together" {
+    assert problems(pair([]))[0] == "v has 2 sources but no step that puts them together"
+    assert problems(pair([step("multiply", "")])).is_empty()
+    assert problems(pair([step("scale", "2"), step("multiply", "")])).len() == 1
+}
+
+fn told(body: str) -> str { answered(422, std.bytes.of_str(body)).why }
+
+test "a refusal is told in words, whatever the destination writes" {
+    let fast = r#"{"detail":[{"type":"literal_error","loc":["body","consignee","country"],"msg":"Input should be 'ITA' or 'FRA'","input":"CHE"},{"loc":["body","rows",0,"pieces"],"msg":"Field required","input":{"a":1}}]}"#
+    assert told(fast) == "the destination answered 422: consignee.country: Input should be 'ITA' or 'FRA', but it got \"CHE\"; rows[].pieces: Field required\n$fast"
+    assert told(r#"{"errors":["a: x","b: y","c: z","d: w"]}"#).starts_with("the destination answered 422: a: x; b: y; c: z; and 1 more\n")
+    assert told(r#"{"error":{"message":"no\u001b[31m\npe"}}"#).starts_with("the destination answered 422: no pe\n")
+    assert told("plain") == "the destination answered 422: plain" && told("") == "the destination answered 422"
+    for odd in ["[]", "null", r#"{"detail":[]}"#, r#"{"detail":[{"loc":3,"msg":[]}]}"#] { assert told(odd) == "the destination answered 422: $odd" }
+    let deep = r#"{"error":"#.repeat(30000)
+    assert told(deep).len() < 2500 && told("{\"detail\":\"${"x".repeat(90000)}\"}").len() < 2700
+    assert answered(201, std.bytes.of_str("{\"error\":\"no\"}")).why == ""
+}

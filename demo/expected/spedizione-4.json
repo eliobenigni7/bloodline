@@ -1,0 +1,25 @@
+{
+  "client_reference": "$ORDER.orderNumber",
+  "site_code": "VR2",
+  "service": "PRI",
+  "release_date": "15/07/2026",
+  "consignee": {
+    "name": "von der Heide Hans-Jürgen",
+    "company_name": "Weiß & Söhne GmbH",
+    "address": "Große Hamburger Straße 17",
+    "address_extra": "Hinterhaus, 2. OG",
+    "postcode": "10115",
+    "town": "Berlin",
+    "country": "DEU",
+    "phone": "+493055501234",
+    "email": "hj.vonderheide@example.com"
+  },
+  "rows": [
+    { "article_code": "TAZ-GRE-02", "description": "Tazza in gres, blu notte", "pieces": 3, "weight_kg": 1.005 },
+    { "article_code": "CAF-ARA-250", "description": "Caffè Arabica in grani 250 g", "pieces": 3, "weight_kg": 0.804 },
+    { "article_code": "CUC-OLI-30", "description": "Cucchiaio in legno d'ulivo 30 cm", "pieces": 9, "weight_kg": 0.63 },
+    { "article_code": "PEN-GHI-28", "description": "Padella in ghisa 28 cm", "pieces": 7, "weight_kg": 20.335 },
+    { "article_code": "TOV-LIN-180", "description": "Tovaglia in lino 180x140", "pieces": 10, "weight_kg": 7.2 }
+  ],
+  "declared_value": { "amount": "1424.92", "currency": "EUR" }
+}

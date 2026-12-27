@@ -1,0 +1,289 @@
+namespace bloodline
+
+priv fn link(links: Vec<Link>, to: str) -> str {
+    for l in links { if l.to == to { return "${l.verdict} ${if l.guesses.is_empty() { "" } else { l.guesses[0].from.clone() }}" } }
+    "absent"
+}
+
+test "splits names into shared words" {
+    assert std.text.join(words_of(Lexicon.new(), "shippingAddress.zipCode").words, " ") == "ship address postcode"
+    assert std.text.join(words_of(Lexicon.new(), "orderID").words, " ") == "order id"
+    assert words_of(Lexicon.new(), "weight_kg").unit == "kg"
+}
+
+test "flattens inheritance, aliases, lists and cycles" {
+    let app = App.new()
+    read_ts(mut app, "interface Base { id: string; secret: string }\ntype Kind = 'a' | 'b'\ninterface Order extends Omit<Base, 'secret'> { kind: Kind; items: Item[]; meta: Record<string, unknown> }\ninterface Item { qty: number; order: Order }", "a.ts")
+    let out = ""
+    for l in leaves(app, "Order") { out.push("${l.path}:${l.sort} ") }
+    assert out == "id:Sort.Text kind:Sort.Choice items[].qty:Sort.Number items[].order:Sort.Unknown meta:Sort.Unknown "
+}
+
+test "links what is clear, asks when two sources tie, never invents" {
+    let a = App.new()
+    read_ts(mut a, "interface Order { customerEmail: string; shippingAddress: Addr; billingAddress: Addr }\ninterface Addr { city: string }", "a.ts")
+    let b = App.new()
+    read_py(mut b, "class Parcel(BaseModel):\n    client_email: str\n    city: str\n    insurance_policy: str\n", "b.py")
+    let links = propose(leaves(a, "Order"), "Order", leaves(b, "Parcel"), "Parcel")
+    assert link(links, "client_email") == "Verdict.Ask customerEmail"
+    assert link(links, "city").starts_with("Verdict.Ask")
+    assert link(links, "insurance_policy") == "Verdict.Missing "
+}
+
+test "sharing only the parent isn't a match" {
+    let a = App.new()
+    read_ts(mut a, "interface Customer { billing_address_id: string; address: Addr }\ninterface Addr { address_1: string; province: string }", "a.ts")
+    let b = App.new()
+    read_py(mut b, "class CustomerCreate(BaseModel):\n    billing_address: Where\nclass Where(BaseModel):\n    line1: str\n    state: str\n", "b.py")
+    let links = propose(leaves(a, "Customer"), "Customer", leaves(b, "CustomerCreate"), "CustomerCreate")
+    assert link(links, "billing_address.line1").ends_with("address.address_1")
+    assert link(links, "billing_address.state").ends_with("address.province")
+}
+
+test "fills external ids and full names from what the source has" {
+    let a = App.new()
+    read_ts(mut a, "interface Customer { id: string; first_name: string; last_name: string; groups: Group[] }\ninterface Group { id: string; name: string }", "a.ts")
+    let b = App.new()
+    read_py(mut b, "class ClientCreate(BaseModel):\n    external_id: str\n    name: str\n", "b.py")
+    let links = propose(leaves(a, "Customer"), "Customer", leaves(b, "ClientCreate"), "ClientCreate")
+    assert link(links, "external_id") == "Verdict.Ask id"
+    assert link(links, "name").ends_with("first_name") || link(links, "name").ends_with("last_name")
+}
+
+/// Leaves from `path:kind` words, where kind is one letter of the sort (`t` when missing).
+fn made(list: str) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    for w in list.split_whitespace() {
+        let p = w.split(":")
+        let sort = match (if p.len() > 1 { p[1].clone() } else { "t" }) {
+            "n" => Sort.Number
+            "f" => Sort.Flag
+            "m" => Sort.Moment
+            "c" => Sort.Choice
+            _ => Sort.Text
+        }
+        out.push(Leaf { path: p[0].clone(), sort, file: "x.ts", line: 1 })
+    }
+    out
+}
+
+fn check(from: str, from_type: str, to: str, to_type: str, want: str) {
+    let links = propose(made(from), from_type, made(to), to_type)
+    for w in want.split_whitespace() {
+        let p = w.split("=")
+        assert link(links, p[0]) == "Verdict.${p[1]} ${if p.len() > 2 { p[2] } else { "" }}"
+    }
+}
+
+test "crm contact to payroll employee" {
+    check("id email mobile first_name last_name home_city home_state status:c birth_date:m", "Contact",
+        "id work_phone full_name city_of_birth date_of_birth:m tax_id state:c external_id external_source", "EmployeeCreate",
+        "id=Missing external_source=Missing full_name=Ask=first_name date_of_birth=Ask=birth_date tax_id=Missing external_id=Ask=id state=Ask=status")
+}
+
+test "state is a region next to a city and a status elsewhere" {
+    check("site.city site.province phase:c status:c", "Job", "address.town address.state", "VisitCreate", "address.state=Ask=site.province")
+    check("city province status:c", "Job", "state:c", "JobUpdate", "state=Ask=status")
+}
+
+test "dates pair by what happened, not by being dates" {
+    check("shipped_at:m created_at:m delivery_date:m", "Shipment", "dispatch_date:m delivered_at:m returned_at:m expires_at:m", "ShipmentUpdate",
+        "dispatch_date=Ask=shipped_at delivered_at=Ask=delivery_date returned_at=Missing expires_at=Missing")
+}
+
+test "a different owner or a deeper list is never sure" {
+    check("dispute.payment_id lines[].tracking_number", "Refund", "payment_id tracking_number", "RefundCreate", "payment_id=Ask=dispute.payment_id tracking_number=Ask=lines[].tracking_number")
+    check("shipping_address.city", "Order", "billing_address.city", "Customer", "billing_address.city=Ask=shipping_address.city")
+    check("employee.email", "Shift", "customer.email", "VisitCreate", "customer.email=Ask=employee.email")
+}
+
+test "common names need the same kind of record" {
+    check("name status:c amount:n", "Invoice", "name status:c amount:n", "Warehouse", "name=Ask=name status=Ask=status amount=Ask=amount")
+    check("name status:c amount:n", "Invoice", "name status:c amount:n", "InvoiceCreate", "name=Sure=name status=Sure=status amount=Sure=amount")
+    check("description", "InvoiceLine", "description", "Invoice", "description=Ask=description")
+}
+
+test "ids belong to their system" {
+    check("id team_id product_id", "Ticket", "team_id product_id created_by idempotency_key", "CaseCreate",
+        "team_id=Ask=team_id product_id=Sure=product_id created_by=Missing idempotency_key=Ask=id")
+    check("id client_id", "Project", "customer_id", "MatterCreate", "customer_id=Ask=client_id")
+}
+
+test "a person's title is a job, a document's title is its name" {
+    check("title first_name", "Employee", "title", "Contract", "title=Ask=title")
+    check("title", "Document", "name", "DocumentCreate", "name=Ask=title")
+}
+
+test "units change the value: known ones convert, unknown ones ask" {
+    let links = propose(made("weight_kg:n fee_cents:n length:n"), "Parcel", made("weight_grams:n fee:n length_cm:n"), "ParcelCreate")
+    assert link(links, "weight_grams") == "Verdict.Sure weight_kg" && links[0].convert == "kg -> g"
+    assert link(links, "fee") == "Verdict.Ask fee_cents" && links[1].convert == "minor units -> ?"
+    assert link(links, "length_cm") == "Verdict.Ask length" && links[2].convert == "? -> cm"
+}
+
+test "comments support a guess, state units and warn" {
+    let from = made("po_box_ref:t total:n legacy_code:t")
+    from[1].doc = "Grand total, in cents."
+    let to = made("dossier:t total:n legacy_code:t")
+    to[0].doc = "Set to the PO box ref of the sender"
+    to[2].doc = "Deprecated, do not use."
+    let links = propose(from, "Letter", to, "LetterCreate")
+    assert link(links, "dossier") == "Verdict.Ask po_box_ref" && links[0].guesses[0].why == "comment mentions it"
+    assert links[1].convert == "minor units -> ?" && link(links, "total") == "Verdict.Ask total"
+    assert link(links, "legacy_code") == "Verdict.Ask legacy_code"
+}
+
+test "says why, and what is required" {
+    let from = made("province city phone")
+    from[2].optional = true
+    let to = made("state city phone vat_number")
+    to[1].optional = true
+    let links = propose(from, "Address", to, "AddressCreate")
+    assert links[0].guesses[0].why == "synonym: state/province" && links[1].guesses[0].why == "same name"
+    assert links[2].guesses[0].why.contains("may be empty")
+    assert links[3].required && !links[1].required && links[3].verdict == "Verdict.Missing"
+}
+
+test "an event is read as the one record it wraps" {
+    check("event sent_at:m booking.id booking.title booking.starts_at:m booking.guest.email booking.guest.name booking.room booking.notes booking.seats:n", "BookingWebhook",
+        "external_id title guest_email start_date:m", "ReservationCreate", "external_id=Ask=booking.id title=Ask=booking.title guest_email=Sure=booking.guest.email start_date=Ask=booking.starts_at")
+}
+
+/// Pairs that look alike but may differ in some business: none may come out sure. `values | type | values | type`.
+const NOT_SURE: str = """
+sale_price:n | Product | purchase_price:n | ProductUpdate
+tax_rate:n | Invoice | tax_price:n | InvoiceUpdate
+last_login:m | User | family_login:m first_login:m | UserUpdate
+vat_amount:n | Import | duty_amount:n | ImportUpdate
+is_archived:f | Product | disabled:f is_disabled:f | ProductUpdate
+issue_number | Invoice | case_number | InvoiceUpdate
+article_title | Post | item_title | PostUpdate
+ordered_at:m | Order | created_at:m | OrderUpdate
+is_primary:f | Address | is_current:f is_preferred:f | AddressUpdate
+current_salary:n | Candidate | preferred_salary:n salary:n | CandidateUpdate
+discount_percent:n | Order | discount_cents:n discount:n | OrderUpdate
+appointment_date:m | Visit | appointment_time:m | VisitUpdate
+issue_date:m | Invoice | ticket_date:m issued_at:m | InvoiceUpdate
+客户_name | Order | 商品_name | OrderUpdate
+año:n | Coche | niño:n | CocheUpdate
+id | Order | external_id | CustomerCreate
+id | OrderLine | external_id | OrderCreate
+parent_name | Category | name | CategoryUpdate
+company_id | Contact | business_id | ContactUpdate
+estimated_delivery:m | Shipment | delivery:m actual_delivery:m | ShipmentUpdate
+country | Address | country_code | AddressUpdate
+delivery_address.city | Order | billing_address.city city | OrderUpdate
+name status:c created_at:m description metadata | Order | name status:c created_at:m description metadata | CustomerCreate
+delivery_address.city billing_address.city | Order | city | AddressCreate
+delivery_address.city billing_city | Order | city | AddressCreate
+delivery_address.city options[].zones[].city | Order | city | AddressCreate
+currency subscription.currency | Order | currency | SaleCreate
+shipping_address.city | Order | billing_address.city | Customer
+city | ShippingAddress | billing_address.city | Customer
+sender.email | Parcel | email | RecipientCreate
+seller.email | Order | email | BuyerCreate
+parent.email previous.currency | Student | email currency | StudentUpdate
+previous.status:c | Order | previous.status:c | CustomerCreate
+lines[].currency | Order | currency | SaleCreate
+shipping.address.city | Order | billing.address.city | Customer
+price:n title | OrderLine | shipping_lines[].price:n shipping_lines[].title | Order
+status:c | PurchaseOrder | status:c | Order
+delivery_address.status:c total:n | Order | status:c | AddressCreate
+line1 | Factory | address_1 | FactoryUpdate
+tag emails | Post | tags email | PostUpdate
+address1 | Site | address2 address | SiteUpdate
+id team_id created_by | Task | team_id created_by | TaskUpdate
+price:n | OrderLine | line_price:n | OrderLineUpdate
+items[].id | Order | items[].id | OrderUpdate
+tags[] | Post | tags | PostUpdate
+level:n paid:c | Order | level:c paid:f | OrderUpdate
+telephone tel | Contact | phone | ContactUpdate
+phone | Contact | tel telephone | ContactUpdate
+"""
+
+fn cases() -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for l in NOT_SURE.lines() { if l.contains("|") { out.push(l.split(" | ")) } }
+    out
+}
+
+test "words that may differ somewhere are never sure" {
+    for c in cases() {
+        for l in propose(made(c[0]), c[1], made(c[2]), c[3]) {
+            let wrong = if l.verdict == "Verdict.Sure" { "${l.to} <- ${l.guesses[0].from}" } else { "" }
+            assert wrong == ""
+        }
+    }
+}
+
+test "the order of the source fields changes nothing" {
+    for c in cases() {
+        let from = made(c[0])
+        from.push(Leaf { path: "town", sort: .Text, file: "x.ts", line: 1 })
+        from.push(Leaf { path: "city", sort: .Text, file: "x.ts", line: 1 })
+        let back: Vec<Leaf> = []
+        for i in 0..from.len() {
+            let l = from[from.len() - 1 - i]
+            back.push(Leaf { path: l.path.clone(), sort: l.sort, file: "x.ts", line: 1 })
+        }
+        let to = made("${c[2]} town city municipality")
+        assert std.json.encode(propose(from, c[1], to, c[3])) == std.json.encode(propose(back, c[1], to, c[3]))
+    }
+}
+
+test "the same words for the same record are sure" {
+    check("phone qty:n zip surname shipped_at:m order_number dob:m 価格:n", "Order",
+        "telephone quantity:n postal_code last_name shipped_timestamp:m number date_of_birth:m 価格:n", "OrderUpdate",
+        "telephone=Sure=phone quantity=Sure=qty postal_code=Sure=zip last_name=Sure=surname shipped_timestamp=Sure=shipped_at number=Sure=order_number date_of_birth=Sure=dob 価格=Sure=価格")
+    check("customer.name customer.email items[].sku", "Order", "customer_name customer_email items[].sku", "InvoiceCreate",
+        "customer_name=Sure=customer.name customer_email=Sure=customer.email items[].sku=Sure=items[].sku")
+    check("id", "Customer", "external_id", "CustomerCreate", "external_id=Sure=id")
+}
+
+test "an identical name beats a synonym" {
+    check("city town", "Order", "town city", "OrderUpdate", "town=Sure=town city=Sure=city")
+}
+
+test "the stronger of two claims stays sure" {
+    check("phone", "Contact", "phone telephone", "ContactUpdate", "phone=Sure=phone telephone=Ask=phone")
+}
+
+test "the record's id in the source comes before the source's own" {
+    check("id customer_id", "Order", "external_id", "CustomerCreate", "external_id=Ask=customer_id")
+    check("id customer.id total:n", "Order", "external_id", "CustomerCreate", "external_id=Ask=customer.id")
+}
+
+test "a person's title isn't a name, and a percentage isn't money" {
+    let job = propose(made("first_name title"), "Employee", made("headline"), "DocumentCreate")
+    assert job[0].guesses[0].why.contains("related") && job[0].guesses[0].score < 0.7
+    check("discount_percent:n", "Order", "discount_cents:n", "OrderUpdate", "discount_cents=Missing")
+}
+
+test "every related word can be reached" {
+    let lex = Lexicon.new()
+    for w in NEAR.split_whitespace() { assert canon(lex, w) == w }
+}
+
+test "a lone value that means the same anywhere is sure" {
+    check("delivery_address.city delivery_address.zip delivery_address.address_1 total:n number", "Order", "city postal_code address_line1", "AddressCreate",
+        "city=Sure=delivery_address.city postal_code=Sure=delivery_address.zip address_line1=Sure=delivery_address.address_1")
+    check("currency customer_id tracking_number", "Order", "currency customer_id labels[].tracking_number", "SaleCreate",
+        "currency=Sure=currency customer_id=Sure=customer_id labels[].tracking_number=Sure=tracking_number")
+}
+
+test "a record's own values are sure in the same kind of record" {
+    check("description quantity:n", "OrderLine", "lines[].description lines[].quantity:n", "Order",
+        "lines[].description=Sure=description lines[].quantity=Sure=quantity")
+}
+
+test "a rival elsewhere doesn't matter when nothing is missing" {
+    check("customer.name warehouse.name", "Order", "customer_name", "InvoiceCreate", "customer_name=Sure=customer.name")
+    check("customer.name customer.city warehouse.name warehouse.city", "Order", "name", "CustomerCreate", "name=Sure=customer.name")
+    check("customer.email warehouse.email", "Order", "customer.email", "InvoiceCreate", "customer.email=Sure=customer.email")
+    check("customer.first_name billing.first_name", "ShopOrder", "first_name", "ShopCustomer", "first_name=Sure=customer.first_name")
+    check("name employer.name", "Customer", "customer_name", "InvoiceCreate", "customer_name=Sure=name")
+}
+
+test "a wrapped record keeps its own values" {
+    check("event booking.id booking.status:c booking.notes booking.ends_at:m", "Webhook", "external_id status:c", "BookingUpdate", "external_id=Sure=booking.id status=Sure=booking.status")
+}

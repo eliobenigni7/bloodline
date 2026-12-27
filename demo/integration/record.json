@@ -1,0 +1,57 @@
+{
+  "id": "72fd6d18-9fba-4b0b-95de-6548006dfbff",
+  "orderNumber": "BL-2026-000001",
+  "status": "paid",
+  "customer": {
+    "id": "cus_9787aa24",
+    "firstName": "Laura",
+    "lastName": "Conti",
+    "email": "laura.conti@example.com",
+    "phone": "+393471234567"
+  },
+  "deliveryAddress": {
+    "firstName": "Laura",
+    "lastName": "Conti",
+    "street": "Via Garibaldi",
+    "houseNumber": "8",
+    "addressLine2": "Scala B, interno 5",
+    "city": "Parma",
+    "postalCode": "43121",
+    "province": "PR",
+    "country": "IT"
+  },
+  "billingAddress": {
+    "firstName": "Laura",
+    "lastName": "Conti",
+    "street": "Via Garibaldi",
+    "houseNumber": "8",
+    "addressLine2": "Scala B, interno 5",
+    "city": "Parma",
+    "postalCode": "43121",
+    "province": "PR",
+    "country": "IT"
+  },
+  "deliveryMethod": "standard",
+  "lines": [
+    {
+      "productId": "prod_3hd8",
+      "sku": "TAZ-GRE-02",
+      "title": "Tazza in gres, blu notte",
+      "quantity": 2,
+      "unitPriceCents": 1999,
+      "unitWeightGrams": 335
+    }
+  ],
+  "currency": "EUR",
+  "subtotalCents": 3998,
+  "discountCents": 0,
+  "deliveryFeeCents": 590,
+  "totalCents": 4588,
+  "payment": {
+    "method": "card",
+    "transactionId": "txn_5Rk20Qa1"
+  },
+  "deliveryNote": "Suonare due volte, citofono Conti",
+  "createdAt": 1798393874912,
+  "paidAt": "2026-12-18T10:42:07.000Z"
+}

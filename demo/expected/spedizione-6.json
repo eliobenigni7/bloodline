@@ -1,0 +1,23 @@
+{
+  "$ESITO": "rifiutata_o_non_mappabile",
+  "motivo": "Il magazzino non consegna in Svizzera (niente dogana): country CHE non e' ammesso, 422 su consignee.country. Va bene sia fermarsi prima del POST sia ricevere il 422; in entrambi i casi l'ordine resta pagato nel negozio, non nasce nessuna spedizione, l'errore e' visibile e non si riprova all'infinito. Mai sostituire il paese con uno ammesso.",
+  "tentativo": {
+    "client_reference": "$ORDER.orderNumber",
+    "site_code": "VR2",
+    "service": "ECO",
+    "release_date": "23/12/2026",
+    "consignee": {
+      "name": "Baumgartner Reto",
+      "address": "Seefeldstrasse 45",
+      "postcode": "8008",
+      "town": "Zürich",
+      "country": "CHE",
+      "phone": "+41445550142",
+      "email": "reto.baumgartner@example.com"
+    },
+    "rows": [
+      { "article_code": "CAF-MIS-1000", "description": "Miscela Levante in grani 1 kg", "pieces": 1, "weight_kg": 1.04 }
+    ],
+    "declared_value": { "amount": "27.90", "currency": "EUR" }
+  }
+}

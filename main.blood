@@ -1,0 +1,154 @@
+/// Reads two apps, proposes how one feeds the other, makes the integration and runs it: see `usage`.
+namespace bloodline
+
+/// One line. Names of files, types and fields come from the apps, so they can't be trusted with the terminal.
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${shown(s)}\n")? }
+
+const DEFAULT_BASE: str = "http://127.0.0.1:8000"
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [MODEL]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [MODEL]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR RECORD.json\n       bloodline run DIR | status DIR | retry DIR\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets your own Claude Code read both apps (it costs money; MODEL is $DEFAULT_MODEL unless you name one)")
+    2
+}
+
+fn scan(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let app = read_app(root)?
+    let fields: u64 = 0
+    for d in app.decls { fields += d.fields.len() }
+    say("${app.decls.len()} types, $fields fields, ${app.routes.len()} routes")?
+    for r in app.routes { say("${r.verb} ${r.path}  ${r.file}:${r.line}")? }
+}
+
+fn types(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for t in endpoint_types(read_app(root)?) { say("${if t.out { "out" } else { "in " }} ${t.name}  ${t.file}:${t.line}  used at ${t.used}")? }
+}
+
+fn side(root: str, spec: str) -> Side needs { std.sys.Fs } fails { std.sys.IoError } { side_of(read_app(root)?, root, spec) }
+
+fn side_of(app: App, root: str, spec: str) -> Side {
+    let cut = (try std.text.rfind(spec, ":")).ok()
+    let place = match cut {
+        .Some(i) => app.find(spec[i + 1..spec.len()], spec[0..i])
+        .None => app.find(spec, "")
+    }
+    Side { root: root.clone(), spec: spec.clone(), place: if place is .Some(k) { "${app.decls[k].file}:${app.decls[k].line}" } else { "?" }, leaves: leaves(app, spec) }
+}
+
+fn make_command(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let base = DEFAULT_BASE.clone()
+    let model = ""
+    let i: u64 = 6
+    while i < a.len() {
+        let named = i + 1 < a.len() && !a[i + 1].starts_with("--")
+        if a[i] == "--url" && named {
+            let u = a[i + 1]
+            base = if u.ends_with("/") { u[0..u.len() - 1].clone() } else { u.clone() }
+            if !is_base(base) { return usage() }
+        } else if a[i] == "--agent" {
+            model = if named { a[i + 1].clone() } else { DEFAULT_MODEL.clone() }
+            if !is_model(model) { return usage() }
+        } else {
+            return usage()
+        }
+        i += if named { 2 } else { 1 }
+    }
+    let from = side(a[2], a[3])?
+    let app = read_app(a[4])?
+    let to = side_of(app, a[4], a[5])
+    if from.leaves.is_empty() || to.leaves.is_empty() {
+        std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { a[3] } else { a[5] }}")
+        return 1
+    }
+    make(from, to, route_for(app, a[5]), a[1], base, model)?
+}
+
+fn connect(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let json = false
+    let model = ""
+    let i: u64 = 5
+    while i < a.len() {
+        if a[i] == "--json" {
+            json = true
+        } else if a[i] == "--agent" {
+            let named = i + 1 < a.len() && !a[i + 1].starts_with("--")
+            if named { i += 1 }
+            model = if named { a[i].clone() } else { DEFAULT_MODEL.clone() }
+            if !is_model(model) { return usage() }
+        } else {
+            return usage()
+        }
+        i += 1
+    }
+    let from = side(a[1], a[2])?
+    let to = side(a[3], a[4])?
+    if from.leaves.is_empty() || to.leaves.is_empty() {
+        std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { a[2] } else { a[4] }}")
+        return 1
+    }
+    let links = propose(from.leaves, a[2], to.leaves, a[4])
+    if !model.is_empty() { links = ask_agent(from, to, links, model) }
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode(links)}\n")?
+        return 0
+    }
+    say("${from.leaves.len()} source values, ${to.leaves.len()} destination values")?
+    let sure: u64 = 0
+    let ask: u64 = 0
+    let lost: u64 = 0
+    for l in links {
+        let by_agent = if l.by == "agent" { "agent: " } else { "" }
+        if l.guesses.is_empty() {
+            if l.required { lost += 1 }
+            say("${if l.required { "! ${l.to}  REQUIRED, no source found" } else { "- ${l.to}" }}${if l.note.is_empty() { "" } else { "  $by_agent${l.note}" }}")?
+            continue
+        }
+        let is_sure = l.verdict == "Verdict.Sure"
+        if is_sure { sure += 1 } else { ask += 1 }
+        let g = l.guesses[0]
+        let line = "${if is_sure { "=" } else { "?" }} ${l.to}  <-  ${g.from}  (${g.file}:${g.line})  $by_agent${g.why}"
+        for o in l.guesses { if o.why == "combined with ${g.from}" { line.push("  + ${o.from}") } }
+        if !l.convert.is_empty() { line.push("  convert ${l.convert}") }
+        if !l.proof.is_empty() { line.push("  [seen: ${std.text.join(l.proof, ", ")}]") }
+        say(line)?
+    }
+    say("$sure sure (=), $ask to confirm (?), ${links.len() - sure - ask} without a source, $lost of them required (!)")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let a = std.os.args()
+    try {
+        if a.len() == 2 && a[0] == "scan" {
+            scan(a[1])?
+            0
+        } else if a.len() == 2 && a[0] == "types" {
+            types(a[1])?
+            0
+        } else if a.len() >= 5 && a[0] == "connect" {
+            connect(a)?
+        } else if a.len() >= 6 && a[0] == "make" {
+            make_command(a)?
+        } else if a.len() >= 3 && a[0] == "approve" {
+            approve(a[1], a)?
+        } else if a.len() == 3 && a[0] == "try" {
+            try_out(a[1], a[2])?
+        } else if a.len() == 2 && a[0] == "run" {
+            provide { std.tasks.PoolTasks } { serve(a[1]) }
+        } else if a.len() == 2 && a[0] == "status" {
+            status(a[1])
+        } else if a.len() == 2 && a[0] == "retry" {
+            retry(a[1])
+        } else {
+            usage()
+        }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("cannot read $path")
+            1
+        }
+        std.json.Bad { .. } | std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("not the JSON expected here")
+            1
+        }
+    }
+}

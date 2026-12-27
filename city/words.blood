@@ -1,0 +1,285 @@
+/// What the panel says, as plain text: numbers, names, reasons, and what a rule does to a value. What comes from apps, events
+/// and agents goes through `bloodline.shown`: no control, direction or invisible marks reach the screen.
+namespace city
+
+/// `1,284`.
+fn grouped(n: i64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 && digits.byte(i - 1) != '-' { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+fn many(n: i64, one: str, more: str) -> str { "${grouped(n)} ${if n == 1 { one } else { more }}" }
+
+/// `a, b and c`.
+fn listing(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(if i + 1 == parts.len() { " and " } else { ", " }) }
+        out.push(parts[i])
+    }
+    out
+}
+
+fn capital(s: str) -> str {
+    if s.is_empty() || !std.text.is_ascii_alpha(s.byte(0)) || s.starts_with("http") { return s.clone() }
+    "${std.text.upper(s[0..1])}${s[1..s.len()]}"
+}
+
+/// The first `max` bytes of a text, or a little less so as not to cut a character, and how many characters are left.
+fn first_part(s: str, max: u64) -> (str, i64) {
+    if s.len() <= max { return (s.clone(), 0) }
+    let at = s.floor_char_boundary(max)
+    let left: i64 = 0
+    for _c in s[at..s.len()].chars() { left += 1 }
+    (s[0..at].clone(), left)
+}
+
+/// The app's name: the last part of its folder.
+fn app_name(root: str) -> str {
+    let parts = [p.clone() for p in root.replace("\\", "/").split("/") if !p.is_empty()]
+    bloodline.shown(if parts.is_empty() { root } else { parts[parts.len() - 1] })
+}
+
+fn type_said(spec: str) -> str { bloodline.shown(bloodline.type_name(spec)) }
+
+/// `storefront to warehouse`, or the folder when its contract can't be read.
+fn Line.title(l: Line) -> str {
+    if l.contract.from.app.is_empty() { return app_name(l.dir) }
+    "${app_name(l.contract.from.app)} to ${app_name(l.contract.to.app)}"
+}
+
+fn Line.state(l: Line) -> str {
+    let out = if l.live { "Running, ${grouped(l.sent)} delivered" } else { "Not running" }
+    if l.pending > 0 { out.push(if l.live && !l.slow { ", ${grouped(l.pending)} on the way" } else { ", ${many(l.pending, "event waits", "events wait")}" }) }
+    if l.live && l.slow {
+        if l.blocked().is_empty() { out.push(" for an answer") }
+        return out
+    }
+    let again = l.stuck.count({ s => s.waiting }).to_i64()
+    if l.live && again > 0 { out.push(", ${grouped(again)} of them being tried again") }
+    out
+}
+
+/// What is wrong with the destination when a try has failed and nothing has got through since.
+fn Line.blocked(l: Line) -> str {
+    if !l.live || !l.slow { return "" }
+    let last = l.stuck.find_index({ s => s.waiting }) ?? return ""
+    if l.stuck[last].why.starts_with("no answer") { "The destination isn't answering" } else { "The destination answers with an error" }
+}
+
+fn Line.count(l: Line, status: str) -> i64 { [r.to.clone() for r in l.contract.fields if r.status == status].len().to_i64() }
+
+fn is_missing(r: bloodline.Rule) -> bool { r.status == "empty" && r.required }
+
+/// What this integration needs from a person, most urgent first.
+fn Line.needs(l: Line) -> Vec<str> {
+    let out: Vec<str> = []
+    if !l.issue.is_empty() { out.push(l.issue_title()) }
+    if !l.blocked().is_empty() { out.push(l.blocked()) }
+    if l.failed > 0 { out.push(many(l.failed, "event stopped", "events stopped")) }
+    // Its rules can't be judged now.
+    if l.look.lost { return out }
+    let missing = [r.to.clone() for r in l.contract.fields if is_missing(r)].len().to_i64()
+    if missing > 0 { out.push(many(missing, "required value has no rule", "required values have no rule")) }
+    let waiting = l.count("confirm")
+    if waiting > 0 { out.push(many(waiting, "rule to approve", "rules to approve")) }
+    out
+}
+
+/// `issue` in a few words.
+fn Line.issue_title(l: Line) -> str {
+    let w = l.look.wrong
+    if w.starts_with("This folder") { "The folder is missing" }
+    else if w.starts_with("There is no") { "contract.json is missing" }
+    else if l.look.lost { "contract.json can't be read" }
+    else if !w.is_empty() { "contract.json can't be used" }
+    else { "The queue has a problem" }
+}
+
+/// Its contract, with the whole path.
+fn Line.paper(l: Line) -> str { bloodline.shown(std.path.join(l.dir, "contract.json")) }
+
+/// What stands before that command. The process refuses to start while a required value has no approved rule.
+fn Line.start_said(l: Line) -> str {
+    let missing = [r.to.clone() for r in l.contract.fields if is_missing(r)].len().to_i64()
+    let unsure = [r.to.clone() for r in l.contract.fields if r.required && r.status == "confirm"].len().to_i64()
+    let why: Vec<str> = []
+    if missing > 0 { why.push(many(missing, "required value has no rule", "required values have no rule")) }
+    if unsure > 0 { why.push(many(unsure, "required rule isn't approved", "required rules aren't approved")) }
+    if why.is_empty() { return "Start it from a terminal:" }
+    "It can't start yet: ${listing(why)}. When that is done, start it from a terminal:"
+}
+
+/// The command that starts it. The folder's name is quoted when a shell could read something else in it.
+fn Line.command(l: Line) -> str {
+    let odd = l.dir.is_empty()
+    for c in l.dir.chars() { if c < 128 && !std.text.is_ascii_alnum(c.to_u8()) && !(c is '/' | '\\' | ':' | '.' | '_' | '-') { odd = true } }
+    if !odd { return "bloodline run ${l.dir}" }
+    if std.os.windows() { "bloodline run \"${l.dir}\"" } else { "bloodline run '${l.dir.replace("'", "'\\''")}'" }
+}
+
+/// Why an event stopped, in words. The engine writes `PATH: no case for "CH"` for a value it couldn't make, and after what a
+/// destination answered, on a line of its own, the answer as it came.
+fn reason(all: str) -> str {
+    let why = all.split("\n")[0].clone()
+    if why.is_empty() { return "No reason was given." }
+    let answered = "the destination answered "
+    if why.starts_with(answered) { return bloodline.shown(refused(why[answered.len()..why.len()])) }
+    if why.starts_with("no answer") {
+        // What follows is written for whoever reads the program: only its detail is worth showing.
+        let detail = "detail: "
+        let from = why.find(detail) catch { std.NotFound => return "The destination didn't answer. Is it running?" }
+        let said = why[from + detail.len()..why.len()].clone()
+        return bloodline.shown("The destination didn't answer (${said.replace(" }", "")}). Is it running?")
+    }
+    let at = why.find(": ") catch { std.NotFound => return capital(bloodline.shown(why)) }
+    let path = why[0..at]
+    if path.contains(" ") { return capital(bloodline.shown(why)) }
+    let rest = why[at + 2..why.len()]
+    let case = "no case for "
+    bloodline.shown(if rest.starts_with(case) { "The rule for $path has no case for ${rest[case.len()..rest.len()]}. In contract.json, add {\"is\": ${rest[case.len()..rest.len()]}, \"then\": \"...\"} to the cases of that rule, then send the event again." } else { "$path can't be filled: $rest" })
+}
+
+/// `422: consignee.country: Input should be 'ITA'` as a sentence, with what to do about it.
+fn refused(said: str) -> str {
+    let end = if said.ends_with(".") { "" } else { "." }
+    let bare = "The destination answered $said$end"
+    let at = said.find(": ") catch { std.NotFound => return bare }
+    let status = said[0..at]
+    if status is "404" | "405" { return "$bare Check its address in contract.json, then send the event again." }
+    // Later tries may go better on their own.
+    if !status.starts_with("4") || status is "408" | "425" | "429" { return bare }
+    let rest = said[at + 2..said.len()]
+    let colon = rest.find(": ") catch { std.NotFound => return bare }
+    if rest[0..colon].contains(" ") { return bare }
+    "The destination refused ${rest[0..colon]}: ${rest[colon + 2..rest.len()]}$end Correct that rule in contract.json, then send the event again."
+}
+
+/// What the destination answered, word for word, when `reason` doesn't say it all.
+fn raw_answer(all: str) -> str {
+    let lines = all.split("\n")
+    if lines.len() > 1 { bloodline.shown(lines[1]) } else { "" }
+}
+
+/// The events that wait, or those that don't, by reason: places in `stuck`, the latest first.
+fn Line.by_reason(l: Line, waiting: bool) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let whys: Vec<str> = []
+    for k in 0..l.stuck.len() {
+        if l.stuck[k].waiting != waiting { continue }
+        let why = reason(l.stuck[k].why)
+        if whys.find_index({ w => w == why }) is .Some(g) { out[g].push(k) } else {
+            whys.push(why)
+            out.push([k])
+        }
+    }
+    out
+}
+
+/// How many events a reason stops, and whether they go on without the person. The engine counts the tries since the event was last
+/// put in the queue, so once says nothing.
+fn Stuck.tries_said(s: Stuck, n: u64) -> str {
+    let one = if s.waiting { "It will be tried again by itself." } else { "It won't be tried again by itself." }
+    let all = if s.waiting { "They will be tried again by themselves." } else { "They won't be tried again by themselves." }
+    if n > 1 { "${grouped(n.to_i64())} events. $all" } else if s.tries > 1 { "Tried ${grouped(s.tries)} times in a row. $one" } else { one }
+}
+
+/// `27 Dec 2026, 14:40 UTC`: the standard library doesn't know the computer's own time zone.
+fn moment(ms: i64) -> str {
+    if ms <= 0 || ms > 253402300799000 { return "at an unknown time" }
+    let t = std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(ms, 9223372036854) * 1000000 })
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month = std.num.parse_u64(t[5..7]) ?? 1
+    "${std.num.parse_u64(t[8..10]) ?? 1} ${months[std.num.clamp(month, 1, 12) - 1]} ${t[0..4]}, ${t[11..16]} UTC"
+}
+
+/// The event's body laid out to be read; as it came when it isn't JSON.
+fn laid_out(body: str) -> str {
+    let text = std.json.format_pretty(body) catch { std.json.Bad { .. } => body.clone() }
+    std.text.join([bloodline.shown(l) for l in text.lines()], "\n")
+}
+
+fn decimals(arg: str) -> str { if arg == "1" { "1 decimal" } else { "$arg decimals" } }
+
+/// One step of a rule in words.
+fn step_does(s: bloodline.Step) -> str {
+    match s.op {
+        "const" => "always ${s.arg}"
+        "default" => "${s.arg} when it's missing or empty"
+        "text" => "written as text"
+        "number" => "read as a number"
+        "scale" => "times ${s.arg}"
+        "round" => if s.arg == "0" { "rounded to a whole number" } else { "rounded to ${decimals(s.arg)}" }
+        "fixed" => if s.arg == "0" { "written as a whole number" } else { "written with exactly ${decimals(s.arg)}" }
+        "multiply" => "multiplied together"
+        "add" => "added together"
+        "subtract" => "the first minus the rest"
+        "trim" => "without spaces at the ends"
+        "lower" => "in lower case"
+        "upper" => "in upper case"
+        "join" => match s.arg {
+            "" => "joined with nothing between"
+            " " => "joined with a space"
+            _ => "joined with \"${s.arg}\" between"
+        }
+        "map" => "changed case by case"
+        "first_word" => "only the first word"
+        "rest_words" => "all but the first word"
+        "date" => {
+            if s.arg.is_empty() { return "only the day" }
+            let parts = s.arg.split(" ")
+            if parts.len() > 1 { "only the day it was in ${parts[1]}, written ${parts[0]}" } else { "only the day, written ${parts[0]}" }
+        }
+        "unix_to_iso" => "from ${since(s.arg)} to a written date and time"
+        "iso_to_unix" => "from a written date and time to ${since(s.arg)}"
+        "first" => "only the first of the list"
+        "count" => "how many there are in the list"
+        "sum" => "the sum of the list"
+        _ => "\"${s.op}\", which isn't a known step"
+    }
+}
+
+fn since(unit: str) -> str { if unit == "ms" { "milliseconds since 1970" } else { "seconds since 1970" } }
+
+/// What a rule does to the value it takes, such as `times 0.01, rounded to 2 decimals`.
+fn rule_does(r: bloodline.Rule) -> str {
+    if r.steps.is_empty() { return "copied as it is" }
+    bloodline.shown(std.text.join([step_does(s) for s in r.steps], ", "))
+}
+
+/// The cases of its `map` steps, one line each.
+fn rule_cases(r: bloodline.Rule) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in r.steps { for c in s.cases { out.push(bloodline.shown(if c.is == "*" { "anything else becomes ${c.then}" } else { "${c.is} becomes ${c.then}" })) } }
+    out
+}
+
+/// Where the values were seen in the code: `src/types.ts:61 and models.py:82`.
+fn rule_places(r: bloodline.Rule) -> str {
+    let out: Vec<str> = []
+    for s in r.seen { out.push(bloodline.shown(if s.starts_with("from ") { s[5..s.len()].clone() } else if s.starts_with("to ") { s[3..s.len()].clone() } else { s.clone() })) }
+    listing(out)
+}
+
+/// What the rule made of the last real record.
+fn Sample.said(s: Sample) -> str {
+    let was = if s.was.is_empty() { "nothing" } else { s.was.clone() }
+    bloodline.shown(if s.why.is_empty() { "$was becomes ${if s.becomes.is_empty() { "nothing" } else { s.becomes }}" } else { "$was can't be used: ${s.why}" })
+}
+
+/// What `line` does with the value `path` of the type at `at`: the values it fills, or the values it's made from.
+fn Line.uses(l: Line, at: Place, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in l.contract.fields {
+        if r.status == "empty" { continue }
+        let when = if r.status == "confirm" { ", once approved" } else { "" }
+        if l.from == at && r.from.contains(path) { out.push("fills ${bloodline.shown(r.to)} in ${app_name(l.contract.to.app)}$when") }
+        if l.to == at && r.to == path { out.push("${if r.from.is_empty() { rule_does(r) } else { "from ${listing([bloodline.shown(f) for f in r.from])} in ${app_name(l.contract.from.app)}" }}$when") }
+    }
+    out
+}

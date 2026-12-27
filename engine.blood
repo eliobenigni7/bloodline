@@ -1,0 +1,1111 @@
+/// The process that moves the data of one integration: it receives events over HTTP, on this computer only, keeps them in SQLite
+/// and sends each one to the other app, changed as the contract says.
+namespace bloodline
+
+/// Why an event can't become what the destination wants. `to` is the destination value.
+@derive(Eq, Show)
+pub struct Unfit { to: str, why: str }
+
+const MAX_BODY: u64 = 1000000
+const MAX_KEY: u64 = 200
+const MAX_CONTRACT: u64 = 4000000
+
+/// Waits between tries: 1 s, doubling up to 5 minutes. With `MAX_TRIES` they add up to a day.
+const FIRST_WAIT_MS: i64 = 1000
+const LONGEST_WAIT_MS: i64 = 300000
+const MAX_TRIES: i64 = 296
+const REQUEST_TIMEOUT_MS: u64 = 30000
+
+/// How often the queue is looked at when nothing is due, and how long to wait for another process that is using it.
+const IDLE_MS: i64 = 200
+const LOCK_TRIES: u64 = 1000
+const LOCK_WAIT_MS: i64 = 10
+
+/// Two writes this close may leave the same time on a file.
+const SAME_TIME_MS: i64 = 100
+
+const LATEST: i64 = 50
+
+/// How many failed events go back in one write, during which nobody else can use the queue.
+const BACK_AT_ONCE: i64 = 100
+
+/// How long the window waits for an answer from the process of an integration, and between two questions.
+const ASK_MS: u64 = 1000
+const ASK_EVERY_MS: i64 = 2000
+
+/// `tally` holds how many events are in each state, and `news` what happened to them, in order: with many events, counting them
+/// or looking for what changed would take seconds. The triggers keep both right, whoever writes; the events are counted again at
+/// every start all the same, because a version without triggers may have written in between. All or nothing: a set-up cut short
+/// would leave a tally that nobody keeps.
+const TABLES: str = """
+begin immediate;
+create table if not exists events(id integer primary key, key text not null unique, body text not null, state text not null default 'pending', tries integer not null default 0, due integer not null, error text not null default '', answer integer, received integer not null, sent integer);
+create index if not exists events_due on events(state, due);
+create index if not exists events_stuck on events(id) where state = 'failed' or state = 'pending' and tries > 0;
+create table if not exists tally(state text primary key, n integer not null);
+delete from tally;
+insert into tally select state, count(*) from events group by state;
+insert or ignore into tally values ('pending', 0), ('sent', 0), ('failed', 0);
+create table if not exists news(id integer primary key, state text not null, key text not null);
+create trigger if not exists events_new after insert on events begin
+    update tally set n = n + 1 where state = new.state;
+    insert into news(state, key) values ('new', new.key);
+end;
+create trigger if not exists events_moved after update of state on events when new.state <> old.state begin
+    update tally set n = n - 1 where state = old.state;
+    update tally set n = n + 1 where state = new.state;
+    insert into news(state, key) values (new.state, new.key);
+end;
+create trigger if not exists events_tried after update of tries on events when new.state = 'pending' and old.state = 'pending' begin
+    insert into news(state, key) values ('again', new.key);
+end;
+create trigger if not exists events_gone after delete on events begin
+    update tally set n = n - 1 where state = old.state;
+end;
+commit;
+"""
+
+// Exact decimals.
+
+/// `units` / 10^`places`, without trailing zeros.
+@derive(Copy, Eq)
+struct Decimal { units: i64, places: u64 }
+
+const MAX_PLACES: u64 = 18
+
+fn tens(n: u64) -> i64 {
+    let out: i64 = 1
+    for _ in 0..n { out *= 10 }
+    out
+}
+
+fn size(n: i64) -> i64 { if n < 0 { -n } else { n } }
+
+fn Decimal.new(units: i64, places: u64) -> Option<Decimal> {
+    let d = Decimal { units, places }
+    while d.places > 0 && d.units % 10 == 0 {
+        d.units /= 10
+        d.places -= 1
+    }
+    if d.places > MAX_PLACES { .None } else { .Some(d) }
+}
+
+/// Reads a number as JSON writes it, exponent included. `None` when it isn't one or has too many digits to stay exact.
+fn Decimal.parse(s: str) -> Option<Decimal> {
+    let text = s.lower()
+    let minus = text.starts_with("-")
+    let size_text = text[(if minus { 1 } else { 0 })..text.len()].clone()
+    let halves = size_text.split("e")
+    let sides = halves[0].split(".")
+    if halves.len() > 2 || sides.len() > 2 { return .None }
+    for d in sides { if d.is_empty() || !all_digits(d) { return .None } }
+    let digits = std.text.join(sides, "")
+    let places: i64 = if sides.len() == 2 { sides[1].len().to_i64() } else { 0 }
+    if halves.len() == 2 {
+        let e = std.num.parse_i64(if halves[1].starts_with("+") { halves[1][1..halves[1].len()] } else { halves[1] }) ?? return .None
+        if size(std.num.max(e, -1000)) > 100 { return .None }
+        places -= e
+    }
+    // Zeros at the end say nothing, and could make it look too long.
+    let end = std.text.rskip_bytes(digits, digits.len()) { b => b == 48 }
+    if end == 0 { return .Some(Decimal { units: 0, places: 0 }) }
+    places -= (digits.len() - end).to_i64()
+    let units = std.num.parse_i64(digits[0..end]) ?? return .None
+    if places < 0 {
+        if places < -18 { return .None }
+        units = times(units, tens((-places).to_u64()))?
+        places = 0
+    }
+    Decimal.new(if minus { -units } else { units }, places.to_u64())
+}
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+fn times(a: i64, b: i64) -> Option<i64> { if b != 0 && size(a) > std.i64.MAX / size(b) { .None } else { .Some(a * b) } }
+
+fn Decimal.times(a: Decimal, b: Decimal) -> Option<Decimal> { Decimal.new(times(a.units, b.units)?, a.places + b.places) }
+
+fn Decimal.plus(a: Decimal, b: Decimal) -> Option<Decimal> {
+    let places = std.num.max(a.places, b.places)
+    let x = times(a.units, tens(places - a.places))?
+    let y = times(b.units, tens(places - b.places))?
+    if x > 0 && y > std.i64.MAX - x || x < 0 && y < -std.i64.MAX - x { .None } else { Decimal.new(x + y, places) }
+}
+
+/// Halves go away from zero.
+fn Decimal.round(a: Decimal, places: u64) -> Decimal {
+    if a.places <= places { return a }
+    let unit = tens(a.places - places)
+    let up: i64 = if size(a.units % unit) < unit - size(a.units % unit) { 0 } else if a.units < 0 { -1 } else { 1 }
+    Decimal.new(a.units / unit + up, places) ?? a
+}
+
+fn Decimal.text(a: Decimal) -> str {
+    let digits = "${size(a.units)}"
+    while digits.len() <= a.places { digits = "0$digits" }
+    let whole = digits.len() - a.places
+    "${if a.units < 0 { "-" } else { "" }}${digits[0..whole]}${if a.places > 0 { "." } else { "" }}${digits[whole..digits.len()]}"
+}
+
+/// With exactly `places` digits after the point.
+fn Decimal.fixed(a: Decimal, places: u64) -> str {
+    let d = a.round(places)
+    let out = d.text()
+    if d.places == 0 && places > 0 { out.push(".") }
+    for _ in d.places..places { out.push("0") }
+    out
+}
+
+fn Decimal.json(a: Decimal) -> std.json.Value { .Number(std.json.Number { text: a.text() }) }
+
+// Paths. The stops of `a.b[].c` are `a`, `a.b`, `a.b[]` and `a.b[].c`; those that end in `[]` are its lists.
+
+fn is_list(stop: str) -> bool { stop.ends_with("[]") }
+
+fn stops(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..=path.len() {
+        if i == path.len() || path.byte(i) == 46 || std.text.matches_at(path, i, "[]") || i > 1 && std.text.matches_at(path, i - 2, "[]") { out.push(path[0..i].clone()) }
+    }
+    out
+}
+
+fn lists(path: str) -> Vec<str> { [s.clone() for s in stops(path) if is_list(s)] }
+
+fn is_sound(path: str) -> bool {
+    for part in path.split(".") {
+        let name = part.replace("[]", "")
+        if name.is_empty() || name.contains("[") || name.contains("]") || !part.starts_with(name) { return false }
+    }
+    true
+}
+
+/// Whether `path` is `stop` or goes through it.
+fn under(path: str, stop: str) -> bool {
+    path.starts_with(stop) && (path.len() == stop.len() || stop.is_empty() || is_list(stop) || path.byte(stop.len()) is 46 | 91)
+}
+
+// Rules.
+
+fn Rule.has(r: Rule, op: str) -> bool { r.steps.any { s => s.op == op } }
+
+/// Whether it makes one value of a whole list, the innermost of its source.
+fn Rule.reduces(r: Rule) -> bool { r.has("first") || r.has("count") || r.has("sum") || r.has("join") && r.from.len() == 1 }
+
+/// Whether the step makes one number of all the sources.
+fn is_sum(op: str) -> bool { op is "add" | "subtract" | "multiply" }
+
+/// The sources it reads: only `join` and the arithmetic take more than the first.
+fn Rule.sources(r: Rule) -> Vec<str> { if r.has("join") || r.steps.any({ s => is_sum(s.op) }) { r.from.clone() } else { r.from.slice(0, std.num.min(r.from.len(), 1)) } }
+
+/// The source lists that go through destination list `list`. The rules that end in it say so; only when none does, those that
+/// end in a list inside it, pairing lists from the inside out.
+fn feeders(rules: Vec<Rule>, list: str) -> Vec<str> {
+    let direct: Vec<str> = []
+    let inner: Vec<str> = []
+    for r in rules {
+        if !under(r.to, list) { continue }
+        let deeper = depth(r.to) - depth(list)
+        for path in r.sources() {
+            let from = lists(path)
+            if r.reduces() { from.truncate(std.num.max(from.len(), 1) - 1) }
+            if from.len() <= deeper { continue }
+            let found = from[from.len() - 1 - deeper].clone()
+            if deeper == 0 { direct.push(found) } else { inner.push(found) }
+        }
+    }
+    if direct.is_empty() { inner } else { direct }
+}
+
+/// The deepest of them: the others only hold it.
+fn deepest(paths: Vec<str>) -> str {
+    let out = ""
+    for p in paths { if p.len() > out.len() { out = p.clone() } }
+    out
+}
+
+/// Every reason this contract can't run.
+pub fn problems(c: Contract) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.format != 1 { out.push("unknown contract format ${c.format}: this version reads format 1") }
+    if c.port == 0 { out.push("port must not be 0") }
+    if !is_url(c.to.url) { out.push("to.url must be a full http:// or https:// address") }
+    if !is_one(c.to.method, "POST PUT PATCH") { out.push("to.method must be POST, PUT or PATCH, not \"${c.to.method}\"") }
+    for r in c.fields { if r.required && r.status != "ok" { out.push("${r.to} is required but its rule is \"${r.status}\", not \"ok\"") } }
+    let rules = c.active()
+    if rules.is_empty() { out.push("no rule is \"ok\", so there is nothing to send") }
+    let done: Vec<str> = []
+    for i in 0..rules.len() {
+        let r = rules[i]
+        for p in r.from { if !is_sound(p) { out.push("${r.to}: \"$p\" is not a path") } }
+        if !is_sound(r.to) {
+            out.push("\"${r.to}\" is not a path")
+            continue
+        }
+        if !is_one(r.kind, "text number flag moment choice unknown") { out.push("${r.to}: unknown kind \"${r.kind}\"") }
+        if r.from.is_empty() && !r.has("const") && !r.has("default") { out.push("${r.to} has neither a source nor a constant") }
+        if r.from.len() > r.sources().len() { out.push("${r.to} has ${r.from.len()} sources but no step that puts them together") }
+        for i in 0..r.steps.len() {
+            if is_sum(r.steps[i].op) && (i > 0 || r.from.len() < 2) { out.push("${r.to}: step ${r.steps[i].op} comes first and needs two sources or more") }
+        }
+        for s in r.steps { if s.problem() is .Some(why) { out.push("${r.to}: $why") } }
+        if depth(r.to) == 0 && !r.reduces() && !r.has("join") {
+            for p in r.sources() { if depth(p) > 0 { out.push("${r.to} is one value but $p is a list: add first, join, count or sum") } }
+        }
+        for j in 0..i {
+            let other = rules[j].to
+            if other == r.to { out.push("two rules fill ${r.to}") } else if clashes(other, r.to) { out.push("$other and ${r.to} can't both be filled") }
+        }
+        for list in lists(r.to) {
+            if done.contains(list) { continue }
+            done.push(list.clone())
+            let from = feeders(rules, list)
+            let main = deepest(from)
+            for p in from {
+                if !under(main, p) {
+                    out.push("$list is filled from two different lists, $main and $p")
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+fn Contract.active(c: Contract) -> Vec<Rule> { [r.clone() for r in c.fields if r.status == "ok"] }
+
+fn is_one(s: str, words: str) -> bool { words.split(" ").contains(s) }
+
+fn is_url(s: str) -> bool { (s.starts_with("http://") || s.starts_with("https://")) && (try http.parse_url(s)) is .Ok }
+
+/// Whether one path needs a plain value or a list where the other needs something else.
+fn clashes(a: str, b: str) -> bool {
+    let x = stops(a)
+    let y = stops(b)
+    for i in 0..std.num.min(x.len(), y.len()) { if x[i] != y[i] { return is_list(x[i]) != is_list(y[i]) } }
+    true
+}
+
+fn Step.problem(s: Step) -> Option<str> {
+    let good = match s.op {
+        "const" | "default" => !((std.json.Value.parse(s.arg) ?? .Null) is .Null)
+        "scale" => Decimal.parse(s.arg) is .Some
+        "date" => s.arg.is_empty() || is_day_form(s.arg)
+        "round" | "fixed" => (std.num.parse_u64(s.arg) ?? 99) <= MAX_PLACES
+        "unix_to_iso" | "iso_to_unix" => s.arg == "s" || s.arg == "ms"
+        "map" => !s.cases.is_empty()
+        "text" | "number" | "trim" | "lower" | "upper" | "join" | "first_word" | "rest_words" | "first" | "count" | "sum" | "add" | "subtract" | "multiply" => true
+        _ => return .Some("unknown step \"${s.op}\"")
+    }
+    if good { .None } else if s.op == "map" { .Some("step map has no cases") } else { .Some("step ${s.op} can't use \"${s.arg}\"") }
+}
+
+// From event to destination.
+
+/// The item a source list is at while a destination list is filled.
+struct Spot { list: str, at: u64 }
+
+/// The destination's JSON for this event.
+pub fn transform(c: Contract, event: std.json.Value) -> std.json.Value fails { Unfit } {
+    build(c.active(), "", [], event)? ?? std.json.object().finish()
+}
+
+/// What the rules put at `stop`, or `None` for nothing.
+fn build(rules: Vec<Rule>, stop: str, spots: Vec<Spot>, event: std.json.Value) -> Option<std.json.Value> fails { Unfit } {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for r in rules {
+        if !under(r.to, stop) { continue }
+        if r.to == stop { return made_by(r, spots, event)? }
+        let path = stops(r.to)
+        let next = path[path.find_index({ s => s.len() > stop.len() }) ?? 0].clone()
+        if is_list(next) { return build_list(rules, next, spots, event)? }
+        let name = last_name(next)
+        if keys.contains(name) { continue }
+        if build(rules, next, spots, event)? is .Some(v) {
+            keys.push(name)
+            values.push(v.clone())
+        }
+    }
+    if keys.is_empty() { .None } else { .Some(.Object { keys: move keys.items, values: move values.items }) }
+}
+
+fn build_list(rules: Vec<Rule>, list: str, spots: Vec<Spot>, event: std.json.Value) -> Option<std.json.Value> fails { Unfit } {
+    let source = deepest(feeders(rules, list))
+    let places: Vec<Vec<Spot>> = [spots.clone()]
+    let missing = false
+    for from in lists(source) {
+        if spots.any({ s => s.list == from }) { continue }
+        let next: Vec<Vec<Spot>> = []
+        for place in places {
+            match look(event, stops(from[0..from.len() - 2]), 0, place, list)? {
+                .Null => { missing = true }
+                .List { items } => for at in 0..items.len() {
+                    let one = place.clone()
+                    one.push(Spot { list: from.clone(), at })
+                    next.push(move one)
+                }
+                _ => fail Unfit { to: list.clone(), why: "$from isn't a list in the event" }
+            }
+        }
+        places = move next
+    }
+    if missing {
+        for r in rules { if r.required && under(r.to, list) && r.sources().any({ p => under(p, source) }) { fail Unfit { to: r.to.clone(), why: "$source is missing in the event" } } }
+        if places.is_empty() { return .None }
+    }
+    let items: Vec<std.json.Value> = []
+    for place in places { if build(rules, list, place, event)? is .Some(v) { items.push(v.clone()) } }
+    // Without a source list there is one item at most, and an empty one is left out like any other parent.
+    if source.is_empty() && items.is_empty() { .None } else { .Some(list_of(move items)) }
+}
+
+/// What `v` holds at the end of `path`, whose first `done` stops led to it. A list that isn't in `spots` gives what all its items
+/// hold, as one list. `Null` when there's nothing.
+fn look(v: std.json.Value, path: Vec<str>, done: u64, spots: Vec<Spot>, to: str) -> std.json.Value fails { Unfit } {
+    if done == path.len() { return v.clone() }
+    let stop = path[done]
+    if !is_list(stop) {
+        return if v.get_view(last_name(stop)) is .Some(x) { look(x, path, done + 1, spots, to)? } else { .Null }
+    }
+    match v {
+        .Null => .Null
+        .List { items } => {
+            if spots.find_index({ s => s.list == stop }) is .Some(i) { return look(items[spots[i].at], path, done + 1, spots, to)? }
+            let nested = false
+            for i in done + 1..path.len() { if is_list(path[i]) { nested = true } }
+            let out: Vec<std.json.Value> = []
+            for item in items.view_of() {
+                let x = look(item, path, done + 1, spots, to)?
+                if !nested { out.push(move x) } else if x is .List { items: more } { for m in more.view_of() { out.push(m.clone()) } }
+            }
+            list_of(move out)
+        }
+        _ => fail Unfit { to: to.clone(), why: "$stop isn't a list in the event" }
+    }
+}
+
+/// The value of one rule, or `None` when it's optional and has none.
+fn made_by(r: Rule, spots: Vec<Spot>, event: std.json.Value) -> Option<std.json.Value> fails { Unfit } {
+    let found: Vec<std.json.Value> = []
+    for p in r.sources() {
+        let inner = lists(p)
+        let own = if r.reduces() { inner.pop() ?? "" } else { "" }
+        found.push(look(event, stops(p), 0, [s.clone() for s in spots if s.list != own], r.to)?)
+    }
+    let v: std.json.Value = if found.len() == 1 { found.pop() ?? .Null } else if found.is_empty() { .Null } else { list_of(move found) }
+    for s in r.steps { v = s.apply(v, r.to)? }
+    if v is .Null {
+        if r.required { fail Unfit { to: r.to.clone(), why: if r.from.is_empty() { "it has no value" } else { "${std.text.join(r.sources(), " and ")} is missing in the event" } } }
+        return .None
+    }
+    if v is .Number(n) { v = number(n.text, n.text.lower().contains("e"), r.to)? }
+    let fits = match r.kind {
+        "number" => v.is_number()
+        "flag" => v.is_bool()
+        "unknown" => true
+        _ => v.is_str()
+    }
+    if !fits { fail Unfit { to: r.to.clone(), why: "it must be a ${r.kind}, but the value is ${named_kind(v)}" } }
+    .Some(v)
+}
+
+fn named_kind(v: std.json.Value) -> str {
+    match v {
+        .Null => "missing"
+        .Bool { .. } => "true or false"
+        .Number { .. } => "a number"
+        .Str { .. } => "a text"
+        .List { .. } => "a list"
+        .Object { .. } => "an object"
+    }
+}
+
+/// The JSON number for `text`, written again without exponent when `again`; otherwise its digits stay as they are.
+fn number(text: str, again: bool, to: str) -> std.json.Value fails { Unfit } {
+    if !again { return .Number(std.json.Number { text: text.clone() }) }
+    exact(Decimal.parse(text), to)?.json()
+}
+
+fn exact(d: Option<Decimal>, to: str) -> Decimal fails { Unfit } {
+    d ?? fail Unfit { to: to.clone(), why: "it isn't a number, or has too many digits to be kept exact" }
+}
+
+fn is_empty(v: std.json.Value) -> bool { v.len() == 0 && !v.is_number() && !v.is_bool() }
+
+fn list_of(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: move items.items } }
+
+/// Text of a value that isn't a list or an object.
+fn text_of(v: std.json.Value, to: str) -> str fails { Unfit } {
+    match v {
+        .Str(s) => s.clone()
+        .Bool(b) => "$b"
+        .Number(n) => if n.text.lower().contains("e") { exact(Decimal.parse(n.text), to)?.text() } else { n.text.clone() }
+        _ => fail Unfit { to: to.clone(), why: "${named_kind(v)} can't become a text" }
+    }
+}
+
+/// Every simple value in `v`, lists opened and empty ones skipped.
+fn texts_in(v: std.json.Value, to: str) -> Vec<str> fails { Unfit } {
+    if is_empty(v) { return [] }
+    let .List { items } = v else { return [text_of(v, to)?] }
+    let out: Vec<str> = []
+    for i in items.view_of() { out.append_move(texts_in(i, to)?) }
+    out
+}
+
+/// One step. On a list, the steps that aren't about lists change every item.
+fn Step.apply(s: Step, v: std.json.Value, to: str) -> std.json.Value fails { Unfit } {
+    if s.op == "const" || s.op == "default" && is_empty(v) {
+        return std.json.Value.parse(s.arg) ?? fail Unfit { to: to.clone(), why: "step ${s.op} has no JSON value" }
+    }
+    if v is .Null { return .Null }
+    if s.op == "join" {
+        let parts = texts_in(v, to)?
+        return if parts.is_empty() { .Null } else { .Str(std.text.join(parts, s.arg)) }
+    }
+    if v is .List { items } {
+        if is_sum(s.op) {
+            // One missing value and the result means nothing.
+            if items.len() == 0 { return .Null }
+            for i in items.view_of() { if i is .Null { return .Null } }
+            let total = exact(decimal_in(items[0]), to)?
+            for i in 1..items.len() {
+                let d = exact(decimal_in(items[i]), to)?
+                total = exact(if s.op == "multiply" { total.times(d) } else { total.plus(if s.op == "add" { d } else { Decimal { units: -d.units, places: d.places } }) }, to)?
+            }
+            return total.json()
+        }
+        match s.op {
+            "first" => return if items.len() == 0 { .Null } else { items[0].clone() }
+            "count" => return std.json.Value.from_u64(items.len())
+            "sum" => {
+                let total = Decimal { units: 0, places: 0 }
+                for i in items.view_of() { total = exact(total.plus(exact(decimal_in(i), to)?), to)? }
+                return total.json()
+            }
+            _ => {
+                let out: Vec<std.json.Value> = []
+                for i in items.view_of() { out.push(s.apply(i, to)?) }
+                return list_of(move out)
+            }
+        }
+    }
+    let no = Unfit { to: to.clone(), why: "step ${s.op} can't work on ${named_kind(v)}" }
+    match s.op {
+        "default" => return v.clone()
+        "text" => return .Str(text_of(v, to)?)
+        "number" => return if v is .Str(t) { number(t, true, to)? } else if v.is_number() { v.clone() } else { fail no }
+        "map" => {
+            let t = text_of(v, to)?
+            let hit = s.cases.find_index({ c => c.is == t }) ?? s.cases.find_index({ c => c.is == "*" }) ?? fail Unfit { to: to.clone(), why: "no case for \"${clean(t, 60)}\"" }
+            return .Str(s.cases[hit].then.clone())
+        }
+        "fixed" => return .Str(exact(decimal_in(v), to)?.fixed(std.num.parse_u64(s.arg) ?? 0))
+        "scale" | "round" | "unix_to_iso" => {
+            let d = exact(decimal_in(v), to)?
+            if s.op == "scale" { return exact(d.times(exact(Decimal.parse(s.arg), to)?), to)?.json() }
+            if s.op == "round" { return d.round(std.num.parse_u64(s.arg) ?? MAX_PLACES).json() }
+            let ns = d.times(Decimal { units: if s.arg == "ms" { 1000000 } else { 1000000000 }, places: 0 })
+            if ns is .Some(n) && n.places == 0 { return .Str(std.time.format_rfc3339(std.time.Timestamp { ns: n.units })) }
+            fail Unfit { to: to.clone(), why: "it isn't a moment that can be written" }
+        }
+        _ => ()
+    }
+    let .Str(t) = v else { fail no }
+    match s.op {
+        "trim" => .Str(t.trim())
+        "lower" => .Str(t.lower())
+        "upper" => .Str(t.upper())
+        "first_word" => .Str((t.split_whitespace().get(0)) ?? "")
+        "rest_words" => {
+            let words = t.split_whitespace()
+            .Str(std.text.join(words.slice(std.num.min(1, words.len()), words.len()), " "))
+        }
+        "date" => {
+            let day = t[0..t.floor_char_boundary(std.num.min(10, t.len()))]
+            let _ = std.time.parse_date(day) ?? fail Unfit { to: to.clone(), why: "it doesn't start with a day like 2026-12-31" }
+            if t.len() > 10 && !(t.byte(10) is 84 | 116 | 32) { fail Unfit { to: to.clone(), why: "it isn't an ISO moment" } }
+            if s.arg.is_empty() { return .Str(day.clone()) }
+            .Str(day_in(s.arg, if t.len() == 10 { day.clone() } else { t.clone() }) ?? fail Unfit { to: to.clone(), why: "its day can't be told: it needs an ISO moment with a time zone, from 2003 on" })
+        }
+        "iso_to_unix" => {
+            // Whole seconds or milliseconds: what is finer is cut, towards the past.
+            let at = std.time.parse_rfc3339(t) ?? fail Unfit { to: to.clone(), why: "it isn't an ISO moment with a time zone" }
+            let unit: i64 = if s.arg == "ms" { 1000000 } else { 1000000000 }
+            std.json.Value.from_i64(at.ns / unit - (if at.ns % unit < 0 { 1 } else { 0 }))
+        }
+        _ => fail no
+    }
+}
+
+/// Whether `form` is how to write a day, such as `dd/mm/yyyy`, and maybe where that day is lived, such as `dd/mm/yyyy Europe/Rome`.
+fn is_day_form(form: str) -> bool {
+    let parts = form.split(" ")
+    for p in ["yyyy", "mm", "dd"] { if parts[0].split(p).len() != 2 { return false } }
+    let rest = parts[0].replace("yyyy", "").replace("mm", "").replace("dd", "")
+    for i in 0..rest.len() { if !(rest.byte(i) is '-' | '/' | '.') { return false } }
+    parts.len() == 1 || parts.len() == 2 && offset(parts[1], 1800000000) is .Some
+}
+
+/// The day of `t`, a day or a moment, written as `form` says. Without a place it's the day as `t` has it.
+fn day_in(form: str, t: str) -> Option<str> {
+    let parts = form.split(" ")
+    let day = t[0..10].clone()
+    if parts.len() == 2 && t.len() > 10 {
+        let at = (std.time.parse_rfc3339(t) ?? return .None).ns / 1000000000
+        let there = at + offset(parts[1], at)?
+        day = std.time.format_rfc3339(std.time.Timestamp { ns: there * 1000000000 })[0..10].clone()
+    }
+    .Some(parts[0].replace("yyyy", day[0..4]).replace("mm", day[5..7]).replace("dd", day[8..10]))
+}
+
+/// How many seconds a place is ahead of UTC at a moment.
+/// ponytail: Blood has no time zone data, so only UTC, fixed offsets and the EU's clocks, whose rule is one line. Others are refused.
+fn offset(place: str, at: i64) -> Option<i64> {
+    if place == "UTC" { return .Some(0) }
+    if place.len() == 6 && (place.byte(0) is '+' | '-') && place.byte(3) == ':' {
+        let h = std.num.parse_i64(place[1..3]) ?? return .None
+        let m = std.num.parse_i64(place[4..6]) ?? return .None
+        if h < 0 || h > 14 || m < 0 || m > 59 { return .None }
+        return .Some((h * 3600 + m * 60) * if place.byte(0) == '-' { -1 } else { 1 })
+    }
+    let winter: i64 = match std.text.strip_prefix(place, "Europe/") ?? "" {
+        "London" | "Dublin" | "Lisbon" => 0
+        "Rome" | "Paris" | "Berlin" | "Madrid" | "Vienna" | "Zurich" | "Brussels" | "Amsterdam" | "Luxembourg" | "Prague" | "Warsaw" | "Budapest" | "Copenhagen" | "Stockholm" | "Oslo" | "Ljubljana" | "Zagreb" | "Bratislava" | "Malta" => 3600
+        "Athens" | "Helsinki" | "Bucharest" | "Sofia" | "Tallinn" | "Riga" | "Vilnius" => 7200
+        _ => return .None
+    }
+    // The Baltic states went their own way until 2002.
+    if at < 1041379200 { return .None }
+    // Summer time runs between the last Sundays of March and October, at 01:00 UTC everywhere.
+    let year = std.time.utc(std.time.Timestamp { ns: at * 1000000000 }).date.year
+    let starts = last_sunday(year, "03") * 86400 + 3600
+    let ends = last_sunday(year, "10") * 86400 + 3600
+    .Some(winter + if at >= starts && at < ends { 3600 } else { 0 })
+}
+
+/// As days since 1970, a Thursday.
+fn last_sunday(year: i32, month: str) -> i64 {
+    let last = std.time.days_from_civil(std.time.parse_date("$year-$month-31") ?? return 0)
+    last - (last + 4) % 7
+}
+
+fn decimal_in(v: std.json.Value) -> Option<Decimal> { if v is .Number(n) { Decimal.parse(n.text) } else { .None } }
+
+// The queue: one row per event, in SQLite.
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+/// Opens the queue. On Windows whoever writes has the file alone until it's closed, so it's opened for one short job at a time,
+/// by every task and process, and the others wait here.
+fn open(path: str, tries: u64) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    for _ in 0..tries {
+        try { return bsqlite.Database.open_rw_trusted(path)? } catch {
+            bsqlite.Error.Busy => std.sys.Clock.sleep(std.time.millis(LOCK_WAIT_MS))
+            e => fail e
+        }
+    }
+    fail .Busy
+}
+
+/// Waits like `open`: the window may be reading.
+fn set_up(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    for _ in 0..LOCK_TRIES {
+        try { return make_tables(path)? } catch {
+            bsqlite.Error.Busy => std.sys.Clock.sleep(std.time.millis(LOCK_WAIT_MS))
+            e => fail e
+        }
+    }
+    fail .Busy
+}
+
+fn make_tables(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Not the trusted way: once per start the whole file is checked for damage.
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(TABLES)?
+}
+
+fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str { if rows.cell(row, column) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+fn number_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 { if rows.cell(row, column) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+
+@derive(Copy)
+enum Stored { New, Same, Other }
+
+/// Keeps an event. When this returns `New` it's on the disk.
+fn store(path: str, key: str, body: str) -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let old = db.query_params("select body from events where key = ?", [bsqlite.OwnedVal.text(key)])?
+    if !old.is_empty() { return if text_at(old, 0, 0) == body { .Same } else { .Other } }
+    let now = bsqlite.OwnedVal.Int(now_ms())
+    let _ = db.exec_params("insert into events(key, body, due, received) values (?, ?, ?, ?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(body), now.clone(), now])?
+    .New
+}
+
+@derive(std.Json, Copy)
+struct Counts { pending: i64 = 0, sent: i64 = 0, failed: i64 = 0 }
+
+@derive(std.Json)
+struct Row { key: str, state: str, tries: i64, error: str }
+
+@derive(std.Json)
+struct Queue { counts: Counts, latest: Vec<Row> }
+
+fn counts_in(sums: bsqlite.RowSet) -> Counts {
+    let out = Counts {}
+    for i in 0..sums.len() {
+        let n = number_at(sums, i, 1)
+        match text_at(sums, i, 0) {
+            "pending" => { out.pending = n }
+            "sent" => { out.sent = n }
+            _ => { out.failed = n }
+        }
+    }
+    out
+}
+
+/// How many events are in each state, and the latest `LATEST` in `states`.
+fn queue(path: str, states: str) -> Queue needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let q = Queue { counts: Counts {}, latest: [] }
+    // A queue made before there was a tally gets it at the next `run`.
+    let sums = try { db.query("select state, n from tally")? } catch {
+        bsqlite.Error.NotFound => db.query("select state, count(*) from events group by state")?
+        e => fail e
+    }
+    q.counts = counts_in(sums)
+    let rows = db.query("select key, state, tries, error from events where state in ($states) order by id desc limit $LATEST")?
+    for i in 0..rows.len() { q.latest.push(Row { key: text_at(rows, i, 0), state: text_at(rows, i, 1), tries: number_at(rows, i, 2), error: text_at(rows, i, 3) }) }
+    q
+}
+
+// Receiving.
+
+/// What `/status` answers. `folder` tells which integration this is; `contract` is empty when the one on disk is in force.
+@derive(std.Json)
+struct Status { name: str, folder: str, contract: str, counts: Counts, latest: Vec<Row> }
+
+layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/events", 1u32)?
+        b.add(http.Method.Get, "/status", 2u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        // A web page can point its own name at this computer; the name it asks for gives it away.
+        let host = (req.header("Host") ?? "").lower()
+        if host != "127.0.0.1:$port" && host != "localhost:$port" { return http.Response.text(403, "wrong Host") }
+        try {
+            match req.route_id {
+                1 => receive("$dir/events.db", req)?
+                2 => {
+                    let q = queue("$dir/events.db", "'pending', 'sent', 'failed'")?
+                    http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), counts: q.counts, latest: q.latest.clone() })
+                }
+                _ => if req.match_status == 405 { http.Response.wrong_method(req.allow) } else { http.Response.status(req.match_status) }
+            }
+        } catch { e => http.Response.text(503, "the queue can't be used now: ${bsqlite.error_text(e)}") }
+    }
+}
+
+fn receive(path: str, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if (req.header("Content-Type") ?? "").lower().split(";")[0].trim() != "application/json" { return http.Response.text(415, "Content-Type must be application/json") }
+    let key = req.header("Idempotency-Key") ?? ""
+    if key.is_empty() || key.len() > MAX_KEY { return http.Response.text(400, "Idempotency-Key must have 1 to $MAX_KEY bytes") }
+    for i in 0..key.len() { if key.byte(i) < 32 || key.byte(i) > 126 { return http.Response.text(400, "Idempotency-Key must be plain ASCII") } }
+    let body = std.bytes.to_str(req.body_bytes()) catch { std.Malformed { .. } => return http.Response.text(400, "the body isn't UTF-8") }
+    if (try std.json.Value.parse(body)) is .Err { return http.Response.text(400, "the body isn't valid JSON") }
+    match store(path, key, body)? {
+        .New => http.Response.text(202, "accepted")
+        .Same => http.Response.text(200, "already accepted")
+        .Other => http.Response.text(409, "this Idempotency-Key was used with another body")
+    }
+}
+
+// Delivering.
+
+@derive(Copy, Eq, Show)
+enum Next { Sent, Again { wait_ms: i64 }, Failed }
+
+/// What follows try number `tries`, answered with `status`, or 0 when no answer came.
+fn after(status: u16, tries: i64) -> Next {
+    if status >= 200 && status < 300 { return .Sent }
+    if !(status is 0 | 408 | 425 | 429 || status >= 500) || tries >= MAX_TRIES { return .Failed }
+    let wait_ms = FIRST_WAIT_MS
+    for _ in 1..tries { wait_ms = std.num.min(wait_ms * 2, LONGEST_WAIT_MS) }
+    .Again { wait_ms }
+}
+
+/// `why` is one line for a person. When that leaves out part of what the destination wrote, its own words are on a second one.
+struct Reached { status: u16, why: str }
+
+/// A longer answer isn't looked into, and of a list of faults only the first ones are told.
+const MAX_ANSWER: u64 = 100000
+const MAX_FAULTS: u64 = 3
+
+fn answered(status: u16, body: Vec<u8>) -> Reached {
+    if status >= 200 && status < 300 { return Reached { status, why: "" } }
+    let raw = clean(std.text.from_utf8_lossy(body.view_of()[0..std.num.min(body.len(), 8000)]), 2000)
+    let v: std.json.Value = if body.len() > MAX_ANSWER { .Null } else { std.json.Value.parse(std.text.from_utf8_lossy(body.view_of())) ?? .Null }
+    let said = clean(refusal(v, true), 600)
+    if said.is_empty() { said = clean(raw, 297) }
+    Reached { status, why: "the destination answered $status${if said.is_empty() { "" } else { ": $said" }}${if said == raw { "" } else { "\n$raw" }}" }
+}
+
+/// What an error says under the names that servers use for it, or nothing. `deeper`: also one object further in.
+fn refusal(v: std.json.Value, deeper: bool) -> str {
+    for name in ["detail", "errors", "message", "error", "title"] {
+        let .Some(x) = v.get_view(name) else { continue }
+        let said = if x.is_array() { faults(x) } else if deeper && x.is_object() { refusal(x, false) } else { x.as_str() ?? "" }
+        if !said.trim().is_empty() { return said }
+    }
+    ""
+}
+
+fn faults(list: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(list.len(), MAX_FAULTS) {
+        if list.at_view(i) is .Some(x) {
+            let said = fault(x)
+            if !said.is_empty() { out.push(said) }
+        }
+    }
+    if !out.is_empty() && list.len() > MAX_FAULTS { out.push("and ${list.len() - MAX_FAULTS} more") }
+    std.text.join(out, "; ")
+}
+
+/// `consignee.country: Input should be 'ITA' or 'FRA', but it got "CHE"`, from FastAPI's `loc`, `msg` and `input`.
+fn fault(x: std.json.Value) -> str {
+    if x.as_str() is .Some(s) { return s.clone() }
+    let said = clean(if x.get_view("msg") is .Some(m) { m.as_str() ?? "" } else if x.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }, 200)
+    if said.is_empty() { return "" }
+    let path = ""
+    if x.get_view("loc") is .Some(loc) {
+        for i in 0..std.num.min(loc.len(), 20) {
+            let .Some(part) = loc.at_view(i) else { continue }
+            if part.as_str() is .Some(s) { if i > 0 || s != "body" { path.push("${if path.is_empty() { "" } else { "." }}$s") } } else if !path.is_empty() { path.push("[]") }
+        }
+    }
+    let got = ""
+    if x.get_view("input") is .Some(i) && !(i.is_object() || i.is_array() || i.is_null()) { got = ", but it got ${clean(i.encode(), 60)}" }
+    "${if path.is_empty() { "" } else { "${clean(path, 100)}: " }}$said$got"
+}
+
+/// One request; redirects aren't followed.
+fn send(to: End, key: str, body: str) -> Reached needs { http.Client } {
+    let method = match to.method {
+        "PUT" => http.Method.Put
+        "PATCH" => http.Method.Patch
+        _ => http.Method.Post
+    }
+    let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
+    let request = http.ClientRequest.new(method, to.url).with_header("Idempotency-Key", key) catch { e => return Reached { status: 0, why: "the key can't be sent: $e" } }
+    try {
+        let r = http.Client.execute(request.with_json_body(body).with_timeout(limit))?
+        answered(r.status, r.body)
+    } catch {
+        http.ClientError.Response { status, body: said, .. } => answered(status, said)
+        http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
+    }
+}
+
+/// Handles the event that has waited longest past its time. `false` when none is due.
+fn deliver_one(c: Contract, path: str) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bsqlite.Error } {
+    let rows = next_due(path)?
+    if rows.is_empty() { return false }
+    let key = text_at(rows, 0, 0)
+    let tries = number_at(rows, 0, 2) + 1
+    let next = Next.Failed
+    let got = Reached { status: 0, why: "" }
+    let log = ""
+    try {
+        got = send(c.to, key, transform(c, std.json.Value.parse(text_at(rows, 0, 1))?)?.encode())
+        next = after(got.status, tries)
+        log = if got.status == 0 { "no answer" } else { "${got.status}" }
+    } catch {
+        Unfit { to, why } => {
+            got.why = "$to: $why"
+            log = "can't fill $to"
+        }
+        std.json.Bad { .. } => { got.why = "the body isn't valid JSON" }
+    }
+    // Delivery is at least once: if this process dies between the answer and the note below, the event goes out again at the
+    // next start. The destination can tell by its Idempotency-Key, which never changes.
+    loop {
+        try {
+            settle(path, key, next, tries, got)?
+            break
+        } catch { e => note("can't note what happened to $key, trying again: ${bsqlite.error_text(e)}") }
+        // Going on without the note would send it over and over.
+        std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return false }
+    }
+    note(match next {
+        .Sent => "sent $key ($log, try $tries)"
+        .Again { wait_ms } => "retry $key in ${wait_ms / 1000} s ($log, try $tries)"
+        .Failed => "failed $key ($log, try $tries)"
+    })
+    true
+}
+
+fn note(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(shown(s)) }
+
+/// The pending event whose time comes first, if it has come: no rows or one. Sorting by `id` too would read every pending row.
+fn next_due(path: str) -> bsqlite.RowSet needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("select key, body, tries, due from events where state = 'pending' order by due limit 1")?
+    // No wait is longer than LONGEST_WAIT_MS: a later time means that the computer's clock was put back.
+    let wait_ms = number_at(rows, 0, 3) - now_ms()
+    if wait_ms > 0 && wait_ms <= LONGEST_WAIT_MS { rows.rows.clear() }
+    rows
+}
+
+/// By key and not by id: SQLite gives the id of an event deleted by hand to the next one, which would pass for sent.
+fn settle(path: str, key: str, next: Next, tries: i64, got: Reached) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let now = now_ms()
+    let state = match next {
+        .Sent => "sent"
+        .Again { .. } => "pending"
+        .Failed => "failed"
+    }
+    let _ = db.exec_params("update events set state = ?, tries = ?, due = ?, error = ?, answer = ?, sent = ? where key = ?", [
+        bsqlite.OwnedVal.text(state), bsqlite.OwnedVal.Int(tries), bsqlite.OwnedVal.Int(if next is .Again { wait_ms } { now + wait_ms } else { now }),
+        bsqlite.OwnedVal.text(got.why), if got.status == 0 { .Null } else { .Int(got.status.to_i64()) },
+        if next is .Sent { .Int(now) } else { .Null }, bsqlite.OwnedVal.text(key)])?
+}
+
+/// Uses the contract as it is on disk when each event leaves. One that can't be used changes nothing.
+/// ponytail: one at a time, in order, so a destination that hangs holds the others for up to 30 s per try; a few tasks would fix it.
+fn deliver(first: Contract, dir: str, port: u16) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let f = InForce { contract: first.clone() }
+    loop {
+        f.look_again(dir, port)
+        let more = try { deliver_one(f.contract, "$dir/events.db")? } catch {
+            e => {
+                note("the queue can't be used now: ${bsqlite.error_text(e)}")
+                false
+            }
+        }
+        std.tasks.sleep(std.time.millis(if more { 0 } else { IDLE_MS })) catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+/// The contract that events leave with. `seen` tells the file it comes from, and is `None` when that has to be read again; `said` is
+/// the last remark.
+struct InForce { contract: Contract, seen: Option<Stamp> = .None, said: str = "" }
+
+/// Takes the contract on disk if it's another one and can be used. A file that couldn't be read, or was half written, is read again
+/// at the next turn even if it looks the same: its writer may have kept it closed for a moment.
+fn InForce.look_again(mut f: InForce, dir: str, port: u16) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let now = stamp("$dir/contract.json")
+    if now == f.seen && !(now is .None) { return }
+    let next = try usable(dir)
+    f.seen = if next is .Ok { settled(now) } else { .None }
+    if next is .Ok(c) && c != f.contract {
+        f.contract = c.clone()
+        note("contract.json changed: from now on the new one is used")
+    }
+    let why = remark(dir, port)
+    if why != f.said && !why.is_empty() { note(why) }
+    f.said = why
+}
+
+/// What tells that a file was written again. `changed_ns` moves even when a program puts the old `modified_ns` back.
+@derive(Copy, Eq)
+struct Stamp { file: Option<std.sys.FileId>, len: u64, modified_ns: i64, changed_ns: i64 }
+
+/// The stamp, unless the file was written just now: another write could leave the same one.
+fn settled(s: Option<Stamp>) -> Option<Stamp> needs { std.sys.Clock } {
+    if s is .Some(x) && now_ms() - std.num.max(x.modified_ns, x.changed_ns) / 1000000 < SAME_TIME_MS { .None } else { s }
+}
+
+fn stamp(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+    .Some(Stamp { file: s.file_id(), len: s.len, modified_ns: s.modified.ns, changed_ns: s.changed.ns })
+}
+
+/// Why a contract can't be used, one reason per line.
+@derive(Show)
+struct Unusable { why: str }
+
+fn usable(dir: str) -> Contract needs { std.sys.Fs } fails { Unusable } {
+    let c = try { load(dir)? } catch {
+        std.sys.IoError { .. } => fail Unusable { why: "cannot read $dir/contract.json" }
+        std.json.Bad { .. } | std.Malformed { .. } => fail Unusable { why: "$dir/contract.json isn't a contract" }
+    }
+    let wrong = problems(c)
+    if !wrong.is_empty() { fail Unusable { why: std.text.join(wrong, "\n") } }
+    c
+}
+
+/// Why the process that listens on `port` doesn't do all that the contract on disk says, or nothing.
+fn remark(dir: str, port: u16) -> str needs { std.sys.Fs } {
+    let c = usable(dir) catch { Unusable { why } => return "contract.json can't be used, so the one before it still is: ${why.replace("\n", "; ")}" }
+    if c.port == port { "" } else { "contract.json now says port ${c.port}, but this process listens on $port until it's started again" }
+}
+
+// Commands.
+
+fn load(dir: str) -> Contract needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Contract>(std.sys.Fs.read_regular_bounded("$dir/contract.json", MAX_CONTRACT)?.to_str()?)?
+}
+
+/// Runs the integration in `dir` until it's stopped.
+pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    let path = "$dir/events.db"
+    let c = try { usable(dir)? } catch {
+        Unusable { why } => {
+            for w in why.split("\n") { note(w) }
+            return 1
+        }
+    }
+    // Two processes on one queue would send everything twice, and the port tells them apart only while it stays the same.
+    // The system lets go of the lock when the process ends, whatever way it ends.
+    let held = std.sys.Fs.open(lock_path(dir), .ReadWriteCreate) catch {
+        std.sys.IoError { .. } => {
+            note("cannot write in $dir")
+            return 1
+        }
+    }
+    defer std.sys.Fs.close_quiet(move held)
+    if !lock(held) {
+        note("another process is already running $dir: stop it first")
+        return 1
+    }
+    let listener = http.listen(c.port) catch {
+        std.sys.IoError { .. } => {
+            note("cannot listen on port ${c.port}: is it already running?")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    try {
+        set_up(path)?
+        std.sys.Fs.truncate(held, 0)?
+        let _ = std.sys.Fs.write_at(held, 0, "${c.port}")?
+        note("${c.name}: ${c.from.app} ${c.from.type} -> ${c.to.app} ${c.to.type}, listening on 127.0.0.1:${c.port}")
+        for r in c.fields { if r.status != "ok" { note("left out: ${r.to} (${r.status})") } }
+        note("${queue(path, "'pending'")?.counts.pending} pending")
+    } catch {
+        std.sys.IoError { .. } => {
+            note("cannot write in $dir")
+            return 1
+        }
+        e => return refused(path, e)
+    }
+    let folder = std.sys.Fs.resolve(dir) ?? dir.clone()
+    // The destination is the person's own choice, and may well be on this computer.
+    let net = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(net), Intake(c.name, dir, folder, c.port) } {
+        scope {
+            let t = fork { deliver(c, dir, c.port) }
+            try { http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_BODY } }, |_ms: u64| -> http.TickAction { .Continue })? } catch {
+                std.sys.IoError { kind, .. } => note("the server stopped: $kind")
+                e => note("the server stopped: $e")
+            }
+            std.tasks.Task.cancel(move t)
+        }
+    }
+    1
+}
+
+/// Holds the port of the process that runs the integration, and is locked while it does.
+fn lock_path(dir: str) -> str { "$dir/running.lock" }
+
+/// Windows may take a moment to let go of the lock of a process that was killed.
+fn lock(held: std.os.Fd) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..20 {
+        if (try std.sys.Fs.lock(held, .ExclusiveNonBlocking)) is .Ok { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Whether the process of the integration in `dir` answers: not another one, nor another program on the same port.
+fn answers(dir: str) -> bool needs { http.Client, std.sys.Fs } {
+    let said = std.sys.Fs.read_regular_bounded(lock_path(dir), 20) ?? return false
+    let port = std.num.parse_u64(std.text.from_utf8_lossy(said.view_of())) ?? return false
+    let limit = http.ClientTimeout { connect_ms: ASK_MS, headers_ms: ASK_MS, total_ms: 2 * ASK_MS, idle_ms: ASK_MS }
+    let r = http.Client.execute(http.ClientRequest.new(http.Method.Get, "http://127.0.0.1:$port/status").with_timeout(limit)) ?? return false
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(r.body.view_of())) ?? return false
+    let folder = std.sys.Fs.resolve(dir) ?? return false
+    // Windows gives a folder back in the case it was asked for.
+    v.get_view("folder") is .Some(f) && (f.as_str() ?? "").lower() == folder.lower()
+}
+
+/// Keeps `on` telling whether the process of each integration answers, until it's cancelled. On Windows a port where nobody
+/// listens takes seconds to say so: this is for a task of its own.
+pub fn watch(dirs: Vec<str>, on: std.sync.Mutex<Vec<bool>>) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let net = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(net) } {
+        loop {
+            std.tasks.for_n_bounded(dirs.len(), 8) { i =>
+                let yes = answers(dirs[i])
+                on.with { mut v => v[i] = yes }
+            }
+            std.tasks.sleep(std.time.millis(ASK_EVERY_MS)) catch { std.tasks.Cancelled { .. } => return }
+        }
+    }
+}
+
+/// Puts failed events back in the queue: the one with this key or, when it's empty, the first `BACK_AT_ONCE` of those that failed
+/// up to `until`, and any that failed in the same millisecond as the last. Gives back how many.
+fn put_back(path: str, key: str, until: i64, tries: u64) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, tries)?
+    defer bsqlite.Database.close(move db)
+    let now = bsqlite.OwnedVal.Int(now_ms())
+    if !key.is_empty() { return db.exec_params("update events set state = 'pending', tries = 0, due = ? where key = ? and state = 'failed'", [move now, bsqlite.OwnedVal.text(key)])? }
+    let some = db.query("select due from events where state = 'failed' and due <= $until order by due limit $BACK_AT_ONCE")?
+    if some.is_empty() { return 0 }
+    db.exec_params("update events set state = 'pending', tries = 0, due = ? where state = 'failed' and due <= ?", [move now, bsqlite.OwnedVal.Int(number_at(some, some.len() - 1, 0))])?
+}
+
+/// Puts the failed events back in the queue.
+pub fn retry(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let path = "$dir/events.db"
+    if !has_queue(path) { return 1 }
+    try {
+        let until = now_ms()
+        let n: i64 = 0
+        loop {
+            let some = put_back(path, "", until, LOCK_TRIES)?
+            n += some
+            if some < BACK_AT_ONCE { break }
+        }
+        report("$n failed events are pending again")
+    } catch { e => refused(path, e) }
+}
+
+/// Prints how many events are in each state and why the latest failed.
+pub fn status(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let path = "$dir/events.db"
+    if !has_queue(path) { return 1 }
+    try {
+        let q = queue(path, "'failed'")?
+        let out = "${q.counts.pending} pending, ${q.counts.sent} sent, ${q.counts.failed} failed"
+        for r in q.latest { out.push("\n${shown(r.key)}: ${shown(r.error.split("\n")[0])}") }
+        report(out)
+    } catch { e => refused(path, e) }
+}
+
+/// Opening a queue that isn't there would create it.
+fn has_queue(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let there = (try std.sys.Fs.lstat(path)) is .Ok
+    if !there { note("no queue at $path") }
+    there
+}
+
+fn refused(path: str, e: bsqlite.Error) -> u8 needs { std.sys.Stdio } {
+    note("cannot use $path: ${bsqlite.error_text(e)}")
+    1
+}
+
+fn report(s: str) -> u8 needs { std.sys.Stdio } { if (try std.sys.Stdio.write_out("$s\n")) is .Ok { 0 } else { 1 } }

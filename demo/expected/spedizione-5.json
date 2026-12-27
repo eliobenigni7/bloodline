@@ -1,0 +1,4 @@
+{
+  "$ESITO": "nessuna_spedizione",
+  "motivo": "deliveryMethod 'pickup': il cliente ritira in negozio, non si spedisce nulla e nessun codice service equivale. L'integrazione non deve fare POST: salta l'ordine o lo segnala, mai ripiegare su ECO/PRI/SDV (il magazzino accetterebbe e spedirebbe per errore)."
+}

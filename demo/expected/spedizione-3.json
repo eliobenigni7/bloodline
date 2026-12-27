@@ -1,0 +1,25 @@
+{
+  "client_reference": "$ORDER.orderNumber",
+  "site_code": "VR2",
+  "service": "ECO",
+  "release_date": "22/12/2026",
+  "consignee": {
+    "name": "D'Amico Nuñez Anna Sofía",
+    "address": "Piazza della Libertà 14/B",
+    "postcode": "47121",
+    "town": "Forlì",
+    "district": "FC",
+    "country": "ITA",
+    "phone": "+3904445550142",
+    "email": "niccolo.ferri@example.com"
+  },
+  "rows": [
+    { "article_code": "CAF-ARA-250", "description": "Caffè Arabica in grani 250 g", "pieces": 1, "weight_kg": 0.268 },
+    { "article_code": "CAF-MIS-1000", "description": "Miscela Levante in grani 1 kg", "pieces": 2, "weight_kg": 2.08 },
+    { "article_code": "MOK-ALU-3", "description": "Moka in alluminio 3 tazze", "pieces": 1, "weight_kg": 0.615 },
+    { "article_code": "CUC-OLI-30", "description": "Cucchiaio in legno d'ulivo 30 cm", "pieces": 3, "weight_kg": 0.21 },
+    { "article_code": "TAZ-GRE-02", "description": "Tazza in gres, blu notte", "pieces": 1, "weight_kg": 0.335 }
+  ],
+  "declared_value": { "amount": "137.24", "currency": "EUR" },
+  "driver_notes": "Lasciare in portineria se non c'è nessuno"
+}

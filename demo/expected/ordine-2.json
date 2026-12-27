@@ -1,0 +1,12 @@
+{
+  "customer": { "firstName": "Zoë", "lastName": "Gruber", "email": "zoe.gruber@example.com" },
+  "deliveryAddress": {
+    "firstName": "Zoë", "lastName": "Gruber",
+    "street": "Schlossalm",
+    "city": "Bad Hofgastein", "postalCode": "5630", "country": "AT"
+  },
+  "deliveryMethod": "express",
+  "lines": [{ "sku": "TAZ-GRE-02", "quantity": 1 }],
+  "giftMessage": "Alles Gute zum Geburtstag!",
+  "payment": { "method": "paypal", "transactionId": "PAY-8GH31045" }
+}

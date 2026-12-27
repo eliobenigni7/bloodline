@@ -1,0 +1,35 @@
+/// Tests for the plots.
+namespace city
+
+test "connected buildings are always on the plot and the rest is counted" {
+    let p = plot_of(0, made_town("big", [4u64; 200].to_vec()), [150, 199], [170], 60)
+    assert p.blocks.len() == 60 && p.hidden == 140
+    for h in [150u64, 199, 170] { assert p.blocks.any({ b => b.place.house == h && b.fixed }) }
+    // More connected buildings than the most a plot shows.
+    let q = plot_of(0, made_town("big", [4u64; 40].to_vec()), [h for h in 0u64..20], [h for h in 20u64..30], 10)
+    assert q.blocks.len() == 30 && q.blocks.all({ b => b.fixed })
+}
+
+test "every number of types makes a plot" {
+    for n in 0u64..61 {
+        let p = plot_of(3, made_town("app", [1 + i % 9 for i in 0..n]), [], [], 60)
+        assert p.blocks.len() == n && p.hidden == 0
+    }
+}
+
+test "a building is as tall as its values, up to a limit" {
+    assert height_of(0) < height_of(1) && height_of(5) < height_of(6)
+    assert height_of(MOST_FLOORS) == height_of(500)
+}
+
+test "a plot is as large as what stands on it and its name" {
+    let one = plot_of(0, made_town("shop", [9]), [], [0], 60)
+    let few = plot_of(0, made_town("shop", [9, 9, 9, 9, 9]), [], [0], 60)
+    assert one.d < few.d && one.w <= few.w
+    for p in [one, few] {
+        // No empty land beside the houses: the last one stands at the edge, and they spread over the rest.
+        let right: f32 = 0.0
+        for b in p.blocks { right = std.num.max(right, b.body.x1) }
+        assert p.w - right < EDGE + 0.5
+    }
+}

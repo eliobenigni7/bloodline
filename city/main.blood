@@ -1,0 +1,235 @@
+/// The window: `bloodline-city DIR...` shows these integration folders as one city.
+namespace city
+
+@derive(Copy, Eq) pub enum Win { Main }
+
+struct State {
+    world: World
+    city: City
+    cam: Camera = Camera {}
+    /// Whether the person moved the camera. Until then it always shows the whole city.
+    moved: bool = false
+    /// The room the city has in the window.
+    size: ui.Size = ui.Size { w: 1.0, h: 1.0 }
+    pick: Pick = .Nothing
+    hover: Pick = .Nothing
+    open: Vec<str> = []
+    notice: str = ""
+    sheet: Sheet = Sheet {}
+    /// What to put on the clipboard after this frame.
+    clip: str = ""
+    /// What the person decided, to be carried out after this frame: that touches the disk.
+    todo: Vec<Msg> = []
+    /// The event just sent again, to say how it ends: its line and its key, empty for all of them.
+    again: Option<(u64, str)> = .None
+    /// Where the button went down and where the pointer was last, while it is down.
+    drag: Option<(f32, f32, f32, f32)> = .None
+}
+
+fn State.view(s: State, size: ui.Size) -> Camera { if s.moved { s.cam } else { s.city.fit(size) } }
+
+fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(hex(GROUND)) })
+    v.row("window", ui.Box { h: .Fill, style: ground }) { mut v =>
+        // Not `v.vp()`: only these two have the frame drawn anew when the window changes size.
+        let size = ui.Size { w: std.num.max(v.width() - PANEL_W, 1.0), h: v.height() }
+        v.stack("left", ui.Box.fill()) { mut v =>
+            draw_city(s.world, s.city, s.view(size), s.pick, s.hover, size, mut v)
+            // The city is a stop of the Tab key: it shows it like everything else.
+            let ring = v.style(ui.Style { focus_for: v.scope_id().child("city") })
+            v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+                v.rect("ring", ui.Box { h: .Fill, style: ring })
+                v.decorative()
+            }
+            if !s.notice.is_empty() { draw_notice(s.notice, s.pick, size.w, mut v) }
+        }
+        draw_panel(s.world, s.pick, s.open, s.sheet, mut v)
+    }
+    v.key(.Char { ch: 48 }, ui.Mods { cmd: true }, .Fit)
+    v.key(.Home, ui.Mods {}, .Fit)
+}
+
+fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
+    match move m {
+        .Choose(p) => s.choose(p)
+        .Open(p) => {
+            // Back in the list, the keyboard is on the integration it left.
+            let id = if p is .Nothing && s.pick is .Line(i) { row_id(i) } else { page_id() }
+            if p != s.pick { c.focus(id) }
+            s.choose(p)
+        }
+        .Read(sheet) => { s.sheet = sheet }
+        .Unfold { what } => if s.open.contains(what) { s.open = [o.clone() for o in s.open if o != what] } else { s.open.push(move what) }
+        .Copy { text } => { s.clip = move text }
+        .Press { x, y } => { s.drag = .Some((x, y, x, y)) }
+        .Hover { x, y } | .Drag { x, y } => {
+            if s.drag is .Some(d) {
+                // A click with an unsteady hand isn't a drag.
+                if (d.0, d.1) == (d.2, d.3) && std.f32.hypot(x - d.0, y - d.1) < 4.0 { return }
+                s.cam = s.city.kept(s.view(s.size).dragged(x - d.2, y - d.3), s.size)
+                s.moved = true
+                s.drag = .Some((d.0, d.1, x, y))
+            } else { s.hover = s.at(x, y) }
+        }
+        .Drop => {
+            if s.drag is .Some(d) && (d.0, d.1) == (d.2, d.3) { s.choose(s.at(d.0, d.1)) }
+            s.drag = .None
+        }
+        .Zoom { x, y, by } => {
+            s.cam = s.city.kept(s.view(s.size).zoomed(s.size, x, y, by), s.size)
+            s.moved = true
+        }
+        .Fit => { s.moved = false }
+        .Approve { line, to } => s.todo.push(.Approve { line, to: move to })
+        .ApproveAll { line } => s.todo.push(.ApproveAll { line })
+        .SendAgain { line, key } => s.todo.push(.SendAgain { line, key: move key })
+    }
+}
+
+fn State.choose(mut s: State, p: Pick) {
+    s.notice = ""
+    s.again = .None
+    if p == s.pick { return }
+    s.pick = p
+    s.open = []
+    s.sheet = Sheet {}
+}
+
+/// Carries out what the person decided; whether there was anything.
+fn State.carry_out(mut s: State) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if s.todo.is_empty() { return false }
+    let todo = std.mem.take(mut s.todo)
+    for m in todo {
+        s.again = .None
+        match m {
+            // An empty name would say yes to all.
+            .Approve { line, to } => if to.is_empty() { s.notice = "This rule has no name. Correct contract.json first." } else { s.approve_rules(line, [to.clone()], to) }
+            .ApproveAll { line } => if line < s.world.lines.len() { s.approve_rules(line, [r.to.clone() for r in s.world.lines[line].contract.fields if r.status == "confirm"], "") }
+            .SendAgain { line, key } => if line < s.world.lines.len() {
+                let wrong = send_again(mut s.world, line, key)
+                if wrong.is_empty() { s.again = .Some((line, key.clone())) }
+                s.notice = if !wrong.is_empty() { bloodline.shown(wrong) } else if s.world.lines[line].live { "Back in the queue." } else { "Back in the queue. It goes out when the integration runs." }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Says how the event that was sent again ended. "Back in the queue" would be false by then.
+fn State.follow_up(mut s: State, news: Vec<News>) {
+    let .Some((line, key)) = s.again.clone() else { return }
+    for n in news {
+        match n {
+            .Refused { line: l, key: k } => if l == line && (key.is_empty() || k == key) {
+                s.notice = if key.is_empty() { "Sent again, but not all went through: see what still stops." } else { "Sent again, and stopped again. The page of the integration says why." }
+                s.again = .None
+                return
+            }
+            .Delivered { line: l, key: k } => if l == line && k == key {
+                s.notice = "Sent again, and delivered."
+                s.again = .None
+                return
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `to` is empty for all of `rules`.
+fn State.approve_rules(mut s: State, line: u64, rules: Vec<str>, to: str) needs { std.sys.Clock, std.sys.Fs } {
+    if line >= s.world.lines.len() { return }
+    let waits = [r.to.clone() for r in s.world.lines[line].contract.fields if r.status == "confirm" && rules.contains(r.to)]
+    if waits.is_empty() { return }
+    let wrong = approve(mut s.world, line, to)
+    if !wrong.is_empty() {
+        s.notice = bloodline.shown(wrong)
+        return
+    }
+    for r in waits { s.open.push("approved $r") }
+    s.notice = if s.world.lines[line].live { "Approved. The running process uses it within a second." } else { "Approved. It's used as soon as the integration runs." }
+}
+
+/// What is at this point of the city: its signs first, they stand over everything.
+fn State.at(s: State, x: f32, y: f32) -> Pick {
+    let cam = s.view(s.size)
+    // Without the time here, the number of a crowd is taken as over: it lasts seconds, and once gone it must not catch clicks.
+    sign_at(signs(s.city, s.world, cam, s.size, s.pick, s.hover, 18446744073709551615), x, y) ?? s.city.under(cam, s.size, x, y)
+}
+
+const LOOK_EVERY_NS: u64 = 250000000
+
+/// Looks at the folders; whether there is something new to draw. What the person decided goes first: it was about what was on show.
+fn State.catch_up(mut s: State, live: Vec<bool>, now: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let done = s.carry_out()
+    let changes = s.world.changes
+    let shape = s.world.shape
+    let news = refresh(mut s.world)
+    tell_live(mut s.world, live)
+    if s.world.shape != shape {
+        s.city = City.new(s.world)
+        s.choose(.Nothing)
+        s.hover = .Nothing
+    }
+    if !news.is_empty() {
+        s.follow_up(news)
+        s.city.tell(news, now)
+    }
+    done || s.world.changes != changes
+}
+
+/// The folders are looked at between one turn of the window and the next, not from a message: every message draws the window
+/// again, and at rest nothing has to be drawn.
+fn show(mut s: State, live: std.sync.Mutex<Vec<bool>>) needs { std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.font(SIGN, "Bahnschrift")
+    r.font(SIGN_BOLD, "Bahnschrift", 1)
+    r.set_idle_wait_ms(LOOK_EVERY_NS / 1000000)
+    let now: u64 = 0
+    let looked: u64 = 0
+    while r.next(mut s,
+        { s, mut sh => {
+            sh.window_with(.Main, "Bloodline", ui.app.WindowSpec { theme: .Light, ..ui.app.WindowSpec.standard(1360.0, 820.0) })
+            if s.city.moving(now) { sh.frame() }
+        } },
+        draw,
+        { mut s, move m, mut c => on(mut s, move m, mut c) },
+    ) {
+        now = r.now_ns()
+        if r.window(.Main) is .Some(i) { s.size = ui.Size { w: std.num.max(i.w - PANEL_W, 1.0), h: i.h } }
+        if !s.todo.is_empty() || now - looked >= LOOK_EVERY_NS {
+            looked = now
+            if s.catch_up(live.with { mut v => v.clone() }, now) { r.invalidate(.Main) }
+        }
+        if s.city.moving(now) { r.invalidate(.Main) }
+        if !s.clip.is_empty() {
+            let done = ui.engine.host_clipboard_write(r.window_handle(.Main), s.clip)
+            s.notice = if done { "Copied." } else { "The clipboard didn't take it. Try again." }
+            s.clip = ""
+            r.invalidate(.Main)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let dirs = std.os.args()
+    if dirs.is_empty() {
+        std.sys.Stdio.eprintln("usage: bloodline-city DIR...\nDIR is a folder made by `bloodline make`")
+        return 2
+    }
+    let world = open_world(dirs)
+    let city = City.new(world)
+    let s = State { world: move world, city: move city }
+    let asked = [l.dir.clone() for l in s.world.lines]
+    let live = std.sync.Mutex.new([false for _ in asked])
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        scope {
+            let t = fork { bloodline.watch(asked, live) }
+            show(mut s, live)
+            std.tasks.Task.cancel(move t)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move live)
+    0
+}

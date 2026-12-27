@@ -1,0 +1,4 @@
+bigcapital https://github.com/bigcapitalhq/bigcapital.git b88cc0300232ed51383480ed679bad186dea06f8
+djcrm https://github.com/MicroPyramid/Django-CRM.git 3fac2e4fac6b951bd2181ab8dc3c283a9b4a8e9c
+novu https://github.com/novuhq/novu.git 7af6a4004d2d41c38b13becf8fbf06fcd3a36d48
+pretix https://github.com/pretix/pretix.git 8dcb625506a15b14844488c6c48b9198f7b8dfb3

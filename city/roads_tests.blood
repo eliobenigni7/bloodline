@@ -1,0 +1,34 @@
+/// Tests for the roads.
+namespace city
+
+test "seatings give every town its cell, with the ones that have something between them side by side" {
+    let all = seatings(4, [(0, 3), (1, 2)])
+    assert all.len() > 3
+    for x in all {
+        let at = x.cells(4)
+        for i in 0..4 { for j in 0..i { assert at[i] != at[j] } }
+        assert x.full(4)
+    }
+    assert all.any({ x =>
+        let at = x.cells(4)
+        [(0u64, 3u64), (1, 2)].all({ l => apart(at[l.0].col, at[l.1].col) + apart(at[l.0].row, at[l.1].row) == 1 })
+    })
+}
+
+test "paths cross where they do and not where they touch" {
+    let across: Vec<P2> = [P2 { x: 0.0, y: 1.0 }, P2 { x: 4.0, y: 1.0 }]
+    assert crossings_of(across, [P2 { x: 2.0, y: 0.0 }, P2 { x: 2.0, y: 3.0 }]) == [P2 { x: 2.0, y: 1.0 }]
+    assert crossings_of(across, [P2 { x: 2.0, y: 1.0 }, P2 { x: 2.0, y: 3.0 }]).is_empty()
+}
+
+test "no two arteries run on top of each other" {
+    let c = City.new(made_crowd())
+    for i in 0..c.near.tubes.len() {
+        for j in 0..i {
+            for p in c.near.tubes[i].path {
+                // Close to each other at the same height only for the moment of a crossing, which is a hump.
+                for q in c.near.tubes[j].path { assert std.f32.hypot(p.x - q.x, p.y - q.y) > 0.3 || (p.z - q.z).abs() > 0.2 }
+            }
+        }
+    }
+}

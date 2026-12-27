@@ -1,0 +1,22 @@
+{
+  "job_type": "warranty",
+  "customer": {
+    "code": "C00731",
+    "given_name": "Lucia",
+    "family_name": "Marchetti",
+    "fiscal_code": "MRCLCU62D55A944T",
+    "home": { "street": "Via Emilia Levante", "house_number": "240", "postal_code": "40139", "town": "Bologna" }
+  },
+  "appliance_serial": "HP-08-120334",
+  "call_ref": "T-90011",
+  "technician": { "badge": "T02", "full_name": "Sara Neri", "hourly_cost": 21.0 },
+  "started_at": "2026-05-18T07:15:00Z",
+  "finished_at": "2026-05-18T08:35:00Z",
+  "labour_rate": 42.0,
+  "callout_fee": 35.0,
+  "parts": [
+    { "sku": "PCB-HP08", "name": "Control board", "qty": 1, "purchase_price": 0, "list_price": 210.0 }
+  ],
+  "vat_regime": "ordinary",
+  "payment_days": 30
+}

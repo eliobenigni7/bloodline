@@ -1,0 +1,11 @@
+Package {
+    name: "city"
+    version: "0.0.1"
+    entry: "city.main"
+    caps: [.Fs, .Stdio, .Env, .Process, .Net, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bloodline", caps: [.Fs, .Stdio, .Env, .Process, .Net, .Clock, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

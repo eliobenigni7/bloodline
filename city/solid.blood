@@ -1,0 +1,127 @@
+/// Turns the model into triangles, seen from the corner architects draw from. All of it is measured in units of the model:
+/// `x` runs down to the right, `y` down to the left, `z` up. The camera only moves and scales what is made here.
+namespace city
+
+@derive(Copy, Eq) pub struct P2 { x: f32, y: f32 }
+@derive(Copy, Eq) pub struct P3 { x: f32, y: f32, z: f32 }
+
+/// A box standing square to the streets.
+@derive(Copy, Eq) pub struct Solid { x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32 }
+
+/// A triangle as it is seen. `ink` is one of the `INK_*`; `sharp` marks the edges it shares with its neighbour (8 ab, 16 bc, 32 ca).
+@derive(Copy) pub struct Tri { a: P2, b: P2, c: P2, ink: u64, sharp: u32 }
+
+const KX: f32 = 0.8660254
+const KY: f32 = 0.5
+
+/// Where a point of the model is seen when the zoom is 1.
+fn seen(x: f32, y: f32, z: f32) -> P2 { P2 { x: (x - y) * KX, y: (x + y) * KY - z } }
+
+fn quad(mut m: Vec<Tri>, a: P2, b: P2, c: P2, d: P2, ink: u64, joined: u32 = 0) {
+    m.push(Tri { a, b, c, ink, sharp: 32 | joined & 8 })
+    m.push(Tri { a, b: c, c: d, ink, sharp: 8 | joined & 16 })
+}
+
+/// The marks of the edges that piece `k` of a band of `n` points shares with the pieces beside it.
+fn joined(k: u64, n: u64) -> u32 { (if k > 0 { 8u32 } else { 0u32 }) | (if k + 2 < n { 16u32 } else { 0u32 }) }
+
+/// A flat piece of ground.
+fn slab(mut m: Vec<Tri>, s: Solid, ink: u64) {
+    quad(mut m, seen(s.x0, s.y0, s.z1), seen(s.x1, s.y0, s.z1), seen(s.x1, s.y1, s.z1), seen(s.x0, s.y1, s.z1), ink)
+}
+
+/// The faces of a box that are asked for: its top with `ink`, its left side with the next, its right side with the one after.
+fn block(mut m: Vec<Tri>, s: Solid, ink: u64, faces: [bool; 3]) {
+    let (back, right, front, left) = (seen(s.x0, s.y0, s.z1), seen(s.x1, s.y0, s.z1), seen(s.x1, s.y1, s.z1), seen(s.x0, s.y1, s.z1))
+    let (right0, front0, left0) = (seen(s.x1, s.y0, s.z0), seen(s.x1, s.y1, s.z0), seen(s.x0, s.y1, s.z0))
+    // The sides go on a little under the top, so that what is behind doesn't shine through the edge where they meet it.
+    let under = seen(s.x1, s.y1, s.z1 + (s.x1 - s.x0 + s.y1 - s.y0) * (if faces[0] { 0.15f32 } else { 0.0 }))
+    if faces[1] { quad(mut m, left0, left, under, front0, ink + 1, 16) }
+    if faces[2] { quad(mut m, front0, under, right, right0, ink + 2, 8) }
+    if faces[0] { quad(mut m, back, right, front, left, ink) }
+}
+
+/// The outline a box shows, starting from its back corner.
+fn Solid.outline(s: Solid) -> [P2; 6] {
+    [
+        seen(s.x0, s.y0, s.z1), seen(s.x1, s.y0, s.z1), seen(s.x1, s.y0, s.z0),
+        seen(s.x1, s.y1, s.z0), seen(s.x0, s.y1, s.z0), seen(s.x0, s.y1, s.z1),
+    ]
+}
+
+priv fn turn(a: P2, b: P2) -> P2 {
+    let d = std.num.max(std.f32.hypot(b.x - a.x, b.y - a.y), 0.00001)
+    P2 { x: (b.y - a.y) / d, y: (a.x - b.x) / d }
+}
+
+/// Which way is sideways at each point of a path, long enough that a band keeps its width around the corners.
+fn sideways(path: Vec<P2>) -> Vec<P2> {
+    let out: Vec<P2> = []
+    for i in 0..path.len() {
+        let before = if i > 0 { turn(path[i - 1], path[i]) } else { turn(path[0], path[1]) }
+        let after = if i + 1 < path.len() { turn(path[i], path[i + 1]) } else { before }
+        let grow = std.num.max(1.0 + before.x * after.x + before.y * after.y, 0.3)
+        out.push(P2 { x: (before.x + after.x) / grow, y: (before.y + after.y) / grow })
+    }
+    out
+}
+
+fn P2.off(p: P2, side: P2, by: f32) -> P2 { P2 { x: p.x + side.x * by, y: p.y + side.y * by } }
+
+/// The path with its corners rounded.
+fn rounded(path: Vec<P3>, radius: f32, steps: u64) -> Vec<P3> {
+    let out: Vec<P3> = [path[0]]
+    for i in 1..path.len() - 1 {
+        let (a, p, b) = (path[i - 1], path[i], path[i + 1])
+        let (la, lb) = (std.f32.hypot(a.x - p.x, a.y - p.y), std.f32.hypot(b.x - p.x, b.y - p.y))
+        let r = std.num.min(radius, std.num.min(la, lb) * 0.5)
+        if r < 0.001 { continue }
+        for k in 0..=steps {
+            let t = k.to_f32() / steps.to_f32()
+            let (u, w) = ((1.0 - t) * (1.0 - t) * r / la, t * t * r / lb)
+            out.push(P3 { x: p.x + (a.x - p.x) * u + (b.x - p.x) * w, y: p.y + (a.y - p.y) * u + (b.y - p.y) * w, z: p.z })
+        }
+    }
+    out.push(path[path.len() - 1])
+    out
+}
+
+/// Whether `a` has to be drawn before `b`: they overlap in the view, and `b` stands in front or on top.
+fn Solid.behind(a: Solid, b: Solid) -> bool {
+    if a.x1 - a.y0 <= b.x0 - b.y1 || b.x1 - b.y0 <= a.x0 - a.y1 { return false }
+    let e: f32 = 0.002
+    let first = a.x1 <= b.x0 + e || a.y1 <= b.y0 + e || a.z1 <= b.z0 + e
+    let second = b.x1 <= a.x0 + e || b.y1 <= a.y0 + e || b.z1 <= a.z0 + e
+    first && !second
+}
+
+/// The order that puts everything behind what stands in front of it.
+fn painters_order(solids: Vec<Solid>) -> Vec<u64> {
+    let near: Vec<u64> = [i for i in 0..solids.len()]
+    near.sort_by_key({ i => ((solids[i].x0 + solids[i].y0) * 256.0).to_i64() })
+    let done = Vec.filled<bool>(solids.len(), false)
+    let out: Vec<u64> = []
+    for i in near { visit(solids, near, i, mut done, mut out) }
+    out
+}
+
+priv fn visit(solids: Vec<Solid>, near: Vec<u64>, i: u64, mut done: Vec<bool>, mut out: Vec<u64>) {
+    if done[i] { return }
+    done[i] = true
+    for j in near { if !done[j] && solids[j].behind(solids[i]) { visit(solids, near, j, mut done, mut out) } }
+    out.push(i)
+}
+
+/// Whether this box stands between a point and the eye.
+fn Solid.hides(s: Solid, p: P3) -> bool {
+    let from = std.num.max(std.num.max(s.x0 - p.x, s.y0 - p.y), std.num.max(s.z0 - p.z, 0.01))
+    from < std.num.min(std.num.min(s.x1 - p.x, s.y1 - p.y), s.z1 - p.z)
+}
+
+/// A number from 0 to 1 that looks like chance and is always the same.
+@overflow(wrap)
+fn chance(n: u64) -> f32 {
+    let h = (n + 1) * 0x9E3779B97F4A7C15
+    h = (h ^ h >> 29) * 0xBF58476D1CE4E5B9
+    ((h ^ h >> 32) % 1024).to_f32() / 1024.0
+}

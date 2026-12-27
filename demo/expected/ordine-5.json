@@ -1,0 +1,11 @@
+{
+  "customer": { "firstName": "Giulia", "lastName": "Marangon", "email": "giulia.marangon@example.com", "phone": "+39 349 765 4321" },
+  "deliveryAddress": {
+    "firstName": "Giulia", "lastName": "Marangon",
+    "street": "Viale Trento", "houseNumber": "102",
+    "city": "Vicenza", "postalCode": "36100", "province": "VI", "country": "IT"
+  },
+  "deliveryMethod": "pickup",
+  "lines": [{ "sku": "MOK-ALU-3", "quantity": 1 }],
+  "payment": { "method": "card", "transactionId": "txn_5Rn14Be2", "capturedAt": "2026-12-22T15:05:31Z" }
+}

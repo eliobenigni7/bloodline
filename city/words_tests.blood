@@ -1,0 +1,85 @@
+namespace city
+
+fn step(op: str, arg: str) -> bloodline.Step { bloodline.Step { op: op.clone(), arg: arg.clone() } }
+
+test "a rule is told in words" {
+    let r = rule("a", "b", "confirm", true)
+    assert rule_does(r) == "copied as it is"
+    r.steps = [step("subtract", ""), step("scale", "0.01"), step("round", "2")]
+    assert rule_does(r) == "the first minus the rest, times 0.01, rounded to 2 decimals"
+    r.steps = [step("date", "dd/mm/yyyy Europe/Rome")]
+    assert rule_does(r) == "only the day it was in Europe/Rome, written dd/mm/yyyy"
+    r.steps = [bloodline.Step { op: "map", cases: [bloodline.Case { is: "IT", then: "ITA" }, bloodline.Case { is: "*", then: "?" }] }]
+    assert rule_cases(r) == ["IT becomes ITA", "anything else becomes ?"]
+    r.steps = [step("const", "\"VR2\"")]
+    assert rule_does(r) == "always \"VR2\""
+}
+
+test "every step of the contract has words" {
+    for op in ["const", "default", "text", "number", "scale", "round", "fixed", "multiply", "add", "subtract", "trim", "lower", "upper", "join", "map", "first_word", "rest_words", "date", "unix_to_iso", "iso_to_unix", "first", "count", "sum"] {
+        assert !step_does(step(op, "")).contains("known step")
+    }
+    assert step_does(step("explode", "")).contains("isn't a known step")
+}
+
+test "numbers, moments and long texts" {
+    assert grouped(1284) == "1,284" && grouped(0) == "0" && grouped(999) == "999" && grouped(-100000) == "-100,000" && grouped(90211000) == "90,211,000"
+    assert moment(1798384000000) == "27 Dec 2026, 15:06 UTC"
+    assert moment(0) == "at an unknown time" && moment(std.i64.MAX) == "at an unknown time"
+    let (head, left) = first_part("abcèfg", 4)
+    assert head == "abc" && left == 3
+}
+
+test "an integration says what it needs, the stopped events first" {
+    let w = fixture()
+    assert w.lines[0].needs() == ["2 events stopped"]
+    assert w.lines[1].needs() == ["1 required value has no rule", "18 rules to approve"]
+    assert w.lines[2].needs().is_empty()
+    assert w.lines[0].state() == "Running, 1,284 delivered, 1 on the way, 1 of them being tried again"
+    assert w.lines[1].state() == "Not running" && w.lines[1].title() == "caldaservice to fatturaufficio"
+}
+
+test "reasons are said in words, and nothing hidden gets through" {
+    assert reason("consignee.country: no case for \"CH\"").starts_with("The rule for consignee.country has no case for \"CH\". In contract.json, add {\"is\": \"CH\", \"then\": \"...\"} to the cases")
+    assert reason("no answer: RequestError.Connect { detail: 127.0.0.1:8001: Connection refused }") == "The destination didn't answer (127.0.0.1:8001: Connection refused). Is it running?"
+    assert reason("no answer") == "The destination didn't answer. Is it running?"
+    assert reason("weight: step scale can't work on true") == "weight can't be filled: step scale can't work on true"
+    assert reason("the destination answered 422: no\u{202e}pe") == "The destination answered 422: no pe."
+    let refusal = "the destination answered 422: consignee.country: Input should be 'ITA' or 'FRA', but it got \"CHE\"\n{\"detail\":[]}"
+    assert reason(refusal) == "The destination refused consignee.country: Input should be 'ITA' or 'FRA', but it got \"CHE\". Correct that rule in contract.json, then send the event again."
+    assert raw_answer(refusal) == "{\"detail\":[]}" && raw_answer("weight: no") == ""
+    assert reason("the destination answered 404: not found").contains("Check its address") && reason("the destination answered 503") == "The destination answered 503."
+    assert reason("http://127.0.0.1:1/x can't be reached") == "http://127.0.0.1:1/x can't be reached"
+    assert laid_out("{\"a\":1}") == "{\n  \"a\": 1\n}" && laid_out("not\u{1b}[31m json") == "not json"
+}
+
+test "a destination that doesn't answer is said, and one reason holds many events" {
+    let w = fixture()
+    let l = w.lines[0].clone()
+    l.slow = true
+    assert l.state() == "Running, 1,284 delivered, 1 event waits" && l.needs() == ["The destination answers with an error", "2 events stopped"]
+    l.stuck[2].why = "no answer: RequestError.Connect { detail: refused }"
+    assert l.blocked() == "The destination isn't answering"
+    // Nothing has failed yet, but it's taking long.
+    l.stuck[2].waiting = false
+    assert l.blocked() == "" && l.state().ends_with("1 event waits for an answer")
+    l.stuck[2].why = l.stuck[0].why.clone()
+    assert l.by_reason(false) == [[0, 2], [1]] && l.by_reason(true).is_empty()
+    assert l.stuck[0].tries_said(2) == "2 events. They won't be tried again by themselves." && l.stuck[0].tries_said(1) == "It won't be tried again by itself."
+}
+
+test "a folder with spaces is quoted in the command" {
+    let w = fixture()
+    assert w.lines[0].command() == "bloodline run demo/storefront-warehouse"
+    assert w.lines[0].start_said() == "Start it from a terminal:" && w.lines[1].start_said().starts_with("It can't start yet: 1 required value has no rule and 9 required rules aren't approved. When that is done")
+    w.lines[0].dir = "my demo"
+    assert w.lines[0].command() == (if std.os.windows() { "bloodline run \"my demo\"" } else { "bloodline run 'my demo'" })
+}
+
+test "a value says which integration uses it, and whether it does yet" {
+    let w = fixture()
+    assert w.lines[0].uses(Place { town: 0, house: 0 }, "orderNumber") == ["fills client_reference in warehouse"]
+    assert w.lines[0].uses(Place { town: 1, house: 3 }, "declared_value.amount") == ["from totalCents in storefront"]
+    assert w.lines[1].uses(Place { town: 2, house: 0 }, "deliveryAddress.line_1") == ["fills consignee.line_1 in fatturaufficio, once approved"]
+    assert w.lines[1].uses(Place { town: 0, house: 0 }, "orderNumber").is_empty()
+}

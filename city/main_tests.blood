@@ -1,0 +1,69 @@
+/// Tests for the mouse and the keys.
+namespace city
+
+priv fn made_state() -> State {
+    let w = made_pair()
+    let c = City.new(w)
+    State { world: move w, city: move c, size: VIEW }
+}
+
+test "a click chooses, a drag moves the city, Fit puts it back" {
+    let s = made_state()
+    let cmds = ui.Cmds.new<Msg>()
+    let b = s.city.blocks[s.city.near.tubes[0].ends.0]
+    let p = s.view(VIEW).show(VIEW, seen((b.body.x0 + b.body.x1) * 0.5, (b.body.y0 + b.body.y1) * 0.5, b.body.z1))
+    on(mut s, .Press { x: p.x, y: p.y }, mut cmds)
+    on(mut s, .Hover { x: p.x + 2.0, y: p.y }, mut cmds)
+    on(mut s, .Drop, mut cmds)
+    assert s.pick == .House(b.place) && !s.moved
+
+    on(mut s, .Press { x: 10.0, y: 10.0 }, mut cmds)
+    on(mut s, .Hover { x: 60.0, y: 10.0 }, mut cmds)
+    on(mut s, .Drop, mut cmds)
+    assert s.pick == .House(b.place) && s.moved
+    let q = s.view(VIEW).show(VIEW, seen((b.body.x0 + b.body.x1) * 0.5, (b.body.y0 + b.body.y1) * 0.5, b.body.z1))
+    assert (q.x - p.x - 50.0).abs() < 0.01
+
+    on(mut s, .Fit, mut cmds)
+    assert s.view(VIEW) == s.city.fit(VIEW)
+}
+
+test "a yes is to the rule that was on show, and to that one only" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        let dir = "$root/link"
+        let w = open_world([dir.clone()])
+        let city = City.new(w)
+        let s = State { world: move w, city: move city, size: VIEW }
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Approve { line: 0, to: "remark" }, mut cmds)
+        let other = shop_contract("shop", "store")
+        other.fields[2].from = ["id"]
+        bloodline.write_contract(dir, other)?
+        assert s.catch_up([false], 0) && s.notice.contains("changed on disk") && bloodline.load(dir)? == other
+        // A rule without a name isn't all of them.
+        other.fields[2].to = ""
+        bloodline.write_contract(dir, other)?
+        let _ = s.catch_up([false], 0)
+        on(mut s, .Approve { line: 0, to: "" }, mut cmds)
+        assert s.carry_out() && s.notice.contains("no name") && bloodline.load(dir)? == other
+    }
+}
+
+test "an event sent again says how it ended" {
+    let s = made_state()
+    s.notice = "Back in the queue."
+    s.again = .Some((0, "a"))
+    s.follow_up([.Delivered { line: 0, key: "b" }, .Refused { line: 1, key: "a" }, .Arrived { line: 0, key: "a" }])
+    assert s.notice == "Back in the queue." && s.again.is_some()
+    s.follow_up([.Refused { line: 0, key: "a" }])
+    assert s.notice.starts_with("Sent again, and stopped again.") && s.again.is_none()
+    s.follow_up([.Delivered { line: 0, key: "a" }])
+    assert s.notice.starts_with("Sent again, and stopped again.")
+    s.again = .Some((0, ""))
+    s.follow_up([.Delivered { line: 0, key: "a" }, .Refused { line: 0, key: "b" }])
+    assert s.notice.starts_with("Sent again, but not all")
+}

@@ -1,0 +1,28 @@
+{
+  "job_type": "breakdown",
+  "customer": {
+    "code": "C00412",
+    "given_name": "Anna",
+    "family_name": "Bianchi",
+    "fiscal_code": "BNCNNA70A41A944X",
+    "phone": "+39 051 555 0142",
+    "email": "anna.bianchi@example.com",
+    "home": { "street": "Via Saragozza", "house_number": "118", "postal_code": "40135", "town": "Bologna" }
+  },
+  "site": { "street": "Via Mazzini", "house_number": "7/A", "postal_code": "40046", "town": "Porretta Terme" },
+  "appliance_serial": "VK-24-778120",
+  "call_ref": "T-88213",
+  "customer_order_no": "ORD 14/2026",
+  "technician": { "badge": "T07", "full_name": "Marco Ferri", "hourly_cost": 23.5 },
+  "started_at": "2026-02-10T08:30:00Z",
+  "finished_at": "2026-02-10T10:45:00Z",
+  "break_minutes": 15,
+  "labour_rate": 42.0,
+  "callout_fee": 35.0,
+  "parts": [
+    { "sku": "VLV-3V-20", "name": "Three-way valve 3/4\"", "qty": 1, "purchase_price": 38.2, "list_price": 64.5, "discount": 0.1 }
+  ],
+  "vat_regime": "ordinary",
+  "payment_days": 30,
+  "notes": "Diverter valve stuck, replaced."
+}

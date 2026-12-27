@@ -1,0 +1,208 @@
+/// Tests for the layout, the camera, picking, and the drops. The worlds made here also serve the tests of the other city files.
+namespace city
+
+fn made_town(name: str, sizes: Vec<u64>) -> Town {
+    let t = Town { name: name.clone(), root: name.clone(), houses: [] }
+    for i in 0..sizes.len() {
+        t.houses.push(House { name: "Type$i", file: "a.ts", line: 1, floors: [Floor { path: "v$k", kind: "text", required: true, file: "a.ts", line: 1 } for k in 0..sizes[i]] })
+    }
+    t
+}
+
+fn made_line(a: u64, x: u64, b: u64, y: u64) -> Line {
+    let end = bloodline.End { app: "a", type: "T" }
+    Line { dir: "d", contract: bloodline.Contract { name: "c", from: end.clone(), to: end.clone(), fields: [] }, from: Place { town: a, house: x }, to: Place { town: b, house: y }, live: true }
+}
+
+fn made_pair() -> World { World { towns: [made_town("shop", [5, 3, 9]), made_town("depot", [4, 2])], lines: [made_line(0, 0, 1, 1)] } }
+
+/// The largest city there is a promise for: 8 apps of 60 types, one of 200, and 12 arteries.
+fn made_crowd() -> World {
+    let w = World {}
+    for i in 0u64..8 { w.towns.push(made_town("app-number-$i", [2 + (chance(i * 77 + k) * 24.0).to_u64() for k in 0u64..(if i == 5 { 200 } else { 60 })])) }
+    let links: Vec<(u64, u64)> = [(0, 1), (0, 3), (0, 5), (2, 3), (4, 0), (4, 5), (5, 7), (1, 6), (6, 0), (3, 7), (6, 7), (2, 4)]
+    for i in 0..links.len() { w.lines.push(made_line(links[i].0, i * 5 % 3, links[i].1, i * 7 % 60)) }
+    w
+}
+
+const VIEW: ui.Size = ui.Size { w: 940.0, h: 820.0 }
+
+priv fn overlap(a: Solid, b: Solid) -> bool { a.x0 < b.x1 - 0.001 && b.x0 < a.x1 - 0.001 && a.y0 < b.y1 - 0.001 && b.y0 < a.y1 - 0.001 }
+
+test "the same world always makes the same city" {
+    let (a, b) = (City.new(made_crowd()), City.new(made_crowd()))
+    assert a.at == b.at
+    assert [x.body for x in a.blocks] == [x.body for x in b.blocks]
+    assert [t.path.clone() for t in a.near.tubes] == [t.path.clone() for t in b.near.tubes]
+}
+
+test "nothing stands on anything else" {
+    for w in [made_pair(), made_crowd()] {
+        let c = City.new(w)
+        for i in 0..c.plots.len() { for j in 0..i { assert !overlap(c.plot_body(i), c.plot_body(j)) } }
+        for i in 0..c.blocks.len() {
+            for j in 0..i { assert !overlap(c.blocks[i].body, c.blocks[j].body) }
+            let p = c.plot_body(c.blocks[i].place.town)
+            let b = c.blocks[i].body
+            assert b.x0 >= p.x0 && b.x1 <= p.x1 && b.y0 >= p.y0 && b.y1 <= p.y1
+        }
+    }
+}
+
+test "arteries start and end at their buildings and go through no other plot" {
+    let w = made_crowd()
+    let c = City.new(w)
+    assert c.near.tubes.len() == 12
+    for t in c.near.tubes {
+        let l = w.lines[t.line]
+        assert c.blocks[t.ends.0].place == l.from && c.blocks[t.ends.1].place == l.to
+        for (end, block) in [(t.path[0], t.ends.0), (t.path[t.path.len() - 1], t.ends.1)] {
+            let b = c.blocks[block].body
+            assert (end.x - b.x1).abs() < 0.01 && end.y > b.y0 && end.y < b.y1 || (end.y - b.y1).abs() < 0.01 && end.x > b.x0 && end.x < b.x1
+        }
+        for p in t.path {
+            for i in 0..c.plots.len() {
+                let s = c.plot_body(i)
+                if i != l.from.town && i != l.to.town { assert !(p.x > s.x0 && p.x < s.x1 && p.y > s.y0 && p.y < s.y1) }
+            }
+        }
+    }
+}
+
+test "odd worlds make a city too" {
+    assert City.new(World {}).fit(VIEW) == Camera {}
+    let lone = City.new(World { towns: [made_town("only", [])], lines: [] })
+    assert lone.plots.len() == 1 && lone.near.tubes.is_empty()
+    // Both ends in one app, an end in a type that isn't there, and an end in an app that isn't there.
+    let w = World { towns: [made_town("one", [3, 4]), Town { issue: "no package.json", ..made_town("two", []) }], lines: [made_line(0, 0, 0, 1), made_line(0, 0, 1, 0), made_line(0, 0, 9, 0)] }
+    let c = City.new(w)
+    assert [t.line for t in c.near.tubes] == [0, 1]
+}
+
+test "the whole city fits in the view" {
+    for w in [made_pair(), made_crowd()] {
+        let c = City.new(w)
+        for size in [VIEW, ui.Size { w: 300.0, h: 900.0 }, ui.Size { w: 1800.0, h: 300.0 }] {
+            let cam = c.fit(size)
+            let (a, b) = (cam.show(size, c.low), cam.show(size, c.high))
+            assert a.x >= 0.0 && a.y >= 0.0 && b.x <= size.w && b.y <= size.h
+        }
+    }
+    assert City.new(made_crowd()).fit(ui.Size { w: 1.0, h: 1.0 }).zoom > 0.0
+}
+
+test "what is under the pointer stays there while zooming and dragging" {
+    let cam = Camera { x: 3.0, y: -2.0, zoom: 20.0 }
+    let p = cam.back(VIEW, 200.0, 600.0)
+    let q = cam.zoomed(VIEW, 200.0, 600.0, 1.7).back(VIEW, 200.0, 600.0)
+    assert (p.x - q.x).abs() < 0.001 && (p.y - q.y).abs() < 0.001
+    let r = cam.dragged(30.0, -10.0).back(VIEW, 230.0, 590.0)
+    assert (p.x - r.x).abs() < 0.001 && (p.y - r.y).abs() < 0.001
+    assert cam.zoomed(VIEW, 0.0, 0.0, 1000.0).zoom == 110.0 && cam.zoomed(VIEW, 0.0, 0.0, 0.0001).zoom == 3.0
+}
+
+test "a click finds buildings, arteries, and nothing" {
+    let c = City.new(made_pair())
+    let cam = c.fit(VIEW)
+    for b in c.blocks {
+        // The roof of a connected building is never behind another in so small a city.
+        if !b.fixed { continue }
+        let p = cam.show(VIEW, seen((b.body.x0 + b.body.x1) * 0.5, (b.body.y0 + b.body.y1) * 0.5, b.body.z1))
+        assert c.under(cam, VIEW, p.x, p.y) == .House(b.place)
+    }
+    let t = c.near.tubes[0]
+    let p = cam.show(VIEW, t.point(t.gate + 1.5).0.seen())
+    assert c.under(cam, VIEW, p.x, p.y) == .Line(0)
+    assert c.under(cam, VIEW, 1.0, 1.0) == .Nothing
+}
+
+test "drops start, stop before the gate when refused, and end" {
+    let c = City.new(made_pair())
+    assert !c.moving(5)
+    c.tell([.Arrived { line: 0, key: "a" }, .Delivered { line: 0, key: "a" }, .Refused { line: 0, key: "b" }, .Arrived { line: 7, key: "c" }], 1000)
+    assert c.flights.len() == 3 && c.crowds.is_empty()
+    let (came, went, refused) = (c.flights[0], c.flights[1], c.flights[2])
+    assert came.now(999) is .None && (came.now(1000) ?? 9.0) == 0.0
+    // An event that did both parts does them one after the other.
+    assert went.start == came.start + FLIGHT_NS
+    for k in 0u64..100 { assert (refused.now(refused.start + k * FLIGHT_NS / 100) ?? 0.7) < 1.0 }
+    assert c.moving(1000 + 2 * FLIGHT_NS - 1)
+    assert !c.moving(1000 + 2 * FLIGHT_NS)
+}
+
+test "a crowd shows a few drops and says how many events there were" {
+    let c = City.new(made_pair())
+    let news: Vec<News> = [.Arrived { line: 0, key: "$i" } for i in 0..300]
+    news.push(.Refused { line: 0, key: "x" })
+    c.tell(news, 0)
+    assert c.flights.len() == MOST_DROPS + 1
+    assert c.crowds.len() == 1 && c.crowds[0].counts == [300, 0, 1]
+    // What comes while it is on show is added to it.
+    c.tell([.Arrived { line: 0, key: "y" }, .Delivered { line: 0, key: "x" }], 500000000)
+    assert c.crowds.len() == 1 && c.crowds[0].counts == [301, 1, 1]
+    let until = c.crowds[0].until
+    assert c.moving(until - 1) && !c.moving(until)
+    c.tell([], until)
+    assert c.flights.is_empty() && c.crowds.is_empty()
+}
+
+/// Two pairs of apps that have nothing to do with each other, with the few large types that real apps have at their endpoints.
+fn made_two_pairs() -> World {
+    World {
+        towns: [made_town("storefront", [23]), made_town("warehouse", [17, 21]), made_town("caldaservice", [30, 22]), made_town("fatturaufficio", [28])]
+        lines: [made_line(0, 0, 1, 0), made_line(2, 0, 3, 0)]
+    }
+}
+
+test "small apps don't hide each other's names, arteries and gates" {
+    let c = City.new(made_two_pairs())
+    assert c.plots.all({ p => p.named })
+    for t in c.near.tubes {
+        for p in t.path { assert !c.hides(p) }
+        assert !c.hides(P3 { z: GATE_TOP, ..t.gate_at })
+    }
+}
+
+test "a city makes good use of the usual view" {
+    let c = City.new(made_two_pairs())
+    let cam = c.fit(USUAL)
+    let (a, b) = (cam.show(USUAL, c.low), cam.show(USUAL, c.high))
+    assert (b.x - a.x) * (b.y - a.y) > 0.6 * USUAL.w * USUAL.h
+}
+
+test "the sign of a plot stands on ground of its own that can be seen" {
+    for w in [made_crowd(), World { towns: [made_town("été", [3, 9]), made_town("注文", [30]), made_town("管理", [2])], lines: [made_line(0, 0, 1, 0), made_line(1, 0, 2, 0)] }] {
+        let c = City.new(w)
+        for i in 0..c.plots.len() {
+            let p = c.plots[i].post
+            // Back from what is seen to the ground of the plot.
+            let (across, down) = (p.x / KX, (p.y + PLOT_Z) / KY)
+            let at = P3 { x: (down + across) * 0.5, y: (down - across) * 0.5, z: PLOT_Z }
+            let s = c.plot_body(i)
+            assert at.x > s.x0 && at.x < s.x1 && at.y > s.y0 && at.y < s.y1 && !c.hides(at)
+        }
+    }
+}
+
+priv fn shows_some(c: City, cam: Camera) -> bool {
+    let some: Vec<P2> = []
+    for t in c.near.tubes { for p in t.path { some.push(p.seen()) } }
+    for i in 0..c.plots.len() {
+        let s = c.plot_body(i)
+        for k in 0u64..81 { some.push(seen(s.x0 + (s.x1 - s.x0) * (k % 9).to_f32() / 8.0, s.y0 + (s.y1 - s.y0) * (k / 9).to_f32() / 8.0, PLOT_Z)) }
+    }
+    [cam.show(VIEW, p) for p in some].any({ p => p.x > 0.0 && p.y > 0.0 && p.x < VIEW.w && p.y < VIEW.h })
+}
+
+test "some of the city always stays in view" {
+    let c = City.new(made_crowd())
+    let fit = c.fit(VIEW)
+    assert c.kept(fit, VIEW) == fit
+    for (dx, dy) in [(9000.0f32, 0.0f32), (-9000.0, 300.0), (0.0, 9000.0), (-9000.0, -9000.0)] {
+        for zoom in [3.0f32, 20.0, 110.0] {
+            let cam = c.kept(Camera { zoom, ..fit }.dragged(dx * zoom, dy * zoom), VIEW)
+            assert shows_some(c, cam)
+            assert c.kept(cam, VIEW).zoom == zoom
+        }
+    }
+}

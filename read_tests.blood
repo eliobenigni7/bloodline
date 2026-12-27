@@ -1,0 +1,351 @@
+namespace bloodline
+
+/// Reads `files`, pairs of name and source, the way `read_app` does.
+priv fn app_of(files: Vec<(str, str)>) -> App {
+    let app = App.new()
+    for f in files {
+        if f.0.ends_with(".py") { read_py(mut app, f.1, f.0) }
+        else if f.0.ends_with(".prisma") { read_prisma(mut app, f.1, f.0) }
+        else { read_ts(mut app, f.1, f.0) }
+    }
+    app.settle()
+    app
+}
+
+/// The leaves of a type on one line: `path Sort`, `?` when optional, then the description in brackets.
+priv fn show(app: App, spec: str) -> str {
+    let out: Vec<str> = []
+    for l in leaves(app, spec) {
+        let sort = "${l.sort}"
+        let doc = if l.doc.is_empty() { "" } else { " (${l.doc})" }
+        out.push("${l.path} ${std.text.strip_prefix(sort, "Sort.") ?? sort}${if l.optional { "?" } else { "" }}$doc")
+    }
+    std.text.join(out, "; ")
+}
+
+priv fn ts(src: str, name: str) -> str { show(app_of([("a.ts", src.clone())]), name) }
+priv fn py(src: str, name: str) -> str { show(app_of([("a.py", src.clone())]), name) }
+
+/// The endpoint types: `in Name` or `out Name`.
+priv fn ends(app: App) -> str {
+    let out: Vec<str> = []
+    for e in endpoint_types(app) { out.push("${if e.out { "out" } else { "in" }} ${e.name}") }
+    std.text.join(out, "; ")
+}
+
+test "TS: nested, optional and union fields, not methods" {
+    let got = ts("export interface Order extends Base, Omit<X, 'a'> {\n  id: string\n  total?: number | null;\n  ship: { city: string, zip: string }[]\n  run(a: string): void\n  note: string | undefined\n}", "Order")
+    assert got == "id Text; total Number?; ship[].city Text; ship[].zip Text; note Text?"
+}
+
+test "TS: descriptions come from the comment above or beside a field" {
+    let got = ts("interface A {\n  /**\n   * The   weight\n   * in kg.\n   */\n  kg: number\n  // first\n  // second\n  a: string\n  b: string // beside b\n  c: string\n}", "A")
+    assert got == "kg Number (The weight in kg.); a Text (first second); b Text (beside b); c Text"
+}
+
+test "a description is cut at 200 bytes, between characters" {
+    let long = "è".repeat(150)
+    let app = app_of([("a.ts", "interface A {\n  /** x$long */\n  a: string\n}")])
+    let doc: view str = leaves(app, "A")[0].doc
+    assert doc.len() <= 200 && doc.len() > 190
+    assert doc.ends_with("è")
+}
+
+test "TS: generics, utility types and intersections" {
+    let src = "interface Page<T> { items: T[]; next?: string }\ninterface Item { id: string; name: string; qty: number }\ntype A = Page<Pick<Item, 'id' | 'qty'>>\ntype B = Omit<Item, 'id'> & { extra: boolean }\ntype C = Partial<Item>\ntype D = { [K in keyof Item]?: Item[K] }\ntype F = { one: Item['qty'] }"
+    let app = app_of([("a.ts", src)])
+    assert show(app, "A") == "items[].id Text; items[].qty Number; next Text?"
+    assert show(app, "B") == "name Text; qty Number; extra Flag"
+    assert show(app, "C") == "id Text?; name Text?; qty Number?"
+    assert show(app, "D") == "id Text?; name Text?; qty Number?"
+    assert show(app, "F") == "one Number"
+}
+
+test "TS: type parameters reach the types written inside a field" {
+    assert ts("interface Row { id: string }\ntype Box<T> = { data: { list: T[] } }\ntype A = Box<Row>", "A") == "data.list[].id Text"
+}
+
+test "TS: a union has the fields of all its members" {
+    let got = ts("type A = { kind: 'x'; a: string } | { kind: 'y'; b: number }\ntype B = { at: string | { day: number } }", "A")
+    assert got == "kind Choice; a Text?; b Number?"
+    let mixed = ts("type B = { at: string | { day: number } }", "B")
+    assert mixed == "at Text; at.day Number?"
+}
+
+test "TS: a base type may contain braces" {
+    assert ts("interface A extends Req<{ [k: string]: string }, any> {\n  body: string\n}", "A") == "body Text"
+    assert ts("interface Page<T> { n: number; rows: T }\ninterface A extends Page<{ id: string }> {}", "A") == "n Number; rows.id Text"
+}
+
+test "TS: a type that mentions itself ends" {
+    assert !ts("type A = { a: A['a']; b: string }", "A").is_empty()
+    assert !ts("interface T { id: string; kids: T[] }", "T").is_empty()
+}
+
+test "TS: class DTOs, with decorators and mapped bases" {
+    let src = "export class A {\n  @ApiProperty({ description: 'The name', type: String })\n  @IsString()\n  name!: string;\n\n  @IsOptional()\n  @IsInt()\n  age?: number;\n\n  private hidden: string;\n  static KEY = 'a';\n  constructor(private x: string) {}\n  run(): void {}\n}\nexport class B extends PartialType(OmitType(A, ['age'] as const)) {\n  extra: boolean;\n}"
+    let app = app_of([("a.ts", src)])
+    assert show(app, "A") == "name Text (The name); age Number?"
+    assert show(app, "B") == "name Text? (The name); extra Flag"
+}
+
+test "zod: objects, chains, descriptions and optionals" {
+    let src = "const D = 'Two ' + 'parts'\nexport const Sale = z.object({\n  id: z.string().trim().min(1, \"needs: {id}\").describe('The id'),\n  lines: z\n    .array(z.object({ sku: z.string() }))\n    .optional(),\n  cur: z.enum(['a']).default('a'),\n  n: z.coerce.number().int().nullable().meta({ description: 'How many' }),\n  o: z.string().nullish().openapi({ example: 'x', description: D }),\n  on: z.date(),\n}).refine((x) => x.id, {})\nexport const Big = Sale.extend({ n: z.boolean() })"
+    let app = app_of([("a.ts", src)])
+    let head = "id Text (The id); lines[].sku Text?; cur Choice?; "
+    assert show(app, "Sale") == "${head}n Number? (How many); o Text? (Two parts); on Moment"
+    // A replaced field that says nothing about itself keeps its description.
+    assert show(app, "Big") == "${head}n Flag (How many); o Text? (Two parts); on Moment"
+}
+
+test "zod: spreads, shapes, pick, omit, partial, merge, and, infer" {
+    let src = "import { z } from 'zod'\nconst Base = z.object({ id: z.string(), qty: z.number() })\nconst Lines = z.array(z.object({ sku: z.string() })).min(1)\nexport const A = z.object({ ...Base.shape, one: Base.shape.qty, lines: Lines.nullish() })\nexport const B = Base.pick({ qty: true }).merge(z.object({ x: z.string() }))\nexport const C = Base.omit({ id: true }).partial()\nexport const D = Base.and(z.object({ y: z.boolean() }))\nexport type E = z.infer<typeof A>\nconst Kinds = z.enum(['a', 'b'])\nexport const F = z.object({ k: Kinds.exclude(['a']) })"
+    let app = app_of([("a.ts", src)])
+    let a = "id Text; qty Number; one Number; lines[].sku Text?"
+    assert show(app, "A") == a
+    assert show(app, "E") == a
+    assert show(app, "B") == "qty Number; x Text"
+    assert show(app, "C") == "qty Number?"
+    assert show(app, "D") == "id Text; qty Number; y Flag"
+    assert show(app, "F") == "k Choice"
+}
+
+test "zod: schemas made by functions, and zod under another name" {
+    let src = "import * as v from 'zod'\nconst page = <T extends v.ZodType>(row: T) => v.object({ rows: v.array(row), total: v.number() })\nfunction url() {\n  let schema = v.string()\n  return schema\n}\nexport const A = page(v.object({ id: v.string() }))\nexport const B = v.object({ u: url().optional() })"
+    let app = app_of([("a.ts", src)])
+    assert show(app, "A") == "rows[].id Text; total Number"
+    assert show(app, "B") == "u Text?"
+}
+
+test "imports decide which of two types with one name is meant" {
+    let app = app_of([
+        ("x/one.ts", "export interface Addr { a: string }"),
+        ("y/two.ts", "export interface Addr { b: string }"),
+        ("x/use.ts", "import { Addr as Place } from '../y/two'\nexport interface Use { at: Place }"),
+        ("p/m.py", "class Addr(BaseModel):\n    c: int\n"),
+        ("q/m.py", "class Addr(BaseModel):\n    d: int\n"),
+        ("q/use.py", "from p.m import Addr\nclass PyUse(BaseModel):\n    at: Addr\n"),
+    ])
+    assert show(app, "Use") == "at.b Text"
+    assert show(app, "PyUse") == "at.c Number"
+}
+
+test "JSX text and regular expressions don't hide what follows" {
+    let got = ts("const X = () => <p>it's {a}</p>\nconst r = /[\"'`{]/\nexport interface A { a: string }", "A")
+    assert got == "a Text"
+}
+
+test "Prisma models and enums" {
+    let app = app_of([("s.prisma", "enum Role {\n  ADMIN\n  USER\n}\nmodel User {\n  /// Login name\n  email String @unique\n  role Role @default(USER)\n  age Int?\n  made DateTime\n  posts Post[]\n  @@index([email])\n}\nmodel Post {\n  id Int @id\n}\n")])
+    assert show(app, "User") == "email Text (Login name); role Choice?; age Number?; made Moment; posts[].id Number"
+}
+
+test "Python: classes, not their methods, and routers" {
+    let app = app_of([("a.py", "router = APIRouter(prefix=\"/ship\")\nclass Addr(BaseModel):\n    zip: str\nclass Box(Base):\n    \"\"\"doc: x\"\"\"\n    kg: float = Field(\n        ge=0,\n    )\n    to: Optional[\n        Addr\n    ] = None\n    def f(self, a: int):\n        b: int = 1\n\nx: int = 2\n@router.post(\"/new\")\ndef go(): pass\n")])
+    assert show(app, "Box") == "kg Number; to.zip Text?"
+    assert app.routes.len() == 1 && app.routes[0].path == "/ship/new"
+}
+
+test "Pydantic: descriptions" {
+    let src = "WHY = \"From a constant.\"\nclass A(BaseModel):\n    a: int = Field(description=\"In \"\n        \"two parts\")\n    b: str = Field(..., description=WHY)\n    # above c\n    c: str\n    d: str  # beside d\n    e: str = 'x'\n    \"\"\"Below e.\"\"\"\n    f: Annotated[str, Field(description='In the type')]\n"
+    assert py(src, "A") == "a Number (In two parts); b Text (From a constant.); c Text (above c); d Text (beside d); e Text? (Below e.); f Text (In the type)"
+}
+
+test "Pydantic: optionals, aliases, bases and generics" {
+    let src = "T = TypeVar('T')\nKg = Annotated[float, Ge(0)]\nclass Row(BaseModel):\n    id: UUID\n    at: datetime\nclass Page(BaseModel, Generic[T]):\n    items: list[T]\n    total: int = Field(default=0)\nclass A(Row):\n    kg: Kg | None = None\n    kind: Literal['a', 'b']\n    tags: dict[str, str] = Field(default_factory=dict)\n    model_config = ConfigDict(extra='allow')\n    total: ClassVar[int] = 1\n    @computed_field\n    @property\n    def size(self) -> int:\n        return 1\nclass B(Page[Row]):\n    pass\n"
+    let app = app_of([("a.py", src)])
+    assert show(app, "A") == "id Text; at Moment; kg Number?; kind Choice; tags Unknown?; size Number"
+    assert show(app, "B") == "items[].id Text; items[].at Moment; total Number?"
+}
+
+test "Python: dataclasses, attrs, TypedDict, enums and SQLAlchemy" {
+    let src = "class Kind(str, Enum):\n    A = 'a'\n@dataclass\nclass D:\n    a: int\n    k: Kind = Kind.A\n@attr.s(auto_attribs=True)\nclass At:\n    a: str = attr.ib()\n    b: str = attr.ib(default=None)\nclass Td(TypedDict, total=False):\n    a: int\nclass Row(Model):\n    __tablename__ = 'rows'\n    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)\n    n: Mapped[int | None] = mapped_column(Integer, default=None)\n"
+    let app = app_of([("a.py", src)])
+    assert show(app, "D") == "a Number; k Choice?"
+    assert show(app, "At") == "a Text; b Text?"
+    assert show(app, "Td") == "a Number?"
+    assert show(app, "Row") == "id Text; n Number?"
+}
+
+test "Django: serializers" {
+    let src = "class Item(serializers.Serializer):\n    sku = serializers.CharField()\nclass Box(serializers.Serializer):\n    docs = None\n    kg = serializers.FloatField(\n        required=True, help_text=f\"\"\"a 'b' {x}\"\"\"\n    )\n    items = Item(required=False, many=True)\n    objects = Manager()\n    note = serializers.CharField(allow_null=True, help_text='A note')\n    unit = serializers.ChoiceField(choices=UNITS)\n    extra = serializers.PlainDictField(default={})\n"
+    assert py(src, "Box") == "kg Number (a 'b' {x}); items[].sku Text?; note Text? (A note); unit Choice; extra Unknown?"
+}
+
+test "Django: a ModelSerializer has its model's fields" {
+    let src = "class Team(models.Model):\n    id = models.UUIDField(primary_key=True)\nclass User(models.Model):\n    name = models.CharField(max_length=9, help_text='Full name')\n    age = models.IntegerField(null=True)\n    team = models.ForeignKey(Team, on_delete=models.CASCADE)\nclass Full(serializers.ModelSerializer):\n    extra = serializers.BooleanField()\n    class Meta:\n        model = User\n        fields = '__all__'\nclass Some(serializers.ModelSerializer):\n    class Meta:\n        model = User\n        fields = ['name', 'team']\n"
+    let app = app_of([("a.py", src)])
+    let full = show(app, "Full")
+    assert full.contains("name Text (Full name)") && full.contains("age Number?") && full.contains("team Text") && full.contains("extra Flag")
+    assert show(app, "Some") == "name Text (Full name); team Text"
+}
+
+test "endpoint types: FastAPI and Django REST" {
+    let api = app_of([("a.py", "class In(BaseModel):\n    a: int\nclass Out(BaseModel):\n    b: int\nclass Page(BaseModel, Generic[T]):\n    items: list[T]\nclass Helper(BaseModel):\n    c: int\n@router.post('/x', response_model=Page[Out])\nasync def go(body: In, n: int, db: Session = Depends(get_db)):\n    pass\ndef helper(h: Helper): pass\n")])
+    assert ends(api).contains("out Out") && ends(api).contains("in In") && !ends(api).contains("Helper")
+    let rest = app_of([("a.py", "class Ship(serializers.Serializer):\n    a = serializers.CharField()\nclass Got(serializers.Serializer):\n    b = serializers.CharField()\nclass V(APIView):\n    def post(self, request):\n        s = Ship(data=request.data)\n        return Response(Got(row).data)\n")])
+    assert ends(rest).contains("in Ship") && ends(rest).contains("out Got")
+}
+
+test "endpoint types: zod in a route, tRPC, NestJS and Express" {
+    let zod = app_of([("app/api/x/route.ts", "const body = z.object({ a: z.string() })\nexport const POST = async (req) => {\n  const v = body.parse(await req.json())\n}\n")])
+    assert ends(zod) == "in body"
+    let trpc = app_of([("r.ts", "const In = z.object({ a: z.string() })\nconst Out = z.object({ b: z.string() })\nexport const r = proc.input(In).output(Out).query(() => 1)")])
+    assert ends(trpc).contains("in In") && ends(trpc).contains("out Out")
+    let nest = app_of([("c.controller.ts", "class InDto { a: string }\nclass OutDto { b: string }\n@Controller('/x')\nexport class C {\n  @Post('/')\n  async make(@Body() body: InDto): Promise<OutDto> {\n    return null\n  }\n}")])
+    assert ends(nest).contains("in InDto") && ends(nest).contains("out OutDto")
+    let express = app_of([("routes/r.ts", "interface InB { a: string }\ninterface OutB { b: string }\nexport const go = async (req: Request<{}, OutB, InB>, res: Response<OutB>) => {}")])
+    assert ends(express).contains("in InB") && ends(express).contains("out OutB")
+}
+
+test "comments stay with their own field when several share a line" {
+    assert ts("interface A {\n  /** The id */ id: string\n  /** The name */ name: string\n  // The size\n  size: number\n  w: number; h: number // tall\n}", "A") == "id Text (The id); name Text (The name); size Number (The size); w Number; h Number (tall)"
+    assert ts("interface A {\n  /** Where to */\n  to: { city: string, zip: string }\n}", "A") == "to.city Text; to.zip Text"
+    assert py("class A(BaseModel):\n    a: int; b: str = 'x'  # about b\n    c: str\n", "A").contains("a Number")
+}
+
+test "TSX: a tag that closes on its own line hides neither lines nor comments" {
+    let app = app_of([("a.tsx", "const X = () => (\n  <Foo\n    a={1}\n  />\n)\ninterface A {\n  // the a\n  a: string\n}")])
+    assert show(app, "A") == "a Text (the a)"
+    assert leaves(app, "A")[0].line == 8
+}
+
+test "TS: templates inside templates" {
+    assert ts("const u = `$${a ? `https://x.com/$${b}` : ''}`\nexport interface A { a: string }", "A") == "a Text"
+}
+
+test "a byte order mark, CRLF and a backslash at the end of a line" {
+    assert py("\u{FEFF}class A(BaseModel):\r\n    # doc a\r\n    a: int\r\n    b: str = \\\r\n        'x'\r\n    c: str\r\n", "A") == "a Number (doc a); b Text?; c Text"
+}
+
+test "an import under another name isn't the type this file declares" {
+    let app = app_of([
+        ("x/api.ts", "export interface Order { remote: string }"),
+        ("x/use.ts", "import { Order as ApiOrder } from './api'\ninterface Order { local: string }\nexport interface Use { a: ApiOrder; b: Order }"),
+        ("p/schemas.py", "class Order(BaseModel):\n    remote: str\n"),
+        ("p/use.py", "from .schemas import Order as OrderSchema\nclass Order(Base):\n    local: str\nclass PyUse(BaseModel):\n    a: OrderSchema\n"),
+    ])
+    assert show(app, "Use") == "a.remote Text; b.local Text"
+    assert show(app, "PyUse") == "a.remote Text"
+}
+
+test "a type that mentions itself isn't a namesake elsewhere" {
+    let files: Vec<(str, str)> = []
+    for i in 0..24 { files.push(("$i/a.ts", "type Json = string | { x$i: Json } | Json[] | Array<Json>\nexport interface Row$i { a: Json }")) }
+    let got = show(app_of(files), "Row7")
+    assert got.contains("a[].x7") && !got.contains("x8")
+}
+
+test "TS: Omit and Pick follow keyof and named keys" {
+    let app = app_of([("a.ts", "interface Base { a: string; b: number }\ninterface Full extends Base { c: string; d: string }\ntype Keys = 'a' | 'c'\ntype O = Omit<Full, keyof Base | 'c'>\ntype P = Pick<Full, Keys>\ntype N = { x: Full['a' | 'c'] }")])
+    assert show(app, "O") == "d Text"
+    assert show(app, "P") == "a Text; c Text"
+    assert show(app, "N") == "x Unknown"
+}
+
+test "TS: tuples, numbers and optional callbacks" {
+    assert ts("interface B { b: string }\ninterface A { list: [B]; v: 1 | 2; cb?: (() => void) | null; make: new () => B }", "A") == "list[].b Text; v Number"
+    assert py("class B(BaseModel):\n    b: int\nclass A(BaseModel):\n    a: tuple[B, ...]\n    f: Callable[[int], str]\n", "A") == "a[].b Number; f Unknown"
+}
+
+test "TS: classes with private names, defaults and bases on lines of their own" {
+    assert ts("class A\n  extends B\n{\n  #secret: string\n  *gen() { return 1 }\n  kind = x\n    ? a : b\n  run<T>(a: T): { no: string } {\n    return a\n  }\n  name: string\n}", "A") == "name Text"
+}
+
+test "descriptions come from the field's own arguments, on its own lines" {
+    assert py("class A(BaseModel):\n    a: int = Field(json_schema_extra=f(description='inner'), description='outer')\n", "A") == "a Number (outer)"
+    let src = "const T = 'Title'\napp.get('/x')\nclass A {\n  @ApiProperty({ of: { description: 'inner', required: false }, description: T })\n  a: string\n}"
+    assert ts(src, "A") == "a Text (Title)"
+}
+
+test "zod: required, and one of an enum's options" {
+    let app = app_of([("a.ts", "const A = z.object({ a: z.string().optional() })\nconst B = A.required({ a: true })\nconst C = z.object({ k: z.union([K.options[0], z.string()]) })")])
+    assert !show(app, "B").is_empty()
+    assert show(app, "C") == "k Text"
+}
+
+test "endpoint types: a statement and a cache call name no type" {
+    let app = app_of([
+        ("a.py", "class Out(serializers.Serializer):\n    a = serializers.CharField()\nclass V(APIView):\n    def post(self, request):\n        out = Out(order)\n        data = request.data\n"),
+        ("route.ts", "const tag = z.object({ t: z.string() })\nrevalidateTag(tag)"),
+    ])
+    assert ends(app).is_empty()
+}
+
+test "unclosed and very deep input ends" {
+    for src in ["interface A { b: {", "type A = { [K in keyof", "class A { a: string", "const A = z.object({ a: z.array(", "interface A<", "`$${", "/* ", "'", "interface A { a: `$${ "] {
+        let _ = ts(src, "A")
+        let _ = py(src, "A")
+    }
+    let deep: u64 = 20000
+    let _ = ts("type A = ${"{ a: ".repeat(deep)}", "A")
+    let _ = ts("const A = ${"z.array(".repeat(deep)}", "A")
+    let _ = ts("type A = { a: ${"Partial<".repeat(deep)}string }", "A")
+    let _ = ts("function f<".repeat(deep), "A")
+    let _ = py("class A(B):\n    a: ${"Annotated[".repeat(deep)}\n", "A")
+    // Each name doubles the work of the one before.
+    let twice = "type A = T0\ntype T40 = { a: string }\n"
+    for i in 0..40 { twice.push("type T$i = T${i + 1} & T${i + 1}\n") }
+    assert ts(twice, "A").len() < 10
+}
+
+test "Django: in-house wrappers, field classes and functions that return a field" {
+    let app = app_of([
+        ("fields.py", "from lib import MoneyField as LibMoney\nclass Price(LibMoney):\n    child = None\nclass Later:\n    made: str = ''\ndef tags(on=True):\n    return Later(field=serializers.CharField, required=False)\n"),
+        ("a.py", "from .fields import Later, Price, tags\nclass City(serializers.ModelSerializer):\n    zip = serializers.CharField()\nclass Box(City):\n    to = Later(\n        serializer_class=forms.City, serializer_kwargs={'many': True, 'allow_null': True}, prefetch=[Prefetch('x', q=City)],\n    )\n    by = optional(City)(many=True)\n    cost = fields.Price(max_digits=9)\n    total = Later(serializer_class=Price, read_only=True)\n    kind = PickField(choices=KINDS)\n    tags = tags()\n    objects = Manager(City.x)\n    helper = Later(default=City)\n    size = serializers.SerializerMethodField()\n    def get_size(self, obj) -> int | None:\n        return 1\n"),
+    ])
+    assert show(app, "Box") == "zip Text; to[].zip Text?; by[].zip Text; cost Number; total Number; kind Choice; tags Text?; size Number?"
+}
+
+test "Django: the fields a serializer lists are all it has" {
+    let src = "class User(models.Model):\n    id = models.UUIDField()\n    name = models.CharField()\n    age = models.IntegerField()\nclass Base(serializers.ModelSerializer):\n    id = serializers.PrimaryKeyRelatedField(read_only=True)\n    age = serializers.CharField()\n    seen = serializers.BooleanField()\nclass Brief(Base):\n    class Meta:\n        model = User\n        fields = ['id', 'age', 'extra']\nclass More(Brief):\n    class Meta(Brief.Meta):\n        fields = Brief.Meta.fields + [\n            'name',\n        ]\n"
+    let app = app_of([("a.py", src)])
+    assert show(app, "Brief") == "id Text; age Text; extra Unknown"
+    assert show(app, "More") == "name Unknown; id Text; age Text; extra Unknown"
+}
+
+test "Python: an enum made by a call, and text that looks like a type" {
+    assert py("Unit: typing.Any = strawberry.enum(lib.Enum('Unit', UNITS))\nclass A:\n    u: utils.Unit\n", "A") == "u Choice"
+    assert py("class A(Model):\n    a = ForeignKey('@field')\n    b = ForeignKey('#9999:0')\n    c: \"'#9999:0'\"\n    d = Column('@maybe <')\n", "A").contains("a Unknown")
+}
+
+test "TS: wrappers inside themselves, shared bases and conditional types" {
+    let src = "type Maybe<T> = T | null\ntype Input<T> = Maybe<T>\ntype Scalars = { ID: { output: string }; DateTime: { output: any } }\ntype Node = { id: string }\ntype Region = { code: string }\ntype Country = Node & Region & { name: string; home?: Maybe<Address> }\ntype Address = Node & { country: Country; at: Scalars['DateTime']['output'] }\ninterface Price { amount: number }\ninterface Make { prices?: Input<Array<Input<Price>>> }\ntype Reply<T> = T extends undefined\n  ? { ok: boolean }\n  : T extends string ? { ok: boolean; text: T } : { ok: boolean; data: T }\ninterface R { r: Reply<Price> }"
+    let app = app_of([("a.ts", src)])
+    assert show(app, "Make") == "prices[].amount Number?"
+    assert show(app, "Address") == "id Text; country.id Text; country.code Text; country.name Text; country.home Unknown?; at Moment"
+    assert ts("enum Kind { Paid = 'p' }\ninterface A { k: Kind.Paid; l: typeof LIST.a }\nconst LIST = { a: 'x' } as const", "A") == "k Choice; l Choice"
+    assert show(app, "R") == "r.ok Flag; r.text.amount Number?; r.data.amount Number?"
+}
+
+test "zod: coerce on a line of its own, and schemas generated from Prisma" {
+    let app = app_of([
+        ("s.prisma", "enum Role {\n  A\n}\nmodel User {\n  id Int\n  role Role\n  posts Post[]\n}\nmodel Post {\n  id Int\n}\n"),
+        ("a.ts", "import UserSchema from 'gen/UserSchema'\nconst A = z.object({ n: z\n    .coerce\n    .number()\n    .describe('How many'), user: UserSchema })"),
+    ])
+    assert show(app, "A") == "n Number (How many); user.id Number; user.role Choice"
+}
+
+layer Locked: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path.ends_with("locked.ts") { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.read(path)?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir.ends_with("locked") { fail std.sys.IoError { kind: .Denied, path: dir.clone() } }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "what can't be read is left out, and links aren't followed" {
+    provide { std.sys.MemFs, Locked } {
+        for dir in ["app/locked", "app/in", "out"] { std.sys.Fs.make_dir_all(dir)? }
+        for f in ["app/locked.ts", "app/locked/a.ts", "app/in/seen.ts", "out/b.ts"] { std.sys.write_text(f, "interface A { a: string }")? }
+        std.sys.Fs.symlink("../out", "app/link")?
+        let app = read_app("app")?
+        assert app.decls.len() == 1 && app.decls[0].file == "in/seen.ts"
+        assert (try read_app("none")).is_err()
+        assert !read_part("app", 100)?.1 && read_part("app", 2)?.1
+    }
+}

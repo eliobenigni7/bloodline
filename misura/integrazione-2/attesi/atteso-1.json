@@ -1,0 +1,22 @@
+{
+  "series": "AT",
+  "supportingDoc": "$SRC.report_no",
+  "clientOrder": "ORD 14/2026",
+  "workKind": "MS",
+  "performedOn": "2026-02-10",
+  "payBy": "2026-03-12",
+  "vatCode": "V22",
+  "billTo": {
+    "holder": "Bianchi Anna",
+    "taxCode": "BNCNNA70A41A944X",
+    "addressLine": "Via Saragozza 118",
+    "zip": "40135",
+    "city": "Bologna"
+  },
+  "labour": { "minutes": 120, "hourlyRateCents": 4200 },
+  "callOutCents": 3500,
+  "materials": [
+    { "article": "VLV-3V-20", "description": "Three-way valve 3/4\"", "quantity": 1, "unitPriceCents": 6450, "discountPercent": 10 }
+  ],
+  "taxableCents": 17705
+}

@@ -1,0 +1,35 @@
+  firstName: atteso ['contacts[].first_name'], proposto [] Verdict.Missing
+  lastName: atteso ['contacts[].last_name'], proposto [] Verdict.Missing
+  shippingAddressEmail: atteso ['email'], proposto [] Verdict.Missing
+  shippingAddressPhone: atteso ['phone'], proposto [] Verdict.Missing
+djcrm -> bigcapital: {'campi': 34, 'letti': 34, 'con_origine': 13, 'primo': 13, 'tra5': 13, 'sicuri': 6, 'sicuri_giusti': 6, 'senza_origine': 9, 'vuoti_giusti': 9, 'vuoti_sicuri_sbagliati': 0, 'facoltativi': 12, 'facoltativi_giusti': 12} | foglie extra 0 | agent: asking sonnet
+agent: 0.102 USD, 33 s
+agent: 33 answers, 0 rejected, 0 without proof in the code
+  payment_terms: atteso ['dueDate', 'invoiceDate'], proposto [] Verdict.Missing
+  line_items[].tax_rate: atteso ['taxes[].taxRate'], proposto ['entries[].taxRateId', 'taxes[].taxRate', 'taxes[].taxRateAmount'] Verdict.Ask
+bigcapital -> djcrm: {'campi': 45, 'letti': 45, 'con_origine': 26, 'primo': 26, 'tra5': 26, 'sicuri': 14, 'sicuri_giusti': 14, 'senza_origine': 15, 'vuoti_giusti': 13, 'vuoti_sicuri_sbagliati': 0, 'facoltativi': 4, 'facoltativi_giusti': 3} | foglie extra 0 | agent: asking sonnet
+agent: 0.174 USD, 61 s
+agent: 45 answers, 0 rejected, 1 without proof in the code
+  source_detail: atteso ['event', 'sales_channel'], proposto [] Verdict.Missing
+pretix -> djcrm: {'campi': 21, 'letti': 21, 'con_origine': 10, 'primo': 10, 'tra5': 10, 'sicuri': 1, 'sicuri_giusti': 1, 'senza_origine': 8, 'vuoti_giusti': 6, 'vuoti_sicuri_sbagliati': 0, 'facoltativi': 3, 'facoltativi_giusti': 3} | foglie extra 0 | agent: asking sonnet
+agent: 0.110 USD, 36 s
+agent: 20 answers, 0 rejected, 0 without proof in the code
+pretix -> novu: {'campi': 9, 'letti': 9, 'con_origine': 6, 'primo': 6, 'tra5': 6, 'sicuri': 2, 'sicuri_giusti': 2, 'senza_origine': 2, 'vuoti_giusti': 2, 'vuoti_sicuri_sbagliati': 0, 'facoltativi': 1, 'facoltativi_giusti': 1} | foglie extra 0 | agent: asking sonnet
+agent: 0.045 USD, 16 s
+agent: 7 answers, 0 rejected, 0 without proof in the code
+bigcapital -> pretix: {'campi': 15, 'letti': 15, 'con_origine': 6, 'primo': 6, 'tra5': 6, 'sicuri': 4, 'sicuri_giusti': 4, 'senza_origine': 9, 'vuoti_giusti': 6, 'vuoti_sicuri_sbagliati': 0, 'facoltativi': 0, 'facoltativi_giusti': 0} | foglie extra 0 | agent: asking sonnet
+agent: 0.063 USD, 21 s
+agent: 13 answers, 0 rejected, 2 without proof in the code
+bigcapital -> djcrm: {'campi': 7, 'letti': 7, 'con_origine': 7, 'primo': 7, 'tra5': 7, 'sicuri': 4, 'sicuri_giusti': 4, 'senza_origine': 0, 'vuoti_giusti': 0, 'vuoti_sicuri_sbagliati': 0, 'facoltativi': 0, 'facoltativi_giusti': 0} | foglie extra 0 | agent: asking sonnet
+agent: 0.051 USD, 15 s
+agent: 6 answers, 0 rejected, 0 without proof in the code
+  lead: atteso ['subscriber.subscriberId', '_subscriberId', 'email', 'phone'], proposto [] Verdict.Missing
+  contact: atteso ['subscriber.subscriberId', '_subscriberId', 'email', 'phone'], proposto ['subscriber.email'] Verdict.Ask
+novu -> djcrm: {'campi': 15, 'letti': 15, 'con_origine': 5, 'primo': 4, 'tra5': 4, 'sicuri': 1, 'sicuri_giusti': 1, 'senza_origine': 9, 'vuoti_giusti': 9, 'vuoti_sicuri_sbagliati': 0, 'facoltativi': 1, 'facoltativi_giusti': 1} | foglie extra 0 | agent: asking sonnet
+agent: 0.114 USD, 24 s
+agent: 15 answers, 0 rejected, 0 without proof in the code
+  note: atteso ['internal_name'], proposto [] Verdict.Missing
+pretix -> bigcapital: {'campi': 25, 'letti': 25, 'con_origine': 5, 'primo': 5, 'tra5': 5, 'sicuri': 3, 'sicuri_giusti': 3, 'senza_origine': 16, 'vuoti_giusti': 15, 'vuoti_sicuri_sbagliati': 0, 'facoltativi': 4, 'facoltativi_giusti': 4} | foglie extra 0 | agent: asking sonnet
+agent: 0.110 USD, 34 s
+agent: 23 answers, 0 rejected, 1 without proof in the code
+TOTALE {'campi': 171, 'letti': 171, 'con_origine': 78, 'primo': 77, 'tra5': 77, 'sicuri': 35, 'sicuri_giusti': 35, 'senza_origine': 68, 'vuoti_giusti': 60, 'vuoti_sicuri_sbagliati': 0, 'facoltativi': 25, 'facoltativi_giusti': 24}

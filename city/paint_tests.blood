@@ -1,0 +1,21 @@
+/// Tests for what a view costs: past 4096 triangles a window leaves things out without a word.
+namespace city
+
+test "no view asks for more triangles than a window draws" {
+    let w = made_crowd()
+    for l in 0..w.lines.len() { w.lines[l].stuck = made_held(9) }
+    let c = City.new(w)
+    let news: Vec<News> = []
+    for l in 0..w.lines.len() { for i in 0..50 { news.push(.Arrived { line: l, key: "$i" }); news.push(.Delivered { line: l, key: "$i" }); news.push(.Refused { line: l, key: "$i" }) } }
+    c.tell(news, 0)
+    let fit = c.fit(VIEW)
+    for zoom in [fit.zoom, 16.0, 20.0, 25.0, 30.0, 40.0, 60.0, 110.0] {
+        for (now, pick) in [(0u64, Pick.Nothing), (900000000, Pick.Line(2)), (1700000000, Pick.House(w.lines[0].from))] {
+            let p = paint(w, c, Camera { zoom, ..fit }, pick, .Line(6), VIEW, now)
+            assert p.ground.len() + p.things.len() <= WINDOW_TRIS
+            assert p.things.len() > 0
+        }
+    }
+}
+
+test "each ink has its colour" { assert colours().len() == INKS }

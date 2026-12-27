@@ -1,0 +1,990 @@
+/// Proposes which source value fills each destination value, why, and says when it isn't sure.
+namespace bloodline
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Sure, Ask, Missing }
+
+@derive(std.Json)
+pub struct Guess { from: str, score: f64, why: str, file: str, line: u64, by: str = "rules" }
+
+/// `by` is who gave the verdict, `rules` or `agent`, as in `Guess`. `note` is why the agent finds no source, and `proof` holds
+/// the places in the code where its quotes really are.
+@derive(std.Json)
+pub struct Link { to: str, verdict: str, required: bool, guesses: Vec<Guess>, convert: str, by: str = "rules", note: str = "", proof: Vec<str> = [] }
+
+/// The only words that mean the same in every business: spellings and abbreviations. A sure answer rests on these alone.
+const EXACT: str = """
+email mail
+phone telephone tel
+quantity qty
+postcode zip zipcode postalcode
+amount amt
+number num nr
+description desc
+currency ccy
+language lang
+image img
+timezone tz
+latitude lat
+longitude lng lon
+at timestamp datetime
+organization organisation
+cancelled canceled
+fulfillment fulfilment
+license licence
+"""
+
+/// Two-word names that `EXACT` can't hold.
+const EXACT_PHRASE: str = """
+zip code=postcode
+postal code=postcode
+post code=postcode
+phone number=phone
+email address=email
+currency code=currency
+time zone=timezone
+date time=at
+address line=address
+birthdate=birth date
+dob=birth date
+firstname=first name
+given name=first name
+givenname=first name
+forename=first name
+lastname=last name
+family name=last name
+familyname=last name
+surname=last name
+fullname=full name
+displayname=display name
+jobtitle=job title
+phonenumber=phone
+emailaddress=email
+"""
+
+/// Words different teams often use for the same thing; the first one stands for the others. Good for ranking, never enough to be sure.
+/// `state`, `title`, `address` and `delivery` depend on what is around them: see `seen`.
+const SAME: str = """
+customer client buyer purchaser shopper
+recipient consignee receiver addressee
+sender shipper consignor
+user account
+username login
+author creator reporter requester submitter
+assignee assigned responsible
+manager supervisor boss
+signer signatory
+city town locality municipality
+employee staff worker
+guest attendee participant invitee visitor
+quantity qty count units pieces pcs
+item line row entry
+product good
+bill billing
+invoice receipt
+sku mpn
+description desc describe
+note notes comment comments remark remarks memo instructions
+reason cause motive
+content text message
+phone tel telephone mobile cell
+email mail
+amount amt
+total sum grand
+currency ccy
+weight mass
+create created creation
+update updated modified modification changed edited
+cancel cancelled canceled cancellation void voided
+complete completed completion finished done
+pay paid payment
+ship ships shipping shipment shipped dispatch dispatched fulfillment fulfilment fulfilled
+deliver delivered arrival arrived
+return returned
+refund refunded
+expire expires expired expiry expiration
+start starts started begin begins from starting
+end ends ended until finish ending
+at on date time datetime timestamp when
+estimated expected planned projected
+carrier courier
+tracking awb waybill
+company organisation organization business firm
+id uid uuid guid identifier
+response answer
+number num nr
+reference ref
+external foreign remote upstream legacy
+idempotent idempotency dedupe deduplication
+parcel package packages box carton
+region province county prefecture
+birth birthday dob
+country nation
+language locale lang
+timezone tz
+tax vat gst
+discount promo promotion coupon rebate
+image thumbnail picture photo img
+url link href uri
+slug handle permalink
+website homepage
+type kind
+category categories
+title headline heading
+latitude lat
+longitude lng lon
+gender sex
+position sequence index ordinal
+result outcome
+sample specimen
+published publish
+collected collection
+status stage
+priority urgency severity
+disabled inactive
+active enabled
+event meeting
+appointment booking reservation
+task todo
+document doc
+file attachment
+location venue place site
+warehouse depot
+team squad
+due deadline
+subject topic
+length len
+postcode zip zipcode postal postalcode
+"""
+
+/// Words that often travel together without meaning the same: worth proposing, never enough to be sure.
+const NEAR: str = """
+id number code reference
+slug key url
+note reason content body
+description content body title subject summary
+name title subject summary
+amount total price value cost fee rate
+ship recipient deliver
+status archived active disabled type
+archived disabled
+archived deleted
+category type group
+category tag label
+customer user contact lead guest recipient owner
+assignee owner agent employee user
+author owner user sender
+item product variant
+order invoice pay transaction checkout
+invoice bill
+bill customer payer
+location address warehouse store city
+address street
+event appointment session
+ticket task issue case
+order sale purchase
+item article
+tax duty
+document file
+image avatar logo icon file
+metadata meta data attribute custom
+expire end due
+quantity size capacity
+priority level
+team department group
+company vendor supplier merchant seller store
+carrier provider service
+discount voucher
+start hire join
+issued create recorded sent submitted received collected placed ordered
+counterparty signer customer vendor
+proof signature
+join conference event video
+username email
+jobtitle title
+form field input response custom
+plan product subscription tier
+quantity seat licence license
+caption alt description
+published create listed
+result value score
+size area surface
+employee user
+"""
+
+/// Names of two words that say one thing, and words written together that say two.
+const PHRASE: str = """
+zip code=postcode
+postal code=postcode
+post code=postcode
+country code=country
+currency code=currency
+region code=region
+state code=region
+language code=language
+phone number=phone
+email address=email
+company name=company
+image url=image
+avatar url=avatar
+logo url=logo
+website url=website
+tax id=taxid
+tax number=taxid
+time zone=timezone
+create by=author
+at birth=birth
+birth at=birth
+tracking code=tracking number
+tracking id=tracking number
+ship to=ship
+bill to=bill
+valid start=start
+valid until=expire
+valid to=expire
+issue at=issued at
+eta=estimated deliver at
+firstname=first name
+given name=first name
+givenname=first name
+forename=first name
+lastname=last name
+family name=last name
+familyname=last name
+surname=last name
+fullname=full name
+displayname=display name
+mobilephone=phone
+phonenumber=phone
+emailaddress=email
+companyname=company
+createdate=create at
+birthdate=birth
+streetaddress=street
+ship from=sender
+item item=item
+job title=jobtitle
+house number=street number
+"""
+
+/// `strict` holds `EXACT` alone and takes every word as written.
+struct Lexicon { strict: bool, same: Map<str, str>, near: Set<str>, phrases: Map<str, str> }
+
+fn Lexicon.build(strict: bool, same: str, near: str, phrases: str) -> Lexicon {
+    let lex = Lexicon { strict, same: Map.new(), near: Set.new(), phrases: Map.new() }
+    for group in same.lines() {
+        let words = group.split_whitespace()
+        for w in words { lex.same.insert(w.clone(), words[0].clone()) }
+    }
+    for group in near.lines() {
+        let words = group.split_whitespace()
+        for a in words { for b in words { let _ = lex.near.insert("$a $b") } }
+    }
+    for l in phrases.lines() {
+        let sides = l.split("=")
+        if sides.len() != 2 { continue }
+        let key: Vec<str> = []
+        for w in sides[0].split(" ") { key.push(canon(lex, w)) }
+        lex.phrases.insert(std.text.join(key, " "), sides[1].clone())
+    }
+    lex
+}
+
+fn Lexicon.new() -> Lexicon { Lexicon.build(false, SAME, NEAR, PHRASE) }
+
+fn Lexicon.exact() -> Lexicon { Lexicon.build(true, EXACT, "", EXACT_PHRASE) }
+
+fn canon(lex: Lexicon, w: str) -> str {
+    if lex.same.get_view(w) is .Some(c) { return c.to_owned() }
+    if lex.strict { return w.clone() }
+    let one = if w.ends_with("ies") && w.len() > 4 {
+        "${w[0..w.len() - 3]}y"
+    } else if w.ends_with("sses") || w.ends_with("xes") || w.ends_with("ches") || w.ends_with("shes") {
+        w[0..w.len() - 2].clone()
+    } else if w.len() > 3 && w.ends_with("s") && !w.ends_with("ss") && !w.ends_with("us") {
+        w[0..w.len() - 1].clone()
+    } else {
+        w.clone()
+    }
+    if lex.same.get_view(one) is .Some(c) { c.to_owned() } else { one }
+}
+
+/// How alike two shared words are: 1 for the same, a bit less for near synonyms, 0 for strangers.
+fn strength(lex: Lexicon, a: str, b: str) -> f64 {
+    if a == b { return 1.0 }
+    if (a == "name" && b == "title") || (a == "title" && b == "name") { return SYNONYM }
+    if lex.near.contains("$a $b") { 0.7 } else { 0.0 }
+}
+
+/// From here up two words count as the same.
+const SYNONYM: f64 = 0.9
+
+fn best(lex: Lexicon, w: str, among: Vec<str>) -> f64 {
+    let top = 0.0
+    for o in among { top = std.num.max(top, strength(lex, w, o)) }
+    top
+}
+
+/// Words that add nothing when only one side has them.
+fn is_filler(w: str) -> bool {
+    w is "1" | "unit" | "person" | "full" | "display" | "value" | "is" | "has" | "and" | "current" | "preferred" | "primary" | "main"
+        | "html" | "plain" | "raw" | "stripped"
+}
+
+/// Words too common to prove anything unless both sides talk about the same thing.
+fn is_generic(w: str) -> bool {
+    is_filler(w) || w is "id" | "name" | "title" | "code" | "type" | "at" | "status" | "number" | "key" | "reference" | "data"
+        | "description" | "content" | "url" | "total" | "slug" | "category" | "tag" | "external"
+}
+
+/// Values that many different things have: a weight is worth nothing until you know what is weighed.
+fn is_measure(w: str) -> bool {
+    w is "note" | "amount" | "price" | "quantity" | "weight" | "height" | "width" | "length" | "tax" | "discount" | "cost" | "fee" | "reason" | "image"
+        | "start" | "end" | "create" | "update" | "priority" | "active" | "archived" | "duration" | "size" | "first" | "last"
+}
+
+fn weight(w: str) -> f64 { if is_filler(w) { 0.3 } else if is_generic(w) { 0.4 } else if is_person(w) || w is "product" | "variant" { 0.5 } else { 1.0 } }
+
+/// Parents that only wrap values, such as `data.email`.
+fn is_wrap(w: str) -> bool { w is "data" | "body" | "info" | "detail" | "attribute" | "payload" | "object" | "record" | "field" | "property" | "node" | "meta" | "value" }
+
+/// Words that say what a type is for, not what it holds.
+fn is_role(w: str) -> bool {
+    w is "create" | "update" | "dto" | "request" | "response" | "schema" | "input" | "output" | "data" | "base" | "workflow" | "payload" | "body" | "model"
+        | "serializer" | "new" | "edit" | "form" | "params" | "param" | "prop" | "entity" | "record" | "public" | "read" | "command" | "insert" | "type"
+}
+
+fn is_person(w: str) -> bool {
+    w is "customer" | "contact" | "user" | "recipient" | "sender" | "employee" | "member" | "guest" | "lead" | "assignee" | "owner" | "author" | "driver" | "patient" | "student" | "person"
+}
+
+fn unit_of(w: str) -> str {
+    match w {
+        "cents" | "cent" | "minor" => "minor units"
+        "g" | "gram" | "grams" => "g"
+        "kg" | "kilogram" | "kilograms" => "kg"
+        "lb" | "lbs" | "pounds" => "lb"
+        "oz" | "ounces" => "oz"
+        "cm" => "cm"
+        "mm" => "mm"
+        "inches" | "inch" => "in"
+        "ms" | "millis" | "milliseconds" => "ms"
+        "seconds" | "secs" | "sec" => "s"
+        "minutes" | "mins" => "min"
+        "hours" | "hrs" => "h"
+        "percent" | "pct" => "%"
+        "bps" => "bps"
+        _ => ""
+    }
+}
+
+/// The unit a comment states, for numbers whose name doesn't.
+fn unit_in(doc: str) -> str {
+    let low = std.text.lower(doc)
+    if low.contains(" cents") || low.contains("minor unit") || low.contains("smallest currency unit") || low.contains("smallest unit") { return "minor units" }
+    for u in ["kilograms", "grams", "pounds", "ounces", "milliseconds", "seconds", "minutes", "hours"] {
+        if low.contains("in $u") { return unit_of(u) }
+    }
+    ""
+}
+
+/// `words` are shared words, `raw` what the source really wrote for each.
+struct Words { words: Vec<str>, raw: Vec<str>, unit: str }
+
+fn Words.replace(mut w: Words, from: str, to: str) {
+    for i in 0..w.words.len() { if w.words[i] == from { w.words[i] = to.clone() } }
+}
+
+/// Letters outside ASCII stay in their word; cuts fall only next to ASCII bytes, so never inside a character.
+fn split_name(name: str) -> Vec<str> {
+    let raw: Vec<str> = []
+    let from: u64 = 0
+    let b: [u8] = name
+    for i in 0..b.len() {
+        let c = b[i]
+        let gap = c < 128 && !std.text.is_ascii_alnum(c)
+        let upper = std.text.is_ascii_upper(c)
+        let after_lower = i > 0 && !std.text.is_ascii_upper(b[i - 1])
+        let before_lower = i + 1 < b.len() && std.text.is_ascii_lower(b[i + 1])
+        // `line1` and `address_1` both end in the word `1`.
+        let number = i > 0 && std.text.is_ascii_digit(c) && !std.text.is_ascii_digit(b[i - 1])
+        if gap || number || (upper && (after_lower || before_lower)) {
+            if i > from { raw.push(std.text.lower(name[from..i])) }
+            from = if gap { i + 1 } else { i }
+        }
+    }
+    if b.len() > from { raw.push(std.text.lower(name[from..b.len()])) }
+    raw
+}
+
+/// `shippingAddress.zip_code` gives `ship address postcode`.
+fn words_of(lex: Lexicon, name: str) -> Words {
+    let raw = split_name(name)
+    let out = Words { words: [], raw: [], unit: "" }
+    for i in 0..raw.len() {
+        let w = raw[i].clone()
+        let next = if i + 1 < raw.len() { raw[i + 1].clone() } else { "" }
+        if w is "the" | "of" { continue }
+        // Address lines: `line1`, `address_1`, `street2`, `address_line_1`.
+        if w == "address" && next is "line" | "street" { continue }
+        // A bare `line1` may be a production line.
+        let of_address = i > 0 && raw[i - 1] is "address" | "street"
+        if (w is "address" | "street" || w == "line" && (of_address || !lex.strict)) && next is "1" | "2" { w = "street" }
+        if w == "no" && next.is_empty() { w = "number" }
+        let u = unit_of(w)
+        if !u.is_empty() && raw.len() > 1 && raw[0] != "is" {
+            out.unit = u
+            continue
+        }
+        let c = canon(lex, w)
+        if lex.phrases.get_view(c) is .Some(p) {
+            for x in p.to_owned().split(" ") {
+                out.words.push(x.clone())
+                out.raw.push(w.clone())
+            }
+            continue
+        }
+        if out.words.len() > 0 {
+            let k = out.words.len() - 1
+            if lex.phrases.get_view("${out.words[k]} $c") is .Some(p) {
+                let kept = p.to_owned()
+                let said = "${out.raw[k]} $w"
+                out.words.truncate(k)
+                out.raw.truncate(k)
+                for x in kept.split(" ") {
+                    out.words.push(x.clone())
+                    out.raw.push(said.clone())
+                }
+                continue
+            }
+        }
+        if !out.words.contains(c) {
+            out.words.push(c)
+            out.raw.push(w)
+        }
+    }
+    // A delivery date is when it arrives; a delivery address is where it ships.
+    if !lex.strict { out.replace("delivery", if out.words.contains("at") { "deliver" } else { "ship" }) }
+    out
+}
+
+/// How much of `want` appears in `have`, from 0 to 1.
+fn covered(lex: Lexicon, want: Vec<str>, have: Vec<str>) -> f64 {
+    let got = 0.0
+    let all = 0.0
+    for w in want {
+        all += weight(w)
+        got += weight(w) * best(lex, w, have)
+    }
+    if all == 0.0 { 0.0 } else { got / all }
+}
+
+fn total_weight(a: Vec<str>) -> f64 {
+    let all = 0.0
+    for w in a { all += weight(w) }
+    all
+}
+
+/// How much two word lists overlap, from 0 to 1.
+fn alike(lex: Lexicon, a: Vec<str>, b: Vec<str>) -> f64 {
+    let wa = total_weight(a)
+    let wb = total_weight(b)
+    if wa + wb == 0.0 { 0.0 } else { (covered(lex, a, b) * wa + covered(lex, b, a) * wb) / (wa + wb) }
+}
+
+/// The words of `these` that nothing in `have` accounts for.
+fn unexplained(lex: Lexicon, these: Vec<str>, have: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in these { if !is_filler(w) && best(lex, w, have) < SYNONYM { out.push(w.clone()) } }
+    out
+}
+
+/// A leaf as the matcher sees it. `parents` leaves out mere wrappers; `full` is parents (or the root, when there are none) and leaf together.
+/// `name` is parents and leaf without the root; `mean` is what the leaf says by itself: a bare `url` under `images` is the url of an image.
+struct Seen {
+    path: str
+    sort: Sort
+    leaf: Words
+    root: Vec<str>
+    parents: Vec<Vec<str>>
+    mean: Vec<str>
+    name: Vec<str>
+    full: Vec<str>
+    depth: u64
+    human: bool
+    doc: Vec<str>
+    avoid: bool
+}
+
+fn without(words: Vec<str>, drop: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words { if !drop.contains(w) { out.push(w.clone()) } }
+    out
+}
+
+fn holder(path: str) -> str { if (try std.text.rfind(path, ".")) is .Ok(i) { path[0..i].clone() } else { "" } }
+
+/// What sits next to a value tells what an ambiguous word means there.
+struct Around { places: Set<str>, contacts: Set<str>, people: Set<str> }
+
+fn around(lex: Lexicon, all: Vec<Leaf>) -> Around {
+    let out = Around { places: Set.new(), contacts: Set.new(), people: Set.new() }
+    for l in all {
+        let w = words_of(lex, last_name(l.path)).words
+        let at = holder(l.path)
+        if w.contains("city") || w.contains("postcode") || w.contains("street") {
+            let _ = out.places.insert("$at ${std.text.join(without(w, ["city", "postcode", "street", "1", "2"]), " ")}")
+        }
+        if w.contains("email") || w.contains("phone") { let _ = out.contacts.insert(at.clone()) }
+        if w.contains("first") && w.contains("name") { let _ = out.people.insert(at) }
+    }
+    out
+}
+
+fn seen(lex: Lexicon, near: Around, l: Leaf, root: str) -> Seen {
+    let steps = l.path.split(".")
+    let depth: u64 = 0
+    for p in steps { if p.ends_with("[]") { depth += 1 } }
+    let leaf = words_of(lex, last_name(l.path))
+    let at = holder(l.path)
+    // `state` is a region next to a city, and a status elsewhere.
+    let rest = std.text.join(without(leaf.words, ["state", "address"]), " ")
+    let place = near.places.contains("$at $rest")
+    leaf.replace("state", if place || leaf.words.contains("address") || words_of(lex, "$root $at").words.contains("address") { "region" } else if lex.strict { "state" } else { "status" })
+    if !lex.strict && place && leaf.words.contains("address") && l.sort == .Text { leaf.replace("address", "street") }
+    let human = near.people.contains(at)
+    for w in words_of(lex, "$root $at").words { if is_person(w) { human = true } }
+    if human && leaf.words == ["title"] { leaf.replace("title", "jobtitle") }
+    if near.contacts.contains(at) { human = true }
+    if (l.sort == .Moment || leaf.words == ["create"] || leaf.words == ["update"]) && !leaf.words.contains("at") && !leaf.words.contains("birth") {
+        leaf.words.push("at")
+        leaf.raw.push("date")
+    }
+    // An order's `date` is when it was recorded, unless something better turns up.
+    if steps.len() == 1 && leaf.words.contains("at") && without(leaf.raw, split_name(root)).len() == 1 {
+        leaf.words.push("recorded")
+        leaf.raw.push("date")
+    }
+    let sort = if l.sort != .Moment && leaf.words.contains("at") { Sort.Moment } else { l.sort }
+    if leaf.unit.is_empty() && l.sort == .Number { leaf.unit = unit_in(l.doc) }
+    let top = words_of(lex, root).words
+    top.retain { w => !is_role(w) }
+    // Inside a nested part, the outer type's name says little about the value.
+    let full: Vec<str> = []
+    let parents: Vec<Vec<str>> = []
+    for i in 0..steps.len() - 1 {
+        let p = words_of(lex, steps[i]).words
+        p.retain { w => !is_wrap(w) }
+        for w in p { if !full.contains(w) { full.push(w.clone()) } }
+        if !p.is_empty() { parents.push(move p) }
+    }
+    let name = full.clone()
+    for w in leaf.words { if !name.contains(w) { name.push(w.clone()) } }
+    if parents.is_empty() { full = top.clone() }
+    for w in leaf.words {
+        if is_person(w) { human = true }
+        if !full.contains(w) { full.push(w.clone()) }
+    }
+    let mean = leaf.words.clone()
+    let bare = true
+    for w in leaf.words { if !is_generic(w) && !is_measure(w) { bare = false } }
+    if bare && !parents.is_empty() { for w in parents[parents.len() - 1] { if w != "address" && !mean.contains(w) { mean.push(w.clone()) } } }
+    let low = std.text.lower(l.doc)
+    let avoid = low.contains("deprecated") || low.contains("internal use") || low.contains("read-only") || low.contains("readonly")
+    let doc = words_of(lex, l.doc).words
+    Seen { path: l.path.clone(), sort, leaf, root: top, parents, mean, name, full, depth, human, doc, avoid }
+}
+
+fn sorts_fit(a: Sort, b: Sort) -> f64 {
+    if a == b || a == .Unknown || b == .Unknown { return 1.0 }
+    match (a, b) {
+        (.Text, .Choice) | (.Choice, .Text) | (.Text, .Moment) | (.Moment, .Text) => 0.97,
+        (.Text, .Number) | (.Number, .Text) | (.Moment, .Number) | (.Number, .Moment) => 0.85,
+        // `is_paid` can be read off `paid_at`, or off a status.
+        (.Flag, .Moment) | (.Flag, .Choice) => 0.9,
+        _ => 0.4,
+    }
+}
+
+/// What sort of thing a name ends up being, whatever it is about.
+fn facet(words: Vec<str>) -> str {
+    if words.contains("at") { return "time" }
+    if words.contains("author") || words.contains("by") { return "who" }
+    if words.contains("url") || words.contains("slug") { return "url" }
+    if words.contains("id") || words.contains("number") || words.contains("reference") || words.contains("taxid") { return "id" }
+    if words.contains("name") || words.contains("title") || words.contains("subject") || words.contains("summary") { return "name" }
+    if words.contains("amount") || words.contains("price") || words.contains("total") { return "amount" }
+    ""
+}
+
+fn facets_fit(a: Vec<str>, b: Vec<str>) -> f64 {
+    let x = facet(a)
+    let y = facet(b)
+    if x == y { 1.0 } else if x == "id" || y == "id" { 0.7 } else if x.is_empty() || y.is_empty() { 0.9 } else { 0.6 }
+}
+
+fn last_name(path: str) -> str {
+    let parts = path.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+struct Fit { score: f64, sure: bool, why: str }
+
+/// The thing whose foreign id `words` asks for: empty for the record itself, `None` when it isn't such an id.
+fn outside_id(words: Vec<str>) -> Option<Vec<str>> {
+    let rest = without(words, ["external", "source", "idempotent", "reference", "id", "number", "key"])
+    let points = words.contains("id") || words.contains("number") || words.contains("key") || words.contains("reference")
+    let marked = words.contains("external") || words.contains("idempotent") || words.contains("source")
+    if points && marked || words.contains("reference") && rest.is_empty() { .Some(rest) } else { .None }
+}
+
+/// `id`, or `order_id` inside an order.
+fn is_own_id(s: Seen) -> bool { s.parents.is_empty() && s.leaf.words.contains("id") && without(without(s.leaf.words, ["id"]), s.root).is_empty() }
+
+/// Ids are assigned by the system that owns the record, so they follow rules of their own.
+fn judge_id(lex: Lexicon, d: Seen, s: Seen) -> Option<Fit> {
+    if d.path == "id" {
+        // Only an id that came from outside can point at the destination's record.
+        let back = s.parents.is_empty() && s.leaf.words.contains("external") && outside_id(s.leaf.words) is .Some(_)
+        return .Some(Fit { score: if back { 0.6 } else { 0.0 }, sure: false, why: "id kept from another system" })
+    }
+    let .Some(of) = outside_id(d.leaf.words) else { return .None }
+    let whole = of.is_empty() && d.parents.is_empty()
+    for p in d.parents { for w in p { of.push(w.clone()) } }
+    if whole {
+        if is_own_id(s) {
+            return .Some(Fit { score: if s.leaf.raw == ["id"] { 0.85 } else { 0.79 }, sure: d.leaf.words.contains("external"), why: if d.leaf.words.contains("idempotent") { "own id is unique and stable" } else { "own id fills external id" } })
+        }
+        // `customer_id` or `customer.id` names the very record a customer is created from.
+        let holder = if s.parents.is_empty() { without(s.leaf.words, ["id"]) } else { s.parents[s.parents.len() - 1].clone() }
+        if s.leaf.words.contains("id") && (s.parents.is_empty() || s.leaf.words == ["id"]) && !holder.is_empty() && same_words(holder, d.root) {
+            return .Some(Fit { score: 0.9, sure: false, why: "its id in the source fills external id" })
+        }
+        // An external id on both sides may belong to two different outside systems.
+        if s.parents.is_empty() && s.leaf.words == d.leaf.words { return .Some(Fit { score: 0.82, sure: false, why: "same name, maybe a third system's id" }) }
+        return .None
+    }
+    if s.leaf.words == ["id"] && covered(lex, of, if s.parents.is_empty() { s.root } else { s.parents[s.parents.len() - 1] }) >= SYNONYM {
+        return .Some(Fit { score: 0.85, sure: false, why: "own id fills external id" })
+    }
+    if s.path == "id" { .Some(Fit { score: 0.6, sure: false, why: "own id, if it is the same record" }) } else { .None }
+}
+
+/// Every word that says where a value is, its type included.
+fn Seen.full_name(x: Seen) -> Vec<str> {
+    let out = x.name.clone()
+    for w in x.root { out.push(w.clone()) }
+    out
+}
+
+fn same_words(a: Vec<str>, b: Vec<str>) -> bool { without(a, b).is_empty() && without(b, a).is_empty() }
+
+/// Whether both types name the same kind of record; an order line isn't an order.
+fn same_root(d: Seen, s: Seen) -> bool { !d.root.is_empty() && same_words(d.root, s.root) }
+
+fn singular(w: str) -> str { (std.text.strip_suffix(w, "s") ?? w).clone() }
+
+/// Someone taking part in the business, on one side of it.
+fn is_party(w: str) -> bool {
+    let one = singular(w)
+    is_person(one) || one is "client" | "buyer" | "seller" | "supplier" | "vendor" | "attendee" | "signer"
+}
+
+/// Words that say whose value it is, in either number.
+fn names_thing(w: str) -> bool {
+    is_party(w) || singular(w) is "order" | "invoice" | "item" | "line" | "product"
+        | "variant" | "payment" | "shipment" | "parcel" | "package" | "subscription" | "tracking" | "sku"
+}
+
+/// Values that point at something outside every record (a mailbox, a place, a currency), so they mean the same in any of them.
+/// Everything else, such as a name, a status or an amount, belongs to its record.
+fn is_outside(w: str) -> bool {
+    w is "email" | "phone" | "address" | "street" | "1" | "2" | "city" | "region" | "country" | "postcode" | "latitude" | "longitude" | "currency" | "language" | "timezone"
+}
+
+/// Records of the system's own set-up: the same id elsewhere is another one.
+fn is_setup(w: str) -> bool {
+    w is "company" | "organization" | "workspace" | "tenant" | "account" | "store" | "team" | "project" | "folder" | "location" | "channel" | "user" | "owner" | "assignee" | "external"
+}
+
+/// `Alone` holds only while no other source value has the same own name.
+@derive(Copy, Eq)
+enum Proof { No, Alone, Full }
+
+fn parties(x: Seen) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in x.parents { for w in p { if is_party(w) { out.push(singular(w)) } } }
+    if out.is_empty() { for w in x.root { if is_party(w) { out.push(singular(w)) } } }
+    out
+}
+
+/// The parent a value sits in, or its type.
+fn nearest(x: Seen) -> Vec<str> { if x.parents.is_empty() { x.root.clone() } else { x.parents[x.parents.len() - 1].clone() } }
+
+/// Whether two holders are the same kind of thing: English puts it last (`OrderLine`, `lines`), and a word before it that
+/// the other side never says makes it another kind (`ShippingLine`).
+fn same_kind(d: Seen, s: Seen) -> bool {
+    let a = nearest(d)
+    let b = nearest(s)
+    if a.is_empty() || b.is_empty() { return false }
+    let kind = a[a.len() - 1].clone()
+    let other = b[b.len() - 1].clone()
+    if singular(kind) != singular(other) { return false }
+    if !without(without(a, [kind.clone()]), s.full_name()).is_empty() || !without(without(b, [other]), d.full_name()).is_empty() { return false }
+    // Two parents of the same name in different records count only when that name is a thing, not a `previous`.
+    d.parents.is_empty() || s.parents.is_empty() || names_thing(kind)
+}
+
+/// Whether the evidence, not just the score, holds this pair together. Both sides are read with the strict lexicon.
+fn prove(d: Seen, s: Seen) -> Proof {
+    // A list never boils down to one value by itself.
+    if d.avoid || s.avoid || s.depth > d.depth || sorts_fit(d.sort, s.sort) < 0.85 || (d.sort == .Flag) != (s.sort == .Flag) { return .No }
+    if d.leaf.unit.is_empty() != s.leaf.unit.is_empty() { return .No }
+    // Ids and people are private to each system.
+    if d.leaf.words == ["id"] || s.leaf.words == ["id"] || d.leaf.words.contains("by") { return .No }
+    if d.leaf.words.contains("id") { for w in d.leaf.words { if is_setup(w) { return .No } } }
+    // The own names must say the same, though one may spell out what the other hangs from: `customer_name`, `customer.name`.
+    // A line's `line_price` may be its total, not its `price`.
+    let line: Vec<str> = ["line", "item"]
+    let own_d = without(d.leaf.words, ["is"])
+    let own_s = without(s.leaf.words, ["is"])
+    if own_d.is_empty() || !without(without(own_d, s.name), without(s.root, line)).is_empty() || !without(without(own_s, d.name), without(d.root, line)).is_empty() { return .No }
+    // What only one side's parents say. Said by both, or about the same kind of record, it means two different places.
+    let more_d = !without(without(d.name, own_d), s.full_name()).is_empty()
+    let more_s = !without(without(s.name, own_s), d.full_name()).is_empty()
+    if same_root(d, s) { return if more_d || more_s { .No } else { .Full } }
+    if more_d && more_s { return .No }
+    // `ShippingAddress` against `billing_address`: one kind of thing, two of them.
+    let a = nearest(d)
+    let b = nearest(s)
+    if without(a, b).len() < a.len() && !without(a, b).is_empty() && !without(b, a).is_empty() { return .No }
+    let pd = parties(d)
+    let ps = parties(s)
+    if !pd.is_empty() && !ps.is_empty() && without(pd, ps).len() == pd.len() { return .No }
+    let named = false
+    let outside = true
+    for w in own_d {
+        if names_thing(w) { named = true }
+        if !is_outside(w) { outside = false }
+    }
+    // `customer_name` for the name of a customer.
+    let spelled = !d.root.is_empty() && without(d.root, s.name).is_empty() || !s.root.is_empty() && without(s.root, d.name).is_empty()
+    let kin = same_kind(d, s)
+    if !more_d && !more_s && (kin || spelled) { return .Full }
+    if same_words(d.name, s.name) { for w in d.name { if names_thing(w) { return .Full } } }
+    if named || outside || kin { .Alone } else { .No }
+}
+
+fn explain(lex: Lexicon, d: Seen, s: Seen) -> str {
+    let out: Vec<str> = []
+    if d.leaf.words == s.leaf.words && d.leaf.raw == s.leaf.raw { out.push("same name") }
+    for i in 0..d.leaf.words.len() {
+        for j in 0..s.leaf.words.len() {
+            let k = strength(lex, d.leaf.words[i], s.leaf.words[j])
+            let pair = "${d.leaf.raw[i]}/${s.leaf.raw[j]}"
+            if k >= SYNONYM && d.leaf.words[i] != "at" && d.leaf.raw[i] != s.leaf.raw[j] && !out.contains("synonym: $pair") { out.push("synonym: $pair") }
+            if k > 0.0 && k < SYNONYM && !d.leaf.words.contains(s.leaf.words[j]) && !s.leaf.words.contains(d.leaf.words[i]) { out.push("related: $pair") }
+        }
+    }
+    if out.is_empty() { out.push("both say ${std.text.join(without(s.leaf.words, unexplained(lex, s.leaf.words, d.full)), " ")}") }
+    let extra = unexplained(lex, s.leaf.words, d.full)
+    for p in s.parents { for w in unexplained(lex, p, d.full) { if !extra.contains(w) { extra.push(w.clone()) } } }
+    if !extra.is_empty() { out.push("only in source: ${std.text.join(extra, " ")}") }
+    std.text.join(out, "; ")
+}
+
+/// How many telling words of a name the other side's comment uses, or 0 when it leaves any word out.
+fn mentions(doc: Vec<str>, leaf: Vec<str>) -> u64 {
+    let telling: u64 = 0
+    for w in leaf {
+        if !doc.contains(w) { return 0 }
+        if !is_generic(w) { telling += 1 }
+    }
+    telling
+}
+
+/// Whether a telling word finds nothing at all on the other side: `packed_at` against `shipped_at`.
+fn clash(lex: Lexicon, these: Vec<str>, have: Vec<str>) -> bool {
+    for w in these { if !is_generic(w) && best(lex, w, have) == 0.0 { return true } }
+    false
+}
+
+/// What a unit measures; a percentage never turns into money.
+fn measures(unit: str) -> str {
+    match unit {
+        "" => ""
+        "g" | "kg" | "lb" | "oz" => "mass"
+        "cm" | "mm" | "in" => "length"
+        "ms" | "s" | "min" | "h" => "time"
+        "minor units" => "money"
+        _ => "ratio"
+    }
+}
+
+/// How well the source fits, leaving `sure` to the strict reading.
+fn judge(lex: Lexicon, d: Seen, s: Seen) -> Fit {
+    if judge_id(lex, d, s) is .Some(f) { return f }
+    let du = measures(d.leaf.unit)
+    let su = measures(s.leaf.unit)
+    if du != su && !du.is_empty() && !su.is_empty() { return Fit { score: 0.0, sure: false, why: "" } }
+    let dw = d.leaf.words.clone()
+    let sw = s.leaf.words.clone()
+    // A full name is joined from, or split into, first and last names.
+    let part: Vec<str> = ["first", "last", "full", "display", "person"]
+    let halves = d.human && s.human && dw.contains("name") && sw.contains("name")
+        && (dw.contains("first") || dw.contains("last")) != (sw.contains("first") || sw.contains("last"))
+    if halves {
+        dw = without(dw, part)
+        sw = without(sw, part)
+    }
+    let df = if halves { without(d.full, part) } else { d.full.clone() }
+    let sf = if halves { without(s.full, part) } else { s.full.clone() }
+    let dm = if halves { without(d.mean, part) } else { d.mean.clone() }
+    let sm = if halves { without(s.mean, part) } else { s.mean.clone() }
+    // `recipient_city` against `recipient.city`: one side spells its parents out.
+    let direct = std.num.max(alike(lex, dw, sw), alike(lex, dm, sm))
+    let said = std.num.max(mentions(d.doc, s.leaf.words), mentions(s.doc, d.leaf.words))
+    // Sharing only what the destination hangs from says nothing about the value.
+    if covered(lex, dw, sm) == 0.0 { return if said >= 2 && sorts_fit(d.sort, s.sort) > 0.9 { Fit { score: 0.5, sure: false, why: "comment mentions it" } } else { Fit { score: 0.0, sure: false, why: "" } } }
+    let folded = std.num.max(alike(lex, dw, sf), alike(lex, df, sw)) * 0.95
+    let v = 0.65 * std.num.max(direct, folded) + 0.35 * alike(lex, df, sf)
+    // Sharing only the surroundings (`billing_address.line1`, `billing_address_id`) isn't the same value.
+    v *= 0.5 + 0.5 * std.num.min(covered(lex, dm, sf), covered(lex, sm, df))
+    // Each step through something the destination never mentions makes the source less likely.
+    for p in s.parents { v *= 0.9 + 0.1 * covered(lex, p, df) }
+    for p in d.parents { v *= 0.95 + 0.05 * covered(lex, p, sf) }
+    // Items of an unrelated or deeper list don't line up; a value above the list repeats on each item.
+    let lined = s.depth <= d.depth && (s.parents.is_empty() || covered(lex, s.parents[s.parents.len() - 1], df) > 0.5)
+    v *= if s.depth > 0 && !lined { 0.85 } else if s.depth < d.depth { 0.93 } else { 1.0 }
+    v *= sorts_fit(d.sort, s.sort) * if d.sort == .Flag { 1.0 } else { facets_fit(dw, sw) }
+    // What a root type's name alone explains doesn't count: `returned_at` of a shipment isn't `shipped_at`.
+    if clash(lex, dm, if s.parents.is_empty() { sm } else { sf }) && clash(lex, sm, if d.parents.is_empty() { dm } else { df }) { v *= 0.7 }
+    if last_name(d.path) == last_name(s.path) { v *= 1.06 }
+    if s.avoid { v *= 0.9 }
+    if halves { v *= if s.leaf.words.contains("last") { 0.89 } else { 0.9 } }
+    let why = if halves { if sw.len() < s.leaf.words.len() { "join first and last name" } else { "split the full name" } } else { explain(lex, d, s) }
+    if said > 0 {
+        v += 0.05
+        why.push("; comment mentions it")
+    }
+    Fit { score: v, sure: true, why }
+}
+
+const MARGIN: f64 = 0.05
+const FLOOR: f64 = 0.40
+
+fn type_name(spec: str) -> str {
+    let parts = spec.split(":")
+    parts[parts.len() - 1].clone()
+}
+
+fn convert(from: str, to: str) -> str {
+    if from == to { return "" }
+    "${if from.is_empty() { "?" } else { from }} -> ${if to.is_empty() { "?" } else { to }}"
+}
+
+/// An event that wraps one record (`{ event, booking: { .. } }`) is read as that record: the wrapper's name, or "".
+fn wrapped(all: Vec<Leaf>) -> str {
+    for l in all {
+        let top = l.path.split(".")[0].clone()
+        if top == l.path || top.ends_with("[]") { continue }
+        let n: u64 = 0
+        for o in all { if o.path.starts_with("$top.") { n += 1 } }
+        if n >= 3 && n * 4 >= all.len() * 3 { return top }
+    }
+    ""
+}
+
+/// Every leaf of a type as the matcher sees it.
+fn all_seen(lex: Lexicon, all: Vec<Leaf>, spec: str) -> Vec<Seen> {
+    let top = wrapped(all)
+    let root = if top.is_empty() || is_wrap(top) { type_name(spec) } else { top.clone() }
+    let bare: Vec<Leaf> = []
+    for l in all {
+        let path = std.text.strip_prefix(l.path, "$top.") ?? l.path
+        bare.push(Leaf { path: path.clone(), sort: l.sort, file: "", line: l.line, doc: l.doc.clone(), optional: l.optional })
+    }
+    let near = around(lex, bare)
+    let out: Vec<Seen> = []
+    for l in bare { out.push(seen(lex, near, l, root)) }
+    out
+}
+
+pub fn propose(from: Vec<Leaf>, from_type: str, to: Vec<Leaf>, to_type: str) -> Vec<Link> {
+    let lex = Lexicon.new()
+    let links: Vec<Link> = []
+    let exact = Lexicon.exact()
+    let sources = all_seen(lex, from, from_type)
+    let from_exact = all_seen(exact, from, from_type)
+    let to_exact = all_seen(exact, to, to_type)
+    let fits: Vec<Vec<Fit>> = []
+    let units: Vec<str> = []
+    // The best use of each source value anywhere in the destination.
+    let peak = Vec.filled<f64>(from.len(), 0.0)
+    for d in all_seen(lex, to, to_type) {
+        let row: Vec<Fit> = []
+        for i in 0..from.len() {
+            let f = judge(lex, d, sources[i])
+            let k = fits.len()
+            let own = sources[i].leaf.words.contains("id") && d.leaf.words.contains("external")
+            let proof = if own { if same_root(to_exact[k], from_exact[i]) { Proof.Full } else { Proof.No } } else { prove(to_exact[k], from_exact[i]) }
+            f.sure = f.sure && proof != .No
+            if proof == .Alone {
+                for j in 0..from.len() {
+                    // `billing_city` is a rival of `delivery_address.city` too.
+                    if j != i && without(from_exact[i].leaf.words, from_exact[j].leaf.words).is_empty() {
+                        f.sure = false
+                        f.why.push("; the source has more than one")
+                        break
+                    }
+                }
+            }
+            peak[i] = std.num.max(peak[i], f.score)
+            row.push(move f)
+        }
+        fits.push(move row)
+        units.push(d.leaf.unit.clone())
+    }
+    for k in 0..to.len() {
+        let guesses: Vec<Guess> = []
+        let sure: Vec<str> = []
+        for i in 0..from.len() {
+            let f = fits[k][i].clone()
+            if f.score < FLOOR { continue }
+            // A value with a much better place to go comes after its rivals here.
+            let score = if f.score < peak[i] - 0.15 { f.score * 0.92 } else { f.score }
+            if f.sure { sure.push(from[i].path.clone()) }
+            guesses.push(Guess { from: from[i].path.clone(), score, why: f.why.clone(), file: from[i].file.clone(), line: from[i].line })
+        }
+        guesses.sort_by { a, b => if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else if a.from.len() != b.from.len() { a.from.len().cmp(b.from.len()) } else { a.from.cmp(b.from) } }
+        guesses.truncate(5)
+        let verdict = Verdict.Missing
+        let change = ""
+        if !guesses.is_empty() {
+            for l in from { if l.path == guesses[0].from && l.optional && !to[k].optional { guesses[0].why.push("; may be empty, but the destination requires it") } }
+            verdict = if sure.contains(guesses[0].from) { .Sure } else { .Ask }
+            if guesses.len() > 1 && guesses[0].score - guesses[1].score < MARGIN && !guesses[0].why.starts_with("join") {
+                verdict = .Ask
+                guesses[0].why.push("; as likely: ${guesses[1].from}")
+            }
+            for i in 0..from.len() { if from[i].path == guesses[0].from { change = convert(sources[i].leaf.unit, units[k]) } }
+        }
+        links.push(Link { to: to[k].path.clone(), verdict: "$verdict", required: !to[k].optional, guesses: move guesses, convert: change })
+    }
+    // One source value rarely fills two places: only the strongest claim stays sure, and of two equal ones neither.
+    let lost: Vec<u64> = []
+    for i in 0..links.len() {
+        for j in 0..links.len() {
+            if i != j && links[i].verdict == "Verdict.Sure" && links[j].verdict == "Verdict.Sure"
+                && links[i].guesses[0].from == links[j].guesses[0].from && links[i].guesses[0].score <= links[j].guesses[0].score {
+                links[i].guesses[0].why.push("; fits ${links[j].to} as well")
+                lost.push(i)
+                break
+            }
+        }
+    }
+    for i in lost { links[i].verdict = "Verdict.Ask" }
+    // The bonus for an identical name ranks rivals; shown scores stop at 1.
+    for i in 0..links.len() { for j in 0..links[i].guesses.len() { links[i].guesses[j].score = std.num.min(links[i].guesses[j].score, 1.0) } }
+    links
+}

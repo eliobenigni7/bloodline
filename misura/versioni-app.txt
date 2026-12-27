@@ -1,0 +1,4 @@
+medusa https://github.com/medusajs/medusa.git 1405d3df4ba82d04732b9192aeda8a1492996e1b
+karrio https://github.com/karrioapi/karrio.git 15f724fe5f192b3ff83b669829f7d8bd07bba147
+polar https://github.com/polarsource/polar.git 65ea9cc206f5e95a66edb6fb7910424982b48386
+dub https://github.com/dubinc/dub.git 583cebf4b435774dbf3bcd74c8eecf489a479820

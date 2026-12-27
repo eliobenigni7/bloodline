@@ -1,0 +1,102 @@
+/// What the window knows: the apps and the integrations as they are on disk, and what the person is looking at.
+/// `feed.blood` fills it in, `plan.blood` and `paint.blood` draw it as a city, `panel.blood` puts it in words.
+namespace city
+
+/// An app, drawn as a district.
+pub struct Town { name: str, root: str, houses: Vec<House>, issue: str = "" }
+
+/// A data type that the app takes in or gives back, drawn as a building with a floor for each value.
+pub struct House { name: str, file: str, line: u64, floors: Vec<Floor> }
+
+pub struct Floor { path: str, kind: str, required: bool, file: str, line: u64 }
+
+/// Where a type is: `towns[town].houses[house]`.
+@derive(Eq, Copy, Hash)
+pub struct Place { town: u64, house: u64 }
+
+/// An integration, drawn as an artery between two buildings that passes through its gate.
+/// `live` says whether its process answers, and `slow` that for a while no event has been answered though some wait; `issue` is
+/// why its folder can't be read, or what is wrong in its contract.
+pub struct Line {
+    dir: str
+    contract: bloodline.Contract
+    from: Place
+    to: Place
+    live: bool = false
+    slow: bool = false
+    pending: i64 = 0
+    sent: i64 = 0
+    failed: i64 = 0
+    stuck: Vec<Stuck> = []
+    samples: Vec<Sample> = []
+    issue: str = ""
+    look: Look = Look {}
+}
+
+/// What `feed.blood` remembers of an integration's folder between one look and the next. For it alone.
+/// `contract` and `queue` tell when the files were last written, `seen` is the last piece of news told and `event` the event the samples
+/// come from. `again` asks for another look even if nothing changes, `since` is the time of the last one, `busy_ms` when the queue
+/// began to be locked and `back_until` up to when refused events still have to go back. `wrong` and `off` make up `issue`, and with
+/// `lost` the contract on show isn't on disk, or can't be read. `done` events were answered by `moved_ms`, when the last one was.
+pub struct Look {
+    contract: Option<bloodline.Stamp> = .None
+    queue: Option<bloodline.Stamp> = .None
+    seen: i64 = 0
+    event: i64 = 0
+    again: bool = false
+    since: i64 = 0
+    busy_ms: i64 = 0
+    back_until: i64 = 0
+    blank: bool = false
+    wrong: str = ""
+    off: str = ""
+    lost: bool = false
+    done: i64 = 0
+    moved_ms: i64 = 0
+}
+
+/// An event that was refused, or that is being tried again. `body` is what the source app sent, and `name` what people call it,
+/// such as `orderNumber BL-2026-000042`, when it has something like that.
+@derive(Eq)
+pub struct Stuck { key: str, why: str, tries: i64, waiting: bool, received_ms: i64, body: str, id: i64 = 0, name: str = "" }
+
+/// What a rule makes of the last real record: `was` and `becomes` are JSON, `why` says what went wrong instead.
+@derive(Eq)
+pub struct Sample { to: str, was: str, becomes: str, why: str = "" }
+
+/// `changes` grows whenever there is something new to show, and `shape` when the towns or the ends of a line are others, so that
+/// the city has to be laid out again.
+pub struct World { towns: Vec<Town> = [], lines: Vec<Line> = [], changes: u64 = 0, shape: u64 = 0 }
+
+/// Something that really happened since the last look. The city moves for these and for nothing else.
+@derive(Eq)
+pub enum News {
+    Arrived { line: u64, key: str }
+    Delivered { line: u64, key: str }
+    Refused { line: u64, key: str }
+}
+
+/// What the person picked.
+@derive(Eq, Copy)
+pub enum Pick { Nothing, Line(u64), House(Place) }
+
+/// What the person can do.
+@derive(Eq)
+pub enum Msg {
+    Choose(Pick)
+    Press { x: f32, y: f32 }
+    Drag { x: f32, y: f32 }
+    Drop
+    Hover { x: f32, y: f32 }
+    Zoom { x: f32, y: f32, by: f32 }
+    Fit
+    Approve { line: u64, to: str }
+    ApproveAll { line: u64 }
+    SendAgain { line: u64, key: str }
+    Unfold { what: str }
+    Copy { text: str }
+    /// Like `Choose`, from the keyboard: the focus follows.
+    Open(Pick)
+    /// The panel's page was scrolled.
+    Read(Sheet)
+}

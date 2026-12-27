@@ -1,0 +1,26 @@
+{
+  "job_type": "breakdown",
+  "customer": {
+    "code": "C00958",
+    "given_name": "Niccolò",
+    "family_name": "D'Arrò",
+    "fiscal_code": "DRRNCL85M12A944K",
+    "phone": "+39 051 555 0177",
+    "home": { "street": "Via della Libertà", "house_number": "12 bis", "postal_code": "40068", "town": "San Lazzaro di Savena" }
+  },
+  "call_ref": "T-91540",
+  "technician": { "badge": "T07", "full_name": "Marco Ferri", "hourly_cost": 23.5 },
+  "started_at": "2026-07-14T21:40:00+02:00",
+  "finished_at": "2026-07-15T00:25:00+02:00",
+  "break_minutes": 20,
+  "labour_rate": 58.0,
+  "callout_fee": 60.0,
+  "parts": [
+    { "sku": "PMP-15-60", "name": "Circolatore velocità variabile", "qty": 1, "purchase_price": 97.0, "list_price": 148.0, "discount": 0.05 },
+    { "sku": "PIP-CU-22", "name": "Copper pipe 22 mm", "qty": 2.5, "purchase_price": 6.1, "list_price": 11.3 },
+    { "sku": "GSK-34", "name": "Gasket 3/4\"", "qty": 4, "list_price": 0.45 }
+  ],
+  "vat_regime": "reduced",
+  "payment_days": 30,
+  "notes": "Perdita dal circolatore, è stato sostituito."
+}

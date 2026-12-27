@@ -1,0 +1,389 @@
+/// The panel beside the city: what needs a person, and everything about what they picked. `panel_line.blood` has the page of
+/// an integration.
+namespace city
+
+/// How far the page is scrolled, and how tall it is: 0 until the pointer has been on it.
+@derive(Copy, Eq)
+pub struct Sheet { at: f32 = 0.0, tall: f32 = 0.0 }
+
+fn page_id() -> ui.Id { ui.key("window").child("panel").child("hold").child("sheet").child("page") }
+/// The row of an integration in the list.
+fn row_id(line: u64) -> ui.Id { page_id().child("list").index(line) }
+
+const BAR_H: f32 = 48.0
+const SIDE: f32 = 24.0
+/// Rows drawn at first in a list, and added each time the person asks for more.
+const BATCH: u64 = 40
+
+/// What every part of the page needs: the scroll, what is unfolded, and this frame's styles.
+struct Desk {
+    sheet: Sheet
+    view: f32
+    open: Vec<str>
+    title: ui.StyleId
+    section: ui.StyleId
+    name: ui.StyleId
+    strong: ui.StyleId
+    body: ui.StyleId
+    quiet: ui.StyleId
+    code: ui.StyleId
+    act: ui.Style
+    works: ui.Style
+    done: ui.Style
+    link: ui.Style
+    line: ui.StyleId
+    under: ui.StyleId
+}
+
+fn letters(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(hex(color)), font: ui.Font.sized(size, face) })
+}
+
+fn filled(mut v: ui.View<Msg>, color: u32) -> ui.StyleId { v.style(ui.Style { bg: .Some(hex(color)) }) }
+
+/// `color` a little darker, for what is under the pointer.
+fn pressed(color: u32) -> ui.Color { ui.Color.over_srgb(hex(color), hex(INK), 0.1) }
+
+/// What the keyboard is on has a square ink edge inside, 2 points wide. The library's own ring is thinner, round and grey.
+fn edged(s: ui.Style) -> ui.Style { ui.Style { border: .Some(ui.Color.clear()), pressed_border: .Some(hex(INK)), border_w: 2.0, ..s } }
+
+fn Desk.new(mut v: ui.View<Msg>, sheet: Sheet, open: Vec<str>) -> Desk {
+    // A button or a link is as small as its words: there the whole of it turns to ink.
+    let control = ui.Style { bg: .Some(hex(PANEL)), hover_bg: .Some(pressed(PANEL)), pressed_bg: .Some(hex(INK)), pressed_color: .Some(hex(PANEL)), border: .Some(hex(INK)), border_w: 1.5, color: .Some(hex(INK)), pad: ui.Insets.xy(12.0, 6.0), font: ui.Font.sized(14.0, SIGN_BOLD) }
+    Desk {
+        sheet, open: open.clone()
+        view: std.num.max(v.height() - BAR_H, 1.0)
+        title: letters(mut v, 26.0, SIGN_BOLD, INK)
+        section: letters(mut v, 19.0, SIGN_BOLD, INK)
+        name: letters(mut v, 16.0, SIGN_BOLD, INK)
+        strong: letters(mut v, 14.0, SIGN_BOLD, INK)
+        body: letters(mut v, 14.0, SIGN, INK)
+        quiet: letters(mut v, 14.0, SIGN, QUIET)
+        code: letters(mut v, 13.0, ui.FACE_MONO, INK)
+        act: control
+        works: ui.Style { bg: .Some(hex(WORKS)), hover_bg: .Some(pressed(WORKS)), border: .None, border_w: 0.0, pad: ui.Insets.xy(16.0, 9.0), ..control }
+        link: ui.Style { border: .None, border_w: 0.0, pad: ui.Insets.xy(0.0, 0.0), ..control }
+        done: ui.Style { hover_bg: .None, border: .None, border_w: 0.0, pad: ui.Insets.xy(0.0, 6.0), ..control }
+        line: filled(mut v, RULE)
+        under: filled(mut v, INK)
+    }
+}
+
+/// Where the page can be scrolled to, near `at`.
+fn Desk.kept(d: Desk, at: f32, tall: f32) -> f32 {
+    std.num.max(if tall > 0.0 { std.num.min(at, tall - d.view) } else { at }, 0.0)
+}
+
+fn Desk.scroll(d: Desk, at: f32, tall: f32) -> ui.Reply<Msg> {
+    let to = Sheet { at: d.kept(at, tall), tall }
+    if to == d.sheet { .Pass } else { .Send(.Read(to)) }
+}
+
+/// The scroll that shows a control that got the focus. One that is partly in view moves only as much as it must, so that it
+/// stays under the pointer that is pressing it.
+fn Desk.shows(d: Desk, y: f32, h: f32) -> f32 {
+    let now = d.kept(d.sheet.at, d.sheet.tall)
+    let bottom = BAR_H + d.view
+    let room: f32 = if y + h <= BAR_H || y >= bottom { 32.0 } else { 5.0 }
+    if y < BAR_H + room { now + y - BAR_H - room } else if y + h > bottom - room { now + y + h - bottom + room } else { now }
+}
+
+/// What a control does besides its action: it comes into view when it gets the focus, and lets the wheel through.
+fn Desk.follow(d: Desk, e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Focus => {
+            // The page may have grown since its height was noted: that height can't hold the scroll back.
+            let to = d.shows(e.rect.y, e.rect.h)
+            d.scroll(to, if to + d.view > d.sheet.tall { 0.0 } else { d.sheet.tall })
+        }
+        .Wheel { dy, .. } => d.scroll(d.kept(d.sheet.at, d.sheet.tall) + dy, d.sheet.tall)
+        _ => .Pass
+    }
+}
+
+/// The page itself takes the wheel, and the keys that scroll when it has the focus.
+fn Desk.turn(d: Desk, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let tall = e.rect.h
+    let now = BAR_H - e.rect.y
+    match e.kind {
+        .Move => if tall != d.sheet.tall { d.scroll(now, tall) } else { .Pass }
+        .Wheel { dy, .. } => d.scroll(now + dy, tall)
+        .Key { key, .. } => match key {
+            .Down => d.scroll(now + 60.0, tall)
+            .Up => d.scroll(now - 60.0, tall)
+            .PageDown | .Space => d.scroll(now + d.view - 60.0, tall)
+            .PageUp => d.scroll(now - d.view + 60.0, tall)
+            .Home => d.scroll(0.0, tall)
+            .End => d.scroll(tall, tall)
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+/// `open` are the parts the person unfolded.
+///
+/// The page isn't a `v.scroll`: Tab would skip what is scrolled away, and nothing could bring it into view. Here a column justified
+/// at its end lifts the page: `sheet` below is as tall as the view plus the scroll, but never taller than the page.
+fn draw_panel(w: World, pick: Pick, open: Vec<str>, sheet: Sheet, mut v: ui.View<Msg>) {
+    let d = Desk.new(mut v, sheet, open)
+    let edge = v.style(edged(ui.Style {}))
+    let white = filled(mut v, PANEL)
+    v.stack("panel", ui.Box { w: .Fixed(PANEL_W), h: .Fill, style: white }) { mut v =>
+        draw_bar(w, pick, d, mut v)
+        v.col("hold", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: BAR_H, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("sheet", ui.Box { min_h: d.view, max_h: d.view + sheet.at }) { mut v =>
+                v.col("page", ui.Box { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 40.0 }, style: edge }) { mut v =>
+                    match pick {
+                        .Nothing => draw_all(w, d, mut v)
+                        .Line(i) => if i < w.lines.len() { draw_line(w.lines[i], i, d, mut v) }
+                        .House(p) => if p.town < w.towns.len() && p.house < w.towns[p.town].houses.len() { draw_house(w, p, d, mut v) }
+                    }
+                }
+                v.on_input({ move e => d.turn(e) })
+            }
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Open(.Nothing))
+}
+
+/// Always in sight: the way back, and what is picked once its title has scrolled away. The whole bar is the button, so that
+/// nothing under it can be pressed by mistake.
+fn draw_bar(w: World, pick: Pick, d: Desk, mut v: ui.View<Msg>) {
+    let what = match pick {
+        .Nothing => ""
+        .Line(i) => if i < w.lines.len() { w.lines[i].title() } else { "" }
+        .House(p) => if p.town < w.towns.len() && p.house < w.towns[p.town].houses.len() { bloodline.shown(w.towns[p.town].houses[p.house].name) } else { "" }
+    }
+    let home = pick == .Nothing
+    if home && d.sheet.at < 1.0 { return }
+    let style = v.style(edged(ui.Style { overlay: true, blocks_input: false, bg: .Some(hex(PANEL)), hover_bg: .Some(pressed(PANEL)), pad: ui.Insets.xy(SIDE, 0.0) }))
+    v.col("bar", ui.Box { h: .Fixed(BAR_H), justify: .End, style }) { mut v =>
+        v.row("back", ui.Box { h: .Fill, gap: 16.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("to", if home { "Integrations" } else { "‹ All integrations" }, d.strong)
+            if d.sheet.at > 40.0 && !what.is_empty() { v.text_box("what", clip(what, 34), .Hug, .Hug, d.quiet) }
+        }
+        if d.sheet.at > 0.0 { v.rect("edge", ui.Box { h: .Fixed(1.0), style: d.line }) }
+    }
+    v.on_click(if home { .Read(Sheet { at: 0.0, tall: d.sheet.tall }) } else { .Choose(.Nothing) })
+    v.describe(0u8, if home { "Back to the top" } else { what })
+    if !home { v.on_input({ move e => entered(e, .Nothing) ?? .Pass }) }
+}
+
+/// A short form of what the page says in full.
+fn clip(s: str, max: u64) -> str {
+    let (head, left) = first_part(s, max)
+    if left > 0 { "$head..." } else { head }
+}
+
+const NOTICE_W: f32 = 400.0
+
+/// The outcome of the last action, at the foot of the city beside the panel, where it neither covers nor moves what the person is
+/// working on. `room` is how wide the city is. Pressing it puts it away.
+fn draw_notice(notice: str, pick: Pick, room: f32, mut v: ui.View<Msg>) {
+    let white = letters(mut v, 14.0, SIGN_BOLD, PANEL)
+    // The edge that shows the keyboard is dark: it's drawn on the white around the block.
+    let edge = v.style(edged(ui.Style { overlay: true, blocks_input: false, bg: .Some(hex(PANEL)), pad: ui.Insets.all(6.0) }))
+    let block = v.style(ui.Style { bg: .Some(hex(INK)), pad: ui.Insets.xy(16.0, 14.0) })
+    v.col("floor", ui.Box { h: .Fill, justify: .End, align: .End }) { mut v =>
+        v.col("notice", ui.Box { w: .Fixed(std.num.min(NOTICE_W, room)), style: edge }) { mut v =>
+            v.on_click(.Choose(pick))
+            v.row("block", ui.Box { gap: 16.0, style: block }) { mut v =>
+                v.text_box("said", notice, .Fill, .Hug, white)
+                v.describe_live_polite()
+                v.text("away", "Close", white)
+            }
+        }
+    }
+}
+
+// Parts that pages are made of.
+
+/// A button. `about` tells a screen reader which one it is, among many with the same label.
+fn press(mut v: ui.View<Msg>, d: Desk, key: str, label: str, about: str, style: ui.Style, move msg: Msg) {
+    let look = v.style(style)
+    v.button_box(key, label, .Hug, .Hug, look, move msg)
+    if !about.is_empty() { v.describe(0u8, about) }
+    v.on_input({ move e => d.follow(e) })
+}
+
+/// An underlined text that can be pressed.
+fn link(mut v: ui.View<Msg>, d: Desk, key: str, label: str, about: str, flags: u8, move msg: Msg) {
+    let style = v.style(d.link)
+    v.col("$key link", ui.Box { w: .Hug }) { mut v =>
+        v.button_box(key, label, .Hug, .Hug, style, move msg)
+        v.describe(flags, about)
+        v.on_input({ move e => d.follow(e) })
+        v.rect("under", ui.Box { h: .Fixed(1.0), style: d.under })
+    }
+}
+
+/// A part that unfolds: its name in `open`, the two labels, and what it's about for a screen reader.
+struct Fold { what: str, show: str, hide: str, about: str }
+
+fn fold(mut v: ui.View<Msg>, d: Desk, key: str, f: Fold) {
+    let open = d.open.contains(f.what)
+    link(mut v, d, key, if open { f.hide } else { f.show }, f.about, if open { ui.EXPANDED } else { 0u8 }, .Unfold { what: f.what.clone() })
+}
+
+fn heading(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) {
+    v.text_box(key, text, .Fill, .Hug, style)
+    v.describe_heading()
+}
+
+/// A part of the page. The yellow strip down its side is for what waits for a person.
+fn part(mut v: ui.View<Msg>, key: str, works: bool, body: |mut ui.View<Msg>| -> ()) {
+    let strip = v.style(ui.Style { bg: if works { .Some(hex(WORKS)) } else { .None } })
+    v.col(key, ui.Box { pad: ui.Insets { left: 0.0, top: 28.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("in", ui.Box {}) { mut v =>
+            v.rect("strip", ui.Box { w: .Fixed(6.0), h: .Fill, style: strip })
+            v.col("body", ui.Box { pad: ui.Insets { left: SIDE - 6.0, top: 0.0, right: SIDE, bottom: 0.0 } }) { mut v => body(mut v) }
+        }
+    }
+}
+
+fn space(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key, .Fill, .Fixed(h)) }
+
+/// Text of any length: what goes over `max` bytes is unfolded on demand, and what is too much for a panel is counted.
+fn wordy(mut v: ui.View<Msg>, d: Desk, key: str, text: str, max: u64, style: ui.StyleId, about: str) {
+    let what = "$key $about"
+    let open = d.open.contains(what)
+    let (head, left) = first_part(text, if open { 6000 } else { max })
+    v.text_box(key, head, .Fill, .Hug, style)
+    if open || left > 0 {
+        let hide = if left > 0 { "Show less (${many(left, "character", "characters")} not shown)" } else { "Show less" }
+        fold(mut v, d, "$key more", Fold { what, show: "Show ${many(left, "more character", "more characters")}", hide, about: about.clone() })
+    }
+}
+
+/// How many of `all` rows to draw, and the link to more of them.
+fn Desk.batch(d: Desk, what: str, all: u64) -> u64 {
+    let n = BATCH
+    while n < all && d.open.contains("$what $n") { n += BATCH }
+    std.num.min(n, all)
+}
+
+fn more(mut v: ui.View<Msg>, d: Desk, what: str, drawn: u64, all: u64) {
+    if drawn >= all { return }
+    space(mut v, "$what gap", 16.0)
+    link(mut v, d, "$what more", "Show ${std.num.min(BATCH, all - drawn)} more of ${grouped((all - drawn).to_i64())}", what, 0u8, .Unfold { what: "$what $drawn" })
+}
+
+/// A piece of artery: full of blood while its process runs, an empty pipe when it doesn't.
+fn pipe(mut v: ui.View<Msg>, key: str, live: bool, h: ui.Sizing) {
+    let wall = filled(mut v, if live { BLOOD } else { SHADE })
+    if live {
+        v.rect(key, ui.Box { w: .Fixed(6.0), h, style: wall })
+        return
+    }
+    v.row(key, ui.Box { w: .Fixed(6.0), h, justify: .SpaceBetween }) { mut v =>
+        v.rect("left", ui.Box { w: .Fixed(1.0), h: .Fill, style: wall })
+        v.rect("right", ui.Box { w: .Fixed(1.0), h: .Fill, style: wall })
+    }
+}
+
+/// An integration as a row to press: in the list, and among those that use a type.
+fn draw_row(l: Line, i: u64, note: str, d: Desk, mut v: ui.View<Msg>) {
+    let style = v.style(edged(ui.Style { hover_bg: .Some(pressed(PANEL)), pad: ui.Insets.xy(SIDE, 14.0) }))
+    v.row_ix(i, ui.Box { gap: 14.0, style }) { mut v =>
+        pipe(mut v, "pipe", l.live, .Fill)
+        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+            v.text_box("title", l.title(), .Fill, .Hug, d.name)
+            v.text_box("note", note, .Fill, .Hug, d.quiet)
+            v.text_box("state", l.state(), .Fill, .Hug, d.body)
+            draw_needs(l, d, mut v)
+        }
+    }
+    v.on_click(.Choose(.Line(i)))
+    v.on_input({ move e => entered(e, .Line(i)) ?? d.follow(e) })
+}
+
+/// What it needs from a person, each with the yellow of roadworks.
+fn draw_needs(l: Line, d: Desk, mut v: ui.View<Msg>) {
+    let mark = filled(mut v, WORKS)
+    let needs = l.needs()
+    for k in 0..needs.len() {
+        v.row_ix(k, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.rect("mark", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: mark })
+            v.text_box("need", needs[k], .Fill, .Hug, d.strong)
+        }
+    }
+}
+
+/// Enter or Space on what leads to another page: the focus goes along, as it doesn't with the mouse.
+fn entered(e: ui.InputEvent, to: Pick) -> Option<ui.Reply<Msg>> {
+    match e.kind {
+        .Key { key: .Enter | .Space, .. } => .Some(.Send(.Open(to)))
+        _ => .None
+    }
+}
+
+fn Line.types(l: Line) -> str {
+    if l.contract.from.app.is_empty() { bloodline.shown(l.dir) } else { "${type_said(l.contract.from.type)} to ${type_said(l.contract.to.type)}" }
+}
+
+/// Nothing picked: every integration, those that need a person first, then those that don't run.
+fn draw_all(w: World, d: Desk, mut v: ui.View<Msg>) {
+    let waiting: Vec<u64> = [i for i in 0..w.lines.len() if !w.lines[i].needs().is_empty()]
+    let off: Vec<u64> = [i for i in 0..w.lines.len() if w.lines[i].needs().is_empty() && !w.lines[i].live]
+    let fine: Vec<u64> = [i for i in 0..w.lines.len() if w.lines[i].needs().is_empty() && w.lines[i].live]
+    v.col("head", ui.Box { gap: 4.0, pad: ui.Insets { left: SIDE, top: 12.0, right: SIDE, bottom: 10.0 } }) { mut v =>
+        heading(mut v, "title", "Integrations", d.title)
+        let idle = [i for i in 0..w.lines.len() if !w.lines[i].live].len()
+        let running = if w.lines.is_empty() { "There are no integrations here yet." } else if idle == 0 { "Everything is running." } else { "${many(idle.to_i64(), "isn't running", "aren't running")}." }
+        let needs = if waiting.is_empty() { "${if idle == 0 { "Nothing" } else { "Nothing else" }} needs you." } else { "${waiting.len()} of ${w.lines.len()} ${if waiting.len() == 1 { "needs" } else { "need" }} you." }
+        v.text_box("needs", "$running $needs", .Fill, .Hug, d.body)
+    }
+    v.col("list", ui.Box {}) { mut v =>
+        for i in waiting { draw_row(w.lines[i], i, w.lines[i].types(), d, mut v) }
+        for i in off { draw_row(w.lines[i], i, w.lines[i].types(), d, mut v) }
+        for i in fine { draw_row(w.lines[i], i, w.lines[i].types(), d, mut v) }
+    }
+    for i in 0..w.towns.len() {
+        let t = w.towns[i]
+        // A folder without a contract has said it in its row.
+        if t.issue.is_empty() || w.lines.any({ l => l.contract.from.app.is_empty() && l.from.town == i }) { continue }
+        part(mut v, "town $i", true) { mut v =>
+            heading(mut v, "title", "${app_name(t.root)} can't be drawn", d.name)
+            v.text_box("why", bloodline.shown(t.issue), .Fill, .Hug, d.body)
+        }
+    }
+}
+
+/// A building picked: a type of an app, its values, and the integrations that use them.
+fn draw_house(w: World, p: Place, d: Desk, mut v: ui.View<Msg>) {
+    let t = w.towns[p.town]
+    let h = t.houses[p.house]
+    let mine: Vec<u64> = [i for i in 0..w.lines.len() if !w.lines[i].contract.fields.is_empty() && (w.lines[i].from == p || w.lines[i].to == p)]
+    v.col("head", ui.Box { gap: 4.0, pad: ui.Insets { left: SIDE, top: 12.0, right: SIDE, bottom: 0.0 } }) { mut v =>
+        heading(mut v, "title", bloodline.shown(h.name), d.title)
+        v.text_box("app", bloodline.shown(t.name), .Fill, .Hug, d.body)
+        v.text_box("place", bloodline.shown("${h.file}:${h.line}"), .Fill, .Hug, d.quiet)
+    }
+    v.col("lines", ui.Box { pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("name", ui.Box { pad: ui.Insets.xy(SIDE, 0.0) }) { mut v => heading(mut v, "title", if mine.is_empty() { "No integration uses it" } else { "Used by" }, d.section) }
+        for i in mine {
+            let l = w.lines[i]
+            draw_row(l, i, if l.from == p { "Its events become ${type_said(l.contract.to.type)}" } else { "It's made from ${type_said(l.contract.from.type)}" }, d, mut v)
+        }
+    }
+    part(mut v, "values", false) { mut v =>
+        heading(mut v, "title", many(h.floors.len().to_i64(), "value", "values"), d.section)
+        let drawn = d.batch("values", h.floors.len())
+        let blood = filled(mut v, BLOOD)
+        for k in 0..drawn {
+            let f = h.floors[k]
+            let uses: Vec<str> = []
+            for i in mine { for u in w.lines[i].uses(p, f.path) { uses.push(u.clone()) } }
+            v.row_ix(k, ui.Box { gap: 10.0, pad: ui.Insets { left: 0.0, top: 9.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.col("used", ui.Box { w: .Fixed(4.0), h: .Fill, style: if uses.is_empty() { d.line } else { blood } }) { mut _v => }
+                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text_box("path", bloodline.shown(f.path), .Fill, .Hug, d.strong)
+                    v.text_box("kind", "${bloodline.shown(f.kind)}, ${if f.required { "required" } else { "optional" }}", .Fill, .Hug, d.quiet)
+                    for u in 0..uses.len() { v.text_box("use $u", capital(uses[u]), .Fill, .Hug, d.body) }
+                }
+            }
+        }
+        more(mut v, d, "values", drawn, h.floors.len())
+    }
+}

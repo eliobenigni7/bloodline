@@ -1,0 +1,31 @@
+agent: asking sonnet
+agent: 0.073 USD, 26 s
+agent: 22 answers, 0 rejected, 0 without proof in the code
+agent: asking sonnet for the exact steps
+agent: 0.103 USD, 24 s
+? series  <-  const "AT"  (types.ts says AT is work done at the client's premises and BN is shop counter sales; all reports are on-site jobs.)
+? supportingDoc  <-  report_no  (report_no (RI-YYYY-NNNNN) is the printed document number and fits the 30-character limit.)
+? clientOrder  <-  customer_order_no  (Customer's own order number (max 30 chars) matches the client's purchase order, max 30.)
+? workKind  <-  job_type | map annual_service=MO breakdown=MS installation=NI  (types.ts WORK_KINDS: MO planned maintenance, MS fault repairs, NI new system; warranty has no code so it is left unmapped and nothing is sent.)
+? performedOn  <-  finished_at | date yyyy-mm-dd Europe/Rome  (finished_at is UTC and the invoice wants the Italian calendar day as YYYY-MM-DD.)
+! payBy  (Needs Europe/Rome finish day plus payment_days days; no operation adds days to a date, so a person must supply it.)
+? vatCode  <-  vat_regime | map ordinary=V22 reduced=V10 reverse_charge=N6  (Regimes are 22%, 10% and reverse charge, matching V22, V10 and N6 in VAT_CODES.)
+? billTo.holder  <-  customer.family_name + customer.given_name | join    (Holder must be surname first then first name, e.g. "Bianchi Anna".)
+? billTo.taxCode  <-  customer.fiscal_code  (Both are 16 characters of [A-Z0-9].)
+- billTo.sdiCode  (No SDI address in the work report; it must be supplied by the invoicing side or left empty (goes to tax drawer).)
+? billTo.addressLine  <-  customer.home.street + customer.home.house_number | join    (Billing address is the home, written as street and number like "Via Roma 12".)
+? billTo.zip  <-  customer.home.postal_code  (Both sides require five digits; billing goes to the home address.)
+? billTo.city  <-  customer.home.town  (Home town is the billing city; both are text up to 40 characters.)
+! labour.minutes  (Minutes = finished_at minus started_at minus break_minutes; subtract works only on numbers as a first step, and the moments need conversion first, so a person must supply it.)
+? labour.hourlyRateCents  <-  labour_rate | scale 100 | round 0  (labour_rate is euro per hour, VAT excluded; the invoice wants whole euro cents.)
+? callOutCents  <-  callout_fee | scale 100 | round 0 | default 0  (callout_fee is euro and missing when waived; the invoice wants integer cents, 0 when not charged.)
+? materials[].article  <-  parts[].sku  (Van stock code is the article code; both limited to 20 characters.)
+? materials[].description  <-  parts[].name  (Part name (max 80) is the description (max 80).)
+? materials[].quantity  <-  parts[].qty  (Same quantity; source has up to 2 decimals, target allows 3.)
+? materials[].unitPriceCents  <-  parts[].list_price | scale 100 | round 0  (Customer unit price before discount in euro; the invoice wants whole cents before discount.)
+? materials[].discountPercent  <-  parts[].discount | scale 100 | round 0  (discount is a fraction in whole hundredths (0.15); the invoice wants a whole percentage (15).)
+! taxableCents  (Must equal labour, call-out and discounted rows rounded per row, which these operations cannot compute; amount_due includes VAT and parts_total ignores discounts.)
+0 ready (=), 18 to confirm (?), 4 left out, 3 of them required (!)
+POST http://127.0.0.1:3002/invoice-drafts
+send from main.py:39
+wrote misura/integrazione-2/giri/g2: start with its README.md

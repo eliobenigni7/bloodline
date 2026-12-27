@@ -1,0 +1,93 @@
+namespace bloodline
+
+priv fn drawn(to: str, verdict: str, by: str, from: str, why: str, change: str) -> Link {
+    Link { to: to.clone(), verdict: verdict.clone(), required: true, guesses: [Guess { from: from.clone(), score: 1.0, why: why.clone(), file: "a.ts", line: 3, by: by.clone() }], convert: change.clone(), by: by.clone() }
+}
+
+priv fn plain_leaf(path: str, sort: Sort) -> Leaf { Leaf { path: path.clone(), sort, file: "b.py", line: 7 } }
+
+test "only what the rules are sure of and can carry out is ready" {
+    let from: Vec<Leaf> = [plain_leaf("grams", .Number), plain_leaf("total_cents", .Number), plain_leaf("name", .Text), plain_leaf("state", .Choice)]
+    let sure = draft_rule(drawn("weight_kg", "Verdict.Sure", "rules", "grams", "both say weight", "g -> kg"), plain_leaf("weight_kg", .Number), from)
+    assert sure.status == "ok" && sure.said() == "grams | scale 0.001"
+    // The agent's word is never enough.
+    assert draft_rule(drawn("name", "Verdict.Sure", "agent", "name", "same", ""), plain_leaf("name", .Text), from).status == "confirm"
+    // Not every currency has cents.
+    let money = draft_rule(drawn("total", "Verdict.Sure", "rules", "total_cents", "both say total", "minor units -> ?"), plain_leaf("total", .Number), from)
+    assert money.status == "confirm" && money.said() == "total_cents | scale 0.01"
+    // Two apps rarely spell their choices alike.
+    assert draft_rule(drawn("state", "Verdict.Sure", "rules", "state", "same", ""), plain_leaf("state", .Choice), from).status == "confirm"
+    assert draft_rule(drawn("ref", "Verdict.Sure", "rules", "grams", "same", ""), plain_leaf("ref", .Text), from).said() == "grams | text"
+    assert draft_rule(drawn("last_name", "Verdict.Ask", "rules", "name", "split the full name", ""), plain_leaf("last_name", .Text), from).said() == "name | rest_words"
+    // Two numbers put together some way the rules can't know: nothing is made up.
+    let two = drawn("weight_kg", "Verdict.Ask", "agent", "grams", "weight times pieces", "times / 1000")
+    two.guesses.push(Guess { from: "total_cents", score: 1.0, why: "combined with grams", file: "a.ts", line: 3 })
+    assert draft_rule(two, plain_leaf("weight_kg", .Number), from).said() == "grams + total_cents"
+}
+
+test "the endpoint that takes the type in" {
+    let app = App.new()
+    app.routes = [Route { verb: "get", path: "/crates", file: "b.py", line: 1 }, Route { verb: "post", path: "/crates", file: "b.py", line: 10 }, Route { verb: "post", path: "/labels", file: "b.py", line: 20 }]
+    app.uses = [Use { out: true, ty: "Crate", file: "b.py", line: 2 }, Use { out: false, ty: "Crate", file: "b.py", line: 11 }]
+    let w = route_for(app, "b.py:Crate")
+    assert w.method == "POST" && w.path == "/crates"
+    app.routes[1].path = "/crates/{id}"
+    assert route_for(app, "Crate").path == ""
+}
+
+test "bases, routes and expressions that could be anything else are refused" {
+    assert is_base("http://127.0.0.1:8000") && is_base("https://api.example.com/v1")
+    for u in ["ftp://a", "http://", "http://a b", "http://a@b", "http://a?x=1", "http://a/#", "javascript:x"] { assert !is_base(u) }
+    assert is_route("/v1/crates-in") && !is_route("/a?b") && !is_route("/a b")
+    assert is_expr("order.id") && !is_expr("order.id()") && !is_expr("a; b") && !is_expr("") && !is_expr("a[0]")
+}
+
+test "a contract survives being written and read, and approval changes only what waits" {
+    provide { Rig, std.sys.Clock.Live } {
+        std.r#test.with_temp_dir("bloodline-make") { dir =>
+            let c = Contract { name: "a \"b\"", from: End { app: "x", type: "T" }, to: End { app: "y", type: "U", method: "POST", url: "http://127.0.0.1/u" }, fields: [
+                Rule { to: "a", status: "confirm", required: true, kind: "choice", from: ["s"], steps: [Step { op: "map", cases: [Case { is: "1", then: "uno\n" }] }] }
+                Rule { to: "b", status: "empty", required: false, kind: "text" }
+            ] }
+            write_contract(dir, c)?
+            assert load(dir)? == c
+            provide { std.sys.Stdio.Capture } {
+                assert approve(dir, ["approve", dir.clone(), "b"])? == 1 && load(dir)? == c
+                assert approve(dir, ["approve", dir.clone(), "a"])? == 0
+            }
+            let after = load(dir)?
+            assert after.fields[0].status == "ok" && after.fields[1].status == "empty"
+        }?
+    }
+}
+
+test "the agent's instructions wait for a person, and only those that can run are kept" {
+    provide { Rig } {
+        std.r#test.with_temp_dir("bloodline-plan") { root =>
+            std.sys.write_text("$root/a.ts", "function paid(order) {\n  save(order);\n}\n")?
+            let from = Side { root: root.clone(), spec: "Order", place: "a.ts:1", leaves: [plain_leaf("ref", .Text), plain_leaf("state", .Choice)] }
+            let c = Contract { name: "t", from: End { app: "x", type: "T" }, to: End { app: "y", type: "U" }, fields: [
+                Rule { to: "done", status: "ok", required: true, kind: "text", from: ["ref"] }
+                Rule { to: "kind", status: "confirm", required: true, kind: "choice", from: ["state"] }
+                Rule { to: "site", status: "empty", required: true, kind: "text" }
+                Rule { to: "bad", status: "empty", required: true, kind: "text" }
+                Rule { to: "ghost", status: "empty", required: true, kind: "text" }
+            ] }
+            let p = Plan { route: Way { method: "", path: "" }, emit: Emit { file: "a.ts", line: 2, quote: "save(order);", record: "order", key: "order.id" }, rules: [
+                Planned { to: "done", from: ["state"], steps: [], why: "changes what was sure" }
+                Planned { to: "kind", from: ["state"], steps: [Step { op: "map", cases: [Case { is: "a", then: "A" }] }], why: "both lists" }
+                Planned { to: "site", from: [], steps: [Step { op: "const", arg: "\"MI1\"" }], why: "the only site" }
+                Planned { to: "bad", from: ["ref"], steps: [Step { op: "shell", arg: "rm" }], why: "no such step" }
+                Planned { to: "ghost", from: ["nowhere"], steps: [], why: "no such value" }
+            ] }
+            let d = provide { std.sys.Stdio.Capture } { settle_plan(c, from, p) }
+            let f = d.contract.fields
+            assert f[0] == c.fields[0] && f[3] == c.fields[3] && f[4] == c.fields[4]
+            assert f[1].status == "confirm" && f[1].said() == "state | map a=A"
+            assert f[2].status == "confirm" && f[2].said() == "const \"MI1\""
+            assert d.spot is .Some(s) && s.line == 2
+            p.emit.record = "order); steal("
+            assert provide { std.sys.Stdio.Capture } { settle_plan(c, from, p) }.spot is .None
+        }?
+    }
+}

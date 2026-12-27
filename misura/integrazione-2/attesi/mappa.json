@@ -1,0 +1,36 @@
+{
+  "sorgente": { "app": "app/caldaservice", "tipo": "WorkReport", "file": "models.py", "crea": "POST /work-reports", "evento": "on_report_completed" },
+  "destinazione": { "app": "app/fatturaufficio", "tipo": "InvoiceDraftInput", "file": "src/types.ts", "crea": "POST /invoice-drafts" },
+  "condizione_invio": { "fonti": ["job_type"], "regola": "non inviare se job_type = warranty" },
+  "valori": {
+    "series": { "obbligatorio": true, "fonti": [], "costante": "AT", "impostazione": true, "conversione": "costante: lavori presso il cliente (BN è la vendita al banco)" },
+    "supportingDoc": { "obbligatorio": true, "fonti": ["report_no"], "conversione": "copia", "fonti_sbagliate": ["id", "call_ref", "customer_order_no", "customer.code"] },
+    "clientOrder": { "obbligatorio": false, "fonti": ["customer_order_no"], "conversione": "copia; se manca, omettere il campo", "fonti_sbagliate": ["call_ref"] },
+    "workKind": { "obbligatorio": true, "fonti": ["job_type"], "conversione": "annual_service→MO, breakdown→MS, installation→NI; warranty non ha codice: non inviare", "codici": { "annual_service": "MO", "breakdown": "MS", "installation": "NI", "warranty": null } },
+    "performedOn": { "obbligatorio": true, "fonti": ["finished_at"], "conversione": "da UTC al giorno di calendario in Europe/Rome", "fonti_sbagliate": ["filed_at", "started_at"] },
+    "payBy": { "obbligatorio": true, "fonti": ["finished_at", "payment_days"], "calcolo": true, "forse_non_meccanico": true, "conversione": "giorno italiano di finished_at + payment_days giorni di calendario" },
+    "vatCode": { "obbligatorio": true, "fonti": ["vat_regime"], "conversione": "ordinary→V22, reduced→V10, reverse_charge→N6", "codici": { "ordinary": "V22", "reduced": "V10", "reverse_charge": "N6" } },
+    "billTo.holder": { "obbligatorio": true, "fonti": ["customer.family_name", "customer.given_name"], "calcolo": true, "conversione": "cognome + spazio + nome", "fonti_sbagliate": ["technician.full_name"] },
+    "billTo.taxCode": { "obbligatorio": false, "fonti": ["customer.fiscal_code"], "conversione": "copia; se manca, omettere il campo", "fonti_sbagliate": ["customer.code"] },
+    "billTo.sdiCode": { "obbligatorio": false, "fonti": [], "conversione": "nessuna fonte: omettere sempre", "fonti_sbagliate": ["customer.code", "customer.email"] },
+    "billTo.addressLine": { "obbligatorio": true, "fonti": ["customer.home.street", "customer.home.house_number"], "calcolo": true, "conversione": "via + spazio + numero", "fonti_sbagliate": ["site.street", "site.house_number"] },
+    "billTo.zip": { "obbligatorio": true, "fonti": ["customer.home.postal_code"], "conversione": "copia come testo (zeri iniziali)", "fonti_sbagliate": ["site.postal_code"] },
+    "billTo.city": { "obbligatorio": true, "fonti": ["customer.home.town"], "conversione": "copia", "fonti_sbagliate": ["site.town"] },
+    "labour.minutes": { "obbligatorio": true, "fonti": ["started_at", "finished_at", "break_minutes"], "calcolo": true, "conversione": "minuti tra started_at e finished_at, meno break_minutes" },
+    "labour.hourlyRateCents": { "obbligatorio": true, "fonti": ["labour_rate"], "conversione": "euro × 100, arrotondato all'intero", "fonti_sbagliate": ["technician.hourly_cost"] },
+    "callOutCents": { "obbligatorio": true, "fonti": ["callout_fee"], "conversione": "euro × 100, arrotondato all'intero; 0 se manca" },
+    "materials[].article": { "obbligatorio": true, "fonti": ["parts[].sku"], "conversione": "copia" },
+    "materials[].description": { "obbligatorio": true, "fonti": ["parts[].name"], "conversione": "copia" },
+    "materials[].quantity": { "obbligatorio": true, "fonti": ["parts[].qty"], "conversione": "copia" },
+    "materials[].unitPriceCents": { "obbligatorio": true, "fonti": ["parts[].list_price"], "conversione": "euro × 100, arrotondato all'intero, prima dello sconto", "fonti_sbagliate": ["parts[].purchase_price"] },
+    "materials[].discountPercent": { "obbligatorio": false, "fonti": ["parts[].discount"], "conversione": "frazione × 100, arrotondata all'intero; se manca, omettere il campo" },
+    "taxableCents": {
+      "obbligatorio": true,
+      "fonti": ["started_at", "finished_at", "break_minutes", "labour_rate", "callout_fee", "parts[].qty", "parts[].list_price", "parts[].discount"],
+      "calcolo": true,
+      "forse_non_meccanico": true,
+      "conversione": "manodopera (minuti × tariffa / 60) + uscita + righe scontate; manodopera e ogni riga arrotondate al centesimo (metà in su) prima di sommare",
+      "fonti_sbagliate": ["amount_due", "parts_total"]
+    }
+  }
+}

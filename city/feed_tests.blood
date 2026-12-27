@@ -1,0 +1,335 @@
+namespace city
+
+priv const SHOP_SOURCE: str = """
+export interface Line { sku: string; qty: number }
+export interface Order { id: string; note?: string; lines: Line[] }
+app.post("/orders", async (req: Request<{}, Order, Order>, res) => {});
+"""
+
+priv const STORE_SOURCE: str = """
+from fastapi import FastAPI
+from pydantic import BaseModel
+app = FastAPI()
+class Item(BaseModel):
+    code: str
+class ParcelIn(BaseModel):
+    ref: str
+    remark: str
+    items: list[Item]
+@app.post("/parcels")
+def add(parcel: ParcelIn) -> None: ...
+"""
+
+priv fn feed_rule(to: str, from: str, status: str, steps: Vec<bloodline.Step>) -> bloodline.Rule {
+    bloodline.Rule { to: to.clone(), status: status.clone(), required: true, kind: "text", from: if from.is_empty() { [] } else { from.split(" ") }, steps: steps.clone() }
+}
+
+priv fn shop_contract(from: str, to: str) -> bloodline.Contract {
+    bloodline.Contract {
+        name: "t", from: bloodline.End { app: from.clone(), type: "src/types.ts:Order" }, to: bloodline.End { app: to.clone(), type: "main.py:ParcelIn", method: "POST", url: "http://127.0.0.1:1/parcels" }
+        fields: [feed_rule("ref", "id", "ok", []), feed_rule("items[].code", "lines[].sku", "confirm", []), feed_rule("remark", "note", "confirm", [])]
+    }
+}
+
+/// A folder with two apps and the folder of a contract between them.
+priv fn lay_folders(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all("$root/shop/src")?
+    std.sys.Fs.make_dir_all("$root/store")?
+    std.sys.write_text("$root/shop/src/types.ts", SHOP_SOURCE)?
+    std.sys.write_text("$root/store/main.py", STORE_SOURCE)?
+    put_contract(root, "link", shop_contract("shop", "store"))?
+}
+
+priv fn put_contract(root: str, name: str, c: bloodline.Contract) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all("$root/$name")?
+    bloodline.write_contract("$root/$name", c)?
+}
+
+priv fn order_text(n: u64) -> str { "{\"id\":\"o$n\",\"lines\":[{\"sku\":\"A$n\",\"qty\":1},{\"sku\":\"B\",\"qty\":2}]}" }
+
+/// `n` events at once, `k0` the first.
+priv fn put_events(path: str, n: i64, state: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = bloodline.open(path, 5)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("begin")?
+    for i in 0..n { let _ = db.exec_params("insert into events(key, body, due, received, state) values (?, '{}', 1, ?, ?)", [bsqlite.OwnedVal.text("k$i"), bsqlite.OwnedVal.Int(bloodline.now_ms()), bsqlite.OwnedVal.text(state)])? }
+    let _ = db.exec("commit")?
+}
+
+priv fn told_news(news: Vec<News>) -> str {
+    std.text.join([match n {
+        .Arrived { line, key } => "$line+$key"
+        .Delivered { line, key } => "$line>$key"
+        .Refused { line, key } => "$line!$key"
+    } for n in news], " ")
+}
+
+priv fn settle_as(path: str, key: str, next: bloodline.Next, why: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    bloodline.settle(path, key, next, 1, bloodline.Reached { status: 0, why: why.clone() })?
+}
+
+test "one town for each app, whatever way the contracts name it" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        put_contract(root, "back", shop_contract("./store/../shop", "$root/store"))?
+        let w = open_world(["$root/link", "$root/back", "$root/link/."])
+        assert w.lines.len() == 2 && w.towns.len() == 2
+        assert w.towns[0].name == "shop" && w.towns[1].name == "store" && w.towns[0].issue == "" && w.lines[0].issue == ""
+        assert w.lines[0].from == w.lines[1].from && w.lines[0].to == w.lines[1].to
+        let h = w.towns[1].houses[w.lines[0].to.house]
+        assert h.name == "ParcelIn" && h.file == "main.py" && h.floors.len() == 3
+        assert h.floors.any { f => f.path == "items[].code" && f.kind == "text" && f.required }
+        assert w.towns[0].houses[w.lines[0].from.house].floors.any { f => f.path == "note" && !f.required }
+    }
+}
+
+test "what can't be read is said, and still stands somewhere" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        std.sys.Fs.make_dir_all("$root/other/shop")?
+        put_contract(root, "gone", shop_contract("nowhere", "store"))?
+        put_contract(root, "same", shop_contract("$root/other/shop", "store"))?
+        std.sys.Fs.make_dir_all("$root/empty")?
+        std.sys.Fs.make_dir_all("$root/bad")?
+        std.sys.write_text("$root/bad/contract.json", "{\"format\":")?
+        let wrong = shop_contract("shop", "store")
+        wrong.to.url = "ftp://x"
+        put_contract(root, "wrong", wrong)?
+        let huge = shop_contract("shop", "store")
+        for i in 0..MAX_RULES { huge.fields.push(feed_rule("x$i", "id", "ok", [])) }
+        put_contract(root, "huge", huge)?
+        let w = open_world(["$root/link", "$root/gone", "$root/same", "$root/empty", "$root/bad", "$root/wrong", "$root/huge", "$root/missing"])
+        assert w.lines.len() == 8
+        for l in w.lines { assert l.from.house < w.towns[l.from.town].houses.len() && l.to.house < w.towns[l.to.town].houses.len() }
+        let gone = w.towns[w.lines[1].from.town]
+        assert gone.issue.contains("can't be found") && gone.houses[0].name == "Order" && gone.houses[0].floors.len() == 3
+        assert w.towns[w.lines[2].from.town].issue.contains("isn't in this app any more")
+        assert w.towns[w.lines[0].from.town].name.starts_with("shop (") && w.towns[w.lines[2].from.town].name == "shop (other)"
+        assert w.lines[3].issue.contains("no contract.json") && w.lines[4].issue.contains("isn't a contract") && w.lines[7].issue.contains("can't be found")
+        assert w.lines[5].issue.contains("to.url") && w.lines[6].issue.contains("503 rules")
+        // Once the file is right, the line takes its place.
+        put_contract(root, "bad", shop_contract("shop", "store"))?
+        let shape = w.shape
+        let _ = refresh(mut w)
+        assert w.shape == shape + 1 && w.lines[4].issue == "" && w.lines[4].from == w.lines[0].from
+    }
+}
+
+test "news are what happened since the last look, in order" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        let q = "$root/link/events.db"
+        bloodline.set_up(q)?
+        let _ = bloodline.store(q, "old", order_text(0))?
+        settle_as(q, "old", .Failed, "ref: no")?
+        let w = open_world(["$root/link"])
+        assert w.lines[0].failed == 1 && w.lines[0].stuck.len() == 1 && w.lines[0].stuck[0].body == order_text(0) && w.lines[0].stuck[0].why == "ref: no"
+        assert told_news(refresh(mut w)) == ""
+        let _ = bloodline.store(q, "a", order_text(1))?
+        let _ = bloodline.store(q, "b", order_text(2))?
+        settle_as(q, "b", .Again { wait_ms: 1000 }, "no answer")?
+        settle_as(q, "a", .Sent, "")?
+        let _ = bloodline.store(q, "c", order_text(3))?
+        settle_as(q, "c", .Failed, "ref: bad")?
+        assert told_news(refresh(mut w)) == "0+a 0+b 0>a 0+c 0!c"
+        let l = w.lines[0]
+        assert l.pending == 1 && l.sent == 1 && l.failed == 2
+        assert std.text.join([s.key.clone() for s in l.stuck], " ") == "c b old" && l.stuck[1].waiting && !l.stuck[0].waiting
+        let before = w.changes
+        assert told_news(refresh(mut w)) == "" && w.changes == before
+        // Another queue in its place: what it held before is history.
+        std.sys.Fs.remove(q)?
+        assert told_news(refresh(mut w)) == "" && w.lines[0].sent == 0 && w.lines[0].stuck.is_empty()
+        bloodline.set_up(q)?
+        let _ = bloodline.store(q, "n", order_text(4))?
+        assert told_news(refresh(mut w)) == "0+n"
+        std.sys.Fs.remove_tree("$root/link")?
+        let _ = refresh(mut w)
+        assert w.lines[0].issue.contains("can't be found") && (try std.sys.Fs.stat(q)) is .Err
+    }
+}
+
+test "thousands at once are all told, and the numbers are right from the first look" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        let q = "$root/link/events.db"
+        let w = open_world(["$root/link"])
+        bloodline.set_up(q)?
+        let n = MAX_NEWS.to_i64() + 200
+        put_events(q, n, "pending")?
+        let first = refresh(mut w)
+        assert w.lines[0].pending == n && first.len() == MAX_NEWS
+        let rest = refresh(mut w)
+        assert rest.len() == 200 && rest[199] == (News.Arrived { line: 0, key: "k${n - 1}" })
+    }
+}
+
+test "a queue that can't be used is said, and nothing is created" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        let q = "$root/link/events.db"
+        let w = open_world(["$root/link"])
+        assert send_again(mut w, 0, "").contains("no queue yet") && (try std.sys.Fs.stat(q)) is .Err
+        std.sys.write_text(q, "this is no database, but it is long enough to look like one. ".repeat(100))?
+        let _ = refresh(mut w)
+        assert w.lines[0].issue.contains("events.db can't be read")
+        assert !send_again(mut w, 0, "").is_empty()
+        std.sys.Fs.remove(q)?
+        let _ = refresh(mut w)
+        assert w.lines[0].issue == ""
+    }
+}
+
+priv fn step_of(o: str, arg: str) -> bloodline.Step { bloodline.Step { op: o.clone(), arg: arg.clone() } }
+
+priv fn tried_rule(r: bloodline.Rule, body: str) -> str {
+    let c = shop_contract("a", "b")
+    c.fields = [r.clone()]
+    let s = samples(c, body)
+    if s.is_empty() { "none" } else if s[0].why.is_empty() { "${s[0].was} -> ${s[0].becomes}" } else { "${s[0].was} : ${s[0].why}" }
+}
+
+test "samples show what each rule makes of the last event" {
+    let e = r#"{"id":"o1","n":4350,"a":"x","b":"y","none":[],"lines":[{"sku":"A","p":[1,2]},{"sku":"B","p":[3]}]}"#
+    assert tried_rule(feed_rule("v", "id", "confirm", []), e) == "\"o1\" -> \"o1\""
+    assert tried_rule(feed_rule("v", "id", "empty", []), e) == "none"
+    assert tried_rule(feed_rule("v", "n", "ok", [step_of("scale", "0.01"), step_of("fixed", "2")]), e) == "4350 -> \"43.50\""
+    assert tried_rule(feed_rule("v", "a b", "ok", [step_of("join", " ")]), e) == "[\"x\",\"y\"] -> \"x y\""
+    assert tried_rule(feed_rule("v[].c", "lines[].sku", "ok", []), e) == "\"A\" -> \"A\""
+    assert tried_rule(feed_rule("v", "lines[].sku", "ok", [step_of("join", "+")]), e) == "[\"A\",\"B\"] -> \"A+B\""
+    assert tried_rule(feed_rule("v[].s", "lines[].p[]", "ok", [step_of("sum", ""), step_of("text", "")]), e) == "[1,2] -> \"3\""
+    assert tried_rule(feed_rule("v[].id", "id", "ok", []), e) == "\"o1\" -> \"o1\""
+    assert tried_rule(feed_rule("v", "", "ok", [step_of("const", "\"k\"")]), e) == " -> \"k\""
+    assert tried_rule(feed_rule("v[].c", "none[].x", "ok", []), e).contains("none[] is empty or missing")
+    assert tried_rule(feed_rule("v", "zz", "ok", []), e) == "null : zz is missing in the event"
+    assert tried_rule(bloodline.Rule { required: false, ..feed_rule("v", "zz", "ok", []) }, e).contains("this is left out")
+    assert tried_rule(feed_rule("v", "n", "ok", []), e) == "4350 : it must be a text, but the value is a number"
+    assert tried_rule(feed_rule("v", "id", "ok", [step_of("scale", "x")]), e).contains("can't use")
+    assert tried_rule(feed_rule("v[].c", "lines[].sku[].z", "ok", []), e).contains("empty or missing")
+    assert tried_rule(feed_rule("", "", "ok", []), e).contains("no value")
+    assert tried_rule(feed_rule("v", "id", "ok", []), "[]").contains("missing")
+    assert tried_rule(feed_rule("v", "id", "ok", []), "\"${"x".repeat(MAX_SAMPLED)}\"").contains("too big")
+}
+
+test "a yes is written, unless the rule on disk is no longer the one on show" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        let dir = "$root/link"
+        let q = "$dir/events.db"
+        bloodline.set_up(q)?
+        let _ = bloodline.store(q, "a", order_text(1))?
+        let w = open_world([dir.clone()])
+        assert w.lines[0].samples.len() == 3 && w.lines[0].samples[1].becomes == "\"A1\"" && w.lines[0].samples[2].why.contains("note is missing")
+        // Someone else edits another rule: their work stays.
+        let theirs = shop_contract("shop", "store")
+        theirs.fields[2].from = ["id"]
+        bloodline.write_contract(dir, theirs)?
+        assert approve(mut w, 0, "items[].code") == ""
+        let now = bloodline.load(dir)?
+        assert now.fields[1].status == "ok" && now.fields[2].status == "confirm" && now.fields[2].from == ["id"]
+        assert approve(mut w, 0, "items[].code").contains("doesn't wait")
+        theirs.fields[2].from = ["lines[].sku"]
+        bloodline.write_contract(dir, theirs)?
+        assert approve(mut w, 0, "").contains("changed on disk") && bloodline.load(dir)? == theirs
+        let _ = refresh(mut w)
+        assert w.lines[0].contract == theirs && w.lines[0].samples[2].why != ""
+        std.sys.write_text("$dir/contract.json", "{")?
+        assert approve(mut w, 0, "").contains("isn't a contract") && std.sys.Fs.read_text("$dir/contract.json")? == "{"
+        let _ = refresh(mut w)
+        assert w.lines[0].issue.contains("breaks off at line 1, column 2") && w.lines[0].contract == theirs
+        assert w.lines[0].needs() == ["contract.json can't be read"]
+        std.sys.write_text("$dir/contract.json", "{\n  \"format\": one\n}")?
+        let _ = refresh(mut w)
+        assert w.lines[0].issue.contains("at line 2, column 13")
+    }
+}
+
+test "an event goes by its number, and a wait is slow after a second" {
+    let c = shop_contract("shop", "store")
+    c.fields = [feed_rule("phone", "phoneNumber", "ok", []), feed_rule("ref", "orderNumber", "ok", [])]
+    assert called(c, r#"{"phoneNumber":"1","orderNumber":"BL-\u202e7"}"#) == "orderNumber BL- 7" && called(c, "{") == "" && called(c, "{}") == ""
+    let l = fixture().lines[0].clone()
+    l.live = true
+    l.pending = 1
+    assert !l.tell_slow(5000) && !l.tell_slow(5900) && l.tell_slow(6000) && l.slow
+    l.sent += 1
+    assert l.tell_slow(6100) && !l.slow
+}
+
+test "a yes waits its turn, and what Bloodline doesn't know stays in the file" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        let file = "$root/link/contract.json"
+        std.sys.write_text(file, std.sys.Fs.read_text(file)?.replace("\"format\"", "\"note\": \"mine\", \"format\"").replace("\"to\": \"remark\"", "\"by\": 7, \"to\": \"remark\""))?
+        let w = open_world(["$root/link"])
+        let held = std.sys.Fs.open("$root/link/contract.lock", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move held)
+        std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
+        assert approve(mut w, 0, "remark").contains("someone else is approving")
+        std.sys.Fs.lock(held, .Unlock)?
+        assert approve(mut w, 0, "remark") == ""
+        let now = std.json.Value.parse(std.sys.Fs.read_text(file)?)?
+        assert now.get("note")? == .Str("mine") && now.get("fields")?.at(2)?.get("by")?.encode() == "7"
+        let c = bloodline.load("$root/link")?
+        assert c.fields[1].status == "confirm" && c.fields[2].status == "ok"
+    }
+}
+
+test "a contract that can't be read is read again even if nothing changes" {
+    provide { std.sys.Clock.Test, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        let w = open_world(["$root/link"])
+        // Long after the files were written.
+        std.sys.Clock.Test.advance(std.time.seconds(5000000000))
+        std.sys.write_text("$root/link/contract.json", "{")?
+        let _ = refresh(mut w)
+        assert w.lines[0].issue.contains("isn't a contract") && w.lines[0].look.contract is .None
+        put_contract(root, "link", shop_contract("shop", "store"))?
+        let _ = refresh(mut w)
+        assert w.lines[0].issue == "" && w.lines[0].look.contract is .Some
+    }
+}
+
+test "refused events go back one by one or all together" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        let q = "$root/link/events.db"
+        bloodline.set_up(q)?
+        let n = bloodline.BACK_AT_ONCE + 20
+        put_events(q, n, "failed")?
+        let w = open_world(["$root/link"])
+        assert w.lines[0].failed == n && w.lines[0].stuck.len() == MAX_STUCK
+        assert send_again(mut w, 0, "k7") == "" && send_again(mut w, 0, "k7").contains("isn't refused any more") && send_again(mut w, 0, "zz") != ""
+        assert send_again(mut w, 0, "") == ""
+        for _ in 0..3 { let _ = refresh(mut w) }
+        assert w.lines[0].failed == 0 && w.lines[0].pending == n && w.lines[0].stuck.is_empty()
+        assert send_again(mut w, 0, "").contains("nothing to send again")
+    }
+}

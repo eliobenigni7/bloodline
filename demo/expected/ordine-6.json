@@ -1,0 +1,11 @@
+{
+  "customer": { "firstName": "Reto", "lastName": "Baumgartner", "email": "reto.baumgartner@example.com", "phone": "+41 44 555 01 42" },
+  "deliveryAddress": {
+    "firstName": "Reto", "lastName": "Baumgartner",
+    "street": "Seefeldstrasse", "houseNumber": "45",
+    "city": "Zürich", "postalCode": "8008", "country": "CH"
+  },
+  "deliveryMethod": "standard",
+  "lines": [{ "sku": "CAF-MIS-1000", "quantity": 1 }],
+  "payment": { "method": "card", "transactionId": "txn_5Rp60Ty9", "capturedAt": "2026-12-23T08:20:00Z" }
+}

@@ -1,0 +1,23 @@
+{
+  "series": "AT",
+  "supportingDoc": "$SRC.report_no",
+  "workKind": "MS",
+  "performedOn": "2026-07-15",
+  "payBy": "2026-08-14",
+  "vatCode": "V10",
+  "billTo": {
+    "holder": "D'Arrò Niccolò",
+    "taxCode": "DRRNCL85M12A944K",
+    "addressLine": "Via della Libertà 12 bis",
+    "zip": "40068",
+    "city": "San Lazzaro di Savena"
+  },
+  "labour": { "minutes": 145, "hourlyRateCents": 5800 },
+  "callOutCents": 6000,
+  "materials": [
+    { "article": "PMP-15-60", "description": "Circolatore velocità variabile", "quantity": 1, "unitPriceCents": 14800, "discountPercent": 5 },
+    { "article": "PIP-CU-22", "description": "Copper pipe 22 mm", "quantity": 2.5, "unitPriceCents": 1130 },
+    { "article": "GSK-34", "description": "Gasket 3/4\"", "quantity": 4, "unitPriceCents": 45 }
+  ],
+  "taxableCents": 37082
+}

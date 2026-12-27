@@ -1,0 +1,139 @@
+/// The signs that stand over the city: names of buildings, and what waits at a gate. They are laid out for the view that is on the
+/// screen, so that they never cover each other, and painted and clicked in the same place.
+namespace city
+
+@derive(Copy, Eq) pub enum Board { Name, Waits, Plot, Count }
+
+/// A board in the view, with its pole ending in `foot`.
+pub struct Sign { x: f32, y: f32, w: f32, h: f32, foot: P2, text: str, board: Board, pick: Pick }
+
+const SIGN_PT: f32 = 13.0
+
+/// How many things wait for a person at the gate of a line: refused events, rules to confirm, required values without a rule.
+fn gate_count(l: Line) -> u64 {
+    let n = std.num.max(l.failed, 0).to_u64()
+    for r in l.contract.fields { if r.status == "confirm" || r.status == "empty" && r.required { n += 1 } }
+    n
+}
+
+/// How many events were sent without luck and are tried again by themselves: they need nobody, but somebody should see them.
+fn Line.held(l: Line) -> u64 { if l.live { l.stuck.count({ s => s.waiting }) } else { 0 } }
+
+fn shortened(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == most { return "$out…" }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out
+}
+
+/// All the signs of a view, the ones that matter most first.
+fn signs(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick, now_ns: u64) -> Vec<Sign> {
+    let out: Vec<Sign> = []
+    let busy = [(cam.show(size, b.0), b.1) for b in c.near.busy]
+    for t in c.near.tubes {
+        let l = w.lines[t.line]
+        let n = gate_count(l)
+        let text = if !l.issue.is_empty() { "!" } else if n > 0 { "$n" } else { continue }
+        put(mut out, busy, cam.show(size, seen(t.gate_at.x, t.gate_at.y, GATE_TOP)), text, .Waits, .Line(t.line), size, true)
+    }
+    // What is held stays for a while, so its number has a place of its own; the one of a crowd comes and goes.
+    for i in 0..c.near.tubes.len() { if w.lines[c.near.tubes[i].line].held() > 0 { c.put_count(mut out, busy, w, i, cam, size, now_ns) } }
+    for p in 0..c.plots.len() {
+        let t = w.towns[c.plots[p].town]
+        if c.plots[p].named { continue }
+        put(mut out, busy, cam.show(size, c.plots[p].post), shortened(t.name, 40), .Plot, .Nothing, size, true)
+    }
+    // First the buildings with an artery, then what comes and goes, so that it doesn't push the others around: the numbers of a crowd
+    // and the building under the pointer. Then the others when there is room to read them. Each time from the back.
+    let near: Vec<u64> = [i for i in 0..c.blocks.len()]
+    near.sort_by_key({ i => ((c.blocks[i].body.x0 + c.blocks[i].body.y0 - c.blocks[i].body.z1 * 2.0) * 64.0).to_i64() })
+    for turn in 0..3 {
+        for x in c.crowds { if turn == 1 && now_ns < x.until && w.lines[c.near.tubes[x.tube].line].held() == 0 { c.put_count(mut out, busy, w, x.tube, cam, size, now_ns) } }
+        for i in near {
+            let b = c.blocks[i]
+            let mine = if b.fixed { 0 } else if hover == .House(b.place) || pick == .House(b.place) { 1 } else { 2 }
+            if mine != turn || turn == 2 && cam.zoom < 40.0 { continue }
+            let t = w.towns[b.place.town]
+            if b.place.house >= t.houses.len() { continue }
+            let h = t.houses[b.place.house]
+            let values = if h.floors.len() == 1 { "1 value" } else { "${h.floors.len()} values" }
+            let name = shortened(h.name, 32)
+            let text = if turn == 1 { "$name, $values" } else { name }
+            put(mut out, busy, cam.show(size, c.roof(i)), text, .Name, .House(b.place), size, turn < 2)
+        }
+    }
+    out
+}
+
+/// The one board with the numbers of an artery, over where its events queue: those of a crowd on its way and those that are held.
+priv fn City.put_count(c: City, mut out: Vec<Sign>, busy: Vec<(P2, f32)>, w: World, tube: u64, cam: Camera, size: ui.Size, now_ns: u64) {
+    let t = c.near.tubes[tube]
+    let l = w.lines[t.line]
+    let said: Vec<str> = []
+    for x in c.crowds {
+        if x.tube != tube || now_ns >= x.until { continue }
+        if x.counts[0] > 0 { said.push("${x.counts[0]} arrived") }
+        if x.counts[1] > 0 { said.push("${x.counts[1]} delivered") }
+        if x.counts[2] > 0 { said.push("${x.counts[2]} refused") }
+    }
+    // Only the latest events are read: with that list full there may be more.
+    if l.held() > 0 { said.push("${l.held()}${if l.stuck.len() >= MAX_STUCK { "+" } else { "" }} retrying") }
+    let p = t.point(std.num.max(t.queued(1, cam.zoom), 0.3)).0
+    put(mut out, busy, cam.show(size, seen(p.x, p.y, p.z + TUBE_R)), std.text.join(said, ", "), .Count, .Line(t.line), size, true)
+}
+
+/// Whether a building shows as chosen: itself, or as an end of the chosen artery.
+fn City.lit_by(c: City, block: u64, p: Pick) -> bool {
+    match p {
+        .Nothing => false
+        .House(h) => c.blocks[block].place == h
+        .Line(l) => c.near.tubes.any({ t => t.line == l && (t.ends.0 == block || t.ends.1 == block) })
+    }
+}
+
+/// Finds room for a sign: over its foot, higher, to the sides, or on the front of what it names, wherever it covers the least of what
+/// matters. One that isn't `needed` only goes straight above, and only if nothing is there.
+priv fn put(mut all: Vec<Sign>, busy: Vec<(P2, f32)>, foot: P2, text: str, board: Board, pick: Pick, size: ui.Size, needed: bool) {
+    if foot.x < 0.0 || foot.y < 0.0 || foot.x > size.w || foot.y > size.h { return }
+    let h: f32 = if board == .Waits { 25.0 } else { 21.0 }
+    let w = std.f32.round(std.num.max(sign_width(text) * (if board == .Waits { 17.0f32 } else if board != .Name { 14.5 } else { SIGN_PT }) + 13.0, h))
+    let near = [b for b in busy if (b.0.x - foot.x).abs() < w + 6.0 && b.0.y < foot.y + 40.0 && b.0.y > foot.y - 170.0 && flat_distance(b.0, foot) > 1.0]
+    let best: Option<Sign> = .None
+    let best_cost: f32 = if needed { 100000.0 } else { 1.5 }
+    for up in 0..if needed { 10u64 } else { 1 } {
+        for lean in [0.0f32, 0.3, -0.3, 0.45, -0.45] {
+            if !needed && lean != 0.0 { break }
+            // The last height is below the foot, on the front of the building.
+            let front = up == 9
+            if front && (board != .Name || lean != 0.0) { continue }
+            let x = std.f32.round(std.f32.clamp(foot.x - w * 0.5 + lean * w, 6.0, std.num.max(size.w - w - 6.0, 6.0)))
+            let y = std.f32.round(if front { foot.y + 14.0 } else { foot.y - 9.0 - h - up.to_f32() * (h * 0.5 + 3.0) })
+            if y < 6.0 || y + h > size.h - 2.0 { continue }
+            let s = Sign { x, y, w, h, foot, text: "", board, pick }
+            if all.any({ o => meet(s, o) }) { continue }
+            let cost = if front { 2.6 } else { 0.5 * up.to_f32() } + lean.abs()
+            for (p, much) in near {
+                if p.x > x - 4.0 && p.x < x + w + 4.0 && p.y > y - 4.0 && p.y < y + h + 4.0 { cost += much }
+                else if (p.x - foot.x).abs() < 5.0 && p.y > y && p.y < foot.y - 3.0 { cost += much * 0.5 }
+            }
+            for o in all { if pole_meets(s, o) || pole_meets(o, s) { cost += 4.0 } }
+            if cost < best_cost { best_cost = cost; best = .Some(move s) }
+        }
+    }
+    if best is .Some(s) { all.push(Sign { text: text.clone(), ..s }) }
+}
+
+priv fn meet(a: Sign, b: Sign) -> bool { a.x < b.x + b.w + 4.0 && b.x < a.x + a.w + 4.0 && a.y < b.y + b.h + 4.0 && b.y < a.y + a.h + 4.0 }
+
+/// Whether the pole of `a` passes behind the board of `b`.
+priv fn pole_meets(a: Sign, b: Sign) -> bool { a.foot.x > b.x - 3.0 && a.foot.x < b.x + b.w + 3.0 && a.y < b.y && a.foot.y > b.y }
+
+/// What the sign at this point of the view stands for, if there is a sign: the name of an app stands for nothing that opens.
+fn sign_at(all: Vec<Sign>, x: f32, y: f32) -> Option<Pick> {
+    for s in all { if x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h { return .Some(s.pick) } }
+    .None
+}

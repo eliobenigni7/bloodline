@@ -1,0 +1,42 @@
+/// A made-up world for the tests of the panel.
+namespace city
+
+fn town(name: str, sizes: Vec<u64>) -> Town {
+    let words = ["Order", "Customer", "Address", "Shipment", "Invoice", "Product", "Payment", "Refund", "Stock", "Carrier", "Report", "Technician"]
+    let t = Town { name: name.clone(), root: "demo/$name", houses: [] }
+    for i in 0..sizes.len() {
+        let h = House { name: "${words[i % words.len()]}${if i >= words.len() { "V${i / words.len() + 1}" } else { "" }}", file: "src/types.ts", line: 10 + i * 20, floors: [] }
+        for k in 0..sizes[i] { h.floors.push(Floor { path: "value_$k", kind: "text", required: k % 3 != 0, file: "src/types.ts", line: 11 + i * 20 + k }) }
+        t.houses.push(move h)
+    }
+    t
+}
+
+fn rule(to: str, from: str, status: str, required: bool) -> bloodline.Rule {
+    bloodline.Rule { to: to.clone(), status: status.clone(), required, kind: "text", from: if from.is_empty() { [] } else { [from.clone()] }, why: "Both are the number that the customer knows, printed on every document, at most 20 characters.", seen: ["from src/types.ts:61", "to models.py:82"] }
+}
+
+fn line(dir: str, from: Place, to: Place, a: Town, b: Town, waiting: u64) -> Line {
+    let c = bloodline.Contract { name: dir.clone(), from: bloodline.End { app: a.root.clone(), type: a.houses[from.house].name.clone() }, to: bloodline.End { app: b.root.clone(), type: b.houses[to.house].name.clone(), method: "POST", url: "http://127.0.0.1:8001/shipments" }, fields: [] }
+    c.fields.push(rule("client_reference", "orderNumber", "ok", true))
+    c.fields.push(bloodline.Rule { steps: [bloodline.Step { op: "scale", arg: "0.01" }, bloodline.Step { op: "round", arg: "2" }], kind: "number", ..rule("declared_value.amount", "totalCents", "ok", true) })
+    for i in 0..waiting { c.fields.push(rule("consignee.line_$i", "deliveryAddress.line_$i", "confirm", i % 2 == 0)) }
+    if waiting > 0 { c.fields.push(bloodline.Rule { why: "Needs the finish day plus payment_days calendar days, and no operation adds days to a date.", ..rule("pay_by", "", "empty", true) }) }
+    Line { dir: "demo/$dir", contract: move c, from, to }
+}
+
+fn fixture() -> World {
+    let a = town("storefront", [23, 8, 6, 12, 9, 14, 7, 3, 5])
+    let b = town("warehouse", [17, 5, 6, 23, 4])
+    let c = town("caldaservice", [30, 12, 7, 5, 9, 11, 4])
+    let d = town("fatturaufficio", [22, 6, 9, 4, 13, 8, 7, 6, 3, 10, 5, 12, 6, 8])
+    let l1 = Line { live: true, sent: 1284, failed: 2, pending: 1, ..line("storefront-warehouse", Place { town: 0, house: 0 }, Place { town: 1, house: 3 }, a, b, 0) }
+    l1.stuck.push(Stuck { key: "a82e3b46-a0b3-4aa8-86c3-87f44a414fa6", why: "consignee.country: no case for \"CH\"", tries: 0, waiting: false, received_ms: 1798384000000, body: "{\"orderNumber\":\"BL-2026-000042\",\"deliveryAddress\":{\"country\":\"CH\"}}" })
+    l1.stuck.push(Stuck { key: "4170585f-82c3-4887-9366-166e30f93ae2", why: "service: no case for \"pickup\"", tries: 0, waiting: false, received_ms: 1798384600000, body: "{\"orderNumber\":\"BL-2026-000043\",\"deliveryMethod\":\"pickup\"}" })
+    l1.stuck.push(Stuck { key: "b6f0c8aa-1111-4887-9366-166e30f93ae2", why: "http://127.0.0.1:8001/shipments can't be reached", tries: 4, waiting: true, received_ms: 1798384700000, body: "{}" })
+    l1.samples.push(Sample { to: "client_reference", was: "\"BL-2026-000042\"", becomes: "\"BL-2026-000042\"" })
+    l1.samples.push(Sample { to: "declared_value.amount", was: "4350", becomes: "43.5" })
+    let l2 = line("reports-invoices", Place { town: 2, house: 0 }, Place { town: 3, house: 4 }, c, d, 18)
+    let l3 = Line { live: true, sent: 90211, ..line("orders-invoices", Place { town: 0, house: 5 }, Place { town: 3, house: 0 }, a, d, 0) }
+    World { towns: [move a, move b, move c, move d], lines: [move l1, move l2, move l3] }
+}

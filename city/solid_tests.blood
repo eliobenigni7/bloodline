@@ -1,0 +1,23 @@
+/// Tests for the boxes and the order they are drawn in.
+namespace city
+
+priv fn box_at(x: f32, y: f32) -> Solid { Solid { x0: x, y0: y, z0: 0.0, x1: x + 1.0, y1: y + 1.0, z1: 3.0 } }
+
+test "what stands in front is drawn after" {
+    let all: Vec<Solid> = [box_at(4.0, 4.0), box_at(0.0, 0.0), box_at(2.0, 0.0), box_at(0.0, 2.0), box_at(2.0, 2.0)]
+    let order = painters_order(all)
+    assert order.len() == all.len()
+    for i in 0..order.len() { for j in 0..i { assert !all[order[i]].behind(all[order[j]]) } }
+}
+
+test "in a whole city too" {
+    let c = City.new(made_crowd())
+    let wrong: u64 = 0
+    for i in 0..c.near.things.len() { for j in 0..i { if c.near.things[i].body.behind(c.near.things[j].body) { wrong += 1 } } }
+    assert wrong == 0
+}
+
+test "a box hides what is behind it" {
+    assert box_at(1.0, 1.0).hides(P3 { x: 0.5, y: 0.5, z: 0.0 })
+    assert !box_at(1.0, 1.0).hides(P3 { x: 2.5, y: 2.5, z: 0.0 })
+}

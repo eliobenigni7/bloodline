@@ -1,0 +1,224 @@
+/// Decides where the apps stand and which way the arteries run. Between the plots there are avenues, and each artery has a lane of
+/// its own in the avenues it takes. Arteries only leave and enter buildings by the two sides that can be seen.
+namespace city
+
+/// The two visible sides of a plot: `Right` looks along `x`, `Front` along `y`.
+@derive(Copy, Eq) pub enum Side { Right, Front }
+
+/// An avenue: `down` ones run along `y` at the right of column `at`, the others along `x` in front of row `at`.
+@derive(Copy, Eq) pub struct Way { down: bool, at: u64 }
+
+/// The way of an artery through the city, before anything has a measure.
+pub struct Route { line: u64, from: Side, to: Side, ways: Vec<Way> }
+
+/// Where a town stands: column and row.
+@derive(Copy, Eq) pub struct Cell { col: u64, row: u64 }
+
+fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// A way to seat the towns: `seat[c]` is the town in cell `c`, or a number past the last town when the cell stays empty.
+struct Seating { seat: Vec<u64>, cols: u64 }
+
+fn Seating.cells(s: Seating, n: u64) -> Vec<Cell> {
+    let out = Vec.filled(n, Cell { col: 0, row: 0 })
+    for c in 0..s.seat.len() { if s.seat[c] < n { out[s.seat[c]] = Cell { col: c % s.cols, row: c / s.cols } } }
+    out
+}
+
+/// Whether every column and every row has a town: otherwise a smaller grid says the same.
+fn Seating.full(s: Seating, n: u64) -> bool {
+    let at = s.cells(n)
+    for c in 0..s.cols { if !at.any({ x => x.col == c }) { return false } }
+    for r in 0..s.seat.len() / s.cols { if !at.any({ x => x.row == r }) { return false } }
+    true
+}
+
+/// Good seatings of `n` towns on grids of every shape: those with something between them are close, some cells may stay empty.
+fn seatings(n: u64, links: Vec<(u64, u64)>) -> Vec<Seating> {
+    let out: Vec<Seating> = []
+    for cols in 1..=n {
+        for rows in 1..=n {
+            if cols * rows < n || cols * rows > n + std.num.max(cols, rows) + 1 || cols * rows > 2 * n + 1 { continue }
+            for round in 0..5 {
+                let s = Seating { seat: [c for c in 0..cols * rows], cols }
+                if round > 0 { for c in 0..s.seat.len() { s.seat.swap(c, (chance(round * 97 + c) * s.seat.len().to_f32()).to_u64() % s.seat.len()) } }
+                let cost = seating_cost(s.seat, n, cols, links)
+                let better = true
+                while better {
+                    better = false
+                    for a in 0..s.seat.len() {
+                        for b in a + 1..s.seat.len() {
+                            s.seat.swap(a, b)
+                            let now = seating_cost(s.seat, n, cols, links)
+                            if now < cost { cost = now; better = true } else { s.seat.swap(a, b) }
+                        }
+                    }
+                }
+                if s.full(n) && !out.any({ o => o.cols == cols && o.seat == s.seat }) { out.push(move s) }
+            }
+        }
+    }
+    out
+}
+
+priv fn seating_cost(seat: Vec<u64>, n: u64, cols: u64, links: Vec<(u64, u64)>) -> u64 {
+    let at = Vec.filled<u64>(seat.len(), 0)
+    for c in 0..seat.len() { at[seat[c]] = c }
+    let cost: u64 = 0
+    for (a, b) in links {
+        let (p, q) = (at[a], at[b])
+        let d = apart(p % cols, q % cols) + apart(p / cols, q / cols)
+        cost += d * d * 100
+    }
+    // Otherwise towns keep the order they came in.
+    for t in 0..n { cost += if at[t] > t { at[t] - t } else { 0 } }
+    cost
+}
+
+/// The shortest way for a line, given the sides already chosen for its buildings.
+fn choose_route(line: u64, a: Cell, b: Cell, from: Option<Side>, to: Option<Side>, cols: u64, rows: u64) -> Route {
+    let best = Route { line, from: .Right, to: .Right, ways: [] }
+    let best_cost: f32 = 1000000.0
+    for s in [Side.Right, Side.Front] {
+        if from is .Some(x) && x != s { continue }
+        for t in [Side.Right, Side.Front] {
+            if to is .Some(x) && x != t { continue }
+            let first = if s == .Right { Way { down: true, at: a.col } } else { Way { down: false, at: a.row } }
+            let last = if t == .Right { Way { down: true, at: b.col } } else { Way { down: false, at: b.row } }
+            let options: Vec<Vec<Way>> = []
+            if first == last { options.push([first]) }
+            else if first.down != last.down { options.push([first, last]) }
+            else { for k in 0..if first.down { rows } else { cols } { options.push([first, Way { down: !first.down, at: k }, last]) } }
+            for ways in move options {
+                let cost = way_length(a, b, s, t, ways) + ways.len().to_f32() * 0.45
+                    + (if s == .Front { 0.25f32 } else { 0.0 }) + (if t == .Front { 0.25f32 } else { 0.0 })
+                if cost < best_cost { best_cost = cost; best = Route { line, from: s, to: t, ways: move ways } }
+            }
+        }
+    }
+    best
+}
+
+/// How long a way is, in cells: a plot's right side is half a cell from its middle.
+priv fn way_length(a: Cell, b: Cell, from: Side, to: Side, ways: Vec<Way>) -> f32 {
+    let fixed: Vec<(bool, f32)> = [end_of(a, from)]
+    for w in ways { fixed.push((w.down, w.at.to_f32() + 0.5)) }
+    fixed.push(end_of(b, to))
+    let d: f32 = 0.0
+    for i in 1..fixed.len() - 1 { d += (fixed[i + 1].1 - fixed[i - 1].1).abs() }
+    d
+}
+
+priv fn end_of(c: Cell, s: Side) -> (bool, f32) { if s == .Right { (false, c.row.to_f32()) } else { (true, c.col.to_f32() + 0.2) } }
+
+/// Everything about the avenues that has a measure. `ports` are the points where each route leaves and enters.
+pub struct Roads {
+    routes: Vec<Route>
+    ports: Vec<(P2, P2)>
+    /// Where the first lane of each avenue is, and how far the avenue reaches: the ones that run along `y`, then along `x`.
+    down: Vec<f32>
+    across: Vec<f32>
+    /// The lane that each route has in each of its ways.
+    lanes: Vec<Vec<u64>>
+}
+
+const LANE: f32 = 1.15
+
+priv fn Roads.fixed(r: Roads, i: u64, k: u64) -> (bool, f32) {
+    let route = r.routes[i]
+    if k == 0 { if route.from == .Right { return (false, r.ports[i].0.y) } else { return (true, r.ports[i].0.x) } }
+    if k > route.ways.len() { if route.to == .Right { return (false, r.ports[i].1.y) } else { return (true, r.ports[i].1.x) } }
+    let w = route.ways[k - 1]
+    (w.down, (if w.down { r.down[w.at] } else { r.across[w.at] }) + r.lanes[i][k - 1].to_f32() * LANE)
+}
+
+/// The corners of a route.
+fn Roads.path(r: Roads, i: u64) -> Vec<P2> {
+    let out = [r.ports[i].0]
+    for k in 0..=r.routes[i].ways.len() {
+        let (a, b) = (r.fixed(i, k), r.fixed(i, k + 1))
+        out.push(if a.0 { P2 { x: a.1, y: b.1 } } else { P2 { x: b.1, y: a.1 } })
+    }
+    out.push(r.ports[i].1)
+    out
+}
+
+/// The part of its avenue that a route takes in its way `k`. Where it turns into another avenue it counts as taking all the crossing.
+priv fn Roads.span(r: Roads, i: u64, k: u64) -> (f32, f32) {
+    let (a, b) = (r.fixed(i, k), r.fixed(i, k + 2))
+    let grow_a: f32 = if k > 0 { 2.0 } else { 0.3 }
+    let grow_b: f32 = if k + 1 < r.routes[i].ways.len() { 2.0 } else { 0.3 }
+    if a.1 < b.1 { (a.1 - grow_a, b.1 + grow_b) } else { (b.1 - grow_b, a.1 + grow_a) }
+}
+
+/// Gives each route its lanes: never two on the same stretch.
+fn Roads.take_lanes(mut r: Roads) -> Vec<(u64, u64)> {
+    let rides: Vec<(u64, u64)> = []
+    for i in 0..r.routes.len() { for k in 0..r.routes[i].ways.len() { rides.push((i, k)) } }
+    rides.sort_by_key({ x => (r.span(x.0, x.1).0 * 64.0).to_i64() })
+    for n in 0..rides.len() {
+        let (i, k) = rides[n]
+        let lane: u64 = 0
+        while rides.view_of()[0..n].any({ o => r.clash((i, k), o, lane) }) { lane += 1 }
+        r.lanes[i][k] = lane
+    }
+    rides
+}
+
+/// The same, with as few crossings as swapping lanes can give.
+fn Roads.share_lanes(mut r: Roads) {
+    let rides = r.take_lanes()
+    let crossings = r.crossings()
+    for _pass in 0..4 {
+        let before = crossings
+        for n in 0..rides.len() {
+            for o in 0..rides.len() {
+                let (a, b) = (rides[n], rides[o])
+                let (la, lb) = (r.lanes[a.0][a.1], r.lanes[b.0][b.1])
+                if r.routes[a.0].ways[a.1] != r.routes[b.0].ways[b.1] || la == lb { continue }
+                r.lanes[a.0][a.1] = lb
+                r.lanes[b.0][b.1] = la
+                let fits = !rides.any({ x => x != a && r.clash(a, x, lb) || x != b && r.clash(b, x, la) })
+                let now = if fits { r.crossings() } else { std.u64.MAX }
+                if now < crossings { crossings = now } else { r.lanes[a.0][a.1] = la; r.lanes[b.0][b.1] = lb }
+            }
+        }
+        if crossings == before { break }
+    }
+}
+
+/// Whether ride `a` can't have this lane because ride `b` is in it.
+priv fn Roads.clash(r: Roads, a: (u64, u64), b: (u64, u64), lane: u64) -> bool {
+    if r.routes[a.0].ways[a.1] != r.routes[b.0].ways[b.1] || r.lanes[b.0][b.1] != lane { return false }
+    let (p, q) = (r.span(a.0, a.1), r.span(b.0, b.1))
+    p.0 < q.1 && q.0 < p.1
+}
+
+fn Roads.crossings(r: Roads) -> u64 {
+    let paths = [r.path(i) for i in 0..r.routes.len()]
+    let n: u64 = 0
+    for i in 0..paths.len() { for j in 0..i { n += crossings_of(paths[i], paths[j]).len() } }
+    n
+}
+
+/// The points where two paths cross. All paths run along the two directions of the avenues.
+fn crossings_of(a: Vec<P2>, b: Vec<P2>) -> Vec<P2> {
+    let out: Vec<P2> = []
+    for i in 1..a.len() {
+        for j in 1..b.len() {
+            let (p, q, s, t) = (a[i - 1], a[i], b[j - 1], b[j])
+            if (p.x - q.x).abs() < 0.001 && (s.y - t.y).abs() < 0.001 { if between(p.x, s.x, t.x) && between(s.y, p.y, q.y) { out.push(P2 { x: p.x, y: s.y }) } }
+            else if (p.y - q.y).abs() < 0.001 && (s.x - t.x).abs() < 0.001 { if between(s.x, p.x, q.x) && between(p.y, s.y, t.y) { out.push(P2 { x: s.x, y: p.y }) } }
+        }
+    }
+    out
+}
+
+priv fn between(v: f32, a: f32, b: f32) -> bool { v > std.num.min(a, b) && v < std.num.max(a, b) }
+
+/// How many lanes an avenue needs.
+fn Roads.lanes_of(r: Roads, w: Way) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.routes.len() { for k in 0..r.routes[i].ways.len() { if r.routes[i].ways[k] == w { n = std.num.max(n, r.lanes[i][k] + 1) } } }
+    n
+}

@@ -1,0 +1,15 @@
+{
+  "job_type": "annual_service",
+  "customer": {
+    "code": "C01077",
+    "given_name": "Paolo",
+    "family_name": "Conti",
+    "home": { "street": "Piazza Garibaldi", "house_number": "3", "postal_code": "00184", "town": "Roma" }
+  },
+  "technician": { "badge": "T02", "full_name": "Sara Neri", "hourly_cost": 21.0 },
+  "started_at": "2026-03-03T13:00:00Z",
+  "finished_at": "2026-03-03T14:10:00Z",
+  "labour_rate": 39.0,
+  "vat_regime": "reduced",
+  "payment_days": 0
+}

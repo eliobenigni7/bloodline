@@ -1,0 +1,126 @@
+/// The lettering painted on the ground of the plots: the plain round strokes of road signs, so that a name lies on the model
+/// in its perspective instead of floating above it.
+namespace city
+
+/// The strokes of a character, on a grid where capitals are 10 high. Each point is a digit for how far right and a letter for how
+/// high, with `d` on the line; `~` rounds the corners of a stroke.
+priv fn strokes(c: u32) -> str {
+    match c {
+        97 => "~0k5k5d ~5h0h0d5d", 98 => "0n0d ~0k5k5d0d", 99 => "~5k0k0d5d", 100 => "5n5d ~5k0k0d5d", 101 => "~0h5h5k0k0d5d",
+        102 => "~4n1n1d 0k3k", 103 => "~5d0d0k5k ~5k5a0a", 104 => "0n0d ~0k5k5d", 105 => "0k0d 0m0n", 106 => "~2k2a0a 2m2n",
+        107 => "0n0d 4k0f 1g4d", 108 => "~0n0d2d", 109 => "0k0d ~0k4k4d ~4k8k8d", 110 => "0k0d ~0k5k5d", 111 => "~0h0k5k5d0d0h",
+        112 => "0k0a ~0k5k5d0d", 113 => "5k5a ~5k0k0d5d", 114 => "0k0d ~0h0k3k", 115 => "~5k0k0h5h5d0d", 116 => "~1m1d3d 0k3k",
+        117 => "~0k0d5d 5k5d", 118 => "0k2d4k", 119 => "0k2d4k6d8k", 120 => "0k4d 0d4k", 121 => "0k2d 4k1a", 122 => "0k4k0d4d",
+        65 => "0d3n6d 1g5g", 66 => "0n0d ~0n5n5i0i ~0i6i6d0d", 67 => "~6n0n0d6d", 68 => "0n0d ~0n6n6d0d", 69 => "5n0n0d5d 0i4i",
+        70 => "5n0n0d 0i4i", 71 => "~6n0n0d6d6i 6i3i", 72 => "0n0d 6n6d 0i6i", 73 => "0n0d", 74 => "~4n4d0d", 75 => "0n0d 5n0h 1i5d",
+        76 => "0n0d5d", 77 => "0d0n3f6n6d", 78 => "0d0n6d6n", 79 => "~0i0n6n6d0d0i", 80 => "0n0d ~0n6n6h0h", 81 => "~0i0n6n6d0d0i 4f7c",
+        82 => "0n0d ~0n6n6h0h 3h6d", 83 => "~6n0n0i6i6d0d", 84 => "0n6n 3n3d", 85 => "~0n0d6d6n", 86 => "0n3d6n", 87 => "0n2d4n6d8n",
+        88 => "0n6d 0d6n", 89 => "0n3i6n 3i3d", 90 => "0n6n0d6d",
+        48 => "~0i0n5n5d0d0i", 49 => "0l2n2d", 50 => "~0m0n5n5j0d 0d5d", 51 => "~0n5n5i1i ~1i5i5d0d", 52 => "4d4n0f6f",
+        53 => "5n0n0i ~0i5i5d0d", 54 => "~5n0n0d5d5i0i", 55 => "0n5n2d", 56 => "~0i0n5n5d0d0i 0i5i", 57 => "~5i0i0n5n5d0d",
+        32 => "", 39 => "0n0l", 40 => "~2p0n0b2a", 41 => "~0p2n2b0a", 43 => "0h4h 2j2f", 44 => "0e0b", 45 => "0h3h", 46 => "0d0e", 47 => "0c4o", 58 => "0d0e 0j0k", 95 => "0c5c",
+        _ => "?"
+    }
+}
+
+/// Whether every character of the text can be painted. The others go on a sign, in a real typeface.
+fn paintable(text: str) -> bool {
+    for c in text.chars() { if strokes(c) == "?" { return false } }
+    true
+}
+
+priv fn reach(marks: str) -> f32 {
+    let far: u8 = 48
+    for i in 0..marks.len() { if marks.byte(i) >= 48 && marks.byte(i) <= 57 { far = std.num.max(far, marks.byte(i)) } }
+    if marks.is_empty() { 1.6 } else { (far - 48).to_f32() }
+}
+
+/// How long the text is when its capitals are 1 high.
+fn letters_width(text: str) -> f32 {
+    let w: f32 = 0.0
+    for c in text.chars() { w += (reach(strokes(c)) + 2.4) / 10.0 }
+    std.num.max(w - 0.1, 0.0)
+}
+
+/// The strokes of a text on the ground, along `x` from `at`, with capitals `size` high. `round` ones want their corners rounded.
+priv struct Mark { path: Vec<P3>, round: bool }
+
+priv fn marks_of(text: str, at: P3, size: f32) -> Vec<Mark> {
+    let u = size / 10.0
+    let left = at.x + 0.7 * u
+    let out: Vec<Mark> = []
+    for c in text.chars() {
+        let marks = strokes(c)
+        for stroke in marks.split(" ") {
+            let round = stroke.starts_with("~")
+            let path: Vec<P3> = []
+            let i: u64 = if round { 1 } else { 0 }
+            while i + 1 < stroke.len() {
+                path.push(P3 { x: left + (stroke.byte(i) - 48).to_f32() * u, y: at.y - (stroke.byte(i + 1).to_f32() - 100.0) * u, z: at.z })
+                i += 2
+            }
+            // A closed stroke starts halfway along a side, where its ends meet without a notch.
+            if path.len() > 2 && path[0] == path[path.len() - 1] {
+                let (a, b) = (path[0], path[1])
+                path[0] = P3 { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5, z: a.z }
+                path.push(path[0])
+            }
+            if path.len() > 1 { out.push(Mark { path: move path, round }) }
+        }
+        left += (reach(marks) + 2.4) * u
+    }
+    out
+}
+
+/// Half the width of a stroke, and how round its corners are, for capitals 10 high.
+const PEN: f32 = 0.72
+const BEND: f32 = 2.4
+
+/// Paints a text on the ground: seen from close its strokes are as wide across as paint on a road would be.
+fn paint_letters(mut m: Vec<Tri>, text: str, at: P3, size: f32, ink: u64) {
+    let half = PEN * size / 10.0
+    for mark in marks_of(text, at, size) {
+        let path = if mark.round { rounded(mark.path, BEND * size / 10.0, 3) } else { mark.path.clone() }
+        let flat = [P2 { x: p.x, y: p.y } for p in path]
+        let side = sideways(flat)
+        let edge = [(on_ground(flat[k].off(side[k], -half), at.z), on_ground(flat[k].off(side[k], half), at.z)) for k in 0..flat.len()]
+        for k in 1..edge.len() { quad(mut m, edge[k - 1].0, edge[k - 1].1, edge[k].1, edge[k].0, ink, joined(k - 1, edge.len())) }
+    }
+}
+
+priv fn on_ground(p: P2, z: f32) -> P2 { seen(p.x, p.y, z) }
+
+/// A line or a curve drawn with a pen, for lettering seen from far away.
+@derive(Copy) pub struct Curve { a: P2, bend: P2, b: P2, half: f32, ink: u64 }
+
+/// The same text as a few curves, a tenth of the triangles.
+fn pen_letters(mut out: Vec<Curve>, text: str, at: P3, size: f32, ink: u64) {
+    let half = PEN * size / 10.0 * 0.8
+    for mark in marks_of(text, at, size) {
+        // Two steps a corner: where the curve starts and where it ends.
+        let path = if mark.round { rounded(mark.path, BEND * size / 10.0, 1) } else { mark.path.clone() }
+        for k in 1..path.len() {
+            let (a, b) = (path[k - 1].seen(), path[k].seen())
+            let corner = if mark.round && k % 2 == 0 { mark.path[k / 2].seen() } else { P2 { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 } }
+            out.push(Curve { a, bend: corner, b, half, ink })
+        }
+    }
+}
+
+priv fn among(set: str, c: u32) -> bool {
+    for x in set.chars() { if x == c { return true } }
+    false
+}
+
+/// How wide the text is on a sign, for capitals of the lettering of `look.blood` at 1 point: close enough to make room for it.
+fn sign_width(text: str) -> f32 {
+    let w: f32 = 0.0
+    for c in text.chars() {
+        w += if c >= 0x1100 { 1.0 } else if c > 126 { 0.6 }
+            else if among(" !,.:;'ijI[]`fl|()1t{}", c) { 0.32 }
+            else if among("ABDGKOQRU#$$CEPSV&%HNw", c) { 0.66 }
+            else if among("MWm@", c) { 0.86 }
+            else { 0.55 }
+    }
+    w
+}

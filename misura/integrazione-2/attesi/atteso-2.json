@@ -1,0 +1,18 @@
+{
+  "series": "AT",
+  "supportingDoc": "$SRC.report_no",
+  "workKind": "MO",
+  "performedOn": "2026-03-03",
+  "payBy": "2026-03-03",
+  "vatCode": "V10",
+  "billTo": {
+    "holder": "Conti Paolo",
+    "addressLine": "Piazza Garibaldi 3",
+    "zip": "00184",
+    "city": "Roma"
+  },
+  "labour": { "minutes": 70, "hourlyRateCents": 3900 },
+  "callOutCents": 0,
+  "materials": [],
+  "taxableCents": 4550
+}

@@ -1,0 +1,25 @@
+{
+  "customer": { "firstName": "Niccolò", "lastName": "Ferri", "email": "niccolo.ferri@example.com", "phone": "+39 0444 555 0142" },
+  "deliveryAddress": {
+    "firstName": "Anna Sofía", "lastName": "D'Amico Nuñez",
+    "street": "Piazza della Libertà", "houseNumber": "14/B",
+    "city": "Forlì", "postalCode": "47121", "province": "FC", "country": "IT"
+  },
+  "billingAddress": {
+    "firstName": "Niccolò", "lastName": "Ferri", "company": "Studio Ferri Srl",
+    "street": "Contrà Porti", "houseNumber": "21",
+    "city": "Vicenza", "postalCode": "36100", "province": "VI", "country": "IT"
+  },
+  "deliveryMethod": "standard",
+  "lines": [
+    { "sku": "CAF-ARA-250", "quantity": 1 },
+    { "sku": "CAF-MIS-1000", "quantity": 2 },
+    { "sku": "MOK-ALU-3", "quantity": 1 },
+    { "sku": "CUC-OLI-30", "quantity": 3 },
+    { "sku": "TAZ-GRE-02", "quantity": 1 }
+  ],
+  "discountCode": "BENVENUTO10",
+  "deliveryNote": "Lasciare in portineria se non c'è nessuno",
+  "giftMessage": "Buona casa nuova! Niccolò",
+  "payment": { "method": "card", "transactionId": "txn_5Rm77Zc4", "capturedAt": "2026-12-21T23:30:00Z" }
+}

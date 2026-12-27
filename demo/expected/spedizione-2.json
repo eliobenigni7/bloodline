@@ -1,0 +1,18 @@
+{
+  "client_reference": "$ORDER.orderNumber",
+  "site_code": "VR2",
+  "service": "PRI",
+  "release_date": "$DATE(ORDER.paidAt)",
+  "consignee": {
+    "name": "Gruber Zoë",
+    "address": "Schlossalm",
+    "postcode": "5630",
+    "town": "Bad Hofgastein",
+    "country": "AUT",
+    "email": "zoe.gruber@example.com"
+  },
+  "rows": [
+    { "article_code": "TAZ-GRE-02", "description": "Tazza in gres, blu notte", "pieces": 1, "weight_kg": 0.335 }
+  ],
+  "declared_value": { "amount": "19.99", "currency": "EUR" }
+}

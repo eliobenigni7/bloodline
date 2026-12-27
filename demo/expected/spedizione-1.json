@@ -1,0 +1,22 @@
+{
+  "client_reference": "$ORDER.orderNumber",
+  "site_code": "VR2",
+  "service": "ECO",
+  "release_date": "18/12/2026",
+  "consignee": {
+    "name": "Conti Laura",
+    "address": "Via Garibaldi 8",
+    "address_extra": "Scala B, interno 5",
+    "postcode": "43121",
+    "town": "Parma",
+    "district": "PR",
+    "country": "ITA",
+    "phone": "+393471234567",
+    "email": "laura.conti@example.com"
+  },
+  "rows": [
+    { "article_code": "TAZ-GRE-02", "description": "Tazza in gres, blu notte", "pieces": 2, "weight_kg": 0.67 }
+  ],
+  "declared_value": { "amount": "39.98", "currency": "EUR" },
+  "driver_notes": "Suonare due volte, citofono Conti"
+}

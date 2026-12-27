@@ -1,0 +1,228 @@
+namespace city
+
+/// What a person does at the window, without one.
+struct Desktop { s: State, w: ui.Scene<Msg>, sh: ui.FakeShell }
+
+fn desktop(move world: World, pick: Pick, h: f32) -> Desktop {
+    let city = City.new(world)
+    let k = Desktop { s: State { world: move world, city: move city, pick }, w: ui.Scene.open<Msg>(64, 1360.0, h), sh: ui.FakeShell {} }
+    k.look()
+    k
+}
+
+fn Desktop.look(mut k: Desktop) { let _ = k.w.step_with(k.s, mut k.sh, ui.OutlineText {}, { s, mut v => draw(.Main, s, mut v) }) }
+
+fn Desktop.does(mut k: Desktop, i: ui.Input) needs { std.sys.Clock, std.sys.Fs } {
+    k.w.input_with(mut k.s, i, { s, mut v => draw(.Main, s, mut v) }, { mut s, move m, move c => { on(mut s, move m, mut c); c } })
+    let _ = k.s.carry_out()
+    k.look()
+}
+
+fn Desktop.key(mut k: Desktop, key: ui.KeyIn) needs { std.sys.Clock, std.sys.Fs } { k.does(.Key { key }) }
+
+/// Tab until `id` has the focus.
+fn Desktop.reach(mut k: Desktop, id: ui.Id) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _i in 0..400 {
+        if k.w.focused() == id { return true }
+        k.key(.Tab)
+    }
+    false
+}
+
+fn in_view(k: Desktop, id: ui.Id, h: f32) -> bool {
+    let r = k.w.rect_of(id) ?? ui.Rect { x: 0.0, y: -1.0, w: 0.0, h: 0.0 }
+    r.y >= BAR_H && r.y + r.h <= h
+}
+
+/// Gives the lines folders of their own, with their contracts and refused events in them.
+fn put_on_disk(mut w: World, root: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, bsqlite.Error } {
+    for i in 0..w.lines.len() {
+        let dir = "$root/$i"
+        std.sys.Fs.make_dir_all(dir)?
+        bloodline.write_contract(dir, w.lines[i].contract)?
+        bloodline.set_up("$dir/events.db")?
+        for e in w.lines[i].stuck {
+            let _ = bloodline.store("$dir/events.db", e.key, e.body)?
+        }
+        let db = bloodline.open("$dir/events.db", 5)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("update events set state = 'failed'")?
+        w.lines[i].dir = move dir
+    }
+}
+
+fn rule_button(n: u64) -> ui.Id { page_id().child("rules").child("in").child("body").index(n).child("approve") }
+
+test "Tab reaches every rule, and the page follows" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Line(1), 600.0)
+        for n in 0..18 {
+            assert k.reach(rule_button(n))
+            assert in_view(k, rule_button(n), 600.0)
+        }
+        assert k.reach(page_id().child("rules").child("in").child("body").child("all"))
+        assert k.s.sheet.at > 1000.0
+    }
+}
+
+test "coming from the list, the page still follows Tab" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Nothing, 600.0)
+        // The list is short: its height must not hold the next page back.
+        k.does(.Move { x: 1150.0, y: 300.0 })
+        assert k.reach(row_id(1))
+        k.key(.Enter)
+        assert k.reach(rule_button(0)) && in_view(k, rule_button(0), 600.0)
+        assert k.reach(rule_button(9)) && in_view(k, rule_button(9), 600.0)
+    }
+}
+
+test "the window is drawn anew when it changes size" {
+    let k = desktop(fixture(), .Nothing, 820.0)
+    // Otherwise a smaller window keeps the page laid out for the old height, out of sight.
+    assert k.w.reads_viewport()
+}
+
+test "the keyboard reaches the values of a type" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Line(1), 820.0)
+        assert k.reach(page_id().child("route").child("from").child("words").child("values link").child("values"))
+        k.key(.Enter)
+        assert k.s.pick == .House(k.s.world.lines[1].from) && k.w.focused() == page_id()
+    }
+}
+
+test "approving from the keyboard keeps the place" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = fixture()
+        put_on_disk(mut w, t.path())?
+        let k = desktop(move w, .Line(1), 820.0)
+        assert k.reach(rule_button(3))
+        k.key(.Enter)
+        assert k.s.open == ["approved consignee.line_3"] && k.s.notice.starts_with("Approved.")
+        assert k.w.focused() == rule_button(3)
+    }
+}
+
+test "approving sends one rule, or all of them" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = fixture()
+        put_on_disk(mut w, t.path())?
+        let k = desktop(move w, .Line(1), 820.0)
+        k.does(.Activate { id: rule_button(0) })
+        assert k.s.open == ["approved consignee.line_0"]
+        k.does(.Activate { id: page_id().child("rules").child("in").child("body").child("all") })
+        assert k.s.open.len() >= 18
+    }
+}
+
+test "without a contract on disk nothing can be approved" {
+    provide { std.sys.Clock.Test, std.sys.SystemFs } {
+        let w = fixture()
+        let k = desktop(w.clone(), .Line(1), 800.0)
+        assert k.reach(rule_button(0))
+        w.lines[1].look.lost = true
+        let lost = desktop(move w, .Line(1), 800.0)
+        assert !lost.reach(rule_button(0))
+    }
+}
+
+test "Escape goes back to the list, on the row it came from" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Nothing, 820.0)
+        assert k.reach(row_id(1))
+        k.key(.Enter)
+        assert k.s.pick == .Line(1) && k.w.focused() == page_id()
+        k.key(.PageDown)
+        assert k.s.sheet.at > 100.0
+        k.key(.Escape)
+        assert k.s.pick == .Nothing && k.s.sheet.at == 0.0 && k.w.focused() == row_id(1)
+    }
+}
+
+test "the wheel stops at both ends of the page" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Line(1), 600.0)
+        k.does(.Wheel { x: 1150.0, y: 300.0, dy: -500.0 })
+        assert k.s.sheet.at == 0.0
+        k.does(.Wheel { x: 1150.0, y: 300.0, dy: 100000.0 })
+        let end = k.s.sheet.at
+        assert end > 1000.0 && (k.w.rect_of(page_id()) is .Some(r) && r.y + r.h == 600.0)
+        k.does(.Wheel { x: 1150.0, y: 300.0, dy: 50.0 })
+        assert k.s.sheet.at == end
+    }
+}
+
+test "a click on a row picks it, and a short page doesn't scroll" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Nothing, 820.0)
+        let r = k.w.rect_of(row_id(2)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        k.does(.Down { x: r.x + 50.0, y: r.y + 10.0 })
+        k.does(.Up { x: r.x + 50.0, y: r.y + 10.0 })
+        assert k.s.pick == .Line(2)
+        k.does(.Wheel { x: 1150.0, y: 300.0, dy: 100.0 })
+        assert k.s.sheet.at == 0.0
+    }
+}
+
+test "an event's body unfolds, and one event is sent again" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = fixture()
+        put_on_disk(mut w, t.path())?
+        let k = desktop(move w, .Line(0), 820.0)
+        let first = page_id().child("stopped").child("in").child("body").index(0).child("do")
+        k.does(.Activate { id: first.child("fold link").child("fold") })
+        assert k.s.open == ["body a82e3b46-a0b3-4aa8-86c3-87f44a414fa6"]
+        assert k.reach(first.child("send")) && k.reach(first.child("fold link").child("fold"))
+        assert k.reach(page_id().child("stopped").child("in").child("body").index(0).child("slab").child("copy"))
+        k.key(.Enter)
+        assert k.s.clip.starts_with("{\"orderNumber\"")
+        k.does(.Activate { id: first.child("send") })
+        assert k.s.notice == "Back in the queue."
+    }
+}
+
+test "a pick that is gone draws an empty page" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Line(99), 600.0)
+        k.s.pick = .House(Place { town: 0, house: 99 })
+        k.look()
+        k.key(.Escape)
+        assert k.s.pick == .Nothing
+    }
+}
+
+test "a press on the bar doesn't reach what is scrolled under it" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Line(1), 600.0)
+        let send = rule_button(0)
+        assert k.reach(send)
+        let r = k.w.rect_of(send) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        k.does(.Wheel { x: 1150.0, y: 300.0, dy: r.y - 10.0 })
+        k.does(.Down { x: r.x + 5.0, y: 20.0 })
+        k.does(.Up { x: r.x + 5.0, y: 20.0 })
+        assert k.s.pick == .Nothing && k.s.notice.is_empty()
+    }
+}
+
+test "two hundred rules are drawn some at a time, and approved all at once" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = fixture()
+        for i in 0..200 { w.lines[1].contract.fields.push(rule("extra_$i", "extra_$i", "confirm", false)) }
+        put_on_disk(mut w, t.path())?
+        let k = desktop(move w, .Line(1), 600.0)
+        assert k.w.rect_of(rule_button(39)).is_some() && k.w.rect_of(rule_button(40)).is_none()
+        k.does(.Activate { id: page_id().child("rules").child("in").child("body").child("rules more link").child("rules more") })
+        assert k.w.rect_of(rule_button(79)).is_some() && k.w.rect_of(rule_button(80)).is_none()
+        k.does(.Activate { id: page_id().child("rules").child("in").child("body").child("all") })
+        assert [o.clone() for o in k.s.open if o.starts_with("approved ")].len() == 218
+    }
+}

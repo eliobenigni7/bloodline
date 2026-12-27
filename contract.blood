@@ -1,0 +1,30 @@
+/// The contract of one integration: a JSON file a person can read, correct and approve, and the only thing the process that
+/// moves the data obeys. What to do to a value comes from a closed list of steps, never from free text.
+namespace bloodline
+
+/// One case of a `map` step. `is` may be `*`, for whatever no other case names.
+@derive(std.Json, Eq)
+pub struct Case { is: str, then: str }
+
+/// One thing done to a value:
+/// `const` (`arg` is the JSON value to send; the rule has no source), `default` (`arg` is the JSON value used when the source is
+/// missing, null or empty), `text`, `number`, `scale` (multiplies exactly by the decimal `arg`), `round` (to `arg` decimals,
+/// halves away from zero), `fixed` (number to text with exactly `arg` decimals), `multiply`, `add` and `subtract` (all sources, in
+/// order, exactly; first step only; nothing when one is missing), `trim`, `lower`, `upper`, `join` (all sources with `arg` between, skipping empty ones), `map` (`cases`),
+/// `first_word`, `rest_words`, `date` (the day of an ISO moment: as written, or as `arg` says, such as
+/// `dd/mm/yyyy` or `dd/mm/yyyy Europe/Rome`), `unix_to_iso` and `iso_to_unix` (`arg` is `s` or
+/// `ms`), `first` (item of a list), `count` (items of a list), `sum` (numbers of a list).
+@derive(std.Json, Eq)
+pub struct Step { op: str, arg: str = "", cases: Vec<Case> = [] }
+
+/// How one destination value is filled. `status` is `ok` (sent), `confirm` (a person still has to say yes: not sent) or `empty`
+/// (left out). Steps run in order on the first source, or on all when one puts them together. `kind` is the `Sort` of the destination value in lower case.
+@derive(std.Json, Eq)
+pub struct Rule { to: str, status: str, required: bool, kind: str, from: Vec<str> = [], steps: Vec<Step> = [], why: str = "", seen: Vec<str> = [] }
+
+@derive(std.Json, Eq)
+pub struct End { app: str, type: str, method: str = "", url: str = "" }
+
+/// `port` is where the process listens, on this computer only.
+@derive(std.Json, Eq)
+pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, fields: Vec<Rule> }

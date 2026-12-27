@@ -1,0 +1,4 @@
+cal https://github.com/calcom/cal.com.git f54cedca20f59de526c432f06d26e26ecd71b9ee
+formbricks https://github.com/formbricks/formbricks.git 2925cf6e69cfa2db0ccf50a669270013dddd7c5a
+plane https://github.com/makeplane/plane.git 6f1405541db8882ba343e8cf428ad1f56568735c
+documenso https://github.com/documenso/documenso.git 1af80278910157ec04783552cfeafd2ce017fbad

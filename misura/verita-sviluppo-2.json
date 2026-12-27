@@ -1,0 +1,843 @@
+{
+ "integrazioni": [
+  {
+   "nome": "Prenotazione confermata in Cal: crea in Documenso il documento da firmare",
+   "da": {
+    "app": "cal",
+    "tipo": "EventPayloadType",
+    "file": "packages/features/webhooks/lib/sendPayload.ts"
+   },
+   "a": {
+    "app": "documenso",
+    "tipo": "ZCreateDocumentMutationSchema",
+    "file": "packages/api/v1/schema.ts"
+   },
+   "campi": {
+    "title": {
+     "da": [
+      "title",
+      "eventTitle"
+     ]
+    },
+    "externalId": {
+     "da": [
+      "uid",
+      "bookingId"
+     ],
+     "nota": "bookingId è un numero: convertire in stringa"
+    },
+    "recipients[].name": {
+     "da": [
+      "attendees[].name",
+      "organizer.name"
+     ],
+     "nota": "il firmatario è il partecipante; l'organizzatore solo se firma anche lui"
+    },
+    "recipients[].email": {
+     "da": [
+      "attendees[].email",
+      "organizer.email"
+     ],
+     "nota": "il firmatario è il partecipante; l'organizzatore solo se firma anche lui"
+    },
+    "meta.subject": {
+     "da": [
+      "title",
+      "eventTitle"
+     ]
+    },
+    "meta.message": {
+     "da": [
+      "description",
+      "eventDescription"
+     ]
+    },
+    "meta.timezone": {
+     "da": [
+      "attendees[].timeZone",
+      "organizer.timeZone"
+     ],
+     "nota": "valore unico: prendere il primo partecipante"
+    },
+    "meta.language": {
+     "da": [
+      "attendees[].language.locale",
+      "attendees[].locale"
+     ],
+     "nota": "valore unico, ridurre alle lingue supportate da Documenso"
+    },
+    "formValues": {
+     "da": [
+      "responses",
+      "userFieldsResponses",
+      "customInputs"
+     ],
+     "nota": "appiattire {label,value} in chiave: valore, con i nomi dei campi del PDF"
+    },
+    "folderId": {
+     "da": [],
+     "nota": "configurazione"
+    },
+    "recipients[].role": {
+     "da": [],
+     "nota": "costante"
+    },
+    "recipients[].signingOrder": {
+     "da": []
+    },
+    "meta.dateFormat": {
+     "da": []
+    },
+    "meta.redirectUrl": {
+     "da": []
+    },
+    "meta.signingOrder": {
+     "da": []
+    },
+    "meta.allowDictateNextSigner": {
+     "da": []
+    },
+    "meta.typedSignatureEnabled": {
+     "da": []
+    },
+    "meta.uploadSignatureEnabled": {
+     "da": []
+    },
+    "meta.drawSignatureEnabled": {
+     "da": []
+    },
+    "meta.distributionMethod": {
+     "da": []
+    },
+    "meta.emailSettings.recipientSigningRequest": {
+     "da": []
+    },
+    "meta.emailSettings.recipientRemoved": {
+     "da": []
+    },
+    "meta.emailSettings.recipientSigned": {
+     "da": []
+    },
+    "meta.emailSettings.documentPending": {
+     "da": []
+    },
+    "meta.emailSettings.documentCompleted": {
+     "da": []
+    },
+    "meta.emailSettings.documentDeleted": {
+     "da": []
+    },
+    "meta.emailSettings.ownerDocumentCompleted": {
+     "da": []
+    },
+    "meta.emailSettings.ownerRecipientExpired": {
+     "da": []
+    },
+    "meta.emailSettings.ownerDocumentCreated": {
+     "da": []
+    },
+    "authOptions.globalAccessAuth": {
+     "da": []
+    },
+    "authOptions.globalActionAuth": {
+     "da": []
+    },
+    "attachments[].label": {
+     "da": []
+    },
+    "attachments[].data": {
+     "da": []
+    },
+    "attachments[].type": {
+     "da": []
+    }
+   }
+  },
+  {
+   "nome": "Risposte del modulo di prenotazione Cal importate come risposta di sondaggio Formbricks",
+   "da": {
+    "app": "cal",
+    "tipo": "BookingOutput_2024_08_13",
+    "file": "packages/platform/types/bookings/2024-08-13/outputs/booking.output.ts"
+   },
+   "a": {
+    "app": "formbricks",
+    "tipo": "ZResponseInput",
+    "file": "apps/web/modules/api/v2/management/responses/types/responses.ts"
+   },
+   "campi": {
+    "createdAt": {
+     "da": [
+      "createdAt"
+     ],
+     "nota": "stringa ISO in data"
+    },
+    "updatedAt": {
+     "da": [
+      "updatedAt"
+     ],
+     "nota": "stringa ISO in data"
+    },
+    "singleUseId": {
+     "da": [
+      "uid"
+     ],
+     "nota": "facoltativo: utile come chiave contro i doppioni"
+    },
+    "language": {
+     "da": [
+      "attendees[].language"
+     ],
+     "nota": "valore unico: primo partecipante"
+    },
+    "data": {
+     "da": [
+      "bookingFieldsResponses"
+     ],
+     "nota": "rinominare le chiavi: slug del campo in ID della domanda"
+    },
+    "variables": {
+     "da": [
+      "metadata"
+     ],
+     "nota": "facoltativo: solo per le chiavi dichiarate come variabili del sondaggio"
+    },
+    "userId": {
+     "da": [
+      "attendees[].email"
+     ],
+     "nota": "identificativo esterno della persona: primo partecipante"
+    },
+    "surveyId": {
+     "da": [],
+     "nota": "configurazione: ID di Formbricks"
+    },
+    "displayId": {
+     "da": []
+    },
+    "finished": {
+     "da": [],
+     "nota": "costante: true"
+    },
+    "endingId": {
+     "da": []
+    },
+    "ttc": {
+     "da": []
+    },
+    "meta.source": {
+     "da": [],
+     "nota": "costante"
+    },
+    "meta.url": {
+     "da": []
+    },
+    "meta.userAgent.browser": {
+     "da": []
+    },
+    "meta.userAgent.os": {
+     "da": []
+    },
+    "meta.userAgent.device": {
+     "da": []
+    },
+    "meta.country": {
+     "da": []
+    },
+    "meta.action": {
+     "da": []
+    }
+   }
+  },
+  {
+   "nome": "Richiesta arrivata nell'intake di Plane registrata come feedback in Formbricks",
+   "da": {
+    "app": "plane",
+    "tipo": "IntakeIssueSerializer",
+    "file": "apps/api/plane/api/serializers/intake.py"
+   },
+   "a": {
+    "app": "formbricks",
+    "tipo": "ZV3FeedbackRecordCreateBodyFields",
+    "file": "apps/web/app/api/v3/feedbackRecords/lib/schemas.ts"
+   },
+   "campi": {
+    "source_type": {
+     "da": [
+      "source",
+      "external_source"
+     ],
+     "nota": "facoltativo: altrettanto corretta una costante"
+    },
+    "submission_id": {
+     "da": [
+      "id",
+      "issue",
+      "issue_detail.id"
+     ]
+    },
+    "value_text": {
+     "da": [
+      "issue_detail.description_stripped",
+      "issue_detail.description_html",
+      "issue_detail.name"
+     ],
+     "nota": "dall'HTML togliere i tag"
+    },
+    "user_id": {
+     "da": [
+      "source_email",
+      "created_by",
+      "issue_detail.created_by"
+     ],
+     "nota": "l'email di chi ha scritto; in mancanza l'utente Plane"
+    },
+    "source_id": {
+     "da": [
+      "issue",
+      "id",
+      "issue_detail.id",
+      "external_id"
+     ]
+    },
+    "source_name": {
+     "da": [
+      "issue_detail.name"
+     ],
+     "nota": "facoltativo: nome leggibile del ticket, oppure una costante"
+    },
+    "collected_at": {
+     "da": [
+      "created_at",
+      "issue_detail.created_at"
+     ]
+    },
+    "metadata": {
+     "da": [
+      "extra"
+     ],
+     "nota": "facoltativo: contesto libero"
+    },
+    "field_id": {
+     "da": [],
+     "nota": "costante"
+    },
+    "field_type": {
+     "da": [],
+     "nota": "costante: text"
+    },
+    "value_number": {
+     "da": []
+    },
+    "value_boolean": {
+     "da": []
+    },
+    "value_date": {
+     "da": []
+    },
+    "value_id": {
+     "da": []
+    },
+    "language": {
+     "da": []
+    },
+    "field_group_id": {
+     "da": []
+    },
+    "field_group_label": {
+     "da": []
+    },
+    "field_label": {
+     "da": [],
+     "nota": "costante"
+    }
+   }
+  },
+  {
+   "nome": "Scadenza di firma di un documento Documenso messa a calendario tramite Cal",
+   "da": {
+    "app": "documenso",
+    "tipo": "ZWebhookPayloadSchema",
+    "file": "packages/lib/types/webhook-payload.ts"
+   },
+   "a": {
+    "app": "cal",
+    "tipo": "CreateUnifiedCalendarEventInput",
+    "file": "apps/api/v2/src/modules/cal-unified-calendars/inputs/create-unified-calendar-event.input.ts"
+   },
+   "campi": {
+    "title": {
+     "da": [
+      "payload.title",
+      "payload.documentMeta.subject"
+     ]
+    },
+    "start.time": {
+     "da": [
+      "payload.recipients[].expiresAt"
+     ],
+     "nota": "data in stringa ISO 8601"
+    },
+    "start.timeZone": {
+     "da": [
+      "payload.documentMeta.timezone"
+     ],
+     "nota": "il webhook oggi lo valorizza sempre con Etc/UTC"
+    },
+    "end.time": {
+     "da": [
+      "payload.recipients[].expiresAt"
+     ],
+     "nota": "data in stringa ISO 8601, aggiungendo una durata"
+    },
+    "end.timeZone": {
+     "da": [
+      "payload.documentMeta.timezone"
+     ],
+     "nota": "il webhook oggi lo valorizza sempre con Etc/UTC"
+    },
+    "description": {
+     "da": [
+      "payload.documentMeta.message",
+      "payload.documentMeta.subject"
+     ]
+    },
+    "attendees[].email": {
+     "da": [
+      "payload.recipients[].email"
+     ]
+    },
+    "attendees[].name": {
+     "da": [
+      "payload.recipients[].name"
+     ]
+    }
+   }
+  },
+  {
+   "nome": "Sondaggio di qualifica Formbricks completato: prenota la chiamata in Cal",
+   "da": {
+    "app": "formbricks",
+    "tipo": "ZResponse",
+    "file": "packages/types/responses.ts"
+   },
+   "a": {
+    "app": "cal",
+    "tipo": "CreateBookingInput_2024_08_13",
+    "file": "packages/platform/types/bookings/2024-08-13/inputs/create-booking.input.ts"
+   },
+   "campi": {
+    "start": {
+     "da": [
+      "data"
+     ],
+     "nota": "dalla risposta alla domanda sulla data; convertire in ISO 8601 UTC"
+    },
+    "attendee.name": {
+     "da": [
+      "contactAttributes",
+      "data"
+     ],
+     "nota": "estrarre la chiave giusta dalla mappa"
+    },
+    "attendee.timeZone": {
+     "da": [
+      "meta.timezone"
+     ]
+    },
+    "attendee.phoneNumber": {
+     "da": [
+      "contactAttributes",
+      "data"
+     ],
+     "nota": "estrarre la chiave giusta dalla mappa; formato internazionale"
+    },
+    "attendee.language": {
+     "da": [
+      "language",
+      "meta.locale"
+     ],
+     "nota": "ridurre alle lingue supportate da Cal"
+    },
+    "attendee.email": {
+     "da": [
+      "contactAttributes",
+      "data"
+     ],
+     "nota": "estrarre la chiave giusta dalla mappa"
+    },
+    "bookingFieldsResponses": {
+     "da": [
+      "data"
+     ],
+     "nota": "rinominare le chiavi: ID della domanda in slug del campo"
+    },
+    "metadata": {
+     "da": [
+      "id",
+      "surveyId",
+      "contact.id",
+      "variables"
+     ],
+     "nota": "facoltativo: riferimenti alla risposta di origine, valori in stringa"
+    },
+    "guests": {
+     "da": [
+      "data"
+     ],
+     "nota": "facoltativo: solo se il sondaggio chiede gli ospiti"
+    },
+    "eventTypeId": {
+     "da": [],
+     "nota": "configurazione"
+    },
+    "eventTypeSlug": {
+     "da": [],
+     "nota": "configurazione"
+    },
+    "username": {
+     "da": [],
+     "nota": "configurazione"
+    },
+    "teamSlug": {
+     "da": [],
+     "nota": "configurazione"
+    },
+    "organizationSlug": {
+     "da": [],
+     "nota": "configurazione"
+    },
+    "meetingUrl": {
+     "da": []
+    },
+    "location": {
+     "da": [],
+     "nota": "unione di oggetti o stringa, trattata come foglia unica"
+    },
+    "lengthInMinutes": {
+     "da": []
+    },
+    "routing.responseId": {
+     "da": [],
+     "nota": "è l'ID di un modulo di instradamento di Cal, non della risposta Formbricks"
+    },
+    "routing.teamMemberIds": {
+     "da": []
+    },
+    "routing.teamMemberEmail": {
+     "da": []
+    },
+    "routing.skipContactOwner": {
+     "da": []
+    },
+    "routing.crmAppSlug": {
+     "da": []
+    },
+    "routing.crmOwnerRecordType": {
+     "da": []
+    },
+    "emailVerificationCode": {
+     "da": []
+    },
+    "rrHostSubsetIds": {
+     "da": []
+    }
+   }
+  },
+  {
+   "nome": "Nuovo progetto Plane: genera da modello Documenso il documento di avvio da far firmare al responsabile",
+   "da": {
+    "app": "plane",
+    "tipo": "IProject",
+    "file": "packages/types/src/project/projects.ts"
+   },
+   "a": {
+    "app": "documenso",
+    "tipo": "ZGenerateDocumentFromTemplateMutationSchema",
+    "file": "packages/api/v1/schema.ts"
+   },
+   "campi": {
+    "title": {
+     "da": [
+      "name"
+     ]
+    },
+    "externalId": {
+     "da": [
+      "id",
+      "identifier"
+     ]
+    },
+    "recipients[].email": {
+     "da": [
+      "project_lead.email"
+     ],
+     "nota": "project_lead può arrivare come solo ID: in tal caso leggere l'utente"
+    },
+    "recipients[].name": {
+     "da": [
+      "project_lead.display_name",
+      "project_lead.first_name",
+      "project_lead.last_name"
+     ],
+     "nota": "nome e cognome vanno uniti"
+    },
+    "meta.subject": {
+     "da": [
+      "name"
+     ]
+    },
+    "meta.message": {
+     "da": [
+      "description"
+     ]
+    },
+    "meta.timezone": {
+     "da": [
+      "timezone"
+     ]
+    },
+    "formValues": {
+     "da": [
+      "name",
+      "description",
+      "identifier"
+     ],
+     "nota": "facoltativo: valori per i campi del PDF, uno per chiave"
+    },
+    "prefillFields[].value": {
+     "da": [
+      "name",
+      "description",
+      "identifier"
+     ],
+     "nota": "facoltativo: un elemento per ogni campo del modello da precompilare"
+    },
+    "folderId": {
+     "da": [],
+     "nota": "configurazione"
+    },
+    "recipients[].id": {
+     "da": [],
+     "nota": "ID del destinatario nel modello Documenso"
+    },
+    "recipients[].signingOrder": {
+     "da": []
+    },
+    "meta.language": {
+     "da": []
+    },
+    "meta.dateFormat": {
+     "da": []
+    },
+    "meta.redirectUrl": {
+     "da": []
+    },
+    "meta.signingOrder": {
+     "da": []
+    },
+    "meta.allowDictateNextSigner": {
+     "da": []
+    },
+    "meta.typedSignatureEnabled": {
+     "da": []
+    },
+    "meta.uploadSignatureEnabled": {
+     "da": []
+    },
+    "meta.drawSignatureEnabled": {
+     "da": []
+    },
+    "meta.distributionMethod": {
+     "da": []
+    },
+    "meta.emailSettings.recipientSigningRequest": {
+     "da": []
+    },
+    "meta.emailSettings.recipientRemoved": {
+     "da": []
+    },
+    "meta.emailSettings.recipientSigned": {
+     "da": []
+    },
+    "meta.emailSettings.documentPending": {
+     "da": []
+    },
+    "meta.emailSettings.documentCompleted": {
+     "da": []
+    },
+    "meta.emailSettings.documentDeleted": {
+     "da": []
+    },
+    "meta.emailSettings.ownerDocumentCompleted": {
+     "da": []
+    },
+    "meta.emailSettings.ownerRecipientExpired": {
+     "da": []
+    },
+    "meta.emailSettings.ownerDocumentCreated": {
+     "da": []
+    },
+    "authOptions.globalAccessAuth": {
+     "da": []
+    },
+    "authOptions.globalActionAuth": {
+     "da": []
+    },
+    "prefillFields[].id": {
+     "da": [],
+     "nota": "ID del campo nel modello Documenso"
+    },
+    "prefillFields[].type": {
+     "da": []
+    },
+    "prefillFields[].label": {
+     "da": []
+    },
+    "prefillFields[].placeholder": {
+     "da": []
+    }
+   }
+  },
+  {
+   "nome": "Riunione Cal terminata: crea in Plane l'attività di seguito",
+   "da": {
+    "app": "cal",
+    "tipo": "MeetingEndedDTO",
+    "file": "packages/features/webhooks/lib/dto/types.ts"
+   },
+   "a": {
+    "app": "plane",
+    "tipo": "IssueSerializer",
+    "file": "apps/api/plane/api/serializers/issue.py"
+   },
+   "campi": {
+    "name": {
+     "da": [
+      "booking.title",
+      "booking.eventType.title"
+     ]
+    },
+    "description_html": {
+     "da": [
+      "booking.description"
+     ],
+     "nota": "testo semplice in HTML"
+    },
+    "start_date": {
+     "da": [
+      "booking.startTime",
+      "booking.endTime"
+     ],
+     "nota": "data e ora ridotte alla sola data"
+    },
+    "target_date": {
+     "da": [
+      "booking.endTime"
+     ],
+     "nota": "facoltativo: data e ora ridotte alla sola data, eventualmente più un margine"
+    },
+    "external_id": {
+     "da": [
+      "booking.id",
+      "bookingId"
+     ],
+     "nota": "numero in stringa"
+    },
+    "assignees": {
+     "da": [
+      "booking.user.email"
+     ],
+     "nota": "cercare in Plane l'ID dell'utente con questa email; è una lista"
+    },
+    "state": {
+     "da": [
+      "booking.status"
+     ],
+     "nota": "facoltativo: tabella di conversione verso l'ID di uno stato del progetto"
+    },
+    "labels": {
+     "da": [
+      "booking.eventType.title"
+     ],
+     "nota": "facoltativo: cercare o creare l'etichetta e usarne l'ID"
+    },
+    "id": {
+     "da": [],
+     "nota": "sola lettura"
+    },
+    "created_at": {
+     "da": [],
+     "nota": "sola lettura"
+    },
+    "updated_at": {
+     "da": [],
+     "nota": "sola lettura"
+    },
+    "created_by": {
+     "da": [],
+     "nota": "sola lettura"
+    },
+    "updated_by": {
+     "da": [],
+     "nota": "sola lettura"
+    },
+    "deleted_at": {
+     "da": [],
+     "nota": "sola lettura"
+    },
+    "project": {
+     "da": [],
+     "nota": "sola lettura: è nell'indirizzo"
+    },
+    "workspace": {
+     "da": [],
+     "nota": "sola lettura: è nell'indirizzo"
+    },
+    "sequence_id": {
+     "da": [],
+     "nota": "sola lettura"
+    },
+    "completed_at": {
+     "da": [],
+     "nota": "sola lettura"
+    },
+    "archived_at": {
+     "da": [],
+     "nota": "sola lettura"
+    },
+    "parent": {
+     "da": []
+    },
+    "point": {
+     "da": []
+    },
+    "estimate_point": {
+     "da": []
+    },
+    "description_binary": {
+     "da": []
+    },
+    "priority": {
+     "da": []
+    },
+    "sort_order": {
+     "da": []
+    },
+    "is_draft": {
+     "da": []
+    },
+    "external_source": {
+     "da": [],
+     "nota": "costante"
+    },
+    "type": {
+     "da": []
+    },
+    "type_id": {
+     "da": []
+    }
+   }
+  }
+ ]
+}

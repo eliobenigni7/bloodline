@@ -1,0 +1,1555 @@
+/// Reads the data types and routes an app declares, straight from its source.
+namespace bloodline
+
+/// `ty` is the declared type as space-separated tokens, such as `Address [ ]` or `string | null`.
+/// `doc` is what the code says about the field: its comment, `help_text`, `description` or `.describe()`.
+pub struct Field { name: str, ty: str, file: str, line: u64, doc: str = "", optional: bool = false }
+
+/// `from_types` are the declarations this one extends; `alias` is what a `type X = ..` stands for.
+/// `only` lists the inherited fields it keeps, as `'a 'b`, when not all.
+/// `params` are its type parameters, or those of the function that `makes` a schema.
+pub struct Decl {
+    name: str
+    file: str
+    line: u64
+    fields: Vec<Field> = []
+    from_types: Vec<str> = []
+    alias: str = ""
+    choice: bool = false
+    only: str = ""
+    params: Vec<str> = []
+    doc: str = ""
+    makes: bool = false
+}
+
+pub struct Route { verb: str, path: str, file: str, line: u64 }
+
+/// A type an endpoint takes in (`out` false) or gives back.
+pub struct Use { out: bool, ty: str, file: str, line: u64 }
+
+/// `imports` says where a file gets a name from: `file name` to a path, without extension.
+/// `calls` are constants made by calling something that may or may not return a schema.
+pub struct App {
+    decls: Vec<Decl>
+    routes: Vec<Route>
+    by_name: Map<str, Vec<u64>>
+    imports: Map<str, str>
+    uses: Vec<Use> = []
+    calls: Vec<Decl> = []
+}
+
+pub fn App.new() -> App { App { decls: [], routes: [], by_name: Map.new(), imports: Map.new() } }
+
+pub fn App.add(mut a: App, move d: Decl) {
+    a.by_name.push_entry(d.name.clone(), a.decls.len())
+    a.decls.push(move d)
+}
+
+/// `made` counts the inline types named so far; `texts` are the file's own string constants; `zod` is what it calls zod.
+/// `scope` holds the type parameters of the declaration being read.
+struct Cur {
+    toks: Vec<Tok>
+    at: u64 = 0
+    file: str
+    src: str
+    notes: Map<u64, Note>
+    made: Map<str, u64>
+    texts: Map<str, str>
+    zod: str = "z"
+    scope: Vec<str> = []
+}
+
+fn Cur.new(src: str, python: bool, file: str) -> Cur {
+    let Lexed { toks, notes, .. } = lex(src, python)
+    Cur { toks: move toks, file: file.clone(), src: src.clone(), notes: move notes, made: Map.new(), texts: Map.new() }
+}
+fn Cur.is(c: Cur, ahead: u64, text: str) -> bool { c.at_is(c.at + ahead, text) }
+fn Cur.at_is(c: Cur, i: u64, text: str) -> bool {
+    i < c.toks.len() && c.toks[i].kind != .Text && c.toks[i].text == text && c.toks[i].kind != .Line
+}
+fn Cur.word(c: Cur, ahead: u64) -> str { c.word_at(c.at + ahead) }
+fn Cur.word_at(c: Cur, i: u64) -> str {
+    if i < c.toks.len() && c.toks[i].kind == .Word { c.toks[i].text.clone() } else { "" }
+}
+fn Cur.kind(c: Cur) -> Kind { if c.at < c.toks.len() { c.toks[c.at].kind } else { .Line } }
+fn Cur.is_text(c: Cur, i: u64) -> bool { i < c.toks.len() && c.toks[i].kind == .Text }
+fn Cur.line(c: Cur) -> u64 { if c.at < c.toks.len() { c.toks[c.at].line } else { 0 } }
+fn Cur.more(c: Cur) -> bool { c.at < c.toks.len() }
+fn Cur.skip_lines(mut c: Cur) { c.at = c.solid(c.at) }
+/// Moves past the current token, or the whole group that it opens.
+fn Cur.step(mut c: Cur) { c.at = c.group_end(c.at) }
+
+/// The first position from `i` on that isn't a line break.
+fn Cur.solid(c: Cur, i: u64) -> u64 {
+    let k = i
+    while k < c.toks.len() && c.toks[k].kind == .Line { k += 1 }
+    k
+}
+
+/// The last part of the dotted name at `i`: `Order` in `schemas.Order`.
+fn Cur.dotted(c: Cur, i: u64) -> u64 {
+    let k = i
+    while c.at_is(k + 1, ".") && !c.word_at(k).is_empty() { k += 2 }
+    k
+}
+
+/// 1 when the token at `i` opens a bracket, -1 when it closes one, else 0.
+fn Cur.turn(c: Cur, i: u64) -> i64 {
+    if i >= c.toks.len() || c.toks[i].kind != .Mark { return 0 }
+    match c.toks[i].text { "(" | "[" | "{" => 1, ")" | "]" | "}" => -1, _ => 0 }
+}
+
+/// The position after the token at `i`, or after the bracketed group that it opens.
+fn Cur.group_end(c: Cur, i: u64) -> u64 {
+    let depth: i64 = 0
+    let k = i
+    while k < c.toks.len() {
+        depth += c.turn(k)
+        k += 1
+        if depth <= 0 { return k }
+    }
+    k
+}
+
+/// Names an inline type after its owner; a second one under the same owner gets a number.
+fn Cur.fresh(mut c: Cur, of: str) -> str {
+    // A field may be called `"two words"`; a type is one token.
+    let owner = std.text.join(of.split_whitespace(), "_")
+    let n = c.made.get(owner) ?? 0
+    c.made.insert(owner.clone(), n + 1)
+    if n == 0 { owner.clone() } else { "${owner}~$n" }
+}
+
+/// An inline type as its owner mentions it: with the type parameters it may use.
+fn Cur.applied(c: Cur, name: str) -> str { if c.scope.is_empty() { name.clone() } else { "$name < ${std.text.join(c.scope, " , ")} >" } }
+
+priv fn put(mut out: str, t: str) {
+    if !out.is_empty() { out.push(" ") }
+    out.push(t)
+}
+
+/// A string literal as one type token, whatever it contains.
+fn quoted(t: str) -> str { "'${std.text.join(t.split_whitespace(), "_")}" }
+
+/// Adds the current token to a type.
+fn Cur.copy_to(c: Cur, mut out: str) {
+    if c.kind() == .Text { put(mut out, quoted(c.toks[c.at].text)) } else if c.kind() != .Line { put(mut out, c.toks[c.at].text) }
+}
+
+/// What an expression says: the type it stands for and its description.
+/// `injected` marks a value the framework supplies, such as FastAPI's `Depends(..)`.
+struct Said { ty: str, doc: str = "", injected: bool = false }
+
+/// `a | b` in brackets, so that what follows applies to the whole of it.
+fn whole(ty: str) -> str { if ty.contains(" | ") || ty.contains(" & ") { "( $ty )" } else { ty.clone() } }
+
+fn may_be_null(ty: str) -> bool {
+    for p in split_top(ty, "|") { if p is "null" | "undefined" | "None" { return true } }
+    ty.starts_with("Optional [") || ty.starts_with("typing . Optional [") || ty.starts_with("t . Optional [")
+}
+
+// ---- Descriptions ----
+
+const DOC_MAX: u64 = 200
+
+/// One line of plain text, not cut inside a character.
+fn plain(s: str) -> str {
+    let flat = std.text.join(s.split_whitespace(), " ")
+    flat[0..flat.floor_char_boundary(std.num.min(flat.len(), DOC_MAX))].trim()
+}
+
+/// Comments written for tools rather than for people.
+const TOOL_NOTES: [str; 11] = ["eslint", "oxlint", "tslint", "prettier-", "biome-", "istanbul", "noqa", "type: ignore", "pragma", "pylint", "fmt:"]
+
+/// The words of a comment, without its markers and `@tags`.
+fn comment_text(raw: str) -> str {
+    let out = ""
+    for l in raw.lines() {
+        let t = l.trim_bytes { b => b == '/' || b == '*' || b == '#' || b == '=' || b == '-' || b == '!' || b <= ' ' }
+        let text = std.text.strip_prefix(t, "@description ") ?? t
+        if text.starts_with("@") { break }
+        let tool = false
+        for n in TOOL_NOTES { if text.starts_with(n) { tool = true } }
+        if !tool { put(mut out, text) }
+    }
+    plain(out)
+}
+
+/// The comment that ends on `line`; `own` when it must have nothing before it.
+fn Cur.note(c: Cur, line: u64, own: bool) -> str {
+    if c.notes.get_view(line) is .Some(n) { if n.own || !own { return comment_text(c.src[n.from..n.to]) } }
+    ""
+}
+
+/// What is `said` about the tokens from `from` up to `to`, else the comment before them, directly above, or after them.
+/// What shares its line with something else has only the comments on its own side.
+fn Cur.doc(c: Cur, said: str, from: u64, to: u64) -> str {
+    if !said.is_empty() || from >= c.toks.len() { return said.clone() }
+    let i = from
+    while i > 0 && (c.word_at(i - 1) is "export" | "default" | "declare" | "readonly") { i -= 1 }
+    if i == 0 || c.toks[i - 1].kind == .Line {
+        let line = c.toks[i].line
+        let doc = c.note(line, true)
+        if doc.is_empty() && bare_above(c.toks, i) { doc = c.note(line - 1, true) }
+        if !doc.is_empty() { return doc }
+    }
+    let k = std.num.min(to, c.toks.len())
+    let last = if k > 0 { c.toks[k - 1].line } else { 0 }
+    while c.at_is(k, ",") || c.at_is(k, ";") { k += 1 }
+    if k >= c.toks.len() || c.toks[k].kind == .Line { c.note(last, false) } else { "" }
+}
+
+/// The text that starts at `i`: a literal, several joined ones, or a string constant of this file.
+fn Cur.text_at(c: Cur, i: u64) -> str {
+    let out = ""
+    let k = i
+    while k < c.toks.len() {
+        if c.toks[k].kind == .Line {
+            // Only an open bracket, a `+` or more text carries on below.
+            let next = c.solid(k)
+            let open = k > i && (c.at_is(k - 1, "(") || c.at_is(k - 1, "+"))
+            if !open && !c.at_is(next, "+") && !(c.is_text(next) && c.toks[next - 1].indent > 0) { break }
+        } else if c.toks[k].kind == .Text {
+            out.push(c.toks[k].text)
+        } else if c.toks[k].kind == .Word {
+            // A prefix such as `f".."`, or a helper around the text such as `dedent(..)`, else a constant.
+            if !c.is_text(k + 1) && !c.at_is(k + 1, "(") && !c.at_is(k + 1, ".") {
+                out.push(c.texts.get(c.toks[k].text) ?? "")
+                break
+            }
+        } else if !c.at_is(k, "(") && !c.at_is(k, "+") && !c.at_is(k, ".") {
+            break
+        }
+        k += 1
+    }
+    out.replace("\\n", " ").replace("\\", "")
+}
+
+/// The position of the value given as `name = ..` or `name: ..` between two positions, the least nested one.
+/// Deeper than `({ .. })` it is about something else.
+fn Cur.named(c: Cur, from: u64, to: u64, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let depth: i64 = 0
+    let least: i64 = 3
+    for k in from..to {
+        depth += c.turn(k)
+        if depth < least && c.at_is(k, name) && (c.at_is(k + 1, "=") || c.at_is(k + 1, ":")) {
+            found = .Some(c.solid(k + 2))
+            least = depth
+        }
+    }
+    found
+}
+
+/// Whether `name = value` is given there, or `'name': value` for something else to pass on.
+fn Cur.given(c: Cur, from: u64, to: u64, name: str, value: str) -> bool {
+    if c.named(from, to, name) is .Some(k) { return c.at_is(k, value) }
+    for k in from..to { if c.is_text(k) && c.toks[k].text == name && c.at_is(k + 1, ":") && c.at_is(k + 2, value) { return true } }
+    false
+}
+
+fn Cur.described(c: Cur, from: u64, to: u64) -> str {
+    for name in ["description", "help_text", "comment"] {
+        if c.named(from, to, name) is .Some(k) { return plain(c.text_at(k)) }
+    }
+    ""
+}
+
+// ---- TypeScript ----
+
+/// No header of a function or call is longer, in tokens: keeps unclosed ones from being read over and over.
+const FAR: u64 = 2000
+
+/// Reads `< A , B extends C = D >` and returns the names; does nothing elsewhere.
+fn ts_params(mut c: Cur) -> Vec<str> {
+    let out: Vec<str> = []
+    if !c.is(0, "<") { return out }
+    let depth: u64 = 0
+    let expect = false
+    let end = c.at + FAR
+    while c.more() && c.at < end {
+        if c.is(0, "<") {
+            depth += 1
+            expect = depth == 1
+        } else if c.is(0, ">") && !c.at_is(c.at - 1, "=") {
+            depth -= 1
+            if depth == 0 {
+                c.at += 1
+                break
+            }
+        } else if c.is(0, ",") {
+            expect = depth == 1
+        } else if expect && c.kind() == .Word && !c.is(0, "const") {
+            out.push(c.word(0))
+            expect = false
+        }
+        c.step()
+    }
+    out
+}
+
+/// Reads `{ [K in keyof T]?: .. }` as `T` and `{ [key: string]: .. }` as a map. Empty when it is neither.
+fn ts_mapped(mut c: Cur) -> str {
+    let i = c.solid(c.at + 1)
+    while c.at_is(i, "readonly") || c.at_is(i, "-") || c.at_is(i, "+") { i += 1 }
+    if !c.at_is(i, "[") { return "" }
+    let close = c.group_end(i)
+    let of = ""
+    if c.at_is(i + 2, "in") {
+        if !c.at_is(i + 3, "keyof") {
+            of = "Record"
+        } else {
+            for k in (i + 4)..(close - 1) {
+                if c.at_is(k, "as") { break }
+                if c.toks[k].kind != .Line { put(mut of, c.toks[k].text) }
+            }
+            if c.at_is(close, "?") { of = "Partial < $of >" }
+        }
+    } else if c.at_is(i + 2, ":") {
+        // Only a map when nothing else is declared beside the index.
+        let end = c.group_end(c.at) - 1
+        let k = close
+        while k < end && c.toks[k].kind != .Line && !c.at_is(k, ";") && !c.at_is(k, ",") { k = c.group_end(k) }
+        if c.at_is(k, ";") || c.at_is(k, ",") { k += 1 }
+        if c.solid(k) >= end { of = "Record" }
+    }
+    if !of.is_empty() { c.step() }
+    of
+}
+
+/// Reads a type expression; an inline `{ .. }` becomes a declaration named after its owner.
+fn ts_type(mut c: Cur, mut app: App, owner: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let last = "="
+    while c.more() {
+        let t = c.toks[c.at].text.clone()
+        if c.kind() == .Line {
+            let from = c.at
+            c.skip_lines()
+            let joins = (last is "|" | "&" | "=" | "?" | ":" | "extends") || c.is(0, "|") || c.is(0, "&") || c.is(0, "?") || c.is(0, ":")
+            if depth == 0 && !joins {
+                c.at = from
+                return out
+            }
+            continue
+        }
+        if c.kind() == .Text {
+            put(mut out, quoted(t))
+        } else if t == "{" {
+            let mapped = ts_mapped(mut c)
+            if mapped.is_empty() {
+                let name = c.fresh(owner)
+                let line = c.line()
+                let fields = ts_body(mut c, mut app, name)
+                app.add(Decl { name: name.clone(), file: c.file.clone(), line, fields: move fields, params: c.scope.clone() })
+                mapped = c.applied(name)
+            }
+            put(mut out, mapped)
+            last = "}"
+            continue
+        } else {
+            let closes = t == ")" || t == "]" || (t == ">" && last != "=")
+            if depth == 0 && (closes || t == ";" || t == "," || t == "}" || (t == "=" && !c.is(1, ">"))) { return out }
+            if t == "(" || t == "<" || t == "[" { depth += 1 }
+            if closes { depth -= 1 }
+            put(mut out, t)
+        }
+        last = t
+        c.at += 1
+    }
+    out
+}
+
+/// Whether nothing but functions, or their absence, fits a type: that is behaviour, not data.
+fn is_function(ty: str) -> bool {
+    let found = false
+    for p in split_top(ty, "|") {
+        if p is "null" | "undefined" { continue }
+        found = (p.starts_with("(") || p.starts_with("<") || p.starts_with("new (")) && p.contains(") = >")
+        if !found { return false }
+    }
+    found
+}
+
+/// Adds the field named at token `at`, unless it holds a function. `from` is where the member starts, decorators included.
+fn ts_field(c: Cur, ty: str, from: u64, at: u64, optional: bool, said: str, mut fields: Vec<Field>) {
+    if is_function(ty) { return }
+    fields.push(Field { name: c.toks[at].text.clone(), ty: ty.clone(), file: c.file.clone(), line: c.toks[at].line, doc: c.doc(said, from, c.at), optional: optional || may_be_null(ty) })
+}
+
+/// Reads `{ name?: type; .. }`, starting at `{`.
+fn ts_body(mut c: Cur, mut app: App, owner: str) -> Vec<Field> {
+    let fields: Vec<Field> = []
+    c.at += 1
+    while c.more() && !c.is(0, "}") {
+        if c.is(0, "readonly") && !c.is(1, ":") && !c.is(1, "?") {
+            c.at += 1
+        } else if c.kind() == .Word || c.kind() == .Text {
+            let at = c.at
+            c.at += 1
+            let optional = c.is(0, "?")
+            if optional { c.at += 1 }
+            if c.is(0, ":") {
+                c.at += 1
+                let ty = ts_type(mut c, mut app, "$owner.${c.toks[at].text}")
+                ts_field(c, ty, at, at, optional, "", mut fields)
+            }
+        } else {
+            c.step()
+        }
+    }
+    c.at += 1
+    fields
+}
+
+/// Reads the fields of `class X { .. }`, starting at `{`: not its methods, statics or private state.
+fn ts_class(mut c: Cur, mut app: App, owner: str) -> Vec<Field> {
+    let fields: Vec<Field> = []
+    let end = c.group_end(c.at) - 1
+    c.at += 1
+    loop {
+        c.skip_lines()
+        if c.at >= end { break fields }
+        // Decorators: `@ApiProperty({ description: "..", required: false }) @IsOptional()`.
+        let from = c.at
+        while c.is(0, "@") {
+            c.at = c.dotted(c.at + 1) + 1
+            if c.is(0, "(") { c.step() }
+            c.skip_lines()
+        }
+        let to = c.at
+        let hidden = false
+        while (c.word(0) is "public" | "private" | "protected" | "static" | "readonly" | "declare" | "abstract" | "override" | "async" | "get" | "set")
+            && (!c.word(1).is_empty() || c.is_text(c.at + 1)) {
+            if c.word(0) is "private" | "protected" | "static" { hidden = true }
+            c.at += 1
+        }
+        let at = c.at
+        let named = at < end && (c.kind() == .Word || c.kind() == .Text)
+        if !c.is(0, ";") { c.step() }
+        let optional = c.is(0, "?")
+        if optional || c.is(0, "!") { c.at += 1 }
+        if named && c.is(0, ":") {
+            c.at += 1
+            let ty = ts_type(mut c, mut app, "$owner.${c.toks[at].text}")
+            for k in from..to { if c.word_at(k) is "IsOptional" | "ApiPropertyOptional" { optional = true } }
+            optional = optional || c.is(0, "=") || c.given(from, to, "required", "false") || c.given(from, to, "nullable", "true")
+            if !hidden { ts_field(c, ty, from, at, optional, c.described(from, to), mut fields) }
+        }
+        // What is left: a default, or the parameters and the body of a method.
+        while c.at < end && !c.is(0, ";") && c.kind() != .Line { c.step() }
+        if c.is(0, ";") { c.at += 1 }
+        continue()
+    }
+}
+
+/// Reads the arguments of a call, starting at `(`, and returns the types of those that can be schemas.
+fn zod_args(mut c: Cur, mut app: App, owner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    c.at += 1
+    while c.more() && !c.is(0, ")") {
+        if c.is(0, "[") {
+            c.at += 1
+        } else if !c.word(0).is_empty() {
+            let ty = zod_type(mut c, mut app, owner).ty
+            // `kinds.options[0]`
+            if c.is(0, "[") { c.step() }
+            // The parameter of `x => ..` is no schema.
+            if !(c.is(0, "=") && c.is(1, ">")) { out.push(ty) }
+        } else {
+            c.step()
+        }
+    }
+    c.at += 1
+    out
+}
+
+/// The type of `z.name(..)`, starting after `name`.
+fn zod_call(mut c: Cur, mut app: App, owner: str, name: str) -> str {
+    let simple = match name {
+        "string" | "email" | "url" | "uuid" | "cuid" | "cuid2" | "ulid" | "nanoid" | "guid" | "iso" | "templateLiteral" => "string"
+        "number" | "int" | "int32" | "uint32" | "int64" | "float32" | "float64" | "bigint" => "number"
+        "boolean" | "stringbool" => "boolean"
+        "date" => "Date"
+        "enum" | "nativeEnum" | "literal" => "'choice"
+        "record" | "map" | "partialRecord" => "Record"
+        "null" | "undefined" | "void" => "null"
+        _ => if c.is(0, "(") { "" } else { "unknown" }
+    }
+    if !simple.is_empty() {
+        if c.is(0, "(") { c.step() }
+        return simple
+    }
+    if name is "object" | "strictObject" | "looseObject" { return zod_object(mut c, mut app, owner) }
+    let args = zod_args(mut c, mut app, owner)
+    if args.is_empty() { return "unknown" }
+    let last = args[args.len() - 1].clone()
+    match name {
+        "array" | "set" => "${whole(args[0])} [ ]"
+        "union" | "discriminatedUnion" | "xor" => std.text.join(args, " | ")
+        "intersection" => "${whole(args[0])} & ${whole(last)}"
+        "optional" | "nullable" | "nullish" => "$last | null"
+        "preprocess" | "lazy" => last
+        _ => "unknown"
+    }
+}
+
+/// Reads a zod expression such as `z.array(item).optional()`: the type it describes and its description.
+fn zod_type(mut c: Cur, mut app: App, owner: str) -> Said {
+    let said = Said { ty: "" }
+    c.skip_lines()
+    let name = c.word(0)
+    c.at += 1
+    if name == c.zod {
+        c.at = c.solid(c.at) + 1
+        if c.is(0, "coerce") { c.at = c.solid(c.solid(c.at + 1) + 1) }
+        let call = c.word(0)
+        c.at += 1
+        said.ty = zod_call(mut c, mut app, owner, call)
+    } else {
+        // `schemas.link` is `link`; `link.optional()` is not `optional`.
+        while c.is(0, ".") && !c.word(1).is_empty() && !c.is(2, "(") && !c.is(2, "<") && !c.is(1, "shape") {
+            name = c.word(1)
+            c.at += 2
+        }
+        if c.at_is(c.solid(c.at), "?") && !c.is(1, ".") {
+            c.at = c.solid(c.at) + 1
+            return zod_type(mut c, mut app, owner)
+        }
+        said.ty = name.clone()
+        if c.is(0, "(") {
+            let args = zod_args(mut c, mut app, owner)
+            if !args.is_empty() { said.ty = "$name < ${std.text.join(args, " , ")} >" }
+        }
+    }
+    loop {
+        let from = c.at
+        c.skip_lines()
+        if !c.is(0, ".") {
+            c.at = from
+            break said
+        }
+        c.at = c.solid(c.at + 1)
+        let call = c.word(0)
+        c.at += 1
+        if call == "shape" && c.is(0, ".") {
+            // `other.shape.name`: the type of one field elsewhere.
+            said.ty = "${whole(said.ty)} [ ${quoted(c.word(1))} ]"
+            c.at += 2
+        }
+        if c.is(0, "(") {
+            let end = c.group_end(c.at)
+            zod_method(mut c, mut app, owner, call, mut said)
+            c.at = end
+        }
+        continue()
+    }
+}
+
+/// Applies `.call(..)` to a type, starting at `(`.
+fn zod_method(mut c: Cur, mut app: App, owner: str, call: str, mut said: Said) {
+    let open = c.at
+    let end = c.group_end(open)
+    let ty = whole(said.ty)
+    if call == "array" {
+        said.ty = "$ty [ ]"
+    } else if call is "optional" | "nullish" | "nullable" | "default" | "prefault" | "catch" {
+        if !may_be_null(said.ty) { said.ty.push(" | null") }
+    } else if call is "extend" | "safeExtend" | "merge" | "and" {
+        said.ty = "$ty & ${whole(zod_object(mut c, mut app, owner))}"
+    } else if call == "or" {
+        said.ty.push(" | ${zod_object(mut c, mut app, owner)}")
+    } else if call == "keyof" {
+        said.ty = "'choice"
+    } else if call is "pick" | "omit" | "partial" | "deepPartial" | "required" {
+        let names = ""
+        for k in open..end {
+            if c.is_text(k) || !c.word_at(k).is_empty() && !c.at_is(k, "true") { put(mut names, quoted(c.toks[k].text)) }
+        }
+        let wrapper = match call { "pick" => "Pick", "omit" => "Omit", "required" => "Required", _ => "Partial" }
+        said.ty = if names.is_empty() { "$wrapper < $ty >" } else { "$wrapper < $ty , $names >" }
+    } else if call == "describe" {
+        said.doc = plain(c.text_at(open))
+    } else if call == "meta" || call == "openapi" {
+        let doc = c.described(open, end)
+        if !doc.is_empty() { said.doc = doc }
+    }
+}
+
+/// Reads `({ name: schema, ..other.shape })` or `(other)`, starting at `(`.
+fn zod_object(mut c: Cur, mut app: App, owner: str) -> str {
+    let end = c.group_end(c.at)
+    c.at = c.solid(c.at + 1)
+    let ty = if c.is(0, "{") { zod_fields(mut c, mut app, owner) } else { zod_type(mut c, mut app, owner).ty }
+    c.at = end
+    ty
+}
+
+/// Reads `{ name: schema, ..other.shape }` into a declaration and returns its name.
+fn zod_fields(mut c: Cur, mut app: App, owner: str) -> str {
+    let name = c.fresh(owner)
+    let d = Decl { name: name.clone(), file: c.file.clone(), line: c.line(), params: c.scope.clone() }
+    c.at = c.solid(c.at + 1)
+    while c.more() && !c.is(0, "}") {
+        let at = c.at
+        let line = c.line()
+        let key = if c.kind() == .Word || c.kind() == .Text { c.toks[c.at].text.clone() } else { "" }
+        if c.is(0, ".") && c.is(1, ".") && c.is(2, ".") {
+            c.at += 3
+            d.from_types.push(zod_type(mut c, mut app, "$name~").ty.clone())
+        } else if !key.is_empty() && c.is(1, ":") {
+            c.at += 2
+            let said = zod_type(mut c, mut app, "$owner.$key")
+            d.fields.push(Field { name: key, optional: may_be_null(said.ty), ty: said.ty.clone(), file: c.file.clone(), line, doc: c.doc(said.doc, at, c.at) })
+        } else if !key.is_empty() && (c.is(1, ",") || c.at_is(c.solid(c.at + 1), "}")) {
+            // `{ email }` stands for `{ email: email }`.
+            d.fields.push(Field { name: key.clone(), ty: key, file: c.file.clone(), line, doc: c.doc("", at, at + 1) })
+        }
+        while c.more() && !c.is(0, ",") && !c.is(0, "}") { c.step() }
+        while c.is(0, ",") || (c.more() && c.kind() == .Line) { c.at += 1 }
+    }
+    c.at += 1
+    app.add(move d)
+    c.applied(name)
+}
+
+/// The first method called on the name that starts here: `extend` in `schemas.link.extend(..)`.
+fn Cur.method(c: Cur) -> str {
+    if c.word(0).is_empty() { return "" }
+    let i = c.at + 1
+    while c.at_is(i, ".") && !c.at_is(i + 2, "(") { i += 2 }
+    if c.at_is(i, "(") { i = c.group_end(i) }
+    i = c.solid(i)
+    if c.at_is(i, ".") { c.word_at(c.solid(i + 1)) } else { "" }
+}
+
+/// Whether a zod expression starts here: `z. ..`, or `other.extend(..)` and the like.
+fn looks_like_schema(c: Cur) -> bool {
+    if c.is(0, c.zod) { return c.at_is(c.solid(c.at + 1), ".") }
+    (c.method() is "extend" | "safeExtend" | "merge" | "pick" | "omit" | "partial" | "required" | "optional" | "nullable" | "nullish"
+        | "describe" | "refine" | "superRefine" | "strict" | "loose" | "passthrough" | "openapi")
+}
+
+/// A function whose result is a schema, such as `(item) => z.object({ list: z.array(item) })`, read from its parameters.
+fn ts_maker(mut c: Cur, mut app: App, name: str) {
+    let from = c.at
+    let line = c.line()
+    let _ = ts_params(mut c)
+    if c.is(0, "(") {
+        let close = c.group_end(c.at) - 1
+        let params: Vec<str> = []
+        c.at += 1
+        while c.solid(c.at) < close {
+            c.skip_lines()
+            params.push(c.word(0))
+            while c.at < close && !c.is(0, ",") { c.step() }
+            c.at += 1
+        }
+        c.at = close + 1
+        if c.is(0, ":") {
+            while c.more() && c.at < close + FAR && !c.is(0, "{") && !c.is(0, "=") && c.kind() != .Line { c.at += 1 }
+        }
+        if c.is(0, "=") && c.is(1, ">") { c.at = c.solid(c.at + 2) }
+        if c.is(0, "{") {
+            let end = c.group_end(c.at)
+            c.at += 1
+            while c.at < end && !c.is(0, "return") { c.step() }
+            c.at = std.num.min(c.at + 1, end)
+            // `let schema = z.string(); .. return schema`
+            let returned = c.word(0)
+            if !returned.is_empty() && !looks_like_schema(c) {
+                for k in close..end { if c.at_is(k, returned) && c.at_is(k + 1, "=") {
+                    c.at = c.solid(k + 2)
+                    break
+                } }
+            }
+        }
+        if looks_like_schema(c) {
+            c.scope = params.filter { p => !p.is_empty() }
+            let alias = zod_type(mut c, mut app, "$name~").ty
+            c.scope = []
+            app.add(Decl { name: name.clone(), file: c.file.clone(), line, alias, params: move params, makes: true })
+        }
+    }
+    // The body is still to be read for what it declares.
+    c.at = from + 1
+}
+
+/// Reads `const name = ..` from after the `=`; `at` is where the `const` stands.
+fn ts_const(mut c: Cur, mut app: App, name: str, at: u64) {
+    let line = c.toks[at].line
+    c.skip_lines()
+    let first = c.solid(c.at + 1)
+    let decl = Decl { name: name.clone(), file: c.file.clone(), line }
+    let shape = c.is(0, "{") && c.at_is(first + 1, ":") && c.at_is(first + 2, c.zod) && c.at_is(c.solid(first + 3), ".")
+    if c.kind() == .Text {
+        c.texts.insert(name.clone(), c.text_at(c.at))
+        // `typeof STATUS_OK` is a type with one value.
+        if name == std.text.upper(name) {
+            decl.choice = true
+            app.add(move decl)
+        }
+    } else if shape || looks_like_schema(c) {
+        let said = if shape { Said { ty: zod_fields(mut c, mut app, "$name~") } } else { zod_type(mut c, mut app, "$name~") }
+        decl.alias = said.ty.clone()
+        decl.doc = c.doc(said.doc, at, at)
+        app.add(move decl)
+    } else if (c.is(0, "[") && c.is_text(first)) || (c.is(0, "{") && c.at_is(first + 1, ":") && c.is_text(first + 2)) {
+        // `['a', 'b'] as const` and `{ A: 'a' } as const` list the choices of a type.
+        let end = c.group_end(c.at)
+        if c.at_is(end, "as") && c.at_is(end + 1, "const") {
+            decl.choice = true
+            app.add(move decl)
+        }
+    } else if c.is(0, "(") || c.is(0, "<") {
+        ts_maker(mut c, mut app, name)
+    } else if !c.word(0).is_empty() && c.is(1, "(") && !c.is(0, "async") || c.method() is "and" | "or" | "array" | "exclude" | "extract" | "transform" | "default" | "min" | "max" | "pipe" | "brand" | "strip" | "catchall" {
+        // Many things have such methods; whether this one is a schema shows once everything is read.
+        let from = c.at
+        decl.makes = c.is(1, "(") && at > 0 && c.at_is(at - 1, "export")
+        decl.alias = zod_type(mut c, mut app, "$name~").ty
+        app.calls.push(move decl)
+        c.at = from
+    }
+}
+
+/// Decides what could not be told before every file was read: what in-house field classes hold, and which constants to keep:
+/// those made by a schema function, or by an unknown one that wraps a schema.
+pub fn App.settle(mut app: App) {
+    let known: Map<str, str> = Map.new()
+    for i in 0..app.decls.len() {
+        for j in 0..app.decls[i].fields.len() {
+            if app.decls[i].fields[j].ty.contains("@") { app.decls[i].fields[j].ty = app.made_type(app.decls[i].fields[j].ty, app.decls[i].file, mut known) }
+        }
+        app.decls[i].fields.retain { f => !f.ty.is_empty() }
+    }
+    let calls = std.mem.take(mut app.calls)
+    for d in move calls {
+        let words = d.alias.split_whitespace().filter { t => is_word(t) }
+        let keep = false
+        if words.is_empty() { continue }
+        if app.find(words[0], d.file) is .Some(k) {
+            keep = app.decls[k].makes || (!d.makes && !app.decls[k].alias.is_empty())
+        } else if d.makes && words.len() > 1 {
+            if app.find(words[1], d.file) is .Some(k) { keep = !app.decls[k].alias.is_empty() }
+        }
+        d.makes = false
+        if keep { app.add(move d) }
+    }
+}
+
+/// Where `module` lies, seen from `file`: a path without extension, or the end of one.
+fn module_path(file: str, module: str) -> str {
+    if module.starts_with(".") { return beside(file, module) }
+    // `@/lib/x` is in this app and `@acme/lib/x` in this repository, wherever they start.
+    if module.starts_with("@") || module.starts_with("~/") {
+        if (try module.split_once("/")) is .Ok(p) { return p.after.clone() }
+    }
+    module.clone()
+}
+
+fn beside(file: str, path: str) -> str { std.path.normalize("${std.path.parent(file) ?? "."}/$path").replace("\\", "/") }
+
+fn App.import(mut app: App, file: str, line: u64, path: str, name: str, known_as: str) {
+    // The file may have a type of its own by the name that it changes: see `find_but`.
+    let there = if name == known_as { name.clone() } else { "@$name" }
+    app.imports.insert("$file $there", path.clone())
+    if name != known_as { app.add(Decl { name: known_as.clone(), file: file.clone(), line, alias: there }) }
+}
+
+/// Reads `import { a, type b as c } from ".."` from after `import`.
+fn ts_import(mut c: Cur, mut app: App) {
+    let line = c.line()
+    if c.is(0, "type") { c.at += 1 }
+    // `import zod from "zod"`, `import * as zod from "zod"`
+    let whole_module = if c.is(0, "*") { c.at + 2 } else { c.at }
+    if !c.word_at(whole_module).is_empty() && c.at_is(whole_module + 1, "from") && c.is_text(whole_module + 2) {
+        let module: view str = c.toks[whole_module + 2].text
+        if module == "zod" || module.starts_with("zod/") { c.zod = c.word_at(whole_module) }
+    }
+    if !c.is(0, "{") { return }
+    let k = c.at + 1
+    let end = c.group_end(c.at) - 1
+    c.at = end + 1
+    if !c.is(0, "from") || !c.is_text(c.at + 1) { return }
+    let path = module_path(c.file, c.toks[c.at + 1].text)
+    while k < end {
+        if c.at_is(k, "type") && !c.word_at(k + 1).is_empty() { k += 1 }
+        let name = c.word_at(k)
+        if !name.is_empty() {
+            if c.at_is(k + 1, "as") { k += 2 }
+            if name == "z" { c.zod = c.word_at(k) }
+            app.import(c.file, line, path, name, c.word_at(k))
+        }
+        k += 1
+    }
+}
+
+/// Reads what `owner` extends, up to the body; empty when nothing is extended.
+fn ts_bases(mut c: Cur, mut app: App, owner: str) -> Vec<str> {
+    let bases = ""
+    let depth: u64 = 0
+    let extends = false
+    while c.more() && !(depth == 0 && c.is(0, "{")) {
+        if c.is(0, "{") {
+            put(mut bases, ts_type(mut c, mut app, "$owner~"))
+            continue
+        }
+        if c.is(0, "<") || c.is(0, "(") { depth += 1 }
+        if (c.is(0, ">") && !c.at_is(c.at - 1, "=") || c.is(0, ")")) && depth > 0 { depth -= 1 }
+        if c.is(0, "implements") { extends = false }
+        if extends { c.copy_to(mut bases) }
+        if c.is(0, "extends") && depth == 0 { extends = true }
+        c.at += 1
+    }
+    split_top(bases, ",")
+}
+
+pub fn read_ts(mut app: App, src: str, file: str) {
+    let c = Cur.new(src, false, file)
+    let routes = app.routes.len()
+    // The last `name:` or `const name =`, which names what follows, such as a tRPC procedure.
+    let member = ""
+    while c.more() {
+        if c.kind() != .Word && !c.is(0, ".") {
+            c.at += 1
+            continue
+        }
+        let w = c.word(0)
+        let name = c.word(1)
+        let at = c.at
+        let line = c.line()
+        let next = if w is "interface" | "class" { c.solid(c.at + 2) } else { 0 }
+        if next > 0 && !name.is_empty() && (c.at_is(next, "{") || c.is(2, "<") || c.at_is(next, "extends") || c.at_is(next, "implements")) {
+            c.at += 2
+            let params = ts_params(mut c)
+            c.scope = params.clone()
+            let from_types = ts_bases(mut c, mut app, name)
+            let open = c.at
+            let fields = if w == "class" { ts_class(mut c, mut app, name) } else { ts_body(mut c, mut app, name) }
+            c.scope = []
+            app.add(Decl { name, file: file.clone(), line, fields: move fields, from_types: move from_types, params: move params })
+            // The methods of a class may declare types and routes of their own.
+            if w == "class" { c.at = open + 1 }
+        } else if w == "enum" && !name.is_empty() && c.is(2, "{") {
+            c.at += 2
+            c.step()
+            app.add(Decl { name, file: file.clone(), line, choice: true, doc: c.doc("", at, at) })
+        } else if w == "type" && !name.is_empty() && (c.is(2, "=") || c.is(2, "<")) {
+            c.at += 2
+            let params = ts_params(mut c)
+            c.at = c.solid(c.at) + 1
+            c.scope = params.clone()
+            let alias = ts_type(mut c, mut app, "$name~")
+            c.scope = []
+            app.add(Decl { name, file: file.clone(), line, alias, params: move params, doc: c.doc("", at, at) })
+        } else if w == "import" {
+            c.at += 1
+            ts_import(mut c, mut app)
+        } else if w == "export" && name == "const" && (c.word(2) is "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+            // File-system routing: the folder is the path.
+            app.routes.push(Route { verb: c.word(2), path: "", file: file.clone(), line })
+            c.at += 3
+        } else if w == "const" && !name.is_empty() && (c.is(2, "=") || c.is(2, ":")) {
+            member = name.clone()
+            c.at += 2
+            // `const X: z.ZodType<T> = ..`; the `=` of a `=>` inside that type isn't the one.
+            while c.more() && !(c.is(0, "=") && !c.is(1, ">")) && !c.is(0, ";") { c.step() }
+            c.at += 1
+            ts_const(mut c, mut app, name, at)
+        } else if w == "function" && !name.is_empty() {
+            c.at += 2
+            ts_maker(mut c, mut app, name)
+        } else if w.is_empty() && c.is(2, "(") && (name is "get" | "post" | "put" | "patch" | "delete")
+            && c.is_text(c.at + 3) && c.toks[c.at + 3].text.starts_with("/") {
+            app.routes.push(Route { verb: std.text.lower(name), path: c.toks[c.at + 3].text.clone(), file: file.clone(), line })
+            c.at += 4
+        } else if w.is_empty() && c.is(2, "(") && (name is "input" | "output") {
+            c.at = c.solid(c.at + 3)
+            if looks_like_schema(c) || (!c.word(0).is_empty() && c.is(1, ")")) {
+                let ty = zod_type(mut c, mut app, "$member.$name").ty
+                app.uses.push(Use { out: name == "output", ty, file: file.clone(), line })
+            }
+        } else {
+            if !w.is_empty() && c.is(1, ":") { member = w }
+            c.at += 1
+        }
+    }
+    let route = app.routes.len() > routes || file.contains("/api/")
+    for part in ["route", "controller", "middleware"] { if std.text.lower(file).contains(part) { route = true } }
+    if route { ts_uses(mut c, mut app) }
+}
+
+/// Finds which types a route file takes in and gives back.
+fn ts_uses(mut c: Cur, mut app: App) {
+    let handler = false
+    let i: u64 = 0
+    while i < c.toks.len() {
+        let at = i
+        let w = c.word_at(at)
+        let line = c.toks[at].line
+        i += 1
+        if c.at_is(at, "@") {
+            let what = c.word_at(at + 1)
+            if what is "Get" | "Post" | "Put" | "Patch" | "Delete" { handler = true }
+            // NestJS: `@Body() order: CreateOrder`.
+            if (what is "Body" | "Query" | "Param") && c.at_is(at + 2, "(") {
+                let k = c.solid(c.group_end(at + 2))
+                if c.at_is(k + 1, "?") { k += 1 }
+                c.at = k + 2
+                if c.at_is(k + 1, ":") { app.uses.push(Use { out: false, ty: ts_type(mut c, mut app, "~"), file: c.file.clone(), line }) }
+            }
+            i = at + 2
+        } else if w.is_empty() {
+            continue
+        } else if handler && c.at_is(at + 1, "(") {
+            // The method below `@Get()`: its return type.
+            handler = false
+            c.at = c.group_end(at + 1)
+            if c.is(0, ":") {
+                let ty = ""
+                c.at += 1
+                while c.more() && c.kind() != .Line && !c.is(0, "{") {
+                    c.copy_to(mut ty)
+                    c.at += 1
+                }
+                app.uses.push(Use { out: true, ty, file: c.file.clone(), line })
+            }
+        } else if c.at_is(at + 1, ".") && c.at_is(at + 3, "(") && (c.word_at(at + 2) is "parse" | "safeParse" | "parseAsync" | "safeParseAsync") {
+            // What is parsed tells the way: `parse(await req.json())` comes in, `json(X.parse(order))` goes out.
+            let out = at > 1 && (c.at_is(at - 1, "return") || c.at_is(at - 1, "(") && c.at_is(at - 2, "json"))
+            let into = false
+            for k in (at + 3)..c.group_end(at + 3) {
+                if std.text.lower(c.word_at(k)) is "req" | "request" | "body" | "rawbody" | "params" | "searchparams" | "query" | "formdata" { into = true }
+            }
+            if out != into { app.uses.push(Use { out, ty: w, file: c.file.clone(), line }) }
+        } else if c.at_is(at + 1, "(") && (w.starts_with("validat") || w.contains("Validat")) {
+            // `validateBody(X)`, `zValidator("json", X)`.
+            let k = c.solid(at + 2)
+            while (c.is_text(k) || !c.word_at(k).is_empty()) && (c.at_is(k + 1, ",") || c.at_is(c.solid(k + 1), ")")) {
+                if !c.is_text(k) { app.uses.push(Use { out: false, ty: c.word_at(k), file: c.file.clone(), line }) }
+                k = c.solid(k + 2)
+            }
+        } else if c.at_is(at + 1, "<") && (w.ends_with("Request") || w.ends_with("Response")) {
+            // Express names the parameters first: `Request<Params, Answer, Body>`.
+            let args: Vec<str> = []
+            c.at = at + 1
+            while c.is(0, "<") || c.is(0, ",") {
+                c.at = c.solid(c.at + 1)
+                args.push(ts_type(mut c, mut app, "~"))
+                c.skip_lines()
+            }
+            let n: u64 = if w == "Request" { 2 } else { 0 }
+            if n < args.len() { app.uses.push(Use { out: w.ends_with("Response"), ty: args[n].clone(), file: c.file.clone(), line }) }
+        }
+    }
+}
+
+// ---- Prisma ----
+
+/// Reads `schema.prisma`: the types an app gets from `@prisma/client` are generated from it.
+pub fn read_prisma(mut app: App, src: str, file: str) {
+    let c = Cur.new(src, false, file)
+    while c.more() {
+        let w = c.word(0)
+        if !(w is "model" | "type" | "view" | "enum") || c.word(1).is_empty() || !c.is(2, "{") {
+            c.step()
+            continue
+        }
+        let d = Decl { name: c.word(1), file: file.clone(), line: c.line(), choice: w == "enum" }
+        let end = c.group_end(c.at + 2) - 1
+        c.at += 3
+        while c.at < end && w != "enum" {
+            c.skip_lines()
+            let line = c.line()
+            let from = c.at
+            let name = c.word(0)
+            while c.at < end && c.kind() != .Line { c.step() }
+            let ty = c.word_at(from + 1)
+            if from >= end || name.is_empty() || ty.is_empty() { continue }
+            let optional = c.at_is(from + 2, "?")
+            for k in from..c.at { if c.at_is(k, "@") && (c.word_at(k + 1) is "default" | "updatedAt") { optional = true } }
+            if c.at_is(from + 2, "[") { ty.push(" [ ]") }
+            d.fields.push(Field { name, ty, file: file.clone(), line, doc: c.doc("", from, c.at), optional })
+        }
+        c.at = end + 1
+        app.add(move d)
+    }
+}
+
+// ---- Python ----
+
+/// Reads a type annotation up to what ends it; `inside` brackets a line break doesn't.
+/// Of `Annotated[X, ..]` it keeps `X` and what the rest says about it.
+fn py_type(mut c: Cur, inside: bool) -> Said {
+    let said = Said { ty: "" }
+    let depth: u64 = 0
+    // The depth at which `Literal[` opened: strings in there are values.
+    let literal: u64 = 0
+    while c.more() {
+        let closes = c.is(0, "]") || c.is(0, ")") || c.is(0, "}")
+        if depth == 0 && (closes || (c.kind() == .Line && !inside) || c.is(0, "=") || c.is(0, ",") || c.is(0, ":")) { break }
+        if c.is(0, "Annotated") && c.is(1, "[") {
+            let end = c.group_end(c.at + 1)
+            c.at += 2
+            let inner = py_type(mut c, true)
+            put(mut said.ty, whole(inner.ty))
+            let doc = c.described(c.at, end)
+            said.doc = if doc.is_empty() { inner.doc.clone() } else { doc }
+            said.injected = inner.injected || c.injects(c.at, end)
+            c.at = end
+            continue
+        }
+        if c.is(0, "[") || c.is(0, "(") {
+            depth += 1
+            if literal == 0 && c.at > 0 && c.at_is(c.at - 1, "Literal") { literal = depth }
+        }
+        if c.kind() == .Text && literal == 0 {
+            // A forward reference: the type is written inside the quotes.
+            for t in lex(c.toks[c.at].text, true).toks { if t.kind != .Line { put(mut said.ty, if t.kind == .Text { quoted(t.text) } else { t.text.clone() }) } }
+        } else {
+            c.copy_to(mut said.ty)
+        }
+        if closes {
+            if literal == depth { literal = 0 }
+            depth -= 1
+        }
+        c.at += 1
+    }
+    said
+}
+
+fn Cur.injects(c: Cur, from: u64, to: u64) -> bool {
+    for k in from..to { if c.word_at(k) is "Depends" | "Security" { return true } }
+    false
+}
+
+/// Whether a field given this value (the tokens after its `=`) may be left out.
+fn py_has_default(c: Cur, from: u64, to: u64) -> bool {
+    let start = from
+    while start < to && (c.at_is(start, "(") || c.toks[start].kind == .Line) { start += 1 }
+    if start >= to || c.at_is(start, ".") { return false }
+    let k = c.dotted(start)
+    let column = c.word_at(k) is "mapped_column" | "Column" | "relationship"
+    if !c.at_is(k + 1, "(") || !(column || (c.word_at(k) is "Field" | "field" | "ib" | "Query" | "Body" | "Path" | "Header" | "Form")) {
+        // A default, unless the maker says otherwise: `attr.ib(..)` apart, `JStruct[Address, REQUIRED]`.
+        for i in from..to { if std.text.lower(c.word_at(i)) == "required" { return c.at_is(i + 1, "=") && c.at_is(i + 2, "False") } }
+        return true
+    }
+    for name in ["default", "default_factory", "server_default", "insert_default", "factory"] {
+        if c.named(k, to, name) is .Some(v) { return !c.at_is(v, ".") }
+    }
+    if column { return c.given(k, to, "nullable", "True") }
+    // `Field(None, ..)` gives the default first; `Field(..., ge=0)` and `Field(ge=0)` give none.
+    let first = c.solid(k + 2)
+    !c.at_is(first, ".") && !c.at_is(first, ")") && !c.at_is(first + 1, "=")
+}
+
+/// What Django's own field classes hold, by the end of their name; the first that fits counts.
+const FIELD_TYPES: [(str, str); 13] = [
+    ("FloatField", "float"), ("DecimalField", "float"), ("MoneyField", "float"), ("BooleanField", "bool"), ("DateTimeField", "datetime"), ("DateField", "datetime"),
+    ("ChoiceField", "'choice"), ("DictField", "dict"), ("JSONField", "dict"), ("ListField", "str [ ]"), ("IntegerField", "int"), ("AutoField", "int"), ("Field", "str"),
+]
+
+fn field_type(made: str) -> str {
+    if made is "Field" | "SerializerMethodField" | "PrimaryKeyRelatedField" { return "unknown" }
+    for t in FIELD_TYPES { if made.ends_with(t.0) { return t.1.clone() } }
+    ""
+}
+
+/// The library class, such as `FloatField` or `ModelSerializer`, that `name` is or derives from. Empty when there is none.
+/// `known` keeps the answers, as `file name`.
+fn App.field_base(app: App, name: str, near: str, mut known: Map<str, str>) -> str {
+    if known.lookup("$near $name") is .Some(base) { return base }
+    let base = ""
+    let todo: Vec<(str, str)> = [(name.clone(), near.clone())]
+    // No real class has more ancestors.
+    for _ in 0..30 {
+        let next = todo.pop() ?? ("", "")
+        if app.find(next.0, next.1) is .Some(k) {
+            let d = app.decls[k]
+            if !d.alias.is_empty() && d.alias != next.0 { todo.push((d.alias.clone(), d.file.clone())) }
+            for b in d.from_types {
+                // `serializers . FloatField`
+                let ts = b.split_whitespace()
+                if !ts.is_empty() { todo.push((ts[ts.len() - 1].clone(), d.file.clone())) }
+            }
+        } else if next.0.ends_with("Field") || next.0.ends_with("Serializer") {
+            base = next.0.clone()
+            break
+        }
+    }
+    known.insert("$near $name", base.clone())
+    base
+}
+
+/// Settles `@field < Made A B >`, what a call to `Made` with the classes `A` and `B` holds, now that every class is known.
+/// Empty for `@maybe`, when nothing says that it is a field.
+fn App.made_type(app: App, ty: str, near: str, mut known: Map<str, str>) -> str {
+    let ts = ty.split_whitespace()
+    let at: u64 = 0
+    while at < ts.len() && !(ts[at] is "@field" | "@maybe") { at += 1 }
+    if at == ts.len() { return ty.clone() }
+    let end = at
+    while ts[end] != ">" { end += 1 }
+    let made = ts[at + 2].clone()
+    if ts[at] == "@maybe" && app.find(made, near) is .Some(k) {
+        // `tags = tags_field()`, a function that returns a field.
+        let d = app.decls[k]
+        if d.makes && d.alias.starts_with("@field") { return app.made_type(d.alias, d.file, mut known) }
+    }
+    let base = app.field_base(made, near, mut known)
+    let out = if base.ends_with("Serializer") { made.clone() } else { field_type(base) }
+    if out.is_empty() || (base == made && out == "str") {
+        // An in-house wrapper: `OptionalField(serializer_class=Address)`.
+        for a in ts.view_of()[at + 3..end] {
+            let held = app.field_base(a, near, mut known)
+            if held.ends_with("Serializer") || (out.is_empty() && ts[at] == "@field" && held.is_empty() && app.find(a, near) is .Some(_)) { out = a.clone() } else if !held.is_empty() { out = field_type(held) } else { continue }
+            break
+        }
+    }
+    if out.is_empty() {
+        if ts[at] == "@maybe" { return "" }
+        out = made.clone()
+    }
+    if (out is "str" | "dict") && ts[end - 1] == "'choice" { out = "'choice" }
+    std.text.join([std.text.join(ts.view_of()[0..at].to_vec(), " "), out, std.text.join(ts.view_of()[end + 1..ts.len()].to_vec(), " ")], " ").trim().clone()
+}
+
+/// The field a Django-style call describes: `serializers.CharField(..)` or `Address(many=True)`. No type when it isn't one.
+/// Which class an in-house name stands for shows later: see `made_type`. `child` is set for what a list holds, which is a field whatever its name.
+fn called_type(c: Cur, at: u64, child: bool) -> Said {
+    let k = c.dotted(at)
+    let made = c.word_at(k)
+    if made.is_empty() || !c.at_is(k + 1, "(") { return Said { ty: "" } }
+    let from = k + 1
+    let to = c.group_end(from)
+    // `optional(Address)(many=True)`
+    while c.at_is(to, "(") { to = c.group_end(to) }
+    // A function's own name says nothing: only a field class among its arguments does.
+    let declares = child || made.ends_with("Serializer") || made.ends_with("Field")
+    for w in ["required", "many", "read_only", "write_only", "help_text", "allow_null"] { if c.named(from, to, w) is .Some(_) { declares = true } }
+    if !std.text.is_ascii_upper(made.byte(0)) { declares = false }
+    // What a relation or a column is given first: `ForeignKey("shop.Order", ..)`, `Column(String(50))`.
+    let first = c.solid(from + 1)
+    if made == "Column" && c.is_text(first) { first += 2 }
+    first = c.dotted(first)
+    let target = if c.is_text(first) { c.toks[first].text.clone() } else { c.word_at(first) }
+    if (try std.text.rsplit_once(target, ".")) is .Ok(p) { target = p.after.clone() }
+    // What a string says may be anything.
+    if target.is_empty() || std.bytes.of_str(target).any({ b => !is_word_byte(b) }) { target = "unknown" }
+    let ty = match made {
+        "ListField" | "ListSerializer" => if c.named(from, to, "child") is .Some(v) { "${whole(called_type(c, v, true).ty)} [ ]" } else { "unknown [ ]" }
+        "Column" => target
+        // `@ref` keeps a relation apart from its key: see `@keys`.
+        "OneToOneField" => "@ref < $target >"
+        "ManyToManyField" => "@ref < $target > [ ]"
+        _ => if made.ends_with("ForeignKey") && made != "GenericForeignKey" { "@ref < $target >" } else { "${if declares { "@field" } else { "@maybe" }} < $made${c.classes_in(from, to)} >" }
+    }
+    if c.given(from, to, "many", "True") { ty.push(" [ ]") }
+    let optional = c.given(from, to, "required", "False") || c.named(from, to, "default") is .Some(_)
+    for w in ["allow_null", "null", "blank", "nullable"] { if c.given(from, to, w, "True") { optional = true } }
+    if optional { ty.push(" | None") }
+    Said { ty, doc: c.described(from, to) }
+}
+
+/// The classes a call is given as they are, `A` or `x=a.B`, each after a space, then `'choice` when it is given `choices`.
+fn Cur.classes_in(c: Cur, from: u64, to: u64) -> str {
+    let out = ""
+    let k = c.solid(from + 1)
+    while k < to - 1 {
+        let start = k
+        if c.at_is(k + 1, "=") { k = c.solid(k + 2) }
+        let last = c.dotted(k)
+        let name = c.word_at(last)
+        let after = c.solid(last + 1)
+        if !name.is_empty() && std.text.is_ascii_upper(name.byte(0)) && !c.word_at(start).starts_with("default") && (c.at_is(after, ",") || c.at_is(after, ")")) { out.push(" $name") }
+        while k < to - 1 && !c.at_is(k, ",") { k = c.group_end(k) }
+        k = c.solid(k + 1)
+    }
+    if c.named(from, to, "choices") is .Some(_) { out.push(" 'choice") }
+    out
+}
+
+/// A class being read: its position in `app.decls`, its indent and its body's.
+/// `partial` when none of its keys is required.
+@derive(Copy)
+struct Open { decl: u64, indent: u64, body: Option<u64>, partial: bool }
+
+/// Notes a type named in a request or a response, the Django REST way.
+fn py_uses(mut app: App, c: Cur) {
+    let at = c.at
+    let line = c.line()
+    let w: view str = c.toks[at].text
+    if w == "serializer_class" && c.is(1, "=") {
+        for out in [false, true] { app.uses.push(Use { out, ty: c.word_at(c.dotted(at + 2)), file: c.file.clone(), line }) }
+    } else if w == "data" && c.is(1, "=") && c.is(2, "request") && c.is(3, ".") {
+        // An argument, not a statement: `Order(data=request.data)`, `Order.map(data=request.data)`.
+        let k = at
+        while k > 0 && c.toks[k - 1].kind == .Line { k -= 1 }
+        if k == 0 || !(c.at_is(k - 1, "(") || c.at_is(k - 1, ",")) { return }
+        let depth: i64 = 1
+        while k > 0 && depth > 0 && at - k < FAR {
+            k -= 1
+            depth -= c.turn(k)
+        }
+        while k > 2 && c.at_is(k - 2, ".") && std.text.lower(c.word_at(k - 1)) == c.word_at(k - 1) { k -= 2 }
+        if k > 0 { app.uses.push(Use { out: false, ty: c.word_at(k - 1), file: c.file.clone(), line }) }
+    } else if w == "Response" && c.is(1, "(") && c.at_is(c.dotted(c.solid(at + 2)) + 1, "(") {
+        // `Response(Order(row).data)`
+        let k = c.dotted(c.solid(at + 2))
+        let end = c.group_end(k + 1)
+        if c.at_is(end, ".") && c.at_is(end + 1, "data") { app.uses.push(Use { out: true, ty: c.word_at(k), file: c.file.clone(), line }) }
+    } else if w == "extend_schema" && c.is(1, "(") {
+        let end = c.group_end(at + 1)
+        for name in ["request", "responses"] {
+            if c.named(at, end, name) is .Some(from) {
+                // One serializer, or one for each status: `{200: Order(many=True), 400: Problem()}`.
+                let to = if c.at_is(from, "{") { c.group_end(from) } else { from + 1 }
+                let k = from
+                while k < to {
+                    if c.word_at(k).is_empty() {
+                        k += 1
+                        continue
+                    }
+                    k = c.dotted(k)
+                    app.uses.push(Use { out: name == "responses", ty: c.word_at(k), file: c.file.clone(), line: c.toks[k].line })
+                    k = if c.at_is(k + 1, "(") { c.group_end(k + 1) } else { k + 1 }
+                }
+            }
+        }
+    }
+}
+
+/// Reads `def name(order: Order, ..) -> Answer`, the function below a FastAPI route.
+fn py_handler(mut c: Cur, mut app: App) {
+    let line = c.line()
+    while c.more() && !c.is(0, "(") { c.at += 1 }
+    let end = c.group_end(c.at) - 1
+    c.at += 1
+    while c.at < end {
+        if !c.word(0).is_empty() && c.is(1, ":") {
+            let at = c.line()
+            c.at += 2
+            let said = py_type(mut c, true)
+            let from = c.at
+            while c.at < end && !c.is(0, ",") { c.step() }
+            if !said.injected && !c.injects(from, c.at) { app.uses.push(Use { out: false, ty: said.ty.clone(), file: c.file.clone(), line: at }) }
+        } else {
+            c.step()
+        }
+    }
+    c.at = end + 1
+    if c.is(0, "-") && c.is(1, ">") {
+        c.at += 2
+        app.uses.push(Use { out: true, ty: py_type(mut c, false).ty, file: c.file.clone(), line })
+    }
+}
+
+/// Reads `from a.b import c as d, e` from after `from`.
+fn py_import(mut c: Cur, mut app: App) {
+    let line = c.line()
+    let up = ""
+    while c.is(0, ".") {
+        up.push(if up.is_empty() { "./" } else { "../" })
+        c.at += 1
+    }
+    let module: Vec<str> = []
+    while c.more() && c.kind() != .Line && !c.is(0, "import") {
+        if c.kind() == .Word { module.push(c.word(0)) }
+        c.at += 1
+    }
+    let path = std.text.join(module, "/")
+    if !up.is_empty() { path = beside(c.file, "$up$path") }
+    c.at += 1
+    let bracket = c.is(0, "(")
+    while c.more() && !c.is(0, ")") && (bracket || c.kind() != .Line) {
+        let name = c.word(0)
+        if !name.is_empty() {
+            if c.is(1, "as") { c.at += 2 }
+            app.import(c.file, line, path, name, c.word(0))
+        }
+        c.at += 1
+    }
+}
+
+/// Whether what `Name = ..` stands for can be a type: names, unions and `[..]`, no calls or sums.
+fn is_type_expr(ty: str) -> bool {
+    let before = "["
+    for t in ty.split_whitespace() {
+        if t is "+" | "-" | "*" | "/" | "%" | "{" | "@" | "if" | "for" | "lambda" | "await" | "not" { return false }
+        if t == "(" && !(before is "|" | "[" | "," | "(") { return false }
+        before = t.clone()
+    }
+    !ty.is_empty()
+}
+
+/// Reads the bases of a class from its `(`; `Generic[T]` names its type parameters. True when its keys are all optional.
+fn py_bases(mut c: Cur, mut d: Decl) -> bool {
+    let end = c.group_end(c.at) - 1
+    let partial = false
+    c.at = c.solid(c.at + 1)
+    while c.at < end {
+        if c.is(1, "=") {
+            if c.is(0, "total") && c.is(2, "False") { partial = true }
+        } else {
+            let base = py_type(mut c, true).ty
+            if base.contains("Generic [") || base.contains("Protocol [") {
+                for w in base.split_whitespace() { if is_word(w) && !(w is "Generic" | "Protocol" | "typing") { d.params.push(w.clone()) } }
+            } else if !base.is_empty() {
+                d.from_types.push(base)
+            }
+        }
+        while c.at < end && !c.is(0, ",") { c.step() }
+        c.at = c.solid(c.at + 1)
+    }
+    c.at = end + 1
+    partial
+}
+
+/// `class Meta: model = Order; fields = [..]` gives a ModelSerializer the fields of its model, relations as keys.
+/// They come first, since what a base declares about a field counts more. `extends` when it is a `Meta(Base.Meta)`.
+fn py_meta(c: Cur, mut d: Decl, end: u64, extends: bool) {
+    let model = ""
+    if c.named(c.at, end, "model") is .Some(k) { model = "@keys < ${c.word_at(c.dotted(k))} >" }
+    if model.is_empty() && !extends { return }
+    let bases = std.mem.take(mut d.from_types)
+    for name in ["fields", "exclude"] {
+        if c.named(c.at, end, name) is .Some(k) {
+            let mask = ""
+            let to = k
+            while to < end && c.toks[to].kind != .Line { to = c.group_end(to) }
+            // `[*Base.Meta.fields, "more"]` and `Base.Meta.fields + ["more"]` add to a list; a plain one is all there is.
+            let plain = c.group_end(k) == to
+            for i in k..to {
+                if c.is_text(i) { put(mut mask, quoted(c.toks[i].text)) } else if !c.word_at(i).is_empty() { plain = false }
+                if c.at_is(i, "for") {
+                    mask = ""
+                    break
+                }
+            }
+            if mask == "'__all__" {
+                if !model.is_empty() { d.from_types.push(model.clone()) }
+            } else if !mask.is_empty() {
+                d.from_types.push("${if name == "fields" { "Pick" } else { "Omit" }} < ${if model.is_empty() { "unknown" } else { model.clone() }} , $mask >")
+                if plain && name == "fields" { d.only = mask }
+            }
+        }
+    }
+    d.from_types.append_move(move bases)
+}
+
+/// Reads the names in `[T, U: Base]`, starting at `[`.
+fn py_params(mut c: Cur) -> Vec<str> {
+    let out: Vec<str> = []
+    let end = c.group_end(c.at)
+    c.at += 1
+    while c.at < end {
+        out.push(c.word(0))
+        while c.at < end - 1 && !c.is(0, ",") { c.step() }
+        c.at += 1
+    }
+    out
+}
+
+/// Reads `Name = "text"`, `Name = Annotated[..]`, `Name = A | B` or `type Name[T] = ..`, outside every class.
+fn py_assign(mut c: Cur, mut app: App) {
+    let line = c.line()
+    let typed = c.is(0, "type") && !c.word(1).is_empty()
+    if typed { c.at += 1 }
+    let name = c.word(0)
+    c.at += 1
+    let params: Vec<str> = if typed && c.is(0, "[") { py_params(mut c) } else { [] }
+    if c.is(0, ":") && !c.word(1).is_empty() { c.at = c.dotted(c.at + 1) + 1 }
+    if !c.is(0, "=") || name.is_empty() { return }
+    c.at += 1
+    let made = c.dotted(c.at)
+    if (c.word_at(made) is "enum" | "Enum" | "StrEnum" | "IntEnum") && c.at_is(made + 1, "(") {
+        app.add(Decl { name, file: c.file.clone(), line, choice: true })
+        return
+    }
+    let text = c.text_at(c.at)
+    if !text.is_empty() {
+        c.texts.insert(name, text)
+        return
+    }
+    // An all-capitals name is a constant, not a type.
+    if !typed && (!std.text.is_ascii_upper(name.byte(0)) || name == std.text.upper(name)) { return }
+    if c.is(0, "NewType") && c.is(1, "(") { c.at += 4 }
+    let said = py_type(mut c, false)
+    if is_type_expr(said.ty) && !said.injected {
+        app.add(Decl { name, file: c.file.clone(), line, alias: said.ty.clone(), params: move params, doc: said.doc.clone() })
+    }
+}
+
+pub fn read_py(mut app: App, src: str, file: str) {
+    let c = Cur.new(src, true, file)
+    let prefix = ""
+    let indent: u64 = 0
+    let open: Vec<Open> = []
+    // Set between a decorator and the `def` it is about.
+    let route = false
+    let computed = false
+    // The function being read, outside every class.
+    let maker = ""
+    // The field on the previous logical line, as its class and position.
+    let above: Option<(u64, u64)> = .None
+    while c.more() {
+        if c.kind() == .Line {
+            indent = c.toks[c.at].indent
+            c.at += 1
+            continue
+        }
+        // Here a logical line starts.
+        let line = c.line()
+        let name = c.word(0)
+        while !open.is_empty() && indent <= open[open.len() - 1].indent { open.truncate(open.len() - 1) }
+        let top = open.len()
+        let owner: u64 = 0
+        let in_body = false
+        if top > 0 {
+            if open[top - 1].body is .None { open[top - 1].body = .Some(indent) }
+            in_body = open[top - 1].body == .Some(indent)
+            owner = open[top - 1].decl
+        }
+        let field: Option<Field> = .None
+        if name == "class" && !c.word(1).is_empty() {
+            let d = Decl { name: c.word(1), file: file.clone(), line }
+            c.at += 2
+            if c.is(0, "[") { d.params = py_params(mut c) }
+            let partial = c.is(0, "(") && py_bases(mut c, mut d)
+            for b in d.from_types { if b.ends_with("Enum") || b.ends_with("Choices") { d.choice = true } }
+            if in_body && d.name == "Meta" {
+                let end = c.at
+                while end < c.toks.len() && (c.toks[end].kind != .Line || c.toks[end].indent > indent || c.solid(end) != end + 1) { end += 1 }
+                py_meta(c, mut app.decls[owner], end, !d.from_types.is_empty())
+            }
+            open.push(Open { decl: app.decls.len(), indent, body: .None, partial })
+            app.add(move d)
+        } else if in_body && c.is(1, ":") && !name.is_empty() {
+            let at = c.at
+            c.at += 2
+            let said = py_type(mut c, false)
+            let from = if c.is(0, "=") { c.at + 1 } else { c.at }
+            while c.more() && c.kind() != .Line { c.step() }
+            let doc = c.described(from, c.at)
+            if doc.is_empty() { doc = c.doc(said.doc, at, c.at) }
+            let optional = may_be_null(said.ty) || py_has_default(c, from, c.at) || (open[top - 1].partial && !said.ty.starts_with("Required ["))
+            // `else:` and the like have no type.
+            if !name.starts_with("_") && !said.ty.is_empty() && !said.ty.contains("ClassVar") {
+                field = .Some(Field { name, ty: said.ty.clone(), file: file.clone(), line, doc, optional })
+            }
+        } else if in_body && c.is(1, "=") && !name.is_empty() {
+            let said = called_type(c, c.at + 2, false)
+            if !said.ty.is_empty() {
+                let at = c.at
+                while c.more() && c.kind() != .Line { c.step() }
+                // `ForeignKey("self")` points to the class it is in.
+                let ty = said.ty.replace("< self >", "< ${app.decls[owner].name} >")
+                field = .Some(Field { name, optional: may_be_null(ty), ty, file: file.clone(), line, doc: c.doc(said.doc, at, c.at) })
+            }
+        } else if in_body && c.kind() == .Text {
+            // A string on its own below a field is its docstring.
+            if above is .Some(f) { app.decls[f.0].fields[f.1].doc = plain(c.text_at(c.at)) }
+        } else if c.is(0, "@") {
+            let k = c.dotted(c.at + 1)
+            let verb = c.word_at(k)
+            if verb == "computed_field" { computed = true }
+            let path = c.solid(k + 2)
+            if top == 0 && k > c.at + 1 && c.at_is(k + 1, "(") && c.is_text(path) && (verb is "get" | "post" | "put" | "patch" | "delete") {
+                app.routes.push(Route { verb, path: "$prefix${c.toks[path].text}", file: file.clone(), line })
+                route = true
+                if c.named(k, c.group_end(k + 1), "response_model") is .Some(v) {
+                    let at = c.at
+                    c.at = v
+                    app.uses.push(Use { out: true, ty: py_type(mut c, true).ty, file: file.clone(), line })
+                    c.at = at
+                }
+            }
+        } else if name == "def" || (name == "async" && c.is(1, "def")) {
+            if route { py_handler(mut c, mut app) }
+            if in_body && (computed || name == "def" && c.word(1).starts_with("get_")) {
+                while c.more() && !c.is(0, "(") { c.at += 1 }
+                let called = c.word_at(c.at - 1)
+                c.step()
+                if c.is(0, "-") && c.is(1, ">") {
+                    c.at += 2
+                    let ty = py_type(mut c, false).ty
+                    if !computed {
+                        // `total = SerializerMethodField()` holds what `get_total` returns.
+                        let of = std.text.strip_prefix(called, "get_") ?? ""
+                        for f in mut app.decls[owner].fields { if f.name == of && f.ty.contains(" SerializerMethodField ") { f.ty = ty.clone() } }
+                    } else { field = .Some(Field { name: called, optional: may_be_null(ty), ty, file: file.clone(), line }) }
+                }
+            }
+            route = false
+            computed = false
+            maker = if top == 0 && name == "def" { c.word(1) } else { "" }
+        } else if name == "return" && !maker.is_empty() {
+            let said = called_type(c, c.at + 1, false)
+            if said.ty.starts_with("@field") { app.add(Decl { name: maker.clone(), file: file.clone(), line, alias: said.ty.clone(), makes: true }) }
+        } else if top == 0 && name == "from" {
+            c.at += 1
+            py_import(mut c, mut app)
+        } else if top == 0 && indent == 0 && !name.is_empty() {
+            let at = c.at
+            py_assign(mut c, mut app)
+            c.at = at
+        }
+        above = .None
+        if move field is .Some(f) {
+            above = .Some((owner, app.decls[owner].fields.len()))
+            app.decls[owner].fields.push(f.clone())
+        }
+        // Skip the rest of the logical line.
+        while c.more() && c.kind() != .Line {
+            if c.is(0, "prefix") && c.is(1, "=") && c.is_text(c.at + 2) && c.toks[c.at + 2].text.starts_with("/") { prefix = c.toks[c.at + 2].text.clone() }
+            if c.kind() == .Word { py_uses(mut app, c) }
+            if c.is(0, "[") || c.is(0, "{") { c.step() } else { c.at += 1 }
+        }
+    }
+}
+
+const SKIP: [str; 9] = ["node_modules", "__pycache__", "dist", "build", "venv", "__tests__", "tests", "migrations", "vendor"]
+
+/// Nobody writes a longer source file by hand.
+const MAX_SOURCE: u64 = 8000000
+
+/// Reads every source file under `root`; file names in the result are relative to it.
+pub fn read_app(root: str) -> App needs { std.sys.Fs } fails { std.sys.IoError } { read_part(root, std.u64.MAX)?.0 }
+
+/// The same, looking at `most` files and folders; also says whether that was not all.
+fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let app = App.new()
+    let todo: Vec<str> = [""]
+    let left = most
+    while !todo.is_empty() && left > 0 {
+        let dir = todo.pop() ?? ""
+        // A folder or file below the root that can't be read says nothing. Links are neither `.Dir` nor `.File`.
+        let entries = if dir.is_empty() { std.sys.Fs.list("$root/")? } else { std.sys.Fs.list("$root/$dir") ?? [] }
+        for e in entries {
+            if left == 0 { break }
+            left -= 1
+            let rel = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            let skipped = e.name.starts_with(".") || e.name.contains(".test.") || e.name.contains(".spec.")
+                || e.name.ends_with(".py") && (e.name.starts_with("test_") || e.name == "tests.py" || e.name.ends_with("_test.py"))
+            for s in SKIP { if e.name == s { skipped = true } }
+            if skipped { continue }
+            if e.kind == .Dir {
+                todo.push(rel)
+            } else if e.kind == .File {
+                let ts = e.name.ends_with(".ts") || e.name.ends_with(".tsx") || e.name.ends_with(".mts")
+                let py = e.name.ends_with(".py")
+                if ts || py || e.name.ends_with(".prisma") {
+                    // A file that isn't UTF-8 has no declarations we can read.
+                    let size = if (try std.sys.Fs.stat("$root/$rel")) is .Ok(x) { x.len } else { 0 }
+                    let src = if size > MAX_SOURCE { "" } else { std.bytes.to_str(std.sys.Fs.read("$root/$rel") ?? []) ?? "" }
+                    if ts { read_ts(mut app, src, rel) } else if py { read_py(mut app, src, rel) } else { read_prisma(mut app, src, rel) }
+                }
+            }
+        }
+    }
+    app.settle()
+    (move app, left == 0)
+}

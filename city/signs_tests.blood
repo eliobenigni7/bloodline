@@ -1,0 +1,99 @@
+/// Tests for the signs and the painted names.
+namespace city
+
+test "the gate counts what needs a person" {
+    let l = Line { failed: 2, ..made_line(0, 0, 1, 0) }
+    let rule = bloodline.Rule { to: "a", status: "confirm", required: false, kind: "text", from: [], why: "", seen: [] }
+    l.contract.fields = [rule.clone(), bloodline.Rule { status: "ok", ..rule.clone() }, bloodline.Rule { status: "empty", required: true, ..rule.clone() }, bloodline.Rule { status: "empty", ..rule.clone() }]
+    assert gate_count(l) == 4
+}
+
+test "signs never cover each other and can be clicked" {
+    for made in [made_pair(), made_crowd()] {
+        let w = made.clone()
+        w.lines[0].failed = 137
+        let c = City.new(w)
+        for zoom in [0.0f32, 30.0, 60.0] {
+            let cam = if zoom == 0.0 { c.fit(VIEW) } else { Camera { zoom, ..c.fit(VIEW) } }
+            let all = signs(c, w, cam, VIEW, .Nothing, .Nothing, 0)
+            for i in 0..all.len() { for j in 0..i {
+                let (a, b) = (all[i].clone(), all[j].clone())
+                assert a.x >= b.x + b.w || b.x >= a.x + a.w || a.y >= b.y + b.h || b.y >= a.y + a.h
+            } }
+            for s in all { assert sign_at(all, s.x + s.w * 0.5, s.y + s.h * 0.5) == .Some(s.pick) }
+        }
+        let all = signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, 0)
+        assert all.any({ s => s.board == .Waits && s.text == "137" })
+    }
+}
+
+test "every connected building has its name in the whole city" {
+    let w = made_crowd()
+    let c = City.new(w)
+    let all = signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, 0)
+    for b in c.blocks { assert !b.fixed || all.any({ s => s.pick == .House(b.place) }) }
+}
+
+test "names that can't be painted go on a sign" {
+    let w = World { towns: [made_town("注文管理", [3]), made_town("shop", [3])], lines: [] }
+    let c = City.new(w)
+    assert !c.plots[0].named && c.plots[1].named
+    assert signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, 0).any({ s => s.board == .Plot && s.text == "注文管理" })
+    assert paintable("api-v2_x.y") && !paintable("été")
+    assert shortened("àbcd", 2) == "àb…" && shortened("ab", 2) == "ab"
+}
+
+test "pointing at a building moves no other sign" {
+    let w = made_crowd()
+    let c = City.new(w)
+    let before = signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, 0)
+    let i = c.blocks.find_index({ b => !b.fixed }) ?? 0
+    let after = signs(c, w, c.fit(VIEW), VIEW, .Nothing, .House(c.blocks[i].place), 0)
+    assert after.len() == before.len() + 1
+    for k in 0..before.len() { assert (before[k].x, before[k].y) == (after[k].x, after[k].y) }
+}
+
+test "with room around, no sign covers a gate, an artery or the name of an app" {
+    let w = made_two_pairs()
+    w.lines[1].failed = 21
+    let c = City.new(w)
+    for size in [VIEW, ui.Size { w: 564.0, h: 600.0 }] {
+        let cam = c.fit(size)
+        for s in signs(c, w, cam, size, .Nothing, .Nothing, 0) {
+            for t in c.near.tubes {
+                let g = cam.show(size, t.gate_at.seen())
+                assert !(g.x > s.x && g.x < s.x + s.w && g.y > s.y && g.y < s.y + s.h)
+            }
+            let covered: u64 = 0
+            for b in c.near.busy {
+                let p = cam.show(size, b.0)
+                if b.1 <= 1.0 && p.x > s.x && p.x < s.x + s.w && p.y > s.y && p.y < s.y + s.h { covered += 1 }
+            }
+            assert covered <= 3
+        }
+    }
+}
+
+/// An event sent `tries` times, that is tried again by itself.
+fn made_held(n: u64) -> Vec<Stuck> { [Stuck { key: "k$i", why: "no answer", tries: 2, waiting: true, received_ms: 1, body: "{}" } for i in 0..n] }
+
+priv fn told(c: City, w: World, now: u64) -> Vec<str> { [s.text.clone() for s in signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, now) if s.board != .Name] }
+
+test "events held before a gate are counted on one board and stand still" {
+    let w = made_pair()
+    w.lines[0].stuck = made_held(2)
+    let c = City.new(w)
+    assert told(c, w, 0) == ["2 retrying"]
+    assert gate_count(w.lines[0]) == 0 && !c.moving(0)
+    let still = held_drops(w, c.near, 20.0)
+    assert still.len() == 2
+    c.tell([.Arrived { line: 0, key: "$i" } for i in 0..200], 0)
+    assert told(c, w, 1) == ["200 arrived, 2 retrying"]
+    // Nobody tries them while it isn't running.
+    w.lines[0].live = false
+    assert held_drops(w, c.near, 20.0).is_empty()
+    w.lines[0].live = true
+    w.lines[0].stuck = made_held(MAX_STUCK)
+    let all = signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, 100 * FLIGHT_NS)
+    assert all.any({ s => s.text == "50+ retrying" && s.pick == .Line(0) })
+}
