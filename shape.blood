@@ -5,8 +5,8 @@ namespace bloodline
 pub enum Sort { Text, Number, Flag, Moment, Choice, Unknown }
 
 /// One value a type carries, such as `items[].unit_price`.
-/// `optional` holds when the value, or anything above it, may be left out.
-pub struct Leaf { path: str, sort: Sort, file: str, line: u64, doc: str = "", optional: bool = false }
+/// `optional` holds when the value, or anything above it, may be left out. `choices` are all that a choice may be, or none if they can't be told.
+pub struct Leaf { path: str, sort: Sort, file: str, line: u64, doc: str = "", optional: bool = false, choices: Vec<str> = [] }
 
 /// What a type expression comes down to once names, lists and wrappers are followed.
 /// `names` are the declarations it went through; `own` the ones it stands for: not what they are put together from, nor wrappers such as `Maybe<T>`.
@@ -15,10 +15,14 @@ struct Shape {
     list: bool = false
     optional: bool = false
     doc: str = ""
+    choices: Vec<str> = []
     fields: Vec<Field> = []
     names: Vec<u64> = []
     own: Vec<u64> = []
 }
+
+/// A longer list isn't one that a person goes through.
+const MOST_CHOICES: u64 = 40
 
 /// What following one type may cost, in tokens and fields. Real types take a small part of it.
 const FUEL: u64 = 5000000
@@ -159,7 +163,10 @@ fn merge(mut out: Vec<Field>, more: Vec<Field>) {
 /// Adds what an intersection or a base type brings.
 fn Shape.join(mut s: Shape, more: Shape) {
     merge(mut s.fields, more.fields)
-    if s.sort == .Unknown { s.sort = more.sort }
+    if s.sort == .Unknown {
+        s.sort = more.sort
+        s.choices = more.choices.clone()
+    }
     s.list = s.list || more.list
     if s.doc.is_empty() { s.doc = more.doc.clone() }
 }
@@ -181,6 +188,7 @@ fn either(app: App, ts: [str], parts: Vec<(u64, u64)>, near: str, mut seen: Trai
     let out = Shape {}
     let shapes: Vec<Shape> = []
     let number = false
+    let told = true
     for p in parts {
         if p.1 == p.0 + 1 && (ts[p.0] is "null" | "undefined" | "None" | "never") {
             out.optional = true
@@ -188,6 +196,9 @@ fn either(app: App, ts: [str], parts: Vec<(u64, u64)>, near: str, mut seen: Trai
         }
         let s = shape_of(app, ts[p.0..p.1], near, mut seen)
         if s.fields.is_empty() && s.sort == .Number { number = true }
+        // One member that can be anything, and the others say little.
+        if s.choices.is_empty() { told = false }
+        for x in s.choices { if !out.choices.contains(x) { out.choices.push(x.clone()) } }
         out.optional = out.optional || s.optional
         out.list = out.list || s.list
         if out.sort == .Unknown { out.sort = s.sort }
@@ -197,6 +208,7 @@ fn either(app: App, ts: [str], parts: Vec<(u64, u64)>, near: str, mut seen: Trai
         shapes.push(move s)
     }
     // What may be a plain number is a number, whatever richer forms it also takes.
+    if !told || number || out.choices.len() > MOST_CHOICES { out.choices.clear() }
     if number { return Shape { sort: .Number, ..move out } }
     let place: Map<str, u64> = Map.new()
     let times: Vec<u64> = []
@@ -259,7 +271,8 @@ fn follow(app: App, ts: [str], near: str, mut seen: Trail) -> Shape {
     let ands = cut(ts, "&")
     if ands.len() > 1 { return both(app, ts, ands, near, mut seen) }
     if ts[0] is "|" | "&" | "readonly" | "typeof" { return shape_of(app, ts[1..n], near, mut seen) }
-    if ts[0] == "keyof" || ts[0].starts_with("'") && n == 1 { return Shape { sort: .Choice } }
+    if ts[0] == "keyof" { return Shape { sort: .Choice } }
+    if ts[0].starts_with("'") && n == 1 { return Shape { sort: .Choice, choices: if ts[0] == "'choice" { [] } else { [unquoted(ts[0])] } } }
     if n > 2 && ts[1] == "." {
         // `Kind.Paid` is one of the choices in `Kind`; `schemas.Order` is only an `Order`.
         if app.find(ts[0], near) is .Some(k) { if app.decls[k].choice { return Shape { sort: .Choice } } }
@@ -313,7 +326,12 @@ fn applied(app: App, head: str, args: [str], near: str, mut seen: Trail) -> Shap
     if parts.is_empty() { return named(app, head, [], near, mut seen) }
     let first = args[parts[0].0..parts[0].1]
     match head {
-        "Literal" => return Shape { sort: .Choice }
+        "Literal" => {
+            let choices: Vec<str> = []
+            for p in parts { if p.1 == p.0 + 1 && args[p.0].starts_with("'") { choices.push(unquoted(args[p.0])) } }
+            if choices.len() < parts.len() || choices.len() > MOST_CHOICES { choices.clear() }
+            return Shape { sort: .Choice, choices }
+        }
         "Record" | "Map" | "ReadonlyMap" | "dict" | "Dict" | "Mapping" | "MutableMapping" | "OrderedDict" | "defaultdict" | "DefaultDict" | "Callable" => return Shape {}
         "Array" | "ReadonlyArray" | "Set" | "List" | "list" | "Sequence" | "Iterable" | "set" | "FrozenSet" | "frozenset" | "tuple" | "Tuple" =>
             return Shape { list: true, ..shape_of(app, first, near, mut seen) }
@@ -405,7 +423,7 @@ fn declared(app: App, k: u64, args: [str], near: str, mut seen: Trail) -> Shape 
     if seen.open.contains(k) { return Shape {} }
     let d = app.decls[k]
     seen.spend(d.fields.len())
-    if d.choice { return Shape { sort: .Choice, doc: d.doc.clone(), names: [k], own: [k] } }
+    if d.choice { return Shape { sort: .Choice, doc: d.doc.clone(), choices: if d.choices.len() > MOST_CHOICES { [] } else { d.choices.clone() }, names: [k], own: [k] } }
     let given: Vec<str> = []
     if !d.params.is_empty() {
         for p in cut(args, ",") {
@@ -456,7 +474,7 @@ fn walk(app: App, fields: Vec<Field>, path: str, depth: u64, optional: bool, mut
         let inside = !s.fields.is_empty() && depth < 4 && !again
         // `string | Address` can be filled either way, so both are values.
         if !inside || s.sort != .Unknown {
-            out.push(Leaf { path: at.clone(), sort: s.sort, file: f.file.clone(), line: f.line, doc: if f.doc.is_empty() { s.doc.clone() } else { f.doc.clone() }, optional: may_miss })
+            out.push(Leaf { path: at.clone(), sort: s.sort, file: f.file.clone(), line: f.line, doc: if f.doc.is_empty() { s.doc.clone() } else { f.doc.clone() }, optional: may_miss, choices: s.choices.clone() })
         }
         if inside {
             let before = open.len()

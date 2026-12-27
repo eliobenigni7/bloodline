@@ -1,4 +1,4 @@
-// node demo/test.mjs : connects copies of the two apps as demo/integration/README.md says, and tests real deliveries and failures.
+// node demo/test.mjs : connects copies of the two apps with `bloodline connect`, and tests real deliveries and failures.
 // Uses ports 3001, 8001 and 8787. At the end it stops what it started and deletes the copies.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -9,16 +9,20 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const demo = dirname(fileURLToPath(import.meta.url)), ext = process.platform === 'win32' ? '.exe' : '', exe = join(demo, '..', 'bloodline' + ext), work = mkdtempSync(join(tmpdir(), 'bloodline-demo-'));
-for (const d of ['storefront', 'warehouse', 'integration']) cpSync(join(demo, d), join(work, d), { recursive: true, filter: (f) => !/\.db|__pycache__/.test(f) });
+for (const d of ['storefront', 'warehouse']) cpSync(join(demo, d), join(work, d), { recursive: true, filter: (f) => !/\.db|__pycache__/.test(f) });
 const edit = (file, from, to) => { const t = readFileSync(join(work, file), 'utf8'); assert(t.includes(from), file); writeFileSync(join(work, file), t.replace(from, to)); };
 
-// The only changes to the two apps: two lines on each side.
-cpSync(join(work, 'integration/send-to-bloodline.ts'), join(work, 'storefront/src/send-to-bloodline.ts'));
-edit('storefront/src/orders.ts', "import { randomUUID }", "import { sendToBloodline } from './send-to-bloodline.ts';\nimport { randomUUID }");
-edit('storefront/src/orders.ts', '  await onOrderPaid(order);\n', '  await onOrderPaid(order);\n  await sendToBloodline(order, String(order.id));\n');
-cpSync(join(work, 'integration/once_per_key.py'), join(work, 'warehouse/once_per_key.py'));
-edit('warehouse/main.py', 'import db\n', 'import db\nfrom once_per_key import OncePerKey\n');
-edit('warehouse/main.py', 'lifespan=lifespan)\n', 'lifespan=lifespan)\napp.add_middleware(OncePerKey)\n');
+// The command that a person types, and all the answers it needs when Claude Code isn't on the PATH. It writes the contract and puts the pieces into the two apps.
+const answers = [
+  '',                                                 // the first record that it proposes
+  'orderNumber', '=VR2', 'deliveryMethod', 'ECO', 'PRI', '', 'paidAt', 'Europe/Rome', '', '', '', 'AUT', '', 'upper sku', '1', 'subtotalCents - discountCents', '',
+  '5', 'deliveryAddress.lastName + deliveryAddress.firstName', '7', 'street + houseNumber', '8', 'addressLine2', '11', 'province', '18', 'unitWeightGrams * quantity', '23', 'deliveryNote',
+  '', '', '', '', 'n',                                // that's right, there it answers, no key, write the lines, don't start it yet
+];
+const made = spawnSync(exe, ['connect', 'storefront', 'warehouse', 'integration'], { cwd: work, encoding: 'utf8', input: answers.join('\n') + '\n', env: { SystemRoot: process.env.SystemRoot ?? '' } });
+assert.match(made.stdout, /^Done: every new Order of storefront goes to warehouse/m, made.stdout + made.stderr);
+const rules = (file) => JSON.parse(readFileSync(file, 'utf8')).fields.map((r) => r.status === 'ok' ? [r.to, r.from, r.steps] : [r.to]);
+assert.deepEqual(rules(join(work, 'integration/contract.json')), rules(join(demo, 'integration/contract.json')));
 
 const SHOP = 'http://127.0.0.1:3001', WH = 'http://127.0.0.1:8001', BL = 'http://127.0.0.1:8787', running = new Set();
 const run = (cmd, args, cwd, env = {}) => { const c = spawn(cmd, args, { cwd: join(work, cwd), env: { ...process.env, ...env }, stdio: 'ignore' }); running.add(c); return c; };
@@ -39,6 +43,7 @@ const event = async (o) => (await call(BL + '/status')).body;
 const said = (s) => console.log('ok  ' + s);
 
 try {
+  said(`one command and ${answers.length} answers connect the two apps, with the same rules as demo/integration`);
   let w = warehouse(), b = bloodline(), s = shop();
   await Promise.all([SHOP + '/health', WH + '/health', BL + '/status'].map((u) => until(u, async () => (await fetch(u)).ok)));
 
@@ -81,7 +86,7 @@ try {
   said('40 orders at once: 40 shipments, one per order');
 
   // The warehouse can only create, so for changes something that also takes PUT stands in for it.
-  const puts = [], store = createServer((q, r) => { let t = ''; q.on('data', (d) => { t += d; }).on('end', () => { puts.push(`${q.method} ${q.url} ${JSON.parse(t).driver_notes}`); setTimeout(() => r.writeHead(200).end(), 30); }); });
+  const puts = [], store = createServer((q, r) => { let t = ''; q.on('data', (d) => { t += d; }).on('end', () => { puts.push(`${q.headers.authorization} ${q.method} ${q.url} ${JSON.parse(t).driver_notes}`); setTimeout(() => r.writeHead(200).end(), 30); }); });
   await new Promise((r) => store.listen(0, '127.0.0.1', r));
   process.env.BLOODLINE_UNSENT = join(work, 'changes');
   const { sendToBloodline } = await import(pathToFileURL(join(work, 'integration/send-to-bloodline.ts')).href);
@@ -89,15 +94,16 @@ try {
   await noted('first change');
   await until('a change that POST can\'t deliver', async () => (await event()).counts.failed === was + 1);
   assert.equal((await shipments(late)).length, 1);
+  writeFileSync(join(work, 'integration/key'), 's3cret\n');
   const file = join(work, 'integration/contract.json'), c = JSON.parse(readFileSync(file, 'utf8'));
-  writeFileSync(file, JSON.stringify({ ...c, to: { ...c.to, method: 'PUT', url: `http://127.0.0.1:${store.address().port}/shipments/{client_reference}` } }));
+  writeFileSync(file, JSON.stringify({ ...c, to: { ...c.to, method: 'PUT', url: `http://127.0.0.1:${store.address().port}/shipments/{client_reference}`, auth: 'Authorization: Bearer {key}' } }));
   await new Promise((r) => setTimeout(r, 1000));
   for (let i = 1; i <= 10; i++) await noted(`change ${i}`);
   await until('10 changes', async () => puts.length === 10 && (await event()).counts.pending === 0);
   store.close();
-  assert.deepEqual(puts, Array.from({ length: 10 }, (_, i) => `PUT /shipments/${again.orderNumber} change ${i + 1}`));
+  assert.deepEqual(puts, Array.from({ length: 10 }, (_, i) => `Bearer s3cret PUT /shipments/${again.orderNumber} change ${i + 1}`));
   assert.equal((await event()).counts.failed, was);
-  said('a changed order: never a second shipment by POST; by PUT ten changes arrive in order, and the one that had stopped is gone');
+  said('a changed order: never a second shipment by POST; by PUT ten changes arrive in order, with the key that this address wants, and the one that had stopped is gone');
 
   // A later version of each app, checked before it runs.
   const check = (...a) => { const r = spawnSync(exe, ['check', join(work, 'integration'), ...a], { encoding: 'utf8' }); return [r.status, r.stdout]; };

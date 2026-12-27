@@ -8,6 +8,7 @@ pub struct Unfit { to: str, why: str }
 
 const MAX_BODY: u64 = 1000000
 const MAX_KEY: u64 = 200
+const MAX_KEY_FILE: u64 = 16384
 const MAX_CONTRACT: u64 = 4000000
 
 /// Waits between tries: 1 s, doubling up to 5 minutes. With `MAX_TRIES` they add up to a day.
@@ -264,6 +265,7 @@ pub fn problems(c: Contract) -> Vec<str> {
     if c.format != 1 { out.push("unknown contract format ${c.format}: this version reads format 1") }
     if c.port == 0 { out.push("port must not be 0") }
     if !is_url(c.to.url) { out.push("to.url must be a full http:// or https:// address") }
+    if !c.to.auth.is_empty() && header_of(c.to.auth, "x") is .None { out.push("to.auth must be a header with the place of the key, such as \"Authorization: Bearer {key}\"") }
     if c.at_once == 0 || c.at_once > MAX_AT_ONCE { out.push("at_once must be between 1 and $MAX_AT_ONCE") }
     if c.keep_days > MAX_KEEP_DAYS { out.push("keep_days must be $MAX_KEEP_DAYS at most, or 0 to keep everything") }
     if !is_one(c.to.method, "POST PUT PATCH") { out.push("to.method must be POST, PUT or PATCH, not \"${c.to.method}\"") }
@@ -324,6 +326,25 @@ fn is_url(s: str) -> bool {
         whole = whole.replace("{$name}", "x")
     }
     !whole.contains("{") && !whole.contains("}") && (try http.parse_url(whole)) is .Ok
+}
+
+/// The name and the value of the header that `auth` describes, with the key in its place.
+fn header_of(auth: str, key: str) -> Option<(str, str)> {
+    let cut = auth.find(":") ?? return .None
+    let name = auth[0..cut].trim()
+    let value = auth[cut + 1..auth.len()].trim()
+    for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '-' { return .None } }
+    for i in 0..value.len() { if value.byte(i) < 32 || value.byte(i) > 126 { return .None } }
+    if name.is_empty() || value.split("{key}").len() != 2 || is_one(std.text.lower(name), "idempotency-key content-type content-length transfer-encoding connection host") { return .None }
+    .Some((name, value.replace("{key}", key)))
+}
+
+/// The key that the destination asks for, or nothing when it isn't there or can't be one.
+fn key_in(dir: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_regular_bounded("$dir/key", MAX_KEY_FILE)?.to_str()? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    let key = text.trim()
+    for i in 0..key.len() { if key.byte(i) < 32 || key.byte(i) > 126 { return "" } }
+    key
 }
 
 /// The destination values that an address asks for: `client_reference` in `http://host/shipments/{client_reference}`.
@@ -920,7 +941,7 @@ fn fault(x: std.json.Value) -> str {
 }
 
 /// One request; redirects aren't followed.
-fn send(to: End, url: str, key: str, body: str) -> Reached needs { http.Client } {
+fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reached needs { http.Client } {
     let method = match to.method {
         "PUT" => http.Method.Put
         "PATCH" => http.Method.Patch
@@ -928,8 +949,13 @@ fn send(to: End, url: str, key: str, body: str) -> Reached needs { http.Client }
     }
     let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
     let request = http.ClientRequest.new(method, url).with_header("Idempotency-Key", key) catch { e => return Reached { status: 0, why: "the key can't be sent: $e" } }
+    if !to.auth.is_empty() {
+        let .Some(h) = header_of(to.auth, secret) else { return Reached { status: 0, why: "to.auth can't be used" } }
+        if secret.is_empty() { return Reached { status: 0, why: "the destination wants a key, and there's none in the file `key` beside contract.json" } }
+        request = request.with_header(h.0, h.1) catch { e => return Reached { status: 0, why: "the key for the destination can't be sent: $e" } }
+    }
     try {
-        let r = http.Client.execute(request.with_json_body(body).with_timeout(limit))?
+        let r = http.Client.execute(request.with_json_body(body.encode()).with_timeout(limit))?
         answered(r.status, r.body)
     } catch {
         http.ClientError.Response { status, body: said, .. } => answered(status, said)
@@ -980,7 +1006,7 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>) needs { http.Cl
             got.why = "this record changed after it was delivered, and POST would make a second one: let contract.json send it with PUT or PATCH to the record's own address"
             log = "changed after delivery"
         } else {
-            got = send(to, address(to.url, body)?, j.key, body.encode())
+            got = send(to, address(to.url, body)?, j.key, key_in(std.text.strip_suffix(path, "/events.db") ?? path), body)
             next = after(got.status, tries)
             log = if got.status == 0 { "no answer" } else { "${got.status}" }
         }
@@ -1174,6 +1200,7 @@ fn usable(dir: str) -> Contract needs { std.sys.Fs } fails { Unusable } {
         std.json.Bad { .. } | std.Malformed { .. } => fail Unusable { why: "$dir/contract.json isn't a contract" }
     }
     let wrong = problems(c)
+    if !c.to.auth.is_empty() && key_in(dir).is_empty() { wrong.push("${c.to.app} wants a key: write it in $dir/key") }
     if !wrong.is_empty() { fail Unusable { why: std.text.join(wrong, "\n") } }
     c
 }

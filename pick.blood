@@ -1,0 +1,151 @@
+/// Works out what one app could send another: which of its records become which of the other's.
+namespace bloodline
+
+/// A type that could be sent or taken in, with what its values are about. `used` when an endpoint names it.
+struct Candidate { spec: str, name: str, leaves: Vec<Leaf>, words: Map<str, f64>, used: bool }
+
+/// A type to choose, the likeliest first.
+struct Choice { spec: str, name: str, values: u64, score: f64 }
+
+/// A type with fewer values, such as an id or a page of results, says too little about itself.
+const FEWEST: u64 = 2
+/// How many types that share the most words are compared value by value.
+const SHORTLIST: u64 = 12
+
+/// The types of the app that are about `word`, or all of them when it's empty: those at its endpoints, and the others too when a word
+/// tells them apart or no endpoint names one, as in an app that writes its answers by hand.
+fn candidates(app: App, out: bool, word: str) -> Vec<Candidate> {
+    let specs: Vec<(str, str, bool)> = []
+    for e in endpoint_types(app) { if e.out == out { specs.push((e.file.clone(), e.name.clone(), true)) } }
+    if specs.is_empty() || !word.is_empty() { for d in app.decls { if !d.name.is_empty() && !d.choice && !d.makes { specs.push((d.file.clone(), d.name.replace("~", ""), false)) } } }
+    let lex = Lexicon.new()
+    let asked = words_of(lex, word).words
+    let done = Set.new<str>()
+    let all: Vec<Candidate> = []
+    for s in specs {
+        let spec = "${s.0}:${s.1}"
+        if !done.insert(spec.clone()) { continue }
+        let about = words_of(lex, s.1).words
+        let plain = split_name(s.1)
+        if !asked.is_empty() && !(asked.any({ w => about.contains(w) }) || split_name(word).any({ w => plain.contains(w) || plain.contains(singular(w)) })) { continue }
+        let ls = leaves(app, spec)
+        if ls.len() < FEWEST { continue }
+        let words: Map<str, f64> = Map.new()
+        let near = around(lex, ls)
+        for l in ls {
+            let x = seen(lex, near, l, s.1)
+            // What lies deep belongs to another record.
+            let part = 1.0 / (l.path.split(".").len().to_f64())
+            for w in x.mean { if !is_filler(w) { words.insert(w.clone(), std.num.max(words.lookup(w) ?? 0.0, part)) } }
+        }
+        for w in about { if !is_role(w) { words.insert(w.clone(), 2.0) } }
+        all.push(Candidate { spec, name: s.1.clone(), leaves: ls, words, used: s.2 })
+    }
+    all
+}
+
+/// Words that few types have say more than `id` or `name`.
+fn weigh(mut a: Vec<Candidate>, mut b: Vec<Candidate>) {
+    let times: Map<str, f64> = Map.new()
+    for c in a { for w in c.words.keys() { times.insert(w.clone(), (times.lookup(w) ?? 0.0) + 1.0) } }
+    for c in b { for w in c.words.keys() { times.insert(w.clone(), (times.lookup(w) ?? 0.0) + 1.0) } }
+    let n = (a.len() + b.len()).to_f64()
+    weigh_one(mut a, times, n)
+    weigh_one(mut b, times, n)
+}
+
+fn weigh_one(mut all: Vec<Candidate>, times: Map<str, f64>, n: f64) {
+    for c in mut all {
+        let words: Map<str, f64> = Map.new()
+        let size = 0.0
+        for w in c.words.keys() {
+            let x = (c.words.lookup(w) ?? 0.0) * std.f64.ln(1.0 + n / (times.lookup(w) ?? 1.0))
+            size += x * x
+            words.insert(w.clone(), x)
+        }
+        for w in c.words.keys() { words.insert(w.clone(), (words.lookup(w) ?? 0.0) / std.f64.sqrt(size)) }
+        c.words = move words
+    }
+}
+
+fn overlap(a: Map<str, f64>, b: Map<str, f64>) -> f64 {
+    let sum = 0.0
+    for w in a.keys() { sum += (a.lookup(w) ?? 0.0) * (b.lookup(w) ?? 0.0) }
+    sum
+}
+
+fn any_of(words: Vec<str>, list: str) -> bool { words.any({ w => is_one(w, list) }) }
+
+/// How much a name says that the type is for this end: a record made is sent, and one to make is taken in.
+fn role(spec: str, name: str, out: bool, word: str) -> f64 {
+    let ws = split_name(name)
+    let asked = words_of(Lexicon.new(), word).words
+    let score: f64 = 0.0
+    // What a screen or a test holds isn't the record.
+    if spec.contains(".tsx:") || spec.contains(".test.") || spec.contains(".spec.") || spec.contains("/test") { score -= 0.6 }
+    // The word itself, not one that means about the same.
+    if !split_name(word).any({ w => ws.contains(w) || ws.contains(singular(w)) }) && !word.is_empty() { score -= 0.3 }
+    if out {
+        if any_of(ws, "create edit update patch delete input request params query filter list bulk") { score -= 0.3 }
+        if any_of(ws, "response read out detail serializer") { score += 0.25 }
+    } else {
+        if any_of(ws, "create new in input request") { score += 0.15 }
+        if any_of(ws, "edit update patch delete response read out filter query params list bulk") { score -= 0.3 }
+    }
+    // Words beyond the one asked for make it something more particular.
+    if !asked.is_empty() { for w in words_of(Lexicon.new(), name).words { if !is_role(w) && !asked.contains(w) { score -= 0.12 } } }
+    score
+}
+
+fn best_first(mut all: Vec<Choice>) {
+    all.sort_by { x, y => if x.score > y.score { Ordering.Less } else if x.score < y.score { Ordering.Greater } else if x.spec.len() != y.spec.len() { x.spec.len().cmp(y.spec.len()) } else { x.spec.cmp(y.spec) } }
+}
+
+/// How well the values of `to` could be made from those of `from`, from 0 to 1.
+fn covers(from: Candidate, to: Candidate) -> f64 {
+    let got: f64 = 0.0
+    let all: f64 = 2.0
+    // What lies deep in a type tells little about it, and takes long.
+    let a = [l.clone() for l in from.leaves if l.path.split(".").len() <= 2]
+    let b = [l.clone() for l in to.leaves if l.path.split(".").len() <= 2]
+    for l in propose(a, from.name, b, to.name) {
+        let w: f64 = if l.required { 1.0 } else { 0.3 }
+        all += w
+        if !l.guesses.is_empty() { got += w * l.guesses[0].score }
+    }
+    got / all
+}
+
+/// The records of `from` about `word` that could go to `to`.
+fn records(from: App, to: App, word: str) -> Vec<Choice> {
+    let a = candidates(from, true, word)
+    let b = candidates(to, false, "")
+    weigh(mut a, mut b)
+    let out: Vec<Choice> = []
+    for x in a {
+        let near: f64 = 0.0
+        for y in b { near = std.num.max(near, overlap(x.words, y.words)) }
+        out.push(Choice { spec: x.spec.clone(), name: x.name.clone(), values: x.leaves.len(), score: near + role(x.spec, x.name, true, word) + (if x.used { 0.2 } else { 0.0 }) })
+    }
+    best_first(mut out)
+    out
+}
+
+/// What the record `spec` of `from` could become in `to`, about `word` if one is given.
+fn targets(from: App, spec: str, to: App, word: str) -> Vec<Choice> {
+    let name = type_name(spec)
+    let a = [c.clone() for c in candidates(from, true, name) if c.spec == spec]
+    let b = candidates(to, false, word)
+    if a.is_empty() { return [] }
+    weigh(mut a, mut b)
+    let short: Vec<Choice> = [Choice { spec: "$j", name: b[j].name.clone(), values: b[j].leaves.len(), score: overlap(a[0].words, b[j].words) + role(b[j].spec, b[j].name, false, word) + (if b[j].used { 0.1 } else { 0.0 }) } for j in 0..b.len()]
+    best_first(mut short)
+    short.truncate(SHORTLIST)
+    for c in mut short {
+        let k = std.num.parse_u64(c.spec) ?? 0
+        c.score += covers(a[0], b[k])
+        c.spec = b[k].spec.clone()
+    }
+    best_first(mut short)
+    short
+}

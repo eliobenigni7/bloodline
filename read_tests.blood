@@ -354,3 +354,18 @@ test "what can't be read is left out, and links aren't followed" {
         assert !read_part("app", 100)?.1 && read_part("app", 2)?.1
     }
 }
+
+fn choices_of(app: App, ty: str, path: str) -> str {
+    for l in leaves(app, ty) { if l.path == path { return std.text.join(l.choices, "|") } }
+    "?"
+}
+
+test "the values of a choice are kept where the code lists them" {
+    let app = App.new()
+    read_ts(mut app, "type A = 'x' | 'in transit' | null;\nenum B { One = 'one', Two = 'two' }\nenum N { One, Two = 2 }\nconst C = ['p', 'q'] as const;\ntype Cs = (typeof C)[number];\nconst Z = z.object({ z: z.enum(['a', 'b']), l: z.literal('only') });\ninterface T { a: A; b: B; n: N; c: Cs; open: 'k' | string }\n", "t.ts")
+    read_py(mut app, "class S(str, Enum):\n    ON = \"on\"\n    OFF = \"off\"\n\nclass P(BaseModel):\n    s: S\n    l: Literal[\"u\", \"v\"]\n    o: Optional[S]\n", "p.py")
+    app.settle()
+    assert choices_of(app, "T", "a") == "x|in transit" && choices_of(app, "T", "b") == "one|two" && choices_of(app, "T", "n") == "" && choices_of(app, "T", "c") == "p|q" && choices_of(app, "T", "open") == ""
+    assert choices_of(app, "Z", "z") == "a|b" && choices_of(app, "Z", "l") == "only"
+    assert choices_of(app, "P", "s") == "on|off" && choices_of(app, "P", "l") == "u|v" && choices_of(app, "P", "o") == "on|off"
+}

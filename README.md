@@ -1,6 +1,6 @@
 # <img src="docs/bloodline.svg" width="32" height="32" alt=""> Bloodline
 
-**Connect two apps by pointing Bloodline at their source code.** It works out how a record in one app becomes a request to the other, writes the integration and runs it on your machine. You approve every uncertain rule before it takes effect.
+**Connect two apps by pointing Bloodline at their source code.** `bloodline connect shop warehouse` works out how a record in one app becomes a request to the other, asks what the code doesn't say, puts the pieces in place and runs. Nothing uncertain takes effect before you approve it.
 
 ![The Order building opens into individual floors. Floor 07 holds customer.email. Two other buildings open together to trace a rule from report_no to supportingDoc.](docs/exploded.gif)
 
@@ -90,33 +90,63 @@ Add `--reduced-motion` to either launch command to open floors instantly and tur
 
 ## Connect your own apps
 
-**1. Find the types.** `types` lists the data that goes in and out of an app's endpoints.
+One command, with the folders of the two apps:
 
 ```sh
-./bloodline types path/to/shop
-./bloodline types path/to/warehouse
+./bloodline connect path/to/shop path/to/warehouse
 ```
 
-**2. Make the integration.** Name the record that leaves one app and the one the other app takes in. If the source type isn't listed, any type declared in the code will do.
+It reads the code of both and asks only what the code doesn't say:
 
-```sh
-./bloodline make my-integration path/to/shop Order path/to/warehouse ShipmentIn --url http://127.0.0.1:8001 --agent
+1. **What to send.** Pick a record from a short list, or type a word such as `order`.
+2. **The values it can't be sure of.** Answer with a number, a name or a small sum. It knows units, dates and lists of choices, so it asks what `standard` becomes and offers `ECO` and `PRI`.
+3. **One page with everything that will be sent**, to correct or accept. What stays out is listed too.
+4. **Where the warehouse answers.** It works out the endpoint, prefixes and versions included, and proposes the address. If the warehouse wants a key, say in which header.
+5. **The lines that go into your apps.** You see each of them first. If you say no, nothing is touched.
+
+```
+declared_value.amount  text, required
+  > subtotalCents - discountCents
+  subtotalCents counts cents. Does declared_value.amount want whole units, so 1990 becomes 19.90? [Y/n]
+
+To connect them, these lines go into your apps, and nothing else:
+  shop/src/send-to-bloodline.ts  (new file)
+  shop/src/orders.ts
+    1 + import { sendToBloodline } from './send-to-bloodline.ts';
+    64 +   await sendToBloodline(order, String(order.id));
+  warehouse/once_per_key.py  (new file)
+  warehouse/main.py
+    3 + from once_per_key import OncePerKey
+    22 + app.add_middleware(OncePerKey)
+Write them? [Y/n]
 ```
 
-Without `--agent` only fixed rules are used. They work offline, but on real apps they leave much more for you to do. With it, your own [Claude Code](https://claude.com/claude-code) reads both apps too, so what it reads goes to Anthropic under your account. It gets tools for reading only, and at most 1 USD per request. In our runs an integration cost about 0.20 USD and took about a minute.
+Then it starts. Restart the two apps, and the next order arrives. Stop halfway and the same command goes on from where you were.
 
-Your apps aren't touched. The new folder holds:
+**Let Claude Code do more of it.** If you have [Claude Code](https://claude.com/claude-code), `connect` offers to use it, or add `--agent`. It reads both apps and works out most of what you'd be asked, conversions included, and you check its page. What it reads goes to Anthropic under your account. It gets tools for reading only, and at most 1 USD per request. In our runs an integration cost about 0.20 USD and took about a minute.
+
+**What it writes.** The integration is a folder, `shop-to-warehouse` unless you give a third argument:
 
 | File | What it's for |
 |---|---|
 | `contract.json` | The rules, one for each value of the destination |
-| `send-to-bloodline.ts` or `send_to_bloodline.py` | A sender to copy into the source app |
+| `send-to-bloodline.ts` or `send_to_bloodline.py` | The sender for the source app |
 | `once_per_key.py` | A guard against duplicates for the destination, if it's FastAPI or Starlette |
-| `README.md` | Where each piece goes, with the line of code where the sender fits |
+| `README.md` | Where each piece goes, for when you'd rather do it by hand |
+| `key` | The destination's key, if it wants one. You write it, and git leaves it out |
 
-**3. Approve the rules.** Open the window, or use `./bloodline approve my-integration --all`. Each rule shows where the value comes from, how it changes, why, and the lines of code behind it.
+It finds the line that sends on its own when a function such as `createOrder` says in its signature that it gives back an `Order`. Otherwise it asks: point at it, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
 
-A required value left empty needs a rule of yours in `contract.json`. This one turns the shop's delivery method into the warehouse's service code:
+### In a script, or by hand
+
+`make` does the same without questions, and leaves your apps alone. Name the two types; `types` lists those at an app's endpoints.
+
+```sh
+./bloodline types path/to/warehouse
+./bloodline make my-integration path/to/shop Order path/to/warehouse ShipmentIn --url http://127.0.0.1:8001 --agent
+```
+
+Approve the rules in the window, or with `./bloodline approve my-integration --all`. Each shows where the value comes from, how it changes, why, and the lines of code behind it. A required value left empty needs a rule of yours in `contract.json`:
 
 ```json
 {
@@ -127,9 +157,9 @@ A required value left empty needs a rule of yours in `contract.json`. This one t
 }
 ```
 
-The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`, `upper`, `join`, `first_word`, `rest_words`, `date`, `iso_to_unix`, `unix_to_iso`, `scale`, `round`, `fixed`, `add`, `subtract`, `multiply`, `first`, `count` and `sum`. Check the result on a real record with `./bloodline try my-integration record.json`.
+The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`, `upper`, `join`, `first_word`, `rest_words`, `date`, `iso_to_unix`, `unix_to_iso`, `scale`, `round`, `fixed`, `add`, `subtract`, `multiply`, `first`, `count` and `sum`. Check the result on a real record with `./bloodline try my-integration record.json`, follow the folder's `README.md`, then `./bloodline run my-integration`.
 
-**4. Add the sender and run it.** Follow the folder's `README.md`, then `./bloodline run my-integration`.
+If the destination wants a key, `to` in `contract.json` says in which header, as in `"auth": "Authorization: Bearer {key}"`. The key stays in the file `key`, never in the contract. It goes only to the address in `to.url`: redirects aren't followed.
 
 ### When the apps change
 
@@ -184,6 +214,8 @@ We measured the matching once on four open source apps that weren't used while b
 
 The first column is from the current version. The runs with the agent are from an earlier one, when the rules found 51 of 78.
 
+`connect` has to offer the right records before anything else. On the same 8 integrations, with a plain word for each record (`order`, `customer`), the right one is among the six it shows every time: first for 4 of 8 records to send, and for 7 of 8 that they become. Without a word it shows none of the records to send, so on a big app type one. From there it asked 0 to 3 questions about required values, 11 in all, and proposed the right endpoint 8 times out of 8. On none of the 8 could it tell by itself where to put the line that sends, so it asks. We tuned it on these same apps, so expect a bit less on yours. `measurements/pick.py` runs it again.
+
 `check` was replayed over the last year of the same four apps, with contracts that use every value of 15 types. In 56 comparisons, three or six months apart, it reported 9 breaks among 3,072 values. We looked each of them up in the code: all were real changes, 3 of them renames whose new name it suggested. One change it couldn't follow came out as `?`. This tells how rarely it's wrong when it speaks, not how much it misses.
 
 Complete contracts, constants and conversions included, were tested blind on two pairs of small apps written for the purpose, three times each:
@@ -198,7 +230,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 ## Limits
 
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST.
-- It sends JSON over HTTP in one direction, one event at a time. It can't yet add credentials to its requests, so the destination must accept them without. An address can only use values that the record has, not an id that the destination gave out.
+- It sends JSON over HTTP in one direction, one event at a time. It can send a fixed key in a header, but not sign in or renew a token. An address can only use values that the record has, not an id that the destination gave out.
 - `check` compares names, kinds and what may be missing. It doesn't see a new choice, such as a status that no `map` names, nor a value that keeps its name and changes meaning.
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
@@ -211,6 +243,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 |---|---|
 | `scan APP` | Counts types and lists routes |
 | `types APP` | Lists the types its endpoints use |
+| `connect FROM_APP TO_APP [DIR] [--url BASE] [--agent]` | Connects two apps from start to end, asking what it needs |
 | `connect FROM_APP TYPE TO_APP TYPE` | Shows proposed matches without writing anything |
 | `make DIR FROM_APP TYPE TO_APP TYPE` | Writes an integration to `DIR` |
 | `approve DIR (--all \| VALUE...)` | Approves rules |
@@ -229,7 +262,7 @@ blood test
 blood lint
 ```
 
-`node demo/test.mjs` connects copies of the demo apps and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787.
 
 ### How the city is drawn
 
