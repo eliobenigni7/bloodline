@@ -131,11 +131,20 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 |---|---|
 | `contract.json` | The rules, one for each value of the destination |
 | `send-to-bloodline.ts` or `send_to_bloodline.py` | The sender for the source app |
-| `once_per_key.py` | A guard against duplicates for the destination, if it's FastAPI or Starlette |
+| `once_per_key.py` or `once-per-key.ts` | A guard against duplicates for the destination |
 | `README.md` | Where each piece goes, for when you'd rather do it by hand |
 | `key` | The destination's key, if it wants one. You write it, and git leaves it out |
 
-It finds the line that sends on its own when a function such as `createOrder` says in its signature that it gives back an `Order`. Otherwise it asks: point at it, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
+**Where it sends from.** It looks for the places where your code saves a new record and puts the line there, after what belongs to the record and before the function returns. If there are several, such as a web page and an API, you choose which ones.
+
+| In the source app | What it recognises |
+|---|---|
+| Django | `save()` of a serializer, a form or a model, `objects.create`, `order.payments.create`, `get_or_create`, and viewsets and create views that leave saving to the framework |
+| SQLAlchemy | `add`, `commit` and `refresh` in one function |
+| TypeScript | `create`, `save` and `insert` of Prisma, TypeORM, Mongoose, Sequelize, Objection, Drizzle and repositories of your own, if statements end in `;` |
+| All | A function such as `createOrder` that says in its signature that it gives back an `Order` |
+
+With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. In TypeScript the line can't know that: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
 
 ### In a script, or by hand
 
@@ -195,7 +204,7 @@ Two more settings go beside `port`: `at_once` is how many events may be on their
 - **Nothing invented.** The agent has to quote the code it relies on, and Bloodline looks the quote up in the file. A value it can't work out stays empty and is reported.
 - **No lost events.** The sender writes to disk before it returns, so the source app doesn't wait for Bloodline or fail when it's down. Accepted events are in SQLite before they are acknowledged.
 - **The latest version wins.** Call the sender again when a record changes. The versions of one record go in order, one at a time, and one that was refused is dropped when a later one arrives. `POST` can only create, so a change of a delivered record stops there and waits for you: see [records that change](#records-that-change).
-- **At least one delivery.** After a crash an event may go out twice, always with the same `Idempotency-Key`. The destination has to recognise it, and `once_per_key.py` does that.
+- **At least one delivery.** After a crash an event may go out twice, always with the same `Idempotency-Key`. The destination has to recognise it, and the guard that `connect` adds does that for FastAPI, Starlette, Django, NestJS, Express and Fastify: a repeat gets the first answer again, one that is still running gets 425, and one that stopped halfway gets 409 for a person to look at. With Django it keeps a table `bloodline_done` in the app's database, with Node.js a folder `bloodline-keys`, which has to outlive a restart.
 - **Errors you can act on.** When the destination is down, Bloodline tries again for about a day. When it refuses an event, the event stops, and the window says which value was wrong and lets you send it again.
 
 - **Personal data doesn't pile up.** The body of a delivered event is erased from `events.db` after 30 days, at the daily clean-up of a running process. Its key and a digest stay, to recognise a repeat. Events that need a decision keep theirs.
@@ -214,7 +223,7 @@ We measured the matching once on four open source apps that weren't used while b
 
 The first column is from the current version. The runs with the agent are from an earlier one, when the rules found 51 of 78.
 
-`connect` has to offer the right records before anything else. On the same 8 integrations, with a plain word for each record (`order`, `customer`), the right one is among the six it shows every time: first for 4 of 8 records to send, and for 7 of 8 that they become. Without a word it shows none of the records to send, so on a big app type one. From there it asked 0 to 3 questions about required values, 11 in all, and proposed the right endpoint 8 times out of 8. On none of the 8 could it tell by itself where to put the line that sends, so it asks. We tuned it on these same apps, so expect a bit less on yours. `measurements/pick.py` runs it again.
+`connect` has to offer the right records before anything else. On the same 8 integrations, with a plain word for each record (`order`, `customer`), the right one is among the six it shows every time: first for 4 of 8 records to send, and for 7 of 8 that they become. Without a word it shows none of the records to send, so on a big app type one. From there it asked 0 to 3 questions about required values, 11 in all, and proposed the right endpoint 8 times out of 8. For all 8 it now proposes at least one place to send from, where at first it found none. We tuned it on these same apps, so expect a bit less on yours. `measurements/pick.py` runs it again.
 
 `check` was replayed over the last year of the same four apps, with contracts that use every value of 15 types. In 56 comparisons, three or six months apart, it reported 9 breaks among 3,072 values. We looked each of them up in the code: all were real changes, 3 of them renames whose new name it suggested. One change it couldn't follow came out as `?`. This tells how rarely it's wrong when it speaks, not how much it misses.
 
@@ -231,11 +240,13 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST.
 - It sends JSON over HTTP in one direction, one event at a time. It can send a fixed key in a header, but not sign in or renew a token. An address can only use values that the record has, not an id that the destination gave out.
+- It finds single records that are saved, not `bulk_create`, `insertMany` or triggers. What it adds has to be read before you say yes: a place that it finds may be one of several, or save the record before it's finished.
+- The whole record is written to the folder `bloodline-unsent` of the source app until Bloodline has it, also the values that no rule uses.
 - `check` compares names, kinds and what may be missing. It doesn't see a new choice, such as a status that no `map` names, nor a value that keeps its name and changes meaning.
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
-- The window has been used only on Windows 11. On Ubuntu 24.04 every pull request and every push to `main` runs all the tests and both demos below, with real processes, but we haven't opened the window there: it needs the Wayland, XCB and xkbcommon headers when it's built.
+- The window has been used only on Windows 11. On Ubuntu 24.04 every pull request and every push to `main` runs all the tests and the demos below, with real processes, but we haven't opened the window there: it needs the Wayland, XCB and xkbcommon headers when it's built.
 
 ## Commands
 
@@ -261,6 +272,8 @@ blood check
 blood test
 blood lint
 ```
+
+`python demo/test-django.py` connects a small Django app and checks what it sends (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn.
 
 `node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787.
 

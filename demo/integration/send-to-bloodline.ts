@@ -12,14 +12,24 @@ let again = false;
 let last = 0;
 
 export async function sendToBloodline(record: unknown, key: string): Promise<void> {
+  if (!key || key === "undefined" || key === "null") {
+    console.error("Not sent to Bloodline: the record has no id to tell it from the others");
+    return;
+  }
   const version = (last = Math.max(Date.now() * 1000, last + 1));
-  const text = JSON.stringify({ key, version, record });
-  await mkdir(folder, { recursive: true });
-  const file = join(folder, `${version}-${randomUUID()}`);
-  const part = `${file}.part`;
-  await writeFile(part, text, { flush: true });
-  await rename(part, `${file}.json`);
-  void sendWaiting();
+  try {
+    const text = JSON.stringify({ key, version, record });
+    // People's data doesn't belong in version control.
+    if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
+    const file = join(folder, `${version}-${randomUUID()}`);
+    const part = `${file}.part`;
+    await writeFile(part, text, { flush: true });
+    await rename(part, `${file}.event`);
+    void sendWaiting();
+  } catch (error) {
+    // The record is saved already, so the app goes on: its own work must not fail for this.
+    console.error(`Bloodline couldn't keep ${key}, so it was NOT sent`, error);
+  }
 }
 
 async function sendWaiting(): Promise<void> {
@@ -30,7 +40,7 @@ async function sendWaiting(): Promise<void> {
     while (again) {
       again = false;
       for (const name of (await readdir(folder).catch(() => [])).sort()) {
-        if (!name.endsWith(".json")) continue;
+        if (!/\.(event|json)$/.test(name)) continue;
         const file = join(folder, name);
         const { key, version = 0, record } = JSON.parse(await readFile(file, "utf8"));
         const answer = await fetch("http://127.0.0.1:8787/events", {

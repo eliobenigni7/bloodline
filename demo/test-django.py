@@ -1,0 +1,178 @@
+# Connects a small Django REST shop to the demo warehouse with `bloodline connect`, then checks what the shop really sends.
+# From the root of the repository: python demo/test-django.py   (needs Django and Django REST framework)
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from talk import talk
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SHOP = {
+    "manage.py": "",
+    "shop/__init__.py": "",
+    "shop/models.py": """
+import uuid
+from django.db import models
+
+
+class Tag(models.Model):
+    name = models.CharField(max_length=20)
+
+
+class Order(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    code = models.CharField(max_length=20)
+    total = models.DecimalField(max_digits=9, decimal_places=2)
+    placed_at = models.DateTimeField(auto_now_add=True)
+    tags = models.ManyToManyField(Tag, blank=True)
+""",
+    "shop/serializers.py": """
+from rest_framework import serializers
+from shop.models import Order
+
+
+class OrderSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Order
+        fields = ["id", "code", "total", "placed_at", "tags"]
+""",
+    "shop/services.py": """
+from django.db import transaction
+from shop.models import Order, Tag
+
+
+@transaction.atomic
+def place(code, total):
+    order = Order(code=code, total=total)
+    order.save()
+    if code:
+        order.tags.add(Tag.objects.create(name="new"))
+    return order
+""",
+    "shop/views.py": """
+from django.db import transaction
+from rest_framework import viewsets
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from shop.models import Order, Tag
+from shop.serializers import OrderSerializer
+from shop.services import place
+
+
+class OrderViewSet(viewsets.ModelViewSet):
+    queryset = Order.objects.all()
+    serializer_class = OrderSerializer
+
+
+class Checkout(APIView):
+    def post(self, request):
+        with transaction.atomic():
+            order = place(request.data["code"], request.data["total"])
+            order.tags.add(Tag.objects.create(name="late"))
+            if request.data.get("fail"):
+                raise ValueError("undone")
+        return Response({"id": str(order.pk)})
+""",
+    "urls.py": """
+from django.urls import include, path
+from rest_framework.routers import DefaultRouter
+from shop import views
+
+router = DefaultRouter()
+router.register("orders", views.OrderViewSet)
+urlpatterns = [path("api/", include(router.urls)), path("checkout/", views.Checkout.as_view())]
+""",
+}
+came = {}
+
+
+class Bloodline(BaseHTTPRequestHandler):
+    def do_POST(self):
+        record = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        came.setdefault(self.headers["idempotency-key"], []).append(record)
+        self.send_response(202)
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+def check(what, true):
+    print("ok " if true else "NOT", what)
+    if not true:
+        sys.exit(1)
+
+
+def wait_for(n):
+    end = time.time() + 10
+    while len(came) < n and time.time() < end:
+        time.sleep(0.02)
+
+
+with tempfile.TemporaryDirectory() as dir:
+    root = pathlib.Path(dir)
+    for name, text in SHOP.items():
+        file = root / "web" / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text.lstrip())
+    listener = HTTPServer(("127.0.0.1", 0), Bloodline)
+    threading.Thread(target=listener.serve_forever, daemon=True).start()
+
+    # The record, what it becomes, Enter to the rest, and `all` once it asks where to send from. The demo's own warehouse must stay as it
+    # is, so nothing is written here: the lines go in by hand below.
+    first = iter(["order", ""])
+    text = talk(
+        [ROOT / "bloodline", "connect", root / "web", ROOT / "demo/warehouse", root / "link", "--url", "http://127.0.0.1:1"],
+        lambda question: next(first, None) or ("all" if "all, or none" in question else "n" if "Write them?" in question else ""),
+    )
+    check("both places that save an order are found", "in more than one place" in text and "Write them?" in text)
+
+    # What it showed, carried out: `N + line` for each file of the shop.
+    file = None
+    for line in text.split("nothing else:")[1].split("Write them?")[0].splitlines():
+        if line.startswith("  web/"):
+            file = root / line.split("  (new file)")[0].strip()
+            if "(new file)" in line:
+                sender = (root / "link/send_to_bloodline.py").read_text()
+                file.write_text(sender.replace("127.0.0.1:8787", f"127.0.0.1:{listener.server_port}"))
+        elif line.startswith("  ") and not line.startswith("    "):
+            file = None
+        elif file and " + " in f"{line} ":
+            number, new = line.strip().split(" +", 1)
+            lines = file.read_text().split("\n")
+            lines.insert(int(number) - 1, new[1:])
+            file.write_text("\n".join(lines))
+
+    os.chdir(root)
+    sys.path.insert(0, str(root / "web"))
+    import django
+    from django.conf import settings
+
+    settings.configure(
+        SECRET_KEY="x", ALLOWED_HOSTS=["*"], ROOT_URLCONF="urls", USE_TZ=True, INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth", "rest_framework", "shop"],
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": str(root / "db.sqlite3")}},
+    )
+    django.setup()
+    from django.core.management import call_command
+    from django.test import Client
+
+    call_command("migrate", run_syncdb=True, verbosity=0)
+    web = Client(raise_request_exception=False)
+
+    made = web.post("/api/orders/", {"code": "A1", "total": "12.50"}, content_type="application/json")
+    wait_for(1)
+    check("an order that the framework saves by itself is sent as its serializer gives it", made.status_code == 201 and came == {made.json()["id"]: [made.json()]})
+
+    done = web.post("/checkout/", {"code": "A2", "total": "3.10"}, content_type="application/json")
+    wait_for(2)
+    sent = came.get(done.json()["id"], [{}])
+    check("one saved in a transaction is sent once, with what was added after the save", len(sent) == 1 and sent[0]["total"] == "3.10" and len(sent[0]["tags"]) == 2)
+
+    lost = web.post("/checkout/", {"code": "A3", "total": "9.99", "fail": True}, content_type="application/json")
+    time.sleep(0.5)
+    check("one that is undone is never sent", lost.status_code == 500 and len(came) == 2 and not list((root / "bloodline-unsent").glob("*.event")))

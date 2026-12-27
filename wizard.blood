@@ -464,38 +464,64 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
 fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side, spot: Option<Emit>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let source = short_name(c.from.app)
     let target = short_name(c.to.app)
-    let spots: Vec<Emit> = if spot is .Some(s) { [s.clone()] } else { places(from_app, from) }
+    let name = type_name(c.from.type)
+    let all_sites: Vec<Site> = if spot is .Some(s) { [Site { emit: s.clone(), saved: s.quote.clone() }] } else { places(from_app, from) }
+    let sites = [s.clone() for s in all_sites if s.bad.is_empty()]
     let send: Option<Vec<Change>> = .None
-    let at: Option<Emit> = .None
-    if spots.len() > 1 {
+    let at: Vec<Site> = []
+    let shown = std.num.min(sites.len(), SCREEN)
+    if sites.len() > 1 {
         say("")?
-        say("Where is a new ${type_name(c.from.type)} complete and saved?")?
-        for i in 0..spots.len() { say("  ${i + 1}  ${spots[i].file}:${spots[i].line}  ${clean(spots[i].quote, 100)}")? }
+        say("$source saves a new $name in more than one place. Which should send it?")?
+        for i in 0..shown { say("  ${i + 1}  ${sites[i].emit.file}:${sites[i].emit.line}  ${clean(sites[i].saved, 100)}")? }
+        if sites.len() > shown { say("  and ${sites.len() - shown} more, which \"all\" takes in too")? }
         loop {
-            let said = t.ask("Enter for 1, a number, or none >")?
-            let k = if said.is_empty() { 1 } else { std.num.parse_u64(said) ?? 0 }
-            if k > 0 && k <= spots.len() { at = .Some(spots[k - 1].clone()) }
-            if said == "none" || at is .Some(_) { break }
+            let said = t.ask("Enter for 1, numbers such as 1 3, all, or none >")?
+            if said == "none" { break }
+            if said == "all" { at = sites.clone() } else if said.is_empty() { at.push(sites[0].clone()) } else {
+                for w in said.replace(",", " ").split_whitespace() {
+                    let k = std.num.parse_u64(w) ?? 0
+                    if k == 0 || k > shown {
+                        at = []
+                        break
+                    }
+                    at.push(sites[k - 1].clone())
+                }
+            }
+            if !at.is_empty() { break }
         }
-    } else if spots.len() == 1 { at = .Some(spots[0].clone()) } else {
+    } else if sites.len() == 1 { at.push(sites[0].clone()) } else {
         say("")?
-        say("The code doesn't tell me where $source has a new ${type_name(c.from.type)} complete and saved.")?
+        for s in all_sites { say("${s.emit.file}:${s.emit.line} saves a new $name, but ${s.bad}.")? }
+        if all_sites.is_empty() { say("The code doesn't tell me where $source has a new $name complete and saved.")? }
         loop {
             let said = t.ask("The line, and what holds it there, such as src/orders.ts:62 order, or Enter to do it yourself >")?
             if said.is_empty() { break }
             let two = said.split_whitespace()
             let k = std.text.rfind(two[0], ":") ?? 0
             if two.len() == 2 && k > 0 && is_expr(two[1]) && from_app.files.contains(two[0][0..k]) {
-                let key = key_name(from.leaves)
-                at = .Some(Emit { file: two[0][0..k].clone(), line: std.num.parse_u64(two[0][k + 1..two[0].len()]) ?? 0, quote: "", record: two[1].clone(), key: "${two[1]}.${if key.is_empty() { "id" } else { key }}" })
-                if at is .Some(s) && sending(c.from.app, s, c.port) is .Some(_) { break }
-                at = .None
+                if pointed(from_app, from, (two[0][0..k].clone(), std.num.parse_u64(two[0][k + 1..two[0].len()]) ?? 0), two[1]) is .Some(s) {
+                    if sending(from_app, c.from.app, [s.clone()], c.port) is .Some(_) {
+                        at = [s.clone()]
+                        break
+                    }
+                }
                 say("  I can't put a line after that one safely: it has to be a whole statement, and the file needs an import")?
             } else { say("  a file as it's called in $source, the number of a line, and a variable")? }
         }
     }
-    if at is .Some(s) { send = sending(c.from.app, s, c.port) }
+    if !sites.is_empty() { for s in all_sites { if !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line} saves a new $name too, and nothing sends that one: ${s.bad}.")? } } }
+    if !at.is_empty() { send = sending(from_app, c.from.app, at, c.port) }
+    if send is .Some(_) {
+        for s in at { if !s.note.is_empty() || !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line}: ${if s.bad.is_empty() { s.note } else { s.bad }}")? } }
+        let lost = not_saved(from_app, from, c, at[0])
+        if !lost.is_empty() { say("? What is saved there may lack ${std.text.join(lost, ", ")}, which $name has and the rules use: check, or add it to the record.")? }
+    }
     let guard = guarding(c.to.app, to_app)
+    let django = guard is .None
+    if django { guard = django_guard(c.to.app, to_app) }
+    django = django && guard is .Some(_)
+    if guard is .None { guard = node_guard_near(c.to.app, to_app, side_of(to_app, c.to.app, c.to.type).place) }
     let all: Vec<Change> = []
     say("")?
     if send is .Some(xs) { for x in xs { all.push(Change { name: "$source/${x.name}", ..x.clone() }) } }
@@ -504,8 +530,16 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         say("To connect them, these lines go into your apps, and nothing else:")?
         for x in all {
             say("  ${x.name}${if x.old is .None { "  (new file)" } else { "" }}")?
-            for l in x.added { say("    ${l.0} + ${l.1}")? }
+            let shown: u64 = 0
+            for l in x.added {
+                while shown < x.gone.len() && x.gone[shown].0 <= l.0 {
+                    say("    ${x.gone[shown].0} - ${x.gone[shown].1}")?
+                    shown += 1
+                }
+                say("    ${l.0} + ${l.1}")?
+            }
         }
+        if django && all.any({ x => x.name.ends_with("once_per_key.py") }) { say("The guard against repeats makes a table bloodline_done in the database of $target, at the first request from Bloodline.")? }
         if !t.yes("Write them?", true)? {
             say("Left as they are. The README.md of the integration says what goes where.")?
             return false
@@ -571,14 +605,14 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
                 if t.yes("Use it?", false)? { by = DEFAULT_MODEL.clone() }
             }
             let d = drafted(p.from, p.to, route_for(to_app, p.to.spec), dir, if base.is_empty() { DEFAULT_BASE } else { base }, by)
-            if d.spot is .None {
-                let found = places(from_app, p.from)
-                if found.len() == 1 { d.spot = .Some(found[0].clone()) }
-            }
             // The agent may know the path better than the reader; the rest of the address is still to be asked.
             d.contract.to.url = (std.text.strip_prefix(d.contract.to.url, if base.is_empty() { DEFAULT_BASE } else { base }) ?? "").clone()
-            write_folder(dir, d, p.from, p.to)?
             spot = d.spot.clone()
+            if d.spot is .None {
+                let found = [s.clone() for s in places(from_app, p.from) if s.bad.is_empty() && s.swap is .None]
+                if found.len() == 1 { d.spot = .Some(found[0].emit.clone()) }
+            }
+            write_folder(dir, d, p.from, p.to)?
             c = d.contract.clone()
         }
         if c.fields.any({ r => r.status == "confirm" || r.required && r.status != "ok" }) { t.rules(dir, mut c, p, !by.is_empty())? }

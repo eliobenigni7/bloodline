@@ -1,0 +1,414 @@
+/// Puts a guard against repeats into a NestJS, Express or Fastify app, as `guarding` does for FastAPI.
+namespace bloodline
+
+/// Bloodline delivers at least once: after a crash it may repeat a request whose answer it never saw. The keys are files: Node's own
+/// SQLite is only there from 22.5 on, while a file that only one process can make works everywhere. A folder holds nothing about who
+/// is alive, so a process that works on a key keeps touching its file.
+const ONCE_TS: str = r#"// Carries out each delivery from Bloodline once, even when it is repeated. Made by `bloodline connect`; it needs Node 16 or later and nothing else.
+//
+//     app.use(oncePerKey());                     // NestJS with either adapter, Express
+//     app.addHook("onRequest", oncePerKey());    // Fastify
+//
+// It goes before anything else that the app uses. A request with an Idempotency-Key that already succeeded gets the same answer again,
+// without reaching the app. The keys are files in the folder `bloodline-keys`, or the one that BLOODLINE_KEYS names. Processes of one
+// app can share it, two different apps can't. It has to outlive a restart: in a container, put it on a volume.
+import { createHash } from "node:crypto";
+import { readlinkSync } from "node:fs";
+import { mkdir, open, readdir, readFile, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { hostname } from "node:os";
+import { join } from "node:path";
+import { clearInterval, setInterval } from "node:timers";
+
+type Guard = (request: Raw<IncomingMessage>, response: Raw<ServerResponse>, next: (error?: any) => void) => void;
+type Raw<T> = T | { raw: T };
+type Answer = { status: number; headers: [string, number | string | string[]][]; body: string };
+
+const DAY = 24 * 60 * 60 * 1000;
+const KEPT = 30 * DAY;
+// A process that works on a key says so every BEAT. After SILENT without a word it is taken for dead.
+const BEAT = 5000;
+const SILENT = 30000;
+// How long a request may go on after its client has hung up. Most handlers finish; one that stopped with the client never says so.
+const ALONE = 60000;
+// A longer answer isn't held back, and a repeat gets only its status.
+const LONGEST = 1024 * 1024;
+// The headers that say who asks: nobody gets the answer to somebody else.
+const WHO = /auth|cookie|token|secret|session|tenant|organi[sz]ation|workspace|account|(^|-)(api-?)?key$/;
+const NOT_KEPT = ["connection", "content-length", "date", "idempotency-key", "keep-alive", "trailer", "transfer-encoding"];
+
+const running = new Map<string, { until: number }>();
+const seen = new WeakSet<IncomingMessage>();
+let timer: ReturnType<typeof setInterval> | undefined;
+
+// Process numbers mean something only on the same computer, and in the same container.
+let here = hostname();
+try {
+  here += readlinkSync("/proc/self/ns/pid");
+} catch (_) {
+  // Only Linux has it.
+}
+const claim = `${JSON.stringify({ pid: process.pid, here })}\n`;
+
+export function oncePerKey(folder: string = process.env["BLOODLINE_KEYS"] || "bloodline-keys"): Guard {
+  let swept = 0;
+  return (request, response, next) => {
+    // Fastify wraps Node's own objects.
+    const req = (request as { raw?: IncomingMessage }).raw || (request as IncomingMessage);
+    const res = (response as { raw?: ServerResponse }).raw || (response as ServerResponse);
+    const key = req.headers["idempotency-key"];
+    if (!key || ["POST", "PUT", "PATCH"].indexOf(req.method || "") < 0 || seen.has(req)) return next();
+    seen.add(req);
+    if (Date.now() - swept > DAY) {
+      swept = Date.now();
+      sweep(folder).catch(() => undefined);
+    }
+    const file = join(folder, nameOf(req, String(key)));
+    const run = { until: Infinity };
+    let left = false;
+    res.once("close", () => {
+      left = true;
+      run.until = Date.now() + ALONE;
+    });
+    take(folder, file).then(
+      (found) => {
+        if (found === "running") return say(res, 425, "still working on this key");
+        if (found === "halfway") return say(res, 409, `stopped halfway through this key: check whether the record exists, and if it doesn't, delete ${file} and send it again`);
+        if (found !== "new") return repeat(res, found);
+        // Nothing has reached the app yet, and what is left of the request may never come.
+        if (left) return void unlink(file).catch(() => undefined);
+        running.set(file, run);
+        if (!timer) timer = setInterval(beat, BEAT).unref();
+        hold(res, (answer) => settle(file, answer));
+        next();
+      },
+      (error) => {
+        console.error("Bloodline: can't keep the key of a request, so it's refused:", error);
+        say(res, 503, "can't keep the key of this request: the log of the app says why");
+      },
+    );
+  };
+}
+
+function nameOf(req: IncomingMessage, key: string): string {
+  const url = (req as { originalUrl?: string }).originalUrl || req.url;
+  const who = Object.keys(req.headers).filter((name) => WHO.test(name) && NOT_KEPT.indexOf(name) < 0);
+  return createHash("sha256").update(JSON.stringify([req.method, url, key, who.sort().map((name) => [name, req.headers[name]])])).digest("hex");
+}
+
+// The file of a key holds one line on who works on it, and after a success one with the answer.
+async function take(folder: string, file: string): Promise<Answer | "new" | "running" | "halfway"> {
+  if (await mkdir(folder, { recursive: true, mode: 0o700 })) await writeFile(join(folder, ".gitignore"), "*\n");
+  for (;;) {
+    try {
+      // Of all the processes only one can make the file.
+      await put(file, claim, "wx");
+      return "new";
+    } catch (error) {
+      if (codeOf(error) !== "EEXIST") throw error;
+    }
+    try {
+      const [owner = "", answer = ""] = (await readFile(file, "utf8")).split("\n");
+      const { mtimeMs } = await stat(file);
+      const lately = Math.abs(Date.now() - mtimeMs) < SILENT;
+      return parsed(answer) || (running.has(file) || (lately && !isGone(parsed(owner))) ? "running" : "halfway");
+    } catch (error) {
+      // It failed meanwhile, so it's free again.
+      if (codeOf(error) !== "ENOENT") throw error;
+    }
+  }
+}
+
+function parsed(line: string): any {
+  try {
+    return JSON.parse(line);
+  } catch (_) {
+    return undefined;
+  }
+}
+
+function isGone(owner?: { pid: number; here: string }): boolean {
+  if (!owner || owner.here !== here) return false;
+  try {
+    process.kill(owner.pid, 0);
+  } catch (error) {
+    return codeOf(error) === "ESRCH";
+  }
+  return false;
+}
+
+async function put(file: string, text: string, how: "w" | "wx"): Promise<void> {
+  const out = await open(file, how, 0o600);
+  try {
+    await out.writeFile(text);
+    await out.sync();
+  } catch (error) {
+    if (how === "wx") await unlink(file).catch(() => undefined);
+    throw error;
+  } finally {
+    await out.close();
+  }
+}
+
+async function settle(file: string, answer: Answer): Promise<void> {
+  try {
+    if (answer.status >= 200 && answer.status < 300) await put(file, `${claim}${JSON.stringify(answer)}\n`, "w");
+    else await unlink(file);
+  } catch (error) {
+    console.error(`Bloodline: can't note in ${file} that the answer was ${answer.status}:`, error);
+  }
+  running.delete(file);
+}
+
+function beat(): void {
+  const now = new Date();
+  running.forEach((run, file) => {
+    if (now.getTime() > run.until) running.delete(file);
+    else utimes(file, now, now).catch(() => undefined);
+  });
+  if (running.size === 0 && timer) {
+    clearInterval(timer);
+    timer = undefined;
+  }
+}
+
+async function sweep(folder: string): Promise<void> {
+  for (const name of await readdir(folder)) {
+    if (!/^[0-9a-f]{64}$/.test(name)) continue;
+    const file = join(folder, name);
+    try {
+      if (Date.now() - (await stat(file)).mtimeMs > KEPT) await unlink(file);
+    } catch (_) {
+      // Another process was faster.
+    }
+  }
+}
+
+// Keeps back what the app answers until `settled` has noted it: once the client has seen a success, a repeat must find it.
+function hold(res: ServerResponse, settled: (answer: Answer) => Promise<void>): void {
+  const { write, end, flushHeaders } = res;
+  let parts: Buffer[] = [];
+  let size = 0;
+  let live = false;
+  let ended = false;
+  // Node remembers the headers that `writeHead` is given only if one was set before.
+  res.setHeader("bloodline", "");
+  res.removeHeader("bloodline");
+
+  const add = (chunk: any, encoding: any): Buffer => {
+    const part = typeof chunk === "string" ? Buffer.from(chunk, encoding) : Buffer.from(chunk);
+    parts.push(part);
+    size += part.length;
+    return part;
+  };
+  // Through `res`, for those who add their own headers at the last moment.
+  const head = () => {
+    if (!res.headersSent) res.writeHead(res.statusCode);
+  };
+
+  res.write = (chunk: any, encoding?: any, done?: any): boolean => {
+    if (typeof encoding === "function") [encoding, done] = [undefined, encoding];
+    if (ended) return false;
+    const part = add(chunk, encoding);
+    head();
+    const all = live ? part : Buffer.concat(parts);
+    live = live || size > LONGEST || /event-stream/.test(String(res.getHeader("content-type")));
+    if (size > LONGEST) parts = [];
+    if (live) return write.call(res, all, undefined as any, done);
+    if (done) process.nextTick(done);
+    return true;
+  };
+
+  res.flushHeaders = () => {
+    if (ended) return;
+    head();
+    flushHeaders.call(res);
+    if (!live && size > 0) write.call(res, Buffer.concat(parts), undefined as any, undefined);
+    live = true;
+  };
+
+  res.end = (chunk?: any, encoding?: any, done?: any): any => {
+    if (typeof chunk === "function") [chunk, done] = [undefined, chunk];
+    else if (typeof encoding === "function") [encoding, done] = [undefined, encoding];
+    if (ended) return res;
+    const part = chunk === undefined || chunk === null ? Buffer.alloc(0) : add(chunk, encoding);
+    const all = live ? part : Buffer.concat(parts);
+    const status = res.statusCode;
+    if (!res.headersSent && status !== 204 && status !== 304 && !["content-length", "transfer-encoding", "trailer"].some((name) => res.hasHeader(name))) res.setHeader("content-length", size);
+    head();
+    ended = true;
+    const headers = res.getHeaders();
+    const kept = Object.keys(headers).filter((name) => NOT_KEPT.indexOf(name) < 0).map((name): Answer["headers"][0] => [name, headers[name] as string]);
+    const answer: Answer = size > LONGEST
+      ? { status: res.statusCode, headers: [["content-type", "text/plain"]], body: Buffer.from("done before, with an answer too long to keep").toString("base64") }
+      : { status: res.statusCode, headers: kept, body: Buffer.concat(parts).toString("base64") };
+    void settled(answer).then(() => end.call(res, all, undefined as any, done));
+    return res;
+  };
+  // The real end comes a moment later.
+  Object.defineProperty(res, "writableEnded", { configurable: true, get: () => ended });
+}
+
+function repeat(res: ServerResponse, answer: Answer): void {
+  res.statusCode = answer.status;
+  answer.headers.forEach(([name, value]) => res.setHeader(name, value));
+  res.end(Buffer.from(answer.body, "base64"));
+}
+
+function say(res: ServerResponse, status: number, text: string): void {
+  repeat(res, { status, headers: [["content-type", "text/plain"]], body: Buffer.from(text).toString("base64") });
+}
+
+function codeOf(error: unknown): string {
+  return String((error as { code?: string }).code);
+}
+"#
+
+/// Where an app is made: the guard goes before line `before`, written as `line`. `before` is 0 when there's no room for it.
+struct Entry { file: str, before: u64, line: str, nest: bool }
+
+/// The end of the statement that goes on after token `at`: the line after it, and whether a `;` ends it. `None` when something shares its last line.
+fn Code.goes_to(k: Code, at: u64) -> Option<(u64, bool)> {
+    let c = k.c
+    let i = at
+    while i < c.toks.len() {
+        if c.at_is(i, ";") { return if i + 1 < c.toks.len() && c.toks[i + 1].kind == .Line { .Some((c.toks[i + 1].line, true)) } else { .None } }
+        if c.toks[i].kind == .Line {
+            let next = c.solid(i)
+            if next >= c.toks.len() || c.at_is(next, "}") || !c.word_at(next).is_empty() && !(c.word_at(next) is "as" | "satisfies") { return .Some((c.toks[i].line, false)) }
+            if !c.at_is(next, ".") { return .None }
+            i = next
+        }
+        if c.turn(i) < 0 || c.at_is(i, ",") { return .None }
+        i = c.group_end(i)
+    }
+    .None
+}
+
+/// The name that the app gets which the call at `at` makes, as the line of its statement starts; `None` when that isn't clear.
+fn Code.named(k: Code, lines: Vec<str>, at: u64) -> Option<str> {
+    let c = k.c
+    let p = k.back(at) ?? return .None
+    if c.at_is(p, "await") { p = k.back(p) ?? return .None }
+    if !c.at_is(p, "=") { return .None }
+    let pad = indent_of(lines[c.toks[p].line - 1])
+    let i = p
+    while i > 0 && c.toks[i - 1].kind != .Line { i -= 1 }
+    if c.at_is(i, "export") { i += 1 }
+    if c.word_at(i) is "const" | "let" | "var" {
+        let name = c.word_at(i + 1)
+        return if !name.is_empty() && (i + 2 == p || c.at_is(i + 2, ":")) { .Some("$pad$name") } else { .None }
+    }
+    // `this.app = express();`, unless it only happens after an `if (..)`.
+    if k.back(i) is .Some(b) { if !(k.text(b) is ";" | "{" | "}") { return .None } }
+    let name = pad.clone()
+    for j in i..p {
+        if c.word_at(j).is_empty() && !c.at_is(j, ".") { return .None }
+        name.push(k.text(j))
+    }
+    .Some(name)
+}
+
+/// The places in a file where an app is made. With NestJS only its own count: it may be handed an Express app.
+fn entries(file: str, text: str) -> Vec<Entry> {
+    let nest = text.contains("NestFactory.create(") || text.contains("NestFactory.create<")
+    let from = [text.contains("'$m'") || text.contains("\"$m\"") for m in ["express", "fastify"]]
+    let out: Vec<Entry> = []
+    if !nest && !from[0] && !from[1] { return out }
+    let k = Code.new(text, file)
+    let c = k.c
+    let lines = text.lines()
+    for i in 0..c.toks.len() {
+        let word = c.word_at(i)
+        let call = if word == "NestFactory" && c.at_is(i + 1, ".") && c.at_is(i + 2, "create") { i + 3 } else { i + 1 }
+        if call == i + 1 && (nest || !(word == "express" && from[0] || word is "fastify" | "Fastify" && from[1]) || i > 0 && (c.at_is(i - 1, ".") || c.at_is(i - 1, "function"))) { continue }
+        // Past `<NestExpressApplication>`.
+        if c.at_is(call, "<") {
+            let depth: u64 = 0
+            while call < c.toks.len() {
+                if c.at_is(call, "<") { depth += 1 } else if c.at_is(call, ">") { depth -= 1 }
+                call += 1
+                if depth == 0 { break }
+            }
+        }
+        if !c.at_is(call, "(") { continue }
+        let name = k.named(lines, i) ?? ""
+        let end: (u64, bool) = if name.is_empty() { (0, false) } else { k.goes_to(c.group_end(call)) ?? (0, false) }
+        let mark = if text.contains("from '") { "'" } else { "\"" }
+        let put = if word is "fastify" | "Fastify" { ".addHook(${mark}onRequest$mark, oncePerKey())" } else { ".use(oncePerKey())" }
+        out.push(Entry { file: file.clone(), before: end.0, line: "$name$put${if end.1 { ";" } else { "" }}", nest })
+    }
+    out
+}
+
+/// The first line that imports something by name. `import './instrument';` stays before it: such files often have to be first.
+fn Code.import_line(k: Code) -> Option<u64> {
+    for i in 0..k.c.toks.len() { if k.c.at_is(i, "import") && k.leads(i) && k.up[i] == 0 && !k.c.is_text(i + 1) && !k.c.at_is(i + 1, "(") { return .Some(k.c.toks[i].line - 1) } }
+    .None
+}
+
+/// Commands and jobs make a NestJS app too, which answers nobody.
+fn Entry.serves(e: Entry) -> bool { !e.nest || (std.path.file_name(e.file) ?? "") is "main.ts" | "bootstrap.ts" | "server.ts" | "app.ts" | "index.ts" }
+
+/// The nearest folder around `file` that has a `package.json`, with a `/` at its end; empty for the root.
+fn package_of(root: str, file: str) -> str needs { std.sys.Fs } {
+    let at = folder(file)
+    while !at.is_empty() && !(std.sys.Fs.exists("$root/${at}package.json") ?? false) { at = folder(at[0..at.len() - 1].clone()) }
+    at
+}
+
+/// How many folders two files have in common, from the root on.
+fn folders_shared(a: str, b: str) -> u64 {
+    let x = a.split("/")
+    let y = b.split("/")
+    let n: u64 = 0
+    while n + 1 < x.len() && n + 1 < y.len() && x[n] == y[n] { n += 1 }
+    n
+}
+
+fn imports_beside(lines: Vec<str>) -> bool { lines.any({ l => l.contains("from './") || l.contains("from \"./") || l.contains("from '../") || l.contains("from \"../") }) }
+
+/// How `file` writes the end of the files it imports. When it imports none, another file of its package says.
+fn ending_near(root: str, app: App, file: str, lines: Vec<str>) -> str needs { std.sys.Fs } {
+    let home = package_of(root, file)
+    if imports_beside(lines) { return ts_ending(lines) }
+    for f in app.files {
+        if !f.ends_with(".ts") || !f.starts_with(home) { continue }
+        let other = (std.bytes.to_str(std.sys.Fs.read("$root/$f") ?? []) ?? "").lines()
+        if imports_beside(other) { return ts_ending(other) }
+    }
+    let said = std.bytes.to_str(std.sys.Fs.read("$root/${home}package.json") ?? []) ?? ""
+    if said.replace(" ", "").contains("\"type\":\"module\"") { ".js" } else { "" }
+}
+
+/// What the guard against repeats changes in a NestJS, Express or Fastify app, or `None` when there isn't exactly one place for it.
+fn node_guard(root: str, app: App) -> Option<Vec<Change>> needs { std.sys.Fs } { node_guard_near(root, app, "") }
+
+/// The same when the folder may hold several apps: the one meant is that of `near`, a file or a `file:line` of it such as `Side.place`.
+/// It has to be in the same package, and of two there the one that shares more folders with `near`, which `nest_front` would choose too.
+fn node_guard_near(root: str, app: App, near: str) -> Option<Vec<Change>> needs { std.sys.Fs } {
+    let close = if (try std.text.rfind(near, ":")) is .Ok(i) { near[0..i].clone() } else { near.clone() }
+    let home = package_of(root, close)
+    let found: Vec<Entry> = []
+    for file in app.files {
+        if !file.ends_with(".ts") || file.ends_with(".d.ts") || is_for_trying(file) || !close.is_empty() && package_of(root, file) != home { continue }
+        let text = std.bytes.to_str(std.sys.Fs.read("$root/$file") ?? []) ?? ""
+        if text.contains("(oncePerKey(") || text.contains(", oncePerKey(") { if !file.ends_with("once-per-key.ts") { return .Some([]) } }
+        for e in entries(file, text) { found.push(e.clone()) }
+    }
+    if found.any({ e => e.nest && e.serves() }) { found = [e.clone() for e in found if e.serves()] }
+    if found.len() > 1 && !close.is_empty() {
+        let most: u64 = 0
+        for e in found { most = std.num.max(most, folders_shared(e.file, close)) }
+        found = [e.clone() for e in found if folders_shared(e.file, close) == most]
+    }
+    if found.len() != 1 || found[0].before == 0 { return .None }
+    let e = found[0].clone()
+    let text = std.bytes.to_str(std.sys.Fs.read("$root/${e.file}") ?? []) ?? ""
+    let lines = text.lines()
+    let top = Code.new(text, e.file).import_line() ?? return .None
+    let mark = if text.contains("from '") { "'" } else { "\"" }
+    let more = ours_beside(root, e.file, ("once-per-key.ts", ONCE_TS)) ?? return .None
+    more.push(with_lines((root.clone(), e.file.clone()), text, [(top, "import { oncePerKey } from $mark./once-per-key${ending_near(root, app, e.file, lines)}$mark${if e.line.ends_with(";") { ";" } else { "" }}"), (e.before - 1, e.line.clone())], []))
+    .Some(more)
+}

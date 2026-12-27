@@ -2,8 +2,9 @@
 /// Nothing is written before a person has seen every line, and a file whose form isn't clear is left alone.
 namespace bloodline
 
-/// A file to write. `old` is what it holds now, or `None` when there is none; `added` are the new lines, with the number each will have.
-struct Change { path: str, name: str, old: Option<str>, new: str, added: Vec<(u64, str)> }
+/// A file to write. `old` is what it holds now, or `None` when there is none; `added` are the new lines, with the number each will have, and `gone` those that they
+/// take the place of, with the number each has now.
+struct Change { path: str, name: str, old: Option<str>, new: str, added: Vec<(u64, str)>, gone: Vec<(u64, str)> = [] }
 
 /// Functions named so make the record they give back; others may only look it up.
 const MAKERS: str = "create add place save submit register make open new insert store record file book issue confirm complete pay checkout finish close import sign"
@@ -46,16 +47,27 @@ fn key_name(leaves: Vec<Leaf>) -> str {
     ""
 }
 
+/// Every place to send from: where a function gives back a new record of the type, and where the app saves one.
+fn places(app: App, from: Side) -> Vec<Site> needs { std.sys.Fs } {
+    let more = saves(app, from)
+    let out: Vec<Site> = []
+    // Where both say the same place, `saves` knows more about it.
+    for e in givers(app, from) { if !more.any({ s => s.emit.file == e.file && (s.before == e.line || s.emit.line == e.line) }) { out.push(Site { saved: e.quote.clone(), before: e.line, emit: e.clone() }) } }
+    for s in more { out.push(s.clone()) }
+    out
+}
+
 /// The places where a function that makes a record of the type gives it back: there it is complete, and most likely saved.
-fn places(app: App, from: Side) -> Vec<Emit> needs { std.sys.Fs } {
+fn givers(app: App, from: Side) -> Vec<Emit> needs { std.sys.Fs } {
     let name = type_name(from.spec)
     let key = key_name(from.leaves)
     let py = is_py(from.place)
     let out: Vec<Emit> = []
     if key.is_empty() { return out }
+    if !py && !std.text.lower(key).ends_with("id") { key = "id" }
     let ends: Vec<str> = if py { [") -> $name:"] } else { ["): $name {", "): Promise<$name> {"] }
     for file in app.files {
-        if file.ends_with(".py") != py || file.ends_with(".tsx") || file.ends_with(".d.ts") { continue }
+        if file.ends_with(".py") != py || file.ends_with(".tsx") || file.ends_with(".d.ts") || is_for_trying(file) { continue }
         let raw = std.bytes.to_str(std.sys.Fs.read("${from.root}/$file") ?? []) ?? ""
         let text = raw.replace("\r\n", "\n")
         let lines = text.lines()
@@ -82,7 +94,9 @@ fn places(app: App, from: Side) -> Vec<Emit> needs { std.sys.Fs } {
                 if found is .Some(j) {
                     let quote = lines[j].trim()
                     let record = (std.text.strip_suffix(quote, ";") ?? quote)[7..].trim()
-                    out.push(Emit { file: file.clone(), line: j + 1, quote, record: record.clone(), key: "$record.$key" })
+                    // It may be a row of the database, which isn't of the type yet: FastAPI makes it so on the way out, and so does the sender.
+                    let call = if py { "send_to_bloodline($record, \"$key\", $name)" } else { "" }
+                    out.push(Emit { file: file.clone(), line: j + 1, quote, record: record.clone(), key: "$record.$key", call })
                 }
             }
         }
@@ -99,7 +113,7 @@ fn is_async(lines: Vec<str>, at: u64) -> bool {
         let t = lines[i].trim()
         if t.is_empty() || indent_of(lines[i]).len() >= edge { continue }
         // The parameters of a long head stand on lines of their own.
-        if !t.starts_with(")") { edge = indent_of(lines[i]).len() } else { edge = indent_of(lines[i]).len() + 1 }
+        if !t.starts_with(")") && !t.starts_with("})") { edge = indent_of(lines[i]).len() } else { edge = indent_of(lines[i]).len() + 1 }
         let ws = split_words(t)
         if ws.contains("async") { return true }
         let first = ws.get(0) ?? ""
@@ -121,30 +135,43 @@ fn split_words(t: str) -> Vec<str> {
 }
 
 /// Where a new import goes: before the first one, or `None` if there is none to go by.
-fn first_import(lines: Vec<str>, py: bool) -> Option<u64> {
-    let in_text = false
-    for i in 0..lines.len() {
-        let l = lines[i]
-        let was = in_text
-        if py && (l.split("\"\"\"").len() + l.split("'''").len()) % 2 == 1 { in_text = !in_text }
-        if was || in_text { continue }
-        if l.starts_with("import ") || l.starts_with("import{") || py && l.starts_with("from ") && l.contains(" import ") && !l.starts_with("from __future__") { return .Some(i) }
+fn first_import(k: Code) -> Option<u64> {
+    let c = k.c
+    for i in 0..c.toks.len() {
+        if k.up[i] > 0 || !k.leads(i) || c.toks[i].indent > 0 { continue }
+        if c.at_is(i, "import") && !c.at_is(i + 1, "(") || k.py && c.at_is(i, "from") && !c.at_is(i + 1, "__future__") { return .Some(c.toks[i].line - 1) }
     }
     .None
 }
 
 fn folder(file: str) -> str { if (try std.text.rfind(file, "/")) is .Ok(i) { file[0..i + 1].clone() } else { "" } }
 
-/// How a file imports a module that sits beside it, going by how it imports the others.
-fn py_module(lines: Vec<str>, file: str, module: str) -> str {
-    let steps = file.split("/")
-    for l in lines {
-        if l.starts_with("from .") { return ".$module" }
-        let head = split_words(l)
-        if head.len() < 2 || !(l.starts_with("from ") || l.starts_with("import ")) { continue }
-        for i in 0..steps.len() - 1 { if steps[i] == head[1] { return "${std.text.join(steps.slice(i, steps.len() - 1), ".")}.$module" } }
+/// How the app imports `path`, a Python file of it, by its full name; `None` when nothing tells.
+fn module_name(root: str, app: App, path: str) -> Option<str> needs { std.sys.Fs } {
+    let best: Option<str> = .None
+    let most: u64 = 0
+    for base in folders_of(path) {
+        let n = app.roots.get(base) ?? 0
+        if n > most {
+            most = n
+            best = .Some(base.clone())
+        }
     }
-    module.clone()
+    let plain = std.text.strip_suffix(path, ".py") ?? path
+    if best is .Some(base) {
+        let name = "${plain[base.len()..plain.len()]}"
+        return .Some("${name.replace("/", ".")}")
+    }
+    let django = django_module(root, path)
+    if !django.is_empty() { return .Some(django) }
+    if path.contains("/") { .None } else { .Some(plain.clone()) }
+}
+
+/// How a file imports a module that sits beside it.
+fn py_module(root: str, app: App, file: str, module: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.bytes.to_str(std.sys.Fs.read("$root/$file") ?? []) ?? ""
+    if text.lines().any({ l => l.starts_with("from .") }) { return .Some(".$module") }
+    module_name(root, app, "${folder(file)}$module.py")
 }
 
 /// How a TypeScript file writes the end of the files it imports.
@@ -156,11 +183,12 @@ fn ts_ending(lines: Vec<str>) -> str {
     ""
 }
 
-/// `text` with `more` put in: each is a line and the number of the present line it goes before.
-fn with_lines(root: str, file: str, text: str, more: Vec<(u64, str)>) -> Change {
+/// `text` with `more` put in: each is a line and the number of the present line it goes before. `swaps` take the place of the line they name.
+fn with_lines(path: (str, str), text: str, more: Vec<(u64, str)>, swaps: Vec<(u64, str)>) -> Change {
     let crlf = text.contains("\r\n")
     let new = ""
     let added: Vec<(u64, str)> = []
+    let gone: Vec<(u64, str)> = []
     let n: u64 = 0
     let lines = text.split("\n")
     for i in 0..lines.len() {
@@ -171,10 +199,15 @@ fn with_lines(root: str, file: str, text: str, more: Vec<(u64, str)>) -> Change 
             new.push("${m.1}${if crlf { "\r" } else { "" }}\n")
         }
         n += 1
-        new.push(lines[i])
+        let swap = swaps.find_index({ s => s.0 == i })
+        if swap is .Some(k) {
+            gone.push((i + 1, lines[i].replace("\r", "")))
+            added.push((n, swaps[k].1.clone()))
+            new.push("${swaps[k].1}${if crlf { "\r" } else { "" }}")
+        } else { new.push(lines[i]) }
         if i + 1 < lines.len() { new.push("\n") }
     }
-    Change { path: "$root/$file", name: file.clone(), old: .Some(text.clone()), new, added }
+    Change { path: "${path.0}/${path.1}", name: path.1.clone(), old: .Some(text.clone()), new, added, gone }
 }
 
 /// A file of ours beside `file`; `None` when another one already has its name, and nothing to do when it's there as it should be.
@@ -184,33 +217,86 @@ fn ours_beside(root: str, file: str, own: (str, str)) -> Option<Vec<Change>> nee
     .Some([Change { path: "$root/$rel", name: rel, old: .None, new: own.1.clone(), added: [] }])
 }
 
-/// What sending from `e` changes in the source app, or `None` when the code there can't be changed safely.
-fn sending(root: str, e: Emit, port: u16) -> Option<Vec<Change>> needs { std.sys.Fs } {
-    let py = e.file.ends_with(".py")
-    let text = std.bytes.to_str(std.sys.Fs.read("$root/${e.file}") ?? []) ?? ""
-    let lines = text.lines()
-    if e.line == 0 || e.line > lines.len() { return .None }
-    let own = sender(py, port)
-    let line = std.text.trim_end(lines[e.line - 1])
-    let before = line.trim().starts_with("return")
-    // Only a statement that stands on a line of its own has a clear before and after.
-    if !is_even(line) || !before && !(if py { !line.ends_with(":") && !line.ends_with("\\") } else { line.ends_with(";") }) { return .None }
-    let above = ""
-    for i in 0..e.line - 1 { if !lines[i].trim().is_empty() { above = lines[i].trim() } }
-    if !py && !(above.ends_with(";") || above.ends_with("{") || above.ends_with("}") || above.starts_with("//") || above.ends_with("*/")) { return .None }
-    let more = ours_beside(root, e.file, own) ?? return .None
-    let call = if py { "send_to_bloodline(${e.record}, str(${e.key}))" } else if is_async(lines, e.line - 1) { "await sendToBloodline(${e.record}, String(${e.key}));" } else { "sendToBloodline(${e.record}, String(${e.key})).catch(console.error);" }
-    let there = [l.trim() for l in lines]
-    if there.contains(call) { return .Some(more) }
-    let top = first_import(lines, py) ?? return .None
-    let news: Vec<(u64, str)> = []
-    if !text.contains("send_to_bloodline import") && !text.contains("{ sendToBloodline }") {
-        let mark = if lines[top].contains("\"") { "\"" } else { "'" }
-        news.push((top, if py { "from ${py_module(lines, e.file, "send_to_bloodline")} import send_to_bloodline" } else { "import { sendToBloodline } from $mark./send-to-bloodline${ts_ending(lines)}$mark;" }))
+/// The line before which to put a call that goes with the statement on line `at`, and the first line of that statement; `None` when
+/// it isn't a whole statement on lines of its own.
+fn beside_line(k: Code, at: u64) -> Option<(u64, u64)> {
+    let c = k.c
+    if k.py {
+        for r in k.rows() {
+            let first = c.toks[r.at].line
+            let next = k.line_after(r)
+            if first > at || next <= at || !k.leads(r.at) { continue }
+            if c.at_is(r.end - 1, ":") { return .None }
+            return .Some((if k.text(r.at) == "return" { first } else { next }, first))
+        }
+        return .None
     }
-    news.push((if before { e.line - 1 } else { e.line }, "${indent_of(line)}$call"))
-    more.push(with_lines(root, e.file, text, news))
-    .Some(more)
+    let t = c.toks.find_index({ t => t.line == at && t.kind != .Line }) ?? return .None
+    let start = k.start(t)
+    if !k.leads(start) || k.text(start) is "if" | "else" | "for" | "while" | "do" | "switch" | "try" | "catch" | "finally" | "case" | "default" | "class" | "function" | "import" | "export" { return .None }
+    // `case 1:` and `else` leave no room before what follows them.
+    if k.back(start) is .Some(p) { if !(k.text(p) is ";" | "{" | "}") { return .None } }
+    let first = c.toks[start].line
+    if k.text(start) == "return" { return .Some((first, first)) }
+    let end = k.end(start) ?? return .None
+    if end + 1 >= c.toks.len() || c.toks[end + 1].kind != .Line { return .None }
+    .Some((c.toks[end + 1].line, first))
+}
+
+/// How far in the first of these lines stands that isn't empty.
+fn depth_of(lines: Vec<str>) -> u64 {
+    for l in lines { if !l.trim().is_empty() { return indent_of(l).len() } }
+    0
+}
+
+/// What sending from these places changes in the source app, or `None` when the code at one of them can't be changed safely.
+fn sending(app: App, root: str, sites: Vec<Site>, port: u16) -> Option<Vec<Change>> needs { std.sys.Fs } {
+    let out: Vec<Change> = []
+    let done: Vec<str> = []
+    for first in sites {
+        let file = first.emit.file.clone()
+        if done.contains(file) { continue }
+        done.push(file.clone())
+        let py = file.ends_with(".py")
+        let text = std.bytes.to_str(std.sys.Fs.read("$root/$file") ?? []) ?? ""
+        let k = Code.new(text, file)
+        let lines = text.lines()
+        let news: Vec<(u64, str)> = []
+        let blocks: Vec<(u64, Vec<str>)> = []
+        let swaps: Vec<(u64, str)> = []
+        for s in sites {
+            if s.emit.file != file { continue }
+            let e = s.emit
+            if !s.lines.is_empty() {
+                if s.swap is .None && !e.quote.starts_with("class ") && k.sends(e.line, e.record) { continue }
+                if s.before == 0 || s.before > lines.len() + 1 { return .None }
+                blocks.push((s.before - 1, s.lines.clone()))
+                if s.swap is .Some(w) { swaps.push((w.0 - 1, w.1.clone())) }
+                continue
+            }
+            if e.line == 0 || e.line > lines.len() { return .None }
+            let at = beside_line(k, e.line) ?? return .None
+            let call = if !e.call.is_empty() { e.call.clone() } else if py { "send_to_bloodline(${e.record}, str(${e.key}))" } else if is_async(lines, at.1 - 1) { "await sendToBloodline(${e.record}, String(${e.key}));" } else { "sendToBloodline(${e.record}, String(${e.key})).catch(console.error);" }
+            if !k.sends(e.line, e.record) { news.push((at.0 - 1, "${indent_of(lines[at.1 - 1])}$call")) }
+        }
+        // Two blocks may end at the same line: what belongs to the inner one goes first.
+        while !blocks.is_empty() {
+            let next: u64 = 0
+            for i in 1..blocks.len() { if blocks[i].0 == blocks[next].0 && depth_of(blocks[i].1) > depth_of(blocks[next].1) { next = i } }
+            let .Ok(b) = (try blocks.remove(next)) else { break }
+            for l in b.1 { news.push((b.0, l.clone())) }
+        }
+        let own = ours_beside(root, file, sender(py, port)) ?? return .None
+        for c in own { if !out.any({ o => o.path == c.path }) { out.push(c.clone()) } }
+        if news.is_empty() { continue }
+        let top = first_import(k) ?? return .None
+        if !text.contains("send_to_bloodline import") && !text.contains("{ sendToBloodline }") {
+            let mark = if lines[top].contains("\"") { "\"" } else { "'" }
+            news.push((top, if py { "from ${py_module(root, app, file, "send_to_bloodline") ?? return .None} import send_to_bloodline" } else { "import { sendToBloodline } from $mark./send-to-bloodline${ts_ending(lines)}$mark;" }))
+        }
+        out.push(with_lines((root.clone(), file.clone()), text, news, swaps))
+    }
+    .Some(out)
 }
 
 /// What the guard against repeats changes in a FastAPI or Starlette app, or `None` when there isn't exactly one place for it.
@@ -237,9 +323,8 @@ fn guarding(root: str, app: App) -> Option<Vec<Change>> needs { std.sys.Fs } {
     let .Some(f) = found else { return .None }
     let more = ours_beside(root, f.0, ("once_per_key.py", ONCE_PY)) ?? return .None
     let text = std.bytes.to_str(std.sys.Fs.read("$root/${f.0}") ?? []) ?? ""
-    let lines = text.lines()
-    let top = first_import(lines, true) ?? return .None
-    more.push(with_lines(root, f.0, text, [(top, "from ${py_module(lines, f.0, "once_per_key")} import OncePerKey"), (f.1, "${f.2}.add_middleware(OncePerKey)")]))
+    let top = first_import(Code.new(text, f.0)) ?? return .None
+    more.push(with_lines((root.clone(), f.0.clone()), text, [(top, "from ${py_module(root, app, f.0, "once_per_key") ?? return .None} import OncePerKey"), (f.1, "${f.2}.add_middleware(OncePerKey)")], []))
     .Some(more)
 }
 

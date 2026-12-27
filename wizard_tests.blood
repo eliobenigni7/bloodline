@@ -126,26 +126,27 @@ test "an answer that can't be carried out is asked again" {
     }
 }
 
-fn emit_at(line: u64) -> Emit { Emit { file: "x.ts", line, quote: "save(o);", record: "o", key: "o.id" } }
+fn emit_at(line: u64) -> Vec<Site> { [Site { emit: Emit { file: "x.ts", line, quote: "save(o);", record: "o", key: "o.id" } }] }
 
 test "code whose form isn't clear is left alone" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/a/pkg/api")?
-        let tries: Vec<(str, u64)> = [("import a from 'a';\nif (x)\n  save(o);\n", 3), ("import a from 'a';\nsave(\n  o);\n", 2), ("save(o);\n", 1), ("import a from 'a';\nsave(o)\n", 2), ("import a from 'a';\n", 9)]
+        std.sys.write_text("/a/pkg/models.py", "")?
+        let tries: Vec<(str, u64)> = [("import a from 'a';\nif (x)\n  save(o);\n", 3), ("import a from 'a';\nif (x) {\n  y();\n}\n", 4), ("import a from 'a';\nconst x = [\n  1,\n  f(() => {\n  })];g();\n", 3), ("save(o);\n", 1), ("import a from 'a';\nsave(o)\n", 2), ("import a from 'a';\n", 9)]
         for t in tries {
             std.sys.write_text("/a/x.ts", t.0)?
-            assert sending("/a", emit_at(t.1), 8787) is .None
+            assert sending(read_app("/a")?, "/a", emit_at(t.1), 8787) is .None
         }
         // Outside an async function there's nothing to wait with, and a failure must not take the app down.
         std.sys.write_text("/a/x.ts", "import a from \"./a\";\r\nfunction f() {\r\n  if (y) {\r\n    save(o);\r\n  }\r\n}\r\n")?
-        let done = sending("/a", emit_at(4), 8787) ?? []
+        let done = sending(read_app("/a")?, "/a", emit_at(4), 8787) ?? []
         assert done.len() == 2 && done[1].new == "import { sendToBloodline } from \"./send-to-bloodline\";\r\nimport a from \"./a\";\r\nfunction f() {\r\n  if (y) {\r\n    save(o);\r\n    sendToBloodline(o, String(o.id)).catch(console.error);\r\n  }\r\n}\r\n"
         // Someone else's file with our name stays, and so does all the rest.
         std.sys.write_text("/a/send-to-bloodline.ts", "mine")?
-        assert sending("/a", emit_at(4), 8787) is .None
+        assert sending(read_app("/a")?, "/a", emit_at(4), 8787) is .None
         // In a package the import is written as the others are.
         std.sys.write_text("/a/pkg/api/x.py", "\"\"\"Orders.\nimport nothing here\n\"\"\"\nfrom __future__ import annotations\nfrom pkg.models import Order\n\ndef add(o):\n    save(o)\n    return o\n")?
-        let py = sending("/a", Emit { file: "pkg/api/x.py", line: 9, quote: "return o", record: "o", key: "o.id" }, 8787) ?? []
+        let py = sending(read_app("/a")?, "/a", [Site { emit: Emit { file: "pkg/api/x.py", line: 9, quote: "return o", record: "o", key: "o.id" } }], 8787) ?? []
         assert py.len() == 2 && py[1].added == [(5, "from pkg.api.send_to_bloodline import send_to_bloodline"), (10, "    send_to_bloodline(o, str(o.id))")]
         assert py[1].new.contains("    save(o)\n    send_to_bloodline(o, str(o.id))\n    return o\n")
     }

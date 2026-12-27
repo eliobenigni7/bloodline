@@ -35,7 +35,7 @@ struct Planned { to: str, from: Vec<str>, steps: Vec<Step>, why: str }
 struct Way { method: str, path: str }
 
 @derive(std.Json)
-struct Emit { file: str, line: u64, quote: str, record: str, key: str }
+struct Emit { file: str, line: u64, quote: str, record: str, key: str, call: str = "" }
 
 @derive(std.Json)
 struct Plan { rules: Vec<Planned>, route: Way, emit: Emit }
@@ -237,14 +237,24 @@ let again = false;
 let last = 0;
 
 export async function sendToBloodline(record: unknown, key: string): Promise<void> {
+  if (!key || key === "undefined" || key === "null") {
+    console.error("Not sent to Bloodline: the record has no id to tell it from the others");
+    return;
+  }
   const version = (last = Math.max(Date.now() * 1000, last + 1));
-  const text = JSON.stringify({ key, version, record });
-  await mkdir(folder, { recursive: true });
-  const file = join(folder, `${version}-${randomUUID()}`);
-  const part = `${file}.part`;
-  await writeFile(part, text, { flush: true });
-  await rename(part, `${file}.json`);
-  void sendWaiting();
+  try {
+    const text = JSON.stringify({ key, version, record });
+    // People's data doesn't belong in version control.
+    if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
+    const file = join(folder, `${version}-${randomUUID()}`);
+    const part = `${file}.part`;
+    await writeFile(part, text, { flush: true });
+    await rename(part, `${file}.event`);
+    void sendWaiting();
+  } catch (error) {
+    // The record is saved already, so the app goes on: its own work must not fail for this.
+    console.error(`Bloodline couldn't keep ${key}, so it was NOT sent`, error);
+  }
 }
 
 async function sendWaiting(): Promise<void> {
@@ -255,7 +265,7 @@ async function sendWaiting(): Promise<void> {
     while (again) {
       again = false;
       for (const name of (await readdir(folder).catch(() => [])).sort()) {
-        if (!name.endsWith(".json")) continue;
+        if (!/\.(event|json)$/.test(name)) continue;
         const file = join(folder, name);
         const { key, version = 0, record } = JSON.parse(await readFile(file, "utf8"));
         const answer = await fetch("http://127.0.0.1:%PORT%/events", {
@@ -303,27 +313,66 @@ _lock = threading.Lock()
 _last = 0
 
 
-def send_to_bloodline(record, key):
-    # `record` is a Pydantic model or anything `json.dumps` takes.
+def send_to_bloodline(record, key, serializer=None, context=None):
+    # `record` is a Pydantic model or anything `json.dumps` takes, and `key` tells it from the others. A record of a database comes with
+    # its `serializer`, a Pydantic model or one of Django REST; then `key` is the name of what identifies it.
+    try:
+        if serializer is not None:
+            key = str(getattr(record, key))
+        if hasattr(serializer, "model_validate"):
+            record = serializer.model_validate(record, from_attributes=True)
+        elif hasattr(serializer, "from_orm"):
+            record = json.loads(serializer.from_orm(record).json())
+        elif hasattr(serializer, "to_representation"):
+            return _keep_later(record, key, serializer, context or {})
+        _keep(record, key)
+    except Exception:
+        # The record is saved already, so the app goes on: its own work must not fail for this.
+        logging.exception("Bloodline couldn't read %s, so it was NOT sent", key)
+
+
+def _keep_later(record, key, serializer, context):
+    # Read again once the transaction is over: complete, and never when it was undone or deleted.
+    from django.db import transaction
+    from rest_framework.utils.encoders import JSONEncoder
+
+    rows, pk = type(record)._base_manager.using(record._state.db), record.pk
+
+    def read():
+        try:
+            saved = rows.filter(pk=pk).first()
+            if saved is not None:
+                data = serializer(saved, context=context).data
+                _keep(json.loads(json.dumps(data, cls=JSONEncoder)), key)
+        except Exception:
+            logging.exception("Bloodline couldn't read %s, so it was NOT sent", key)
+
+    transaction.on_commit(read, using=record._state.db)
+
+
+def _keep(record, key):
     global _last
     with _lock:
         version = _last = max(time.time_ns() // 1000, _last + 1)
     if hasattr(record, "model_dump"):
         record = record.model_dump(mode="json")
-    os.makedirs(FOLDER, exist_ok=True)
+    if not os.path.isdir(FOLDER):
+        os.makedirs(FOLDER, exist_ok=True)
+        with open(os.path.join(FOLDER, ".gitignore"), "w", encoding="utf-8") as out:
+            out.write("*\n")  # People's data doesn't belong in version control.
     file = os.path.join(FOLDER, f"{version}-{uuid.uuid4()}")
     part = f"{file}.part"
     with open(part, "w", encoding="utf-8") as out:
         json.dump({"key": str(key), "version": version, "record": record}, out)
         out.flush()
         os.fsync(out.fileno())
-    os.replace(part, f"{file}.json")
+    os.replace(part, f"{file}.event")
     _wake.set()
 
 
 def _send_waiting():
     for name in sorted(os.listdir(FOLDER)) if os.path.isdir(FOLDER) else []:
-        if not name.endswith(".json"):
+        if not name.endswith((".event", ".json")):
             continue
         file = os.path.join(FOLDER, name)
         with open(file, encoding="utf-8") as text:
@@ -355,6 +404,8 @@ def _keep_sending():
             _send_waiting()
         except OSError:
             pass  # Bloodline is down, or another process sent the file: try again.
+        except Exception:
+            logging.exception("What answers on port %PORT% doesn't seem to be Bloodline")
         _wake.wait(5)
 
 
@@ -429,7 +480,7 @@ async def answer(send, status, text):
 
 fn is_py(place: str) -> bool { place.contains(".py:") }
 
-fn guide(d: Draft, from: Side, to: Side) -> str {
+fn guide(d: Draft, from: Side, to: Side, django: bool) -> str {
     let c = d.contract
     let py = is_py(from.place)
     let call = if py { "send_to_bloodline" } else { "sendToBloodline" }
@@ -441,15 +492,17 @@ fn guide(d: Draft, from: Side, to: Side) -> str {
     out.push("2. See what a real record becomes, without sending it: `bloodline try DIR record.json`.\n")
     out.push("3. Copy `${if py { "send_to_bloodline.py" } else { "send-to-bloodline.ts" }}` into the source app and call it where the record is complete. It writes the record to the folder `bloodline-unsent` and returns; what waits there is sent even after a restart")
     if d.spot is .Some(s) {
-        let line = "       ${if py { "" } else { "await " }}$call(${s.record}, ${if py { "str(${s.key})" } else { "String(${s.key})" }})${if py { "" } else { ";" }}\n"
+        let line = if !s.call.is_empty() { "       ${s.call}\n" } else { "       ${if py { "" } else { "await " }}$call(${s.record}, ${if py { "str(${s.key})" } else { "String(${s.key})" }})${if py { "" } else { ";" }}\n" }
         let there = "       ${clean(s.quote, 300)}\n"
         // Nothing runs after a `return`.
         out.push(". The place looks like ${s.file}:${s.line}. Check that the record is already saved there:\n\n${if s.quote.trim().starts_with("return") { "$line$there" } else { "$there$line" }}\n")
     } else { out.push(". Give it the id of the record as the key.\n") }
     out.push("   If the record can change later, call it again there with the same key. `POST` only creates: for changes, `to` in `contract.json` needs the method `PUT` or `PATCH` and the record's own address, such as `http://host/orders/{reference}`, where `reference` is a value that the rules fill. Until then a change of a delivered record stops, and the window says so.\n")
-    if is_py(to.place) {
+    if django {
+        out.push("4. Copy `once_per_key.py` next to the destination app's settings and put `\"yourproject.once_per_key.OncePerKey\"` first in `MIDDLEWARE`, unless the app recognises repeated requests by itself. It makes a table `bloodline_done` in the app's database.\n")
+    } else if is_py(to.place) {
         out.push("4. Copy `once_per_key.py` next to the destination app and add `app.add_middleware(OncePerKey)`, if it is a FastAPI or Starlette app that doesn't recognise repeated requests by itself.\n")
-    } else { out.push("4. Bloodline may repeat a request after a crash, always with the same `Idempotency-Key` header: the destination app has to recognise it.\n") }
+    } else { out.push("4. Bloodline may repeat a request after a crash, always with the same `Idempotency-Key` header. If the destination app doesn't recognise it by itself, copy `once-per-key.ts` next to the file that starts it, and add `app.use(oncePerKey());` right after the app is made, or `app.addHook(\"onRequest\", oncePerKey());` with Fastify.\n") }
     out.push("5. If the destination asks for a key, say in which header in `contract.json`, as `\"auth\": \"Authorization: Bearer {key}\"` inside `to`, and write the key in a file named `key` here. Git leaves it out.\n")
     out.push("6. `bloodline run DIR`, and `bloodline status DIR` to see what happened.\n")
     out.push("7. Keep `contract.json` and `shapes.txt` in version control, and run `bloodline check DIR` when either app changes: it says which rules no longer fit the code.\n")
@@ -524,8 +577,9 @@ fn write_folder(dir: str, d: Draft, from: Side, to: Side) needs { std.sys.Fs } f
     std.sys.write_text("$dir/${send.0}", send.1)?
     // The key to the destination and people's data don't belong in version control.
     std.sys.write_text("$dir/.gitignore", "key\nevents.db*\n*.lock\n")?
-    if is_py(to.place) { std.sys.write_text("$dir/once_per_key.py", ONCE_PY)? }
-    std.sys.write_text("$dir/README.md", guide(d, from, to))?
+    let django = is_py(to.place) && !django_module(to.root, to.place.split(":")[0]).is_empty()
+    if is_py(to.place) { std.sys.write_text("$dir/once_per_key.py", if django { ONCE_DJANGO } else { ONCE_PY })? } else { std.sys.write_text("$dir/once-per-key.ts", ONCE_TS)? }
+    std.sys.write_text("$dir/README.md", guide(d, from, to, django))?
 }
 
 fn make(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {

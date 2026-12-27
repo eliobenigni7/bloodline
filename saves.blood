@@ -1,0 +1,1167 @@
+/// Finds where an app saves a new record, and where in the function around it the record is complete. It knows how Django REST, SQLAlchemy,
+/// Prisma, TypeORM, Mongoose, Objection, Sequelize and Drizzle save. Always a suggestion: a person sees the lines before they're written.
+namespace bloodline
+
+/// A place to send from. `saved` is the statement that saves, as a person would look for it.
+/// `lines` go before line `before`; without them the call goes next to `emit.line`. `swap` is what the line above them becomes.
+/// `note` is what a person should know about it, `bad` why it wouldn't work.
+/// `clear` is false when something else than the app's own database may be meant; `typed` is the type that the code gives the record.
+struct Site { emit: Emit, saved: str = "", before: u64 = 0, lines: Vec<str> = [], swap: Option<(u64, str)> = .None, note: str = "", bad: str = "", clear: bool = true, typed: str = "" }
+
+/// Functions named so change or remove a record that is already there.
+const CHANGERS: str = "update edit change patch put modify delete remove destroy cancel archive restore set mark sync merge seed replace toggle rename move partial get find load"
+
+/// The calls that save, and give back or complete what they saved.
+const SAVERS: str = "create save insert insertOne insertAndFetch insertGraph insertGraphAndFetch upsertGraph upsertGraphAndFetch createOne saveOne"
+
+/// What names say about the part a type or a value plays, rather than about what it is.
+const PARTS: str = "dto response entity model schema interface type document doc out output read serializer view detail details repository repo service store dao collection table db row record saved new created i result"
+
+/// What a type or value is about: `sale invoice` for `SaleInvoiceResponseDto` and `this.saleInvoiceModel`. Empty when it only says a part.
+fn stem(name: str) -> str {
+    let ws = [singular(w) for w in split_name(name) if !is_one(std.text.lower(w), PARTS)]
+    std.text.lower(std.text.join(ws, " "))
+}
+
+/// A file as tokens. `up` says for each which bracket it stands in, as its position plus one; 0 is outside all of them.
+struct Code { c: Cur, up: Vec<u64>, py: bool }
+
+fn Code.new(src: str, file: str) -> Code {
+    let c = Cur.new(src, file.ends_with(".py"), file)
+    let up: Vec<u64> = []
+    let open: Vec<u64> = []
+    for i in 0..c.toks.len() {
+        let t = c.turn(i)
+        if t < 0 && !open.is_empty() { open.truncate(open.len() - 1) }
+        up.push(if open.is_empty() { 0 } else { open[open.len() - 1] })
+        if t > 0 { open.push(i + 1) }
+    }
+    Code { py: file.ends_with(".py"), c: move c, up }
+}
+
+fn Code.text(k: Code, i: u64) -> str { if i < k.c.toks.len() && k.c.toks[i].kind != .Text { k.c.toks[i].text.clone() } else { "" } }
+
+/// The token before `i` that isn't a line break, or `None` at the start.
+fn Code.back(k: Code, i: u64) -> Option<u64> {
+    let at = i
+    while at > 0 {
+        at -= 1
+        if k.c.toks[at].kind != .Line { return .Some(at) }
+    }
+    .None
+}
+
+/// Where the bracket opens that the token at `i` closes.
+fn Code.opener(k: Code, i: u64) -> u64 {
+    let at = i
+    while at > 0 {
+        at -= 1
+        if k.up[at] == k.up[i] && k.c.turn(at) > 0 { return at }
+    }
+    0
+}
+
+/// Whether the token at `i` is the first on its line.
+fn Code.leads(k: Code, i: u64) -> bool { i == 0 || k.c.toks[i - 1].kind == .Line }
+
+fn line_of(src: Vec<str>, line: u64) -> str { if line > 0 && line <= src.len() { src[line - 1].clone() } else { "" } }
+
+/// Whether the file only makes records for trying things out.
+fn is_for_trying(file: str) -> bool {
+    for p in file.split("/") {
+        let name = std.text.lower(p)
+        if name.contains("e2e") { return true }
+        for w in ["test", "testing", "conftest", "spec", "seed", "fixture", "mock", "factory", "factories", "demo", "example", "script", "management"] {
+            // Django keeps its commands in folders of that name.
+            if w == "management" && !file.ends_with(".py") { continue }
+            if split_name(name).any({ x => x == w || singular(x) == w }) { return true }
+        }
+    }
+    false
+}
+
+/// What the name of a function says first: `create` for `createOrder`.
+fn verb_of(name: str) -> str { std.text.lower(split_name(name).get(0) ?? "") }
+
+/// The type of the record: what it's about, its name and the value that identifies it.
+struct Kin { about: str, name: str, key: str }
+
+/// Every place where the app saves a new record of the type, the clearest first.
+fn saves(app: App, from: Side) -> Vec<Site> needs { std.sys.Fs } {
+    let name = type_name(from.spec)
+    let near = if (try std.text.rfind(from.spec, ":")) is .Ok(i) { from.spec[0..i].clone() } else { std.text.join(from.place.split(":").slice(0, 1), "") }
+    let key = key_name(from.leaves)
+    let out: Vec<Site> = []
+    let rest: Vec<Site> = []
+    let maybe: Vec<Site> = []
+    let model = if is_py(from.place) { model_of(app, name, near, 8) } else { "" }
+    let kin = Kin { about: stem(name), name, key: if key.is_empty() { "id" } else { key.clone() } }
+    if !is_py(from.place) {
+        // `GetTenantResponseDto` is about a tenant. A code or a number that people give isn't unique enough to tell records apart.
+        let ws = kin.about.split(" ")
+        if ws.len() > 1 && ws[0] is "create" | "get" | "update" { kin.about = std.text.join(ws.slice(1, ws.len()), " ") }
+        if !std.text.lower(kin.key).ends_with("id") { kin.key = "id" }
+        // `{ data: Order[], next: string }` is a page of records and not one.
+        if key.is_empty() && from.leaves.any({ l => l.path.contains("[].") && l.path.split(".").len() == 2 }) { return out }
+    }
+    if kin.about.is_empty() && model.is_empty() { return out }
+    for file in app.files {
+        if file.ends_with(".py") != is_py(from.place) || file.ends_with(".d.ts") || file.ends_with(".tsx") || is_for_trying(file) { continue }
+        let raw = (std.bytes.to_str(std.sys.Fs.read("${from.root}/$file") ?? []) ?? "").replace("\r\n", "\n")
+        let found: Vec<Site> = []
+        if is_py(from.place) {
+            if !model.is_empty() {
+                if raw.contains(".save(") || raw.contains("create(") || raw.contains("ViewSet") || raw.contains("APIView") || raw.contains("CreateView") { found = django_saves(app, from, model, file, raw) }
+            } else if raw.contains(".refresh(") { found = alchemy_saves(kin, file, raw) }
+        } else if raw.contains("await ") || raw.contains("return ") {
+            if !SAVERS.split(" ").any({ s => raw.contains("$s(") || raw.contains("$s<") }) { continue }
+            found = ts_saves(kin, file, raw)
+        }
+        // Where one is only made if it isn't there yet comes after where one is made for sure.
+        for f in found { if !f.clear { rest.push(f.clone()) } else if f.saved.contains("get_or_create(") { maybe.push(f.clone()) } else { out.push(f.clone()) } }
+    }
+    for f in maybe { out.push(f.clone()) }
+    // A payment service has customers of its own: they count only when nothing else does.
+    if out.is_empty() { rest } else { out }
+}
+
+/// The Django model behind a serializer, as its `Meta` or that of a base says it; empty when it isn't one.
+fn model_of(app: App, name: str, near: str, deep: u64) -> str {
+    if deep == 0 { return "" }
+    let at = app.find(name, near) ?? return ""
+    let d = app.decls[at]
+    for t in d.from_types {
+        let ws = t.split(" ")
+        for i in 0..ws.len() { if ws[i] == "@keys" && i + 2 < ws.len() { return ws[i + 2].clone() } }
+    }
+    for t in d.from_types {
+        let up = model_of(app, t.split(" ")[0], d.file, deep - 1)
+        if !up.is_empty() { return up }
+    }
+    ""
+}
+
+/// A statement of a Python file: its first token, the line break after it, and how far in it stands.
+@derive(Copy)
+struct Phrase { at: u64, end: u64, indent: u64 }
+
+fn Code.rows(k: Code) -> Vec<Phrase> {
+    let out: Vec<Phrase> = []
+    let indent: u64 = 0
+    let from: u64 = 0
+    let n = k.c.toks.len()
+    for i in 0..=n {
+        if i < n && !(k.c.toks[i].kind == .Line && k.up[i] == 0) { continue }
+        if i > from { out.push(Phrase { at: from, end: i, indent }) }
+        if i < n { indent = k.c.toks[i].indent }
+        from = i + 1
+    }
+    out
+}
+
+/// The row that `rows[at]` stands under.
+fn above(rows: Vec<Phrase>, at: u64) -> Option<u64> {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if rows[i].indent < rows[at].indent { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the row `at` has run whenever `later` does: they share a block, or `later` is further in.
+fn Code.holds(k: Code, rows: Vec<Phrase>, at: u64, later: u64) -> bool {
+    let block = above(rows, at)
+    let up = above(rows, later)
+    loop {
+        if up == block { return true }
+        up = above(rows, up ?? return false)
+    }
+}
+
+/// The nearest row around `at` that starts with `word`, past an `async`.
+fn Code.around(k: Code, rows: Vec<Phrase>, at: u64, word: str) -> Option<u64> {
+    let i = at
+    while above(rows, i) is .Some(up) {
+        let first = rows[up].at
+        if k.c.at_is(first, word) || k.c.at_is(first, "async") && k.c.at_is(first + 1, word) { return .Some(up) }
+        i = up
+    }
+    .None
+}
+
+/// The row after the last one that stands under `at`.
+fn past(rows: Vec<Phrase>, at: u64) -> u64 {
+    let i = at + 1
+    while i < rows.len() && rows[i].indent > rows[at].indent { i += 1 }
+    i
+}
+
+/// Whether the words stand one after the other somewhere in the rows.
+fn Code.says(k: Code, rows: Vec<Phrase>, from: u64, to: u64, words: [str]) -> bool {
+    if from >= to { return false }
+    for i in rows[from].at..rows[to - 1].end {
+        let n: u64 = 0
+        while n < words.len() && k.c.at_is(i + n, words[n]) { n += 1 }
+        if n == words.len() { return true }
+    }
+    false
+}
+
+/// The line before which to send what row `at` saved, and a row of the block where that is: before the `return` of the block, or at its
+/// end, when all that belongs to the record is there too. A `with transaction.atomic()` goes on in the block around it. Right after the row when something
+/// between may leave the function. It goes no further than where one of `names` becomes something else. 0 when no line starts there.
+fn Code.gap_row(k: Code, rows: Vec<Phrase>, at: u64, names: Vec<str>) -> (u64, u64) {
+    let block = at
+    loop {
+        let own = rows[block].indent
+        let inner: Option<u64> = .None
+        let end = past(rows, block)
+        let last = end - 1
+        let i = end
+        while i < rows.len() {
+            let r = rows[i]
+            if r.indent < own { break }
+            if inner is .Some(d) {
+                if r.indent > d {
+                    last = i
+                    i += 1
+                    continue
+                }
+                inner = .None
+            }
+            let word = k.text(r.at)
+            let turns = names.any({ n => k.becomes(r, n) })
+            if r.indent == own && (turns || word is "return" | "continue" | "break" | "raise") { return (if k.leads(r.at) { k.c.toks[r.at].line } else { 0 }, i) }
+            if word is "def" | "class" || word == "async" && k.c.at_is(r.at + 1, "def") { inner = .Some(r.indent) } else {
+                if turns { return (k.line_after(rows[at]), at) }
+                for j in r.at..r.end { if k.up[j] == 0 && k.text(j) is "return" | "continue" | "break" | "raise" { return (k.line_after(rows[at]), at) } }
+            }
+            last = i
+            i += 1
+        }
+        if above(rows, block) is .Some(up) { if k.c.at_is(rows[up].at, "with") && k.says(rows, up, up + 1, ["atomic"]) {
+            block = up
+            continue
+        } }
+        return (k.line_after(rows[last]), block)
+    }
+}
+
+fn Code.py_gap(k: Code, rows: Vec<Phrase>, at: u64, names: Vec<str>) -> u64 { k.gap_row(rows, at, names).0 }
+
+/// Whether a Python statement makes `name` something else: `x = ..`, `a, x = ..`, `for x in ..`, `with .. as x`, `del x`.
+fn Code.becomes(k: Code, r: Phrase, name: str) -> bool {
+    let c = k.c
+    let word = k.text(r.at)
+    if word is "import" | "from" { return k.names_it(r, name) }
+    let set = r.at
+    for j in r.at..r.end { if k.up[j] == 0 && c.at_is(j, "=") && !c.at_is(j + 1, "=") && !(j > 0 && (c.at_is(j - 1, "=") || c.at_is(j - 1, "!") || c.at_is(j - 1, "<") || c.at_is(j - 1, ">"))) || word == "for" && c.at_is(j, "in") && set == r.at { set = j } }
+    for j in r.at..r.end {
+        if !c.at_is(j, name) || j > 0 && c.at_is(j - 1, ".") { continue }
+        if word == "del" || j > 0 && c.at_is(j - 1, "as") || c.at_is(j + 1, ":") && c.at_is(j + 2, "=") || c.at_is(j + 1, ":=") { return true }
+        if j < set && !c.at_is(j + 1, ".") && !c.at_is(j + 1, "[") && !c.at_is(j + 1, "(") && (word == "for" || k.up[j] == 0) { return true }
+    }
+    false
+}
+
+fn Code.names_it(k: Code, r: Phrase, name: str) -> bool {
+    for j in r.at..r.end { if k.c.at_is(j, name) && !(j > r.at && k.c.at_is(j - 1, ".")) { return true } }
+    false
+}
+
+/// Whether the file has `name` for good: imported or declared at its top level, not in a function or for type checking only.
+fn Code.at_top(k: Code, rows: Vec<Phrase>, name: str) -> bool {
+    for r in rows {
+        if r.indent > 0 { continue }
+        if k.c.at_is(r.at, "class") && k.c.at_is(r.at + 1, name) { return true }
+        if k.text(r.at) is "import" | "from" { for j in r.at + 1..r.end { if k.c.at_is(j, name) && !k.c.at_is(j + 1, "as") && !k.c.at_is(j + 1, ".") { return true } } }
+    }
+    false
+}
+
+/// Whether the class makes its serializers itself, and maybe for a whole list.
+fn Code.takes_lists(k: Code, rows: Vec<Phrase>, class: u64) -> bool {
+    for r in class + 1..past(rows, class) { if k.c.at_is(rows[r].at, "def") && k.c.at_is(rows[r].at + 1, "get_serializer") && k.says(rows, r, past(rows, r), ["many"]) { return true } }
+    false
+}
+
+/// The number of the line after a row, or 0 when something else shares its last one.
+fn Code.line_after(k: Code, r: Phrase) -> u64 {
+    if r.end >= k.c.toks.len() { return 0 }
+    let line = k.c.toks[r.end].line
+    if r.end > 0 && k.c.toks[r.end - 1].kind != .Text && k.c.toks[r.end - 1].line >= line { 0 } else { line }
+}
+
+/// The module that a Django app imports `file` as: its path from where `manage.py` is. Empty when that can't be told.
+fn django_module(root: str, file: str) -> str needs { std.sys.Fs } {
+    let steps = file.split("/")
+    for i in 0..steps.len() {
+        let base = std.text.join(steps.slice(0, i), "/")
+        if !(std.sys.Fs.exists("$root/${if base.is_empty() { "" } else { "$base/" }}manage.py") ?? false) { continue }
+        let rest = std.text.join(steps.slice(i, steps.len()), ".")
+        return (std.text.strip_suffix(rest, ".py") ?? rest).clone()
+    }
+    ""
+}
+
+/// What building and reading a serializer takes: `must` be in its context, `may` be there, and what else its `__init__` has to be given.
+struct Needs { must: Vec<str> = [], may: Vec<str> = [], given: Vec<str> = [] }
+
+/// What the serializer, its bases and those nested in it need. What only a nested one reads it may do without, going by its values.
+fn needs_of(app: App, root: str, name: str, near: str, mut seen: Vec<str>, deep: bool, mut n: Needs) needs { std.sys.Fs } {
+    if seen.contains(name) || seen.len() > 30 { return }
+    seen.push(name.clone())
+    let at = app.find(name, near) ?? return
+    let d = app.decls[at]
+    if !d.file.ends_with(".py") { return }
+    let k = Code.new((std.bytes.to_str(std.sys.Fs.read("$root/${d.file}") ?? []) ?? "").replace("\r\n", "\n"), d.file)
+    let rows = k.rows()
+    let c = k.c
+    for r in 0..rows.len() {
+        if !c.at_is(rows[r].at, "class") || !c.at_is(rows[r].at + 1, name) { continue }
+        let end = past(rows, r)
+        for i in rows[r].at + 3..rows[r].end { if !c.word_at(i).is_empty() && !c.at_is(i + 1, ".") { needs_of(app, root, c.word_at(i), d.file, mut seen, deep, mut n) } }
+        for q in r + 1..end {
+            let f = k.around(rows, q, "def")
+            if f is .None {
+                // `lines = LineSerializer(many=True)`
+                let made = c.dotted(rows[q].at + 2)
+                if c.at_is(rows[q].at + 1, "=") && c.word_at(made).ends_with("Serializer") { needs_of(app, root, c.word_at(made), d.file, mut seen, true, mut n) }
+                continue
+            }
+            let does = c.word_at(rows[f ?? 0].at + 1)
+            // These run only when a record comes in.
+            if does is "create" | "update" | "save" | "to_internal_value" | "run_validation" || does.starts_with("validate") { continue }
+            for i in rows[q].at..rows[q].end {
+                // `kwargs.pop("shop")` without a value to fall back on
+                if does == "__init__" && !deep && c.at_is(i, "pop") && c.at_is(i + 1, "(") && c.is_text(i + 2) && c.at_is(i + 3, ")") && c.at_is(i - 2, "kwargs") { n.given.push(c.toks[i + 2].text.clone()) }
+                // What it only asks for: `self.context.get("profile")`
+                if c.at_is(i, "self") && c.at_is(i + 2, "context") && c.at_is(i + 4, "get") && c.is_text(i + 6) && !n.may.contains(c.toks[i + 6].text) { n.may.push(c.toks[i + 6].text.clone()) }
+                // `kwargs["context"]["shop"]`
+                if does == "__init__" && c.at_is(i, "kwargs") && c.at_is(i + 1, "[") && c.is_text(i + 2) && c.toks[i + 2].text == "context" && c.at_is(i + 4, "[") && c.is_text(i + 5) && !n.must.contains(c.toks[i + 5].text) { n.must.push(c.toks[i + 5].text.clone()) }
+                if !(c.at_is(i, "self") && c.at_is(i + 1, ".") && c.at_is(i + 2, "context") && c.at_is(i + 3, "[") && c.is_text(i + 4)) { continue }
+                // `self.context["x"] = ..` puts it there.
+                if c.at_is(i + 6, "=") && !c.at_is(i + 7, "=") { continue }
+                let key = c.toks[i + 4].text.clone()
+                let asks = deep
+                for j in rows[r].at..rows[end - 1].end { if c.at_is(j, "context") && c.at_is(j + 2, "get") && c.is_text(j + 4) && c.toks[j + 4].text == key || c.is_text(j) && c.toks[j].text == key && c.at_is(j + 1, "in") && c.at_is(j + 4, "context") { asks = true } }
+                if asks { if !n.may.contains(key) { n.may.push(key) } } else if !n.must.contains(key) { n.must.push(key) }
+            }
+        }
+    }
+}
+
+/// The keys that a view's own `get_serializer_context` adds; `None` when a base that isn't known may add more.
+fn Code.context_of(k: Code, rows: Vec<Phrase>, class: u64) -> (Vec<str>, bool) {
+    let out: Vec<str> = ["request", "view", "format"]
+    let end = past(rows, class)
+    for r in class + 1..end {
+        if !k.c.at_is(rows[r].at, "def") || !k.c.at_is(rows[r].at + 1, "get_serializer_context") { continue }
+        for i in rows[r].at..rows[past(rows, r) - 1].end { if k.c.is_text(i) { out.push(k.c.toks[i].text.clone()) } }
+    }
+    let known = true
+    for i in rows[class].at + 3..rows[class].end {
+        let w = k.c.word_at(i)
+        if !w.is_empty() && !(w is "viewsets" | "generics" | "views" | "mixins" | "APIView" | "ViewSet" | "ModelViewSet" | "GenericViewSet" | "GenericAPIView" | "CreateAPIView" | "ListCreateAPIView" | "CreateModelMixin") { known = false }
+    }
+    (out, known)
+}
+
+/// How to send what `x` holds at row `r` through the serializer `from.spec`: the lines before the call, and the call.
+struct Dress { get: Vec<str> = [], call: str, note: str = "", bad: str = "" }
+
+/// `None` when the file can't name the serializer safely. `how` is the context, for a method that isn't there yet in the class at row `r`.
+fn dressed(app: App, from: Side, k: Code, r: u64, x: str, how: str = "") -> Option<Dress> needs { std.sys.Fs } {
+    let name = type_name(from.spec)
+    let place = from.place.split(":")[0].clone()
+    let rows = k.rows()
+    let def = if !how.is_empty() { Option.None<u64> } else if k.c.at_is(rows[r].at, "def") { Option.Some(r) } else { k.around(rows, r, "def") }
+    let get: Vec<str> = []
+    let as_ = name.clone()
+    // Another one by the same name won't do.
+    let same = place == k.c.file || "/${std.text.strip_suffix(place, ".py") ?? place}/".contains("/${(app.imports.get("${k.c.file} $name") ?? "?").replace(".", "/")}/")
+    if !k.at_top(rows, name) || !same {
+        // Right there and not at the top, where it could go round in circles.
+        let module = module_name(from.root, app, place) ?? return .None
+        let there = false
+        if def is .Some(f) { for i in f..past(rows, f) {
+            if !k.names_it(rows[i], name) { continue }
+            // The function has it already, or has something else by that name.
+            if same && i < r && k.text(rows[i].at) == "from" && k.holds(rows, i, r) { there = true } else if !there { as_ = "Sent" }
+        } }
+        if k.at_top(rows, name) { as_ = "Sent" }
+        if there { as_ = name.clone() } else { get.push("from $module import $name${if as_ == name { "" } else { " as $as_" }}") }
+    }
+    let given = ""
+    let has: Vec<str> = []
+    let known = true
+    let head: Vec<str> = if def is .Some(f) { [k.c.word_at(i) for i in rows[f].at..rows[f].end] } else { [] }
+    let class = if how.is_empty() { k.around(rows, r, "class") } else { Option.Some(r) }
+    if class is .Some(cl) {
+        let end = past(rows, cl)
+        // Plain `APIView` and `ViewSet` have no such method.
+        let bases = [k.c.word_at(i) for i in rows[cl].at + 2..rows[cl].end]
+        let generic = bases.any({ b => b.ends_with("GenericAPIView") || b.ends_with("GenericViewSet") || b.ends_with("ModelViewSet") || b == "CreateAPIView" || b.starts_with("ListCreate") })
+        if !how.is_empty() {
+            given = how.clone()
+            if how.contains("get_serializer_context") {
+                let own = k.context_of(rows, cl)
+                has = own.0.clone()
+                known = own.1
+            }
+        } else if head.contains("self") && (generic || k.says(rows, cl, end, ["self", ".", "get_serializer_context"]) || k.says(rows, cl, end, ["def", "get_serializer_context"])) {
+            given = ", self.get_serializer_context()"
+            let own = k.context_of(rows, cl)
+            has = own.0.clone()
+            known = own.1
+        } else if !head.contains("request") && head.contains("self") && k.says(rows, cl, end, ["self", ".", "request"]) { given = ", {\"request\": self.request}" }
+    }
+    if given.is_empty() && head.contains("request") { given = ", {\"request\": request}" }
+    if !given.is_empty() { has.push("request") }
+    let n = Needs { }
+    let seen: Vec<str> = []
+    needs_of(app, from.root, name, place, mut seen, false, mut n)
+    // `request.shop` is what it wants as `shop`, if the code around reads that too.
+    if given.ends_with("}") {
+        let me = if given.contains("self.request") { "self.request" } else { "request" }
+        let around = class ?? def ?? r
+        let wants = [w.clone() for w in n.must]
+        for w in n.may { wants.push(w.clone()) }
+        for w in wants {
+            if has.contains(w) || !k.says(rows, around, past(rows, around), ["request", ".", w.clone()]) { continue }
+            given = "${given[0..given.len() - 1]}, \"$w\": $me.$w}"
+            has.push(w.clone())
+        }
+    }
+    let must = [w.clone() for w in n.must if !has.contains(w)]
+    let may = [w.clone() for w in n.may if !has.contains(w)]
+    let doubt = if known { may } else { must.clone() }
+    let bad = ""
+    if !n.given.is_empty() { bad = "$name has to be given ${std.text.join(n.given, ", ")}, which isn't at hand there" } else if known && !must.is_empty() { bad = "$name reads ${std.text.join(must, ", ")} from its context, which isn't at hand there" }
+    .Some(Dress {
+        get
+        call: "send_to_bloodline($x, \"pk\", $as_$given)"
+        note: if doubt.is_empty() || !bad.is_empty() { "" } else { "$name also reads ${std.text.join(doubt, ", ")} from its context: check that nothing is missing without" }
+        bad
+    })
+}
+
+/// Functions that make a record only to show it.
+fn is_pretend(name: str) -> bool { split_name(name).any({ w => std.text.lower(w) is "preview" | "simulate" | "simulated" | "fake" | "dummy" | "sample" | "test" | "installed" }) }
+
+/// How a statement saves: what holds the record, and what else has to change for that. `if_new` holds whether it's new.
+struct Kept { record: str = "", turn: str = "", if_new: str = "", gives: bool = false }
+
+/// `payments` in `order.payments.create(` is about an `OrderPayment`.
+fn is_related(owner: str, many: str, model: str) -> bool {
+    let want = std.text.lower(std.text.join(split_name(model), " "))
+    let one = std.text.lower(std.text.join([singular(w) for w in split_name(many)], " "))
+    many != "objects" && many.ends_with("s") && (one == want || "${std.text.lower(owner)} $one" == want)
+}
+
+/// How the statement at row `r` of a function at `f` saves a new `model`, if it does.
+fn Code.kept(k: Code, app: App, rows: Vec<Phrase>, r: u64, f: u64, model: str) -> Kept {
+    let c = k.c
+    let row = rows[r]
+    let none = Kept { }
+    let class = k.around(rows, r, "class")
+    let called = c.word_at(rows[f].at + 1)
+    // `x = ..`, `x, new = ..`, `return ..` or the bare call
+    let at = row.at
+    let into = ""
+    let if_new = ""
+    if c.at_is(at + 1, "=") && !c.at_is(at + 2, "=") {
+        into = c.word_at(at)
+        at += 2
+    } else if c.at_is(at + 1, ",") && c.at_is(at + 3, "=") {
+        into = c.word_at(at)
+        if_new = c.word_at(at + 2)
+        at += 4
+    }
+    let gives = c.at_is(at, "return")
+    if gives { at += 1 }
+    if c.word_at(at).is_empty() { return none }
+    let call = c.dotted(at)
+    if !c.at_is(call + 1, "(") { 
+        // `super().perform_create(serializer)`, `super().form_valid(form)`
+        return none
+    }
+    if c.at_is(at, "super") && called is "perform_create" | "form_valid" && c.at_is(at + 3, ".") && c.at_is(at + 4, called) && c.at_is(at + 5, "(") && c.group_end(at + 5) == row.end {
+        let cl = class ?? return none
+        let who = c.word_at(at + 6)
+        if who.is_empty() || k.class_model(app, rows, cl) != model || k.takes_lists(rows, cl) { return none }
+        if called == "form_valid" && !k.is_create_view(rows, cl) { return none }
+        if gives { return Kept { record: "$who.instance", turn: "response", gives: true } }
+        return Kept { record: "$who.instance" }
+    }
+    if c.group_end(call + 1) != row.end { return none }
+    let does = c.word_at(call)
+    if does == "save" && call == at + 2 {
+        if gives || !if_new.is_empty() { return none }
+        let who = c.word_at(at)
+        let made = k.made_as(rows, f, r, who)
+        let saved = if into.is_empty() { "$who.instance" } else { into.clone() }
+        // A serializer's own `create` is part of a save that a view asks for.
+        let own = class is .Some(_) && !model_of(app, c.word_at(rows[class ?? 0].at + 1), c.file, 8).is_empty()
+        if made is .Some(m) {
+            if !m.1 { return none }
+            if m.0 == model && into.is_empty() && !own { return Kept { record: who } }
+            if !m.0.is_empty() && m.0 != model && model_of(app, m.0, c.file, 8) == model { return Kept { record: saved } }
+        }
+        let cl = class ?? return none
+        let whose = made is .None && called == "perform_create" && c.at_is(rows[f].at + 5, who) || made is .Some(m) && m.0 is "get_serializer" | "serializer_class"
+        let of = k.class_model(app, rows, cl)
+        if whose && !k.takes_lists(rows, cl) && (of == model || of.is_empty() && !k.says(rows, cl, past(rows, cl), ["serializer_class", "="]) && k.says(rows, cl, past(rows, cl), [model.clone(), ".", "objects"])) { return Kept { record: saved } }
+        // `form.save()` in the `form_valid` of a view that creates
+        if called == "form_valid" && c.at_is(rows[f].at + 5, who) && made is .None && of == model && k.is_create_view(rows, cl) { return Kept { record: if into.is_empty() { "$who.instance" } else { into.clone() } } }
+        return none
+    }
+    let by_model = c.at_is(at, model) && c.at_is(at + 2, "objects") && call == at + 4
+    // `order.payments.create(` with an `Order` of the app; `stripe.customers.create(` is someone else's.
+    let by_other = call >= at + 4 && is_related(c.word_at(call - 4), c.word_at(call - 2), model) && app.by_name.contains_str(pascal(c.word_at(call - 4)))
+    if !by_model && !by_other || by_other && !k.fits(app, call + 1, model) { return none }
+    if class is .Some(cl) { if !model_of(app, c.word_at(rows[cl].at + 1), c.file, 8).is_empty() { return none } }
+    if does == "get_or_create" && !into.is_empty() && !if_new.is_empty() && if_new != "_" { return Kept { record: into, if_new } }
+    if does != "create" || !if_new.is_empty() { return none }
+    if !into.is_empty() { return Kept { record: into } }
+    if k.c.at_is(row.at + 1, "=") { return none }
+    // Nothing holds it yet.
+    let name = std.text.lower(std.text.join(split_name(model), "_"))
+    if k.uses(name) || is_reserved(name) { name = "saved_$name" }
+    if k.uses(name) { return none }
+    Kept { record: name.clone(), turn: name, gives }
+}
+
+/// Whether all that the call opening at `open` names are fields of the model, as far as the app says what those are.
+fn Code.fits(k: Code, app: App, open: u64, model: str) -> bool {
+    let c = k.c
+    let has: Vec<str> = ["pk", "id"]
+    let next: Vec<str> = [model.clone()]
+    let near = c.file.clone()
+    let steps: u64 = 0
+    while steps < next.len() && steps < 20 {
+        let at = app.find(next[steps], near) ?? return true
+        near = app.decls[at].file.clone()
+        for f in app.decls[at].fields { has.push(f.name.clone()) }
+        for t in app.decls[at].from_types { if app.find(t.split(" ")[0], near) is .Some(_) { next.push(t.split(" ")[0].clone()) } }
+        steps += 1
+    }
+    if has.len() == 2 { return true }
+    for i in open + 1..c.group_end(open) {
+        // `defaults` and `email__iexact` belong to `get_or_create`.
+        if k.up[i] != open + 1 || c.word_at(i) is "defaults" | "through_defaults" || !c.at_is(i + 1, "=") || c.at_is(i + 2, "=") || c.word_at(i).is_empty() { continue }
+        let w = c.word_at(i).split("__")[0].clone()
+        if !has.contains(w) && !has.contains(std.text.strip_suffix(w, "_id") ?? w) { return false }
+    }
+    true
+}
+
+/// Whether the class is a view that only makes new records.
+fn Code.is_create_view(k: Code, rows: Vec<Phrase>, class: u64) -> bool {
+    for i in rows[class].at + 3..rows[class].end { if k.c.word_at(i).ends_with("CreateView") { return true } }
+    false
+}
+
+/// The places in a Django file that save a new `model`. What is sent goes through the serializer `from.spec`, once the transaction is over.
+fn django_saves(app: App, from: Side, model: str, file: str, src: str) -> Vec<Site> needs { std.sys.Fs } {
+    let k = Code.new(src, file)
+    let rows = k.rows()
+    let lines = src.lines()
+    let out: Vec<Site> = []
+    let c = k.c
+    for r in 0..rows.len() {
+        let row = rows[r]
+        if c.at_is(row.at, "class") {
+            if view_method(k, rows, r, app, from, model, lines) is .Some(s) { out.push(s) }
+            continue
+        }
+        let f = k.around(rows, r, "def") ?? continue
+        // Nothing in an `async` function may wait for the database.
+        if c.at_is(rows[f].at, "async") { continue }
+        let called = c.word_at(rows[f].at + 1)
+        if called != "get" && is_one(verb_of(called), CHANGERS) || called.starts_with("perform_update") || is_pretend(called) || k.is_undone(rows, r) { continue }
+        let saved = k.kept(app, rows, r, f, model)
+        if saved.record.is_empty() { continue }
+        let line = c.toks[row.at].line
+        let next = k.line_after(row)
+        let names: Vec<str> = [saved.record.split(".")[0].clone(), saved.if_new.clone()]
+        let before = if saved.gives { next } else { k.py_gap(rows, r, names) }
+        if before == 0 || !k.leads(row.at) { continue }
+        let d = dressed(app, from, k, r, saved.record) ?? continue
+        let whole = line_of(lines, line)
+        // Of the block that the call goes into, which may be further out than the save.
+        let pad = indent_of(whole)
+        if !saved.gives { pad = k.pad_at(rows, r, names, lines) }
+        let more = ["$pad$g" for g in d.get]
+        if saved.if_new.is_empty() { more.push("$pad${d.call}") } else {
+            more = ["${pad}if ${saved.if_new}:"]
+            for g in d.get { more.push("$pad    $g") }
+            more.push("$pad    ${d.call}")
+        }
+        let swap: Option<(u64, str)> = .None
+        if !saved.turn.is_empty() {
+            let rest = if saved.gives { std.text.trim_start(std.text.strip_prefix(whole.trim(), "return") ?? continue) } else { whole.trim() }
+            swap = .Some((line, "${indent_of(whole)}${saved.turn} = $rest"))
+            if saved.gives { more.push("${pad}return ${saved.turn}") }
+        }
+        let e = Emit { file: file.clone(), line, quote: whole.trim(), record: saved.record.clone(), key: "${saved.record}.pk", call: d.call.clone() }
+        out.push(Site { saved: e.quote.clone(), emit: e, before, lines: more, swap, note: d.note.clone(), bad: d.bad.clone() })
+    }
+    out
+}
+
+/// Whether a block around the row undoes what is saved in it.
+fn Code.is_undone(k: Code, rows: Vec<Phrase>, r: u64) -> bool {
+    let i = r
+    while above(rows, i) is .Some(up) {
+        if k.c.at_is(rows[up].at, "with") { for j in rows[up].at..rows[up].end {
+            let w = std.text.lower(k.c.word_at(j))
+            if w.contains("rollback") || w.contains("rolledback") || w.contains("rolled_back") { return true }
+        } }
+        i = up
+    }
+    false
+}
+
+/// The indentation of the block where `py_gap` ends up.
+fn Code.pad_at(k: Code, rows: Vec<Phrase>, r: u64, names: Vec<str>, lines: Vec<str>) -> str {
+    indent_of(line_of(lines, k.c.toks[rows[k.gap_row(rows, r, names).1].at].line))
+}
+
+/// What `who` was last made with in the function at row `f` before row `at`, and whether that makes a new record.
+fn Code.made_as(k: Code, rows: Vec<Phrase>, f: u64, at: u64, who: str) -> Option<(str, bool)> {
+    let c = k.c
+    let i = at
+    while i > f + 1 {
+        i -= 1
+        let a = rows[i].at
+        if !c.at_is(a, who) || !c.at_is(a + 1, "=") { continue }
+        let made = c.dotted(a + 2)
+        if !c.at_is(made + 1, "(") { return .Some(("", false)) }
+        // `OrderSerializer(order, data=..)` changes the one it's given.
+        let arg = c.solid(made + 2)
+        let end = c.group_end(made + 1)
+        let old = !c.word_at(arg).is_empty() && !c.at_is(arg + 1, "=") || c.named(made + 1, end, "instance") is .Some(_) || c.named(made + 1, end, "many") is .Some(_)
+        return .Some((c.word_at(made), !old))
+    }
+    .None
+}
+
+/// The model of the class's `serializer_class`, or of its `model`, its own or that of a base in the same file.
+fn Code.class_model(k: Code, app: App, rows: Vec<Phrase>, class: u64) -> str {
+    let c = k.c
+    let at = class
+    for _ in 0..5 {
+        for i in at + 1..past(rows, at) {
+            let a = rows[i].at
+            if rows[i].indent != rows[at + 1].indent || !c.at_is(a + 1, "=") { continue }
+            if c.at_is(a, "serializer_class") { return model_of(app, c.word_at(c.dotted(a + 2)), c.file, 8) }
+            if c.at_is(a, "model") && k.is_create_view(rows, class) { return c.word_at(c.dotted(a + 2)) }
+        }
+        let up: Option<u64> = .None
+        for i in rows[at].at + 3..rows[at].end { if !c.word_at(i).is_empty() { for r in 0..rows.len() { if r != at && c.at_is(rows[r].at, "class") && c.at_is(rows[r].at + 1, c.word_at(i)) { up = .Some(r) } } } }
+        let .Some(u) = up else { return "" }
+        at = u
+    }
+    ""
+}
+
+/// A view that leaves saving to the framework gets a `perform_create`, or a `form_valid`, that sends too.
+fn view_method(k: Code, rows: Vec<Phrase>, class: u64, app: App, from: Side, model: str, src: Vec<str>) -> Option<Site> needs { std.sys.Fs } {
+    let c = k.c
+    let head = [c.word_at(i) for i in rows[class].at + 2..rows[class].end]
+    let form = k.is_create_view(rows, class)
+    if !form && !head.any({ w => w is "ModelViewSet" | "CreateAPIView" | "ListCreateAPIView" | "CreateModelMixin" }) { return .None }
+    if k.class_model(app, rows, class) != model { return .None }
+    let end = past(rows, class)
+    if end == class + 1 { return .None }
+    let indent = rows[class + 1].indent
+    for i in class + 1..end {
+        if rows[i].indent != indent { continue }
+        let m = if c.at_is(rows[i].at, "def") { c.word_at(rows[i].at + 1) } else if c.at_is(rows[i].at, "async") { c.word_at(rows[i].at + 2) } else { "" }
+        if m is "create" | "perform_create" | "get_serializer_class" | "get_serializer" | "post" | "form_valid" | "get_form_class" { return .None }
+    }
+    let before = k.line_after(rows[end - 1])
+    if before == 0 { return .None }
+    // Tabs stay tabs.
+    let pad = indent_of(line_of(src, c.toks[rows[class + 1].at].line))
+    let step = std.text.strip_prefix(pad, indent_of(line_of(src, c.toks[rows[class].at].line))) ?? return .None
+    let deep = "$pad$step"
+    let (does, who) = if form { ("form_valid", "form") } else { ("perform_create", "serializer") }
+    let x = "$who.instance"
+    let d = dressed(app, from, k, class, x, if form { ", {\"request\": self.request}" } else { ", self.get_serializer_context()" }) ?? return .None
+    let e = Emit { file: c.file.clone(), line: c.toks[rows[class].at].line, quote: "class ${c.word_at(rows[class].at + 1)}", record: x.clone(), key: "$x.pk", call: d.call.clone() }
+    let more: Vec<str> = ["", "${pad}def $does(self, $who):"]
+    for g in d.get { more.push("$deep$g") }
+    if form { more.push("${deep}response = super().$does($who)") } else { more.push("${deep}super().$does($who)") }
+    more.push("$deep${d.call}")
+    if form { more.push("${deep}return response") }
+    .Some(Site { saved: "${e.quote}, which leaves saving to the framework", emit: e, before, lines: more, note: d.note.clone(), bad: d.bad.clone() })
+}
+
+/// The places in a Python file that add a new record to an SQLAlchemy session and read it again: `add(order)`, `commit()`, `refresh(order)`.
+fn alchemy_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
+    let Kin { about, name, key } = kin.clone()
+    let k = Code.new(src, file)
+    let c = k.c
+    let rows = k.rows()
+    let lines = src.lines()
+    let out: Vec<Site> = []
+    let here = k.at_top(rows, name)
+    for r in 0..rows.len() {
+        let at = rows[r].at + if c.at_is(rows[r].at, "await") { 1 } else { 0 }
+        let call = c.dotted(at)
+        if !c.at_is(call, "refresh") || !c.at_is(call + 1, "(") { continue }
+        let who = c.word_at(call + 2)
+        let f = k.around(rows, r, "def") ?? continue
+        if who.is_empty() || !(c.at_is(call + 3, ")") || c.at_is(call + 3, ",")) || !k.says(rows, f, r, ["add", "(", who.clone(), ")"]) || !k.says(rows, f, r, ["commit", "("]) { continue }
+        let made = k.made_as(rows, f, r, who) ?? continue
+        let maker = if made.0 is "model_validate" | "from_orm" { k.receiver(rows, f, r, who) } else { made.0.clone() }
+        if stem(maker) != about { continue }
+        let before = k.py_gap(rows, r, [who.clone()])
+        if before == 0 || maker != name && !here { continue }
+        let call = "send_to_bloodline($who, \"$key\", $name)"
+        let line = c.toks[rows[r].at].line
+        let e = Emit { file: file.clone(), line, quote: line_of(lines, line).trim(), record: who.clone(), key: "$who.$key", call: call.clone() }
+        out.push(Site { saved: e.quote.clone(), lines: ["${k.pad_at(rows, r, [who.clone()], lines)}$call"], emit: e, before })
+    }
+    out
+}
+
+/// `Order` in `order = Order.model_validate(..)`.
+fn Code.receiver(k: Code, rows: Vec<Phrase>, f: u64, at: u64, who: str) -> str {
+    let i = at
+    while i > f + 1 {
+        i -= 1
+        let a = rows[i].at
+        if k.c.at_is(a, who) && k.c.at_is(a + 1, "=") { return k.c.word_at(a + 2) }
+    }
+    ""
+}
+
+/// What stands before the `{` at `i`: a function, with its name or that of the call it is handed to, or another block, or an object.
+enum Block { Function { name: str, waits: bool, handed: bool }, Plain, Object }
+
+fn Code.block(k: Code, i: u64) -> Block {
+    let c = k.c
+    let .Some(p) = k.back(i) else { return .Plain }
+    if c.toks[p].kind == .Text { return .Object }
+    let t = k.text(p)
+    if t is "(" | "," | "=" | ":" | "[" | "?" | "|" | "&" | "+" | "return" | "{" | "$" { return if t == "{" { .Plain } else { .Object } }
+    let arrow = t == ">" && p > 0 && c.at_is(p - 1, "=")
+    // Back over a return type to the parameters, on the same level.
+    let q = if arrow { k.back(p - 1) ?? return .Plain } else { p }
+    let steps: u64 = 0
+    while !(c.at_is(q, ")") && k.up[q] == k.up[i]) {
+        let t2 = k.text(q)
+        // `Promise<{ id: string }>` is still the type.
+        if t2 == "}" && k.up[q] == k.up[i] {
+            let o = k.opener(q)
+            if !(k.text(k.back(o) ?? return .Plain) is "<" | ":" | "|" | "&" | ",") { return .Plain }
+            q = o
+        }
+        t2 = k.text(q)
+        if k.up[q] == k.up[i] && (t2 is ";" | "}" | "=" || t2 is "class" | "else" | "try" | "finally" | "do" | "interface") || steps > 60 { return .Plain }
+        // `async x => {`
+        if arrow && steps == 0 && !c.word_at(q).is_empty() { break }
+        q = k.back(q) ?? return .Plain
+        steps += 1
+    }
+    let head = if c.at_is(q, ")") { k.opener(q) } else { q }
+    let n = k.back(head) ?? return if arrow { .Function { name: "", waits: false, handed: false } } else { .Plain }
+    if arrow {
+        let waits = c.at_is(n, "async")
+        let m = if waits { k.back(n) ?? return .Function { name: "", waits: true, handed: false } } else { n }
+        // `const add = async (..) => {`, `add = (..) => {`, or handed to a call: `run(async (tx) => {`.
+        if c.at_is(m, "=") { return .Function { name: c.word_at(k.back(m) ?? 0), waits, handed: false } }
+        if c.at_is(m, "(") || c.at_is(m, ",") {
+            let o = if c.at_is(m, "(") { m } else { if k.up[m] == 0 { return .Function { name: "", waits, handed: true } } else { k.up[m] - 1 } }
+            let w = k.back(o) ?? 0
+            // `withTransaction<number>(`
+            while w > 0 && (c.at_is(w, ">") || c.at_is(w, "<") || c.at_is(w - 1, "<")) { w -= 1 }
+            return .Function { name: c.word_at(w), waits, handed: true }
+        }
+        return .Function { name: "", waits, handed: true }
+    }
+    if c.word_at(n) is "if" | "for" | "while" | "switch" | "catch" | "with" { return .Plain }
+    // `async add<T>(`
+    let w = n
+    while w > 0 && c.at_is(w, ">") { w = k.back(w) ?? 0 }
+    let before = k.back(w) ?? 0
+    let waits = c.at_is(before, "async") || c.at_is(before, "function") && before > 0 && c.at_is(before - 1, "async")
+    .Function { name: c.word_at(w), waits, handed: false }
+}
+
+/// The first token of the TypeScript statement that `i` is in, brackets inside it included.
+fn Code.start(k: Code, i: u64) -> u64 {
+    let at = i
+    // Out of the brackets that aren't blocks.
+    while k.up[at] > 0 {
+        let o = k.up[at] - 1
+        if k.c.at_is(o, "{") && !(k.block(o) is .Object) { break }
+        at = o
+    }
+    let own = k.up[at]
+    while at > 0 {
+        let p = k.back(at) ?? return at
+        if own > 0 && p == own - 1 { return at }
+        if k.up[p] == own && (k.c.at_is(p, ";") || k.c.at_is(p, "}") && k.leads(at) && !k.c.word_at(at).is_empty()) { return at }
+        at = p
+    }
+    at
+}
+
+/// The `;` that ends the statement starting at `i`.
+fn Code.end(k: Code, i: u64) -> Option<u64> {
+    for j in i..k.c.toks.len() {
+        if k.up[j] == k.up[i] && k.c.at_is(j, ";") { return .Some(j) }
+        if k.up[i] > 0 && k.c.turn(j) < 0 && k.up[j] == k.up[k.up[i] - 1] && j > i { return .None }
+    }
+    .None
+}
+
+/// Like `py_gap`, for the statement that ends at the `;` at `end`.
+fn Code.ts_gap(k: Code, end: u64, who: str) -> u64 {
+    let c = k.c
+    let own = k.up[end]
+    let right_after = if end + 1 < c.toks.len() && c.toks[end + 1].kind == .Line { c.toks[end + 1].line } else { 0 }
+    if own == 0 { return right_after }
+    for j in end + 1..c.toks.len() {
+        if k.up[j] == k.up[own - 1] && c.at_is(j, "}") { return if k.leads(j) { c.toks[j].line } else { 0 } }
+        let turns = !who.is_empty() && c.at_is(j, who) && c.at_is(j + 1, "=") && !c.at_is(j + 2, "=") && !c.at_is(j - 1, ".")
+        if turns && k.up[j] == own && k.leads(j) { return c.toks[j].line }
+        if turns { return right_after }
+        if !(k.text(j) is "return" | "continue" | "break" | "throw") || k.c.at_is(j + 1, ":") || k.c.at_is(j - 1, ".") { continue }
+        if k.up[j] == own {
+            let p = k.back(j) ?? 0
+            return if (k.text(p) is ";" | "}") && k.leads(j) { c.toks[j].line } else { right_after }
+        }
+        // Inside a function of its own it leaves only that.
+        let o = k.up[j]
+        let inner = false
+        while o != own && o > 0 {
+            if c.at_is(o - 1, "{") && k.block(o - 1) is .Function { .. } { inner = true }
+            o = k.up[o - 1]
+        }
+        if !inner { return right_after }
+    }
+    0
+}
+
+/// The places in a TypeScript file that save a new record about `about`.
+fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
+    let Kin { about, name, key } = kin.clone()
+    let k = Code.new(src, file)
+    let c = k.c
+    let lines = src.lines()
+    let out: Vec<Site> = []
+    for i in 2..c.toks.len() {
+        let saver = c.word_at(i)
+        if saver.is_empty() || !c.at_is(i - 1, ".") || !is_one(saver, SAVERS) { continue }
+        let args = i + 1
+        if c.at_is(args, "<") { while args < c.toks.len() && !c.at_is(args, "(") && !c.at_is(args, ";") { args += 1 } }
+        if !c.at_is(args, "(") { continue }
+        let from = k.start(i)
+        let end = k.end(from) ?? continue
+        if !k.leads(from) || end + 1 >= c.toks.len() || c.toks[end + 1].kind != .Line { continue }
+        // `const x: T = await ..`, `const [x] = await ..`, `x = await ..`, `await ..`, `return ..`
+        let at = from
+        if c.word_at(at) is "const" | "let" | "var" { at += 1 }
+        let into = ""
+        let typed = ""
+        let first_one = false
+        if at > from || c.at_is(at + 1, "=") && !c.at_is(at + 2, "=") {
+            if c.at_is(at, "[") && c.at_is(at + 2, "]") {
+                first_one = true
+                into = c.word_at(at + 1)
+                at += 3
+            } else {
+                into = c.word_at(at)
+                at += 1
+            }
+            if c.at_is(at, ":") {
+                typed = c.word_at(at + 1)
+                if c.at_is(at + 2, "[") || typed == "Array" { continue }
+            }
+            while at < i && !c.at_is(at, "=") { at += 1 }
+            at += 1
+            if into.is_empty() { continue }
+        }
+        let gives = c.at_is(at, "return")
+        if gives { at += 1 }
+        let waits = c.at_is(c.solid(at), "await")
+        if !waits && !gives { continue }
+        // The call has to be the statement's own, not one inside its arguments.
+        if k.up[i] != k.up[from] { continue }
+        if !k.is_all(c.solid(at), i, args, end) { continue }
+        // Who saves: every name on the way there.
+        let first = c.word_at(args + 1)
+        let alone = !first.is_empty() && c.at_is(args + 2, ")")
+        let owner = false
+        let chain = false
+        for j in at..i - 1 { if k.up[j] == k.up[i] && !c.word_at(j).is_empty() && !(c.word_at(j) is "await" | "this") && stem(c.word_at(j)) == about { owner = true } }
+        for j in i..end { if k.up[j] == k.up[i] && c.at_is(j, "returning") { chain = true } }
+        // `Account.query().insert(..)` gives back the record.
+        let asked = false
+        for j in from..i { if k.up[j] == k.up[i] && c.at_is(j, "query") { asked = true } }
+        // One record at a time: no `save(orders)`, no `const rows = await db.insert(..).returning()`.
+        if alone && saver != "insert" && singular(first) != first && std.text.lower(first) != about || !into.is_empty() && singular(into) != into || chain && !asked && !first_one { continue }
+        let record = ""
+        if saver == "save" && alone && (owner || stem(first) == about) {
+            // `save(order)` completes what it's given.
+            record = if into.is_empty() { first.clone() } else { into.clone() }
+        } else if saver == "save" && c.at_is(args + 1, ")") {
+            // `order.save()`, if it was made just before.
+            let who = c.word_at(i - 2)
+            if !into.is_empty() || !k.is_new(from, who, about) { continue }
+            record = who
+        } else if owner || !typed.is_empty() && (typed == name || stem(typed) == about) {
+            record = into.clone()
+        } else if chain && stem(first) == about || !into.is_empty() && stem(into) == about && k.is_kept_by(at, i) { record = into.clone() }
+        // The query builder of a table gives back a list or a number, unless told otherwise.
+        if saver == "insert" && !chain && !asked { continue }
+        if record.is_empty() && !(gives && (owner || saver == "save" && alone && stem(first) == about)) { continue }
+        // The function around it, and what it's handed to.
+        let o = k.up[from]
+        let around = ""
+        let is_async = false
+        let known = false
+        let trade = false
+        while o > 0 {
+            if c.at_is(o - 1, "{") && k.block(o - 1) is .Function { name: f, waits: w, handed } {
+                if !known { is_async = w }
+                known = true
+                if handed && std.text.lower(f).contains("transaction") { trade = true }
+                if !handed && around.is_empty() { around = f }
+            }
+            o = k.up[o - 1]
+        }
+        if !known || is_one(verb_of(around), CHANGERS) || is_pretend(around) || is_hook(around) { continue }
+        // `execute` says nothing: the class around it does.
+        if around is "execute" | "handle" | "run" && verb_of(k.class_around(from)) is "promote" | "copy" | "clone" { continue }
+        for j in i..end { if c.word_at(j) is "session" | "trx" | "tx" | "queryRunner" { trade = true } }
+        if saver == "save" && !record.is_empty() && k.is_found(from, if first.is_empty() { record } else { first }) { continue }
+        let line = c.toks[from].line
+        let pad = indent_of(line_of(lines, line))
+        let e = Emit { file: file.clone(), line, quote: line_of(lines, line).trim(), record: record.clone(), key: "$record.${k.id_of(record, key)}" }
+        let s = Site { saved: e.quote.clone(), emit: e.clone(), typed: typed.clone(), note: if trade { "it's inside a transaction: if that is undone at its very end, the record has gone all the same" } else { "" } }
+        for j in args..end {
+            // `select: { id: true }`, `returning({ id })`
+            if c.at_is(j, "select") && k.up[j] > 0 && k.up[k.up[j] - 1] == args + 1 && !c.at_is(j - 1, ".") || c.at_is(j, "returning") && c.at_is(j + 1, "(") && !c.at_is(j + 2, ")") && !c.is_text(j + 2) { s.note = "it gives back only some of the values: check that those the rules use are among them" }
+        }
+        if gives || record.is_empty() {
+            // Nothing runs after a `return`: the record gets a name first.
+            if !is_async { continue }
+            let as_ = camel(about)
+            if k.uses(as_) || is_reserved(as_) { as_ = "saved${std.text.upper(as_[0..1])}${as_[1..as_.len()]}" }
+            if k.uses(as_) || !c.at_is(from, "return") { continue }
+            let old = line_of(lines, line)
+            let rest = std.text.trim_start((std.text.strip_prefix(old.trim(), "return") ?? continue))
+            if rest.is_empty() { continue }
+            s.swap = .Some((line, "${pad}const $as_ = ${if waits { "" } else { "await " }}$rest"))
+            s.emit = Emit { record: as_.clone(), key: "$as_.${k.id_of("", key)}", ..e.clone() }
+            s.before = c.toks[end + 1].line
+            s.lines = ["${pad}await sendToBloodline($as_, String(${s.emit.key}));", "${pad}return $as_;"]
+        } else {
+            s.before = k.ts_gap(end, e.record)
+            if s.before == 0 { continue }
+            s.lines = ["$pad${if is_async { "await sendToBloodline(${e.record}, String(${e.key}));" } else { "sendToBloodline(${e.record}, String(${e.key})).catch(console.error);" }}"]
+        }
+        // What a payment service or the like calls by the same name comes after the app's own.
+        let own = [std.text.lower(c.word_at(j)) for j in at..i if k.up[j] == k.up[i]]
+        let class = c.word_at(at + if waits { 1 } else { 0 })
+        s.clear = k.is_kept_by(at, i) || saver == "save" || !class.is_empty() && std.text.upper(class[0..1]) == class[0..1]
+        if !s.clear { s.note = "${std.text.join([w.clone() for w in own if !w.is_empty() && w != "await" && w != "this"], ".")} may belong to another service and not to this app: check that first" }
+        out.push(s)
+    }
+    out
+}
+
+/// Whether the names between `at` and `i` say that a database is behind them.
+fn Code.is_kept_by(k: Code, at: u64, i: u64) -> bool {
+    for j in at..i {
+        let w = std.text.lower(k.c.word_at(j))
+        if k.up[j] == k.up[i] && (w is "tx" | "trx" || ["model", "repo", "prisma", "db", "manager", "store", "dao", "collection"].any({ x => w.contains(x) })) { return true }
+    }
+    false
+}
+
+/// A function of a page and not of a server, such as `useCreateOrder`.
+fn is_hook(name: str) -> bool { name.len() > 3 && name.starts_with("use") && name[3..4] != std.text.lower(name[3..4]) }
+
+/// The name of the class around a token, if there is one.
+fn Code.class_around(k: Code, i: u64) -> str {
+    let o = k.up[i]
+    while o > 0 {
+        let j = o - 1
+        while j > 0 && !(k.text(j - 1) is ";" | "}" | "{") {
+            j -= 1
+            if k.c.at_is(j, "class") { return k.c.word_at(j + 1) }
+        }
+        o = k.up[o - 1]
+    }
+    ""
+}
+
+/// What identifies the record: `_id` when that is all the file ever reads from it, or from anything if it says nothing about it.
+fn Code.id_of(k: Code, record: str, key: str) -> str {
+    if key != "id" || !record.is_empty() && k.reads(record, "id") { return key.clone() }
+    if !record.is_empty() && k.reads(record, "_id") || !k.reads("", "id") && k.reads("", "_id") { return "_id" }
+    key.clone()
+}
+
+/// Whether the file has `who.what`, or anything's `what` when `who` is empty.
+fn Code.reads(k: Code, who: str, what: str) -> bool {
+    for i in 2..k.c.toks.len() { if k.c.at_is(i, what) && k.c.at_is(i - 1, ".") && (who.is_empty() || k.c.at_is(i - 2, who)) { return true } }
+    false
+}
+
+/// A word that can't name a variable.
+fn is_reserved(w: str) -> bool { is_one(w, "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await async and as assert def del elif except from global is lambda nonlocal not or pass raise") }
+
+/// Whether the call at `i` is all that the statement does from `at` to its `;` at `end`: no `a || x.save()`, no `x.save().then(..)`.
+fn Code.is_all(k: Code, at: u64, i: u64, args: u64, end: u64) -> bool {
+    let c = k.c
+    let own = k.up[i]
+    for j in at..i {
+        if k.up[j] != own || c.toks[j].kind == .Line || c.at_is(j, ".") || c.turn(j) != 0 { continue }
+        if c.word_at(j).is_empty() || c.word_at(j) is "new" | "in" | "instanceof" | "as" | "typeof" | "void" { return false }
+    }
+    for j in c.group_end(args)..end {
+        if k.up[j] != own || c.toks[j].kind == .Line || c.at_is(j, ".") || c.turn(j) != 0 { continue }
+        if c.at_is(j, "as") { return true }
+        if !(c.word_at(j) is "values" | "returning" | "returningAll" | "executeTakeFirstOrThrow" | "onConflictDoNothing" | "onConflictDoUpdate" | "withGraphFetched" | "withGraphJoined" | "query") { return false }
+    }
+    // A missing `;` makes two statements look like one.
+    for j in at..end { if k.up[j] == own && j > at && k.leads(j) && k.text(j) is "const" | "let" | "var" | "return" | "throw" | "if" | "for" { return false } }
+    true
+}
+
+/// `SalesChannel` for `sales_channel`.
+fn pascal(name: str) -> str { std.text.join(["${std.text.upper(w[0..1])}${w[1..w.len()]}" for w in name.split("_") if !w.is_empty()], "") }
+
+fn camel(about: str) -> str {
+    let out = ""
+    for w in about.split(" ") { out.push(if out.is_empty() || w.is_empty() { w.clone() } else { "${std.text.upper(w[0..1])}${w[1..w.len()]}" }) }
+    out
+}
+
+/// Whether the file has something of its own by that name: `a.order` is not.
+fn Code.uses(k: Code, word: str) -> bool {
+    for i in 0..k.c.toks.len() { if k.c.at_is(i, word) && !(i > 0 && k.c.at_is(i - 1, ".")) { return true } }
+    false
+}
+
+/// Whether `who` was made with `new` before `at`, as a thing about `about`.
+fn Code.is_new(k: Code, at: u64, who: str, about: str) -> bool {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if !k.c.at_is(i, who) { continue }
+        // Past a type: `const order: Order = new ..`
+        let j = i + 1
+        if k.c.at_is(j, ":") { j += 2 }
+        if k.c.at_is(j, "=") && !k.c.at_is(j + 1, "=") { return k.c.at_is(j + 1, "new") && stem(k.c.word_at(k.c.dotted(j + 2))) == about }
+    }
+    false
+}
+
+/// Whether `who` was looked up in the database before `at`: saving it again changes a record that is there already.
+fn Code.is_found(k: Code, at: u64, who: str) -> bool {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if !k.c.at_is(i, who) || !k.c.at_is(i + 1, "=") && !k.c.at_is(i + 1, ":") { continue }
+        let end = k.end(k.start(i)) ?? return false
+        for j in i..end { if verb_of(k.c.word_at(j)) is "find" | "get" | "load" | "fetch" { return true } }
+        return false
+    }
+    false
+}
+
+/// Whether the function already sends the record that the statement on line `at` saves.
+fn Code.sends(k: Code, at: u64, record: str) -> bool {
+    let c = k.c
+    let first = c.toks.find_index({ t => t.line == at && t.kind != .Line }) ?? return false
+    let from: u64 = 0
+    let to = c.toks.len()
+    let after = first
+    if k.py {
+        let rows = k.rows()
+        let r = rows.find_index({ r => r.at <= first && first < r.end }) ?? return false
+        after = rows[r].end
+        if k.around(rows, r, "def") is .Some(f) {
+            from = rows[f].at
+            to = rows[past(rows, f) - 1].end
+        }
+    } else {
+        after = k.end(k.start(first)) ?? first
+        let o = k.up[first]
+        while o > 0 {
+            if c.at_is(o - 1, "{") && k.block(o - 1) is .Function { .. } {
+                from = o
+                to = c.group_end(o - 1)
+                break
+            }
+            o = k.up[o - 1]
+        }
+    }
+    // A call before a `return` stands before it, any other one after the save.
+    let whole = k.text(first) == "return"
+    let who = record.split(".")[0].clone()
+    let want = Code.new(record, c.file)
+    let words = [t.text.clone() for t in want.c.toks if t.kind != .Line]
+    for j in (if whole { from } else { after })..to {
+        if !whole && c.at_is(j, who) && c.at_is(j + 1, "=") && !c.at_is(j + 2, "=") && !c.at_is(j - 1, ".") { return false }
+        if !(c.word_at(j) is "send_to_bloodline" | "sendToBloodline") || !c.at_is(j + 1, "(") { continue }
+        let p = c.solid(j + 2)
+        let n: u64 = 0
+        while n < words.len() && c.at_is(p + n, words[n]) { n += 1 }
+        if n == words.len() && c.at_is(p + n, ",") { return true }
+    }
+    false
+}
+
+/// The place that a person points at: a line of a file, and the variable that holds the record there.
+fn pointed(app: App, from: Side, at: (str, u64), holds: str) -> Option<Site> needs { std.sys.Fs } {
+    let key = key_name(from.leaves)
+    let e = Emit { file: at.0.clone(), line: at.1, quote: "", record: holds.clone(), key: "$holds.${if key.is_empty() { "id" } else { key }}" }
+    if !is_py(from.place) || model_of(app, type_name(from.spec), from.place.split(":")[0], 8).is_empty() { return .Some(Site { emit: e }) }
+    // A Django record can't travel as it is: its serializer does.
+    let src = (std.bytes.to_str(std.sys.Fs.read("${from.root}/${at.0}") ?? []) ?? "").replace("\r\n", "\n")
+    let k = Code.new(src, at.0)
+    let gap = beside_line(k, at.1) ?? return .None
+    let r = k.rows().find_index({ r => k.c.toks[r.at].line == gap.1 }) ?? return .None
+    let d = dressed(app, from, k, r, holds) ?? return .None
+    let pad = indent_of(line_of(src.lines(), gap.1))
+    let more = ["$pad$g" for g in d.get]
+    more.push("$pad${d.call}")
+    .Some(Site { emit: Emit { key: "$holds.pk", call: d.call.clone(), ..e }, before: gap.0, lines: more, note: d.note.clone(), bad: d.bad.clone() })
+}
+
+/// The values that the rules take from the record but the type that is saved doesn't have, going by its declaration.
+fn not_saved(app: App, from: Side, c: Contract, s: Site) -> Vec<str> {
+    let out: Vec<str> = []
+    let name = type_name(from.spec)
+    if s.emit.file.ends_with(".py") || s.lines.is_empty() { return out }
+    let want = camel(stem(name))
+    let plain = "${std.text.upper(want[0..1])}${want[1..want.len()]}"
+    let has: Vec<str> = []
+    for t in [s.typed.clone(), "${plain}Entity", "${plain}Model", plain.clone()] {
+        if t.is_empty() || !has.is_empty() { continue }
+        if t == name { return out }
+        if app.find(t, s.emit.file) is .Some(at) { has = [l.path.replace("[]", "").split(".")[0].clone() for l in leaves(app, "${app.decls[at].file}:$t")] }
+    }
+    if has.is_empty() { return out }
+    // A base class or the library brings these.
+    for w in ["id", "_id", "createdAt", "updatedAt"] { has.push(w.clone()) }
+    for r in c.fields {
+        if r.status == "empty" { continue }
+        for f in r.from {
+            let top = f.replace("[]", "").split(".")[0].clone()
+            if !has.contains(top) && !out.contains(top) { out.push(top) }
+        }
+    }
+    out
+}

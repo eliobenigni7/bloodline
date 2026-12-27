@@ -1,0 +1,77 @@
+namespace bloodline
+
+const MANAGE: str = "import os\nos.environ.setdefault(\"DJANGO_SETTINGS_MODULE\", \"%\")\n"
+
+/// What the guard changes in a Django app with these files, as `file: number line`; `-` for a line that goes, and `no` when it's left alone.
+fn guarded(settings: str, files: [(str, str)]) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("/g")? { std.sys.Fs.remove_tree("/g")? }
+    std.sys.Fs.make_dir_all("/g")?
+    std.sys.write_text("/g/manage.py", MANAGE.replace("%", settings))?
+    for f in files {
+        std.sys.Fs.make_dir_all("/g/${folder(f.0)}")?
+        std.sys.write_text("/g/${f.0}", f.1)?
+    }
+    let out: Vec<str> = []
+    let all = django_guard("/g", read_app("/g")?) ?? return ["no"]
+    for c in all {
+        if c.old is .None {
+            assert c.new == ONCE_DJANGO
+            out.push(c.name.clone())
+        }
+        for l in c.gone { out.push("${c.name}: -${l.0} ${l.1}") }
+        for l in c.added { out.push("${c.name}: ${l.0} ${l.1}") }
+    }
+    assert carry_out(all)?
+    // A second time there's nothing left to do.
+    assert (django_guard("/g", read_app("/g")?) ?? return ["not found again"]).is_empty()
+    out
+}
+
+test "the guard comes first in the settings of a Django app" {
+    provide { std.sys.MemFs } {
+        assert guarded("shop.settings", [("shop/settings.py", "DEBUG = True\n\nMIDDLEWARE = [  # the order matters\n    # Security\n    'a.B',\n]\nif DEBUG:\n    MIDDLEWARE.insert(0, 'c.D')\n    MIDDLEWARE += ['e.F']\n")])? ==
+            ["shop/once_per_key.py", "shop/settings.py: 4     'shop.once_per_key.OncePerKey',"]
+        // On one line, with a type, with nothing in it, and with another line's end.
+        assert guarded("shop.settings", [("shop/settings.py", "MIDDLEWARE: list[str] = [\"a.B\", \"c.D\"]  # few\n")])? ==
+            ["shop/once_per_key.py", "shop/settings.py: -1 MIDDLEWARE: list[str] = [\"a.B\", \"c.D\"]  # few", "shop/settings.py: 1 MIDDLEWARE: list[str] = [\"shop.once_per_key.OncePerKey\", \"a.B\", \"c.D\"]  # few"]
+        assert guarded("shop.settings", [("shop/settings.py", "MIDDLEWARE = []\r\nX = 1\r\n")])?[2] == "shop/settings.py: 1 MIDDLEWARE = [\"shop.once_per_key.OncePerKey\"]"
+        assert std.sys.Fs.read("/g/shop/settings.py")?.to_str()? == "MIDDLEWARE = [\"shop.once_per_key.OncePerKey\"]\r\nX = 1\r\n"
+        assert guarded("shop.settings", [("shop/settings.py", "MIDDLEWARE = [\n]\n")])?[1] == "shop/settings.py: 2     \"shop.once_per_key.OncePerKey\","
+        // Below another folder it's still imported as the settings are.
+        assert guarded("shop.settings", [("src/shop/settings.py", "MIDDLEWARE = [\n  \"a.B\"]\n")])? == ["src/shop/once_per_key.py", "src/shop/settings.py: 2   \"shop.once_per_key.OncePerKey\","]
+    }
+}
+
+test "several settings files" {
+    provide { std.sys.MemFs } {
+        let base: (str, str) = ("conf/settings/base.py", "MIDDLEWARE = [\n    \"a.B\",\n]\n")
+        // One that adds to the list of another needs nothing.
+        assert guarded("conf.settings.dev", [base.clone(), ("conf/settings/dev.py", "from .base import *\nMIDDLEWARE = [\"x.Y\"] + MIDDLEWARE\nMIDDLEWARE = [*MIDDLEWARE, \"z.W\"]\n")])? ==
+            ["conf/once_per_key.py", "conf/settings/base.py: 2     \"conf.once_per_key.OncePerKey\","]
+        // Two whole lists: each may be the one in use. Those for the tests stay.
+        let both = guarded("conf.settings.dev", [base, ("conf/settings/prod.py", "MIDDLEWARE = [\n    \"a.B\",\n]\n"), ("conf/settings/test.py", "MIDDLEWARE = make()\n")])?
+        assert both.len() == 3 && both.contains("conf/settings/prod.py: 2     \"conf.once_per_key.OncePerKey\",") && both.contains("conf/settings/base.py: 2     \"conf.once_per_key.OncePerKey\",")
+        // Settings in a folder beside manage.py.
+        assert guarded("settings.dev", [("settings/base.py", "MIDDLEWARE = [\n    \"a.B\",\n]\n")])? == ["once_per_key.py", "settings/base.py: 2     \"once_per_key.OncePerKey\","]
+    }
+}
+
+test "settings that aren't clear are left alone" {
+    provide { std.sys.MemFs } {
+        for text in [
+            "X = 1\n", "MIDDLEWARE += ['a.B']\n", "MIDDLEWARE = ('a.B',)\n", "MIDDLEWARE = make()\n", "MIDDLEWARE = FIRST + ['a.B']\n", "MIDDLEWARE = ['a.B'] + LAST\n",
+            "MIDDLEWARE = [m for m in ALL if m]\n", "MIDDLEWARE = [\n    m for m in ALL if m == 1\n]\n", "class Base(Configuration):\n    MIDDLEWARE = [\n        'a.B',\n    ]\n",
+            "MIDDLEWARE = ['a.B']\nif X:\n    MIDDLEWARE = ['c.D']\n", "X = 1; MIDDLEWARE = ['a.B']\n", "MIDDLEWARE = \\\n    ['a.B']\n", "MIDDLEWARE = [", "MIDDLEWARE =", "MIDDLEWARE", "\"\"\"\nMIDDLEWARE = [\n]\n\"\"\"\n",
+        ] { assert guarded("shop.settings", [("shop/settings.py", text.clone())])? == ["no"] }
+        let good = "MIDDLEWARE = [\n    'a.B',\n]\n"
+        // One file is clear, and the other isn't.
+        assert guarded("shop.settings", [("shop/settings.py", good.clone()), ("shop/live_settings.py", "MIDDLEWARE = make()\n")])? == ["no"]
+        // Someone else's file with our name; settings that manage.py doesn't name; two apps, and none of Django's.
+        assert guarded("shop.settings", [("shop/settings.py", good.clone()), ("shop/once_per_key.py", "mine\n")])? == ["no"]
+        assert guarded("store.settings", [("shop/settings.py", good.clone())])? == ["no"]
+        assert guarded("shop.settings", [("shop/settings.py", good.clone()), ("other/manage.py", MANAGE.replace("%", "shop.settings"))])? == ["no"]
+        std.sys.Fs.remove("/g/manage.py")?
+        std.sys.Fs.remove("/g/other/manage.py")?
+        assert django_guard("/g", read_app("/g")?) is .None
+    }
+}

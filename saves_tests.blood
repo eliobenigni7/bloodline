@@ -1,0 +1,228 @@
+namespace bloodline
+
+/// What sending adds to a file of an app with these files, as `line text`; `-` for a line that goes.
+fn added(files: Vec<(str, str)>, spec: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        std.sys.Fs.make_dir_all("/s/${folder(f.0)}")?
+        std.sys.write_text("/s/${f.0}", f.1)?
+    }
+    let app = read_app("/s")?
+    let from = side_of(app, "/s", spec)
+    let out: Vec<str> = []
+    let sites = places(app, from)
+    for s in sites { if !s.bad.is_empty() { out.push("BAD ${s.bad}") } }
+    for c in sending(app, "/s", [s.clone() for s in sites if s.bad.is_empty()], 8787) ?? [] {
+        for l in c.gone { out.push("-${l.0}${l.1}") }
+        for l in c.added { if !l.1.contains("import") || l.1.starts_with(" ") { out.push("${l.0}${l.1}") } }
+    }
+    out
+}
+
+fn ts_with(body: str) -> Vec<(str, str)> {
+    [("src/order.entity.ts", "export class Order {\n  id: string;\n  total: number;\n  email: string;\n}\n"), ("src/orders.service.ts", "import { Order } from './order.entity';\n\n$body")]
+}
+
+test "the ways to save in TypeScript" {
+    provide { std.sys.MemFs } {
+        // Prisma, given back at once: the record gets a name.
+        assert added(ts_with("export class A {\n  async create(data: X) {\n    return this.prisma.order.create({\n      data,\n    });\n  }\n}\n"), "Order")? ==
+            ["-5    return this.prisma.order.create({", "6    const order = await this.prisma.order.create({", "9    await sendToBloodline(order, String(order.id));", "10    return order;"]
+        // Objection inside a transaction, as late as it can be.
+        let objection = "export class A {\n  createOrder = async (dto) => {\n    return this.uow.withTransaction<number>(async (trx) => {\n      const row = await this.orderModel()\n        .query(trx)\n        .insertAndFetch({ ...dto });\n      if (dto.tags) {\n        await this.tag(row, dto.tags.map((t) => { return t.id; }));\n      }\n      return row.id;\n    }, trx);\n  };\n}\n"
+        assert added(ts_with(objection), "Order")? == ["13      await sendToBloodline(row, String(row.id));"]
+        // TypeORM completes what it's given; Mongoose and Sequelize save themselves.
+        assert added(ts_with("export async function add(order: Order) {\n  await this.ordersRepository.save(order);\n}\n"), "Order")? == ["6  await sendToBloodline(order, String(order.id));"]
+        assert added(ts_with("async function add(dto) {\n  const order = new OrderModel(dto);\n  await order.save();\n  if (dto.x) return;\n  await more(order);\n}\n"), "Order")? == ["7  await sendToBloodline(order, String(order.id));"]
+        // Drizzle, and a type that says what the names don't.
+        assert added(ts_with("async function add(dto) {\n  const [o] = await db.insert(orders).values(dto).returning();\n  await log(o);\n}\n"), "Order")? == ["7  await sendToBloodline(o, String(o.id));"]
+        assert added(ts_with("async function add(dto) {\n  const o: Order = await this.store.create(dto);\n  return o;\n}\n"), "Order")? == ["6  await sendToBloodline(o, String(o.id));"]
+        // Objection's plain insert, and a name that only the variable says
+        assert added(ts_with("async function add(dto) {\n  const o = await Order.query().insert(dto);\n  return o;\n}\n"), "Order")? == ["6  await sendToBloodline(o, String(o.id));"]
+        assert added(ts_with("async function add(dto) {\n  const savedOrder = await this.templateRepository.create(dto);\n  return savedOrder;\n}\n"), "Order")? == ["6  await sendToBloodline(savedOrder, String(savedOrder.id));"]
+        // Mongo's own id, when the file knows no other
+        assert added(ts_with("async function add(dto) {\n  const o = await this.orderRepository.create(dto);\n  log(o._id);\n}\n"), "Order")? == ["7  await sendToBloodline(o, String(o._id));"]
+    }
+}
+
+test "what isn't a new record in TypeScript" {
+    provide { std.sys.MemFs } {
+        for body in [
+            "async function updateOrder(id) {\n  const order = await this.orderRepository.save(x);\n  return order;\n}\n",
+            "async function pay(id) {\n  const order = await this.orderRepository.findOne(id);\n  await this.orderRepository.save(order);\n}\n",
+            "async function add(dto) {\n  const line = await this.prisma.orderLine.create({ data: dto });\n  return line;\n}\n",
+            "class PromoteOrder {\n  async execute(dto) {\n    const order = await this.orderRepository.create(dto);\n    log(order);\n  }\n}\n",
+            "async function useCreateOrder(dto) {\n  const order = await this.orderRepository.create(dto);\n  log(order);\n}\n",
+            // Only a part of what the statement does
+            "async function add(dto) {\n  return known || this.orderRepository.save(dto);\n}\n",
+            "async function add(dto) {\n  return dto.x ? known : this.orderRepository.save(dto);\n}\n",
+            "async function add(dto) {\n  return this.orderRepository.create(dto).then((o) => o.id);\n}\n",
+            "async function add(dto) {\n  const dto = await clean(dto)\n  const order = await this.orderRepository.create(dto);\n  log(order);\n}\n",
+            // Lists
+            "async function add(orders) {\n  await this.orderRepository.save(orders);\n}\n",
+            "async function add(dto) {\n  const rows = await db.insert(orders).values(dto).returning();\n  log(rows);\n}\n",
+            // An old one
+            "async function add(id) {\n  const order = await this.orderModel.findById(id);\n  return order.save();\n}\n",
+            // `create` of TypeORM saves nothing.
+            "async function add(dto) {\n  const order = this.orderRepository.create(dto);\n  use(order);\n}\n",
+            "async function add(dto) {\n  if (dto) await this.orderRepository.save(dto);\n}\n",
+            "async function add(dto) {\n  const all = [\n    await this.orderRepository.save(dto), 2];\n}\n",
+            "// const order = await this.orderRepository.save(dto);\nconst s = `await this.orderRepository.save(dto);`;\n",
+        ] { assert added(ts_with(body), "Order")? == [] }
+    }
+}
+
+const DJANGO: [(str, str); 3] = [
+    ("manage.py", "import os\n"),
+    ("shop/models.py", "from django.db import models\n\nclass Shop(models.Model):\n    name = models.CharField()\n\nclass Order(models.Model):\n    total = models.IntegerField()\n    email = models.CharField()\n"),
+    ("shop/serializers.py", "from rest_framework import serializers\nfrom shop.models import Order\n\nclass OrderSerializer(serializers.ModelSerializer):\n    class Meta:\n        model = Order\n        fields = ['id', 'total', 'email']\n\nclass OrderCreateSerializer(serializers.ModelSerializer):\n    class Meta:\n        model = Order\n        fields = ['total', 'email']\n"),
+]
+
+fn django_with(file: str, body: str) -> Vec<(str, str)> {
+    let out = [f.clone() for f in DJANGO]
+    out.push((file.clone(), body.clone()))
+    out
+}
+
+test "a page of records isn't one" {
+    provide { std.sys.MemFs } {
+        let body = "export class ListOrdersDto {\n  data: Order[];\n  next: string;\n}\n\nasync function add(dto) {\n  const order = await this.orderRepository.create(dto);\n  return order;\n}\n"
+        assert added(ts_with(body), "ListOrdersDto")? == []
+        assert added(ts_with(body), "Order")? == ["11  await sendToBloodline(order, String(order.id));"]
+    }
+}
+
+test "the ways to save in Django" {
+    provide { std.sys.MemFs } {
+        let send = "send_to_bloodline(order, \"pk\", OrderSerializer, {\"request\": request})"
+        let view = "from shop.serializers import OrderCreateSerializer, OrderSerializer\n\nclass Orders(APIView):\n    def post(self, request):\n        s = OrderCreateSerializer(data=request.data)\n        if s.is_valid():\n            order = s.save(\n                a=1)\n            if tags:\n                order.tags.add(*tags)\n            return Response(\n                {})\n        return Response(s.errors)\n    def put(self, request, pk):\n        s = OrderCreateSerializer(data=request.data)\n        order = s.save()\n        return order\n    def act(self, request):\n        s = OrderCreateSerializer(old, data=request.data)\n        order = s.save()\n        return order\n"
+        assert added(django_with("shop/views.py", view), "OrderSerializer")? == ["12            $send"]
+        // Something may leave in between: better at once than never.
+        assert added(django_with("shop/views.py", view.replace("order.tags.add(*tags)", "return None")), "OrderSerializer")? == ["10            $send"]
+        // What the framework does by itself, and what an earlier run has already put there.
+        let sets = "from shop.serializers import OrderSerializer\n\nclass OrderViewSet(viewsets.ModelViewSet):\n    serializer_class = OrderSerializer\n\nclass Next:\n    a = 1\n"
+        let own = "        send_to_bloodline(serializer.instance, \"pk\", OrderSerializer, self.get_serializer_context())"
+        let lines = added(django_with("shop/views.py", sets), "OrderSerializer")?
+        assert lines == ["6", "7    def perform_create(self, serializer):", "8        super().perform_create(serializer)", "9$own"]
+        assert added(django_with("shop/views.py", sets.replace("\n\nclass Next", "\n\n    def perform_create(self, serializer):\n        super().perform_create(serializer)\n$own\n\nclass Next")), "OrderSerializer")? == []
+        assert added(django_with("shop/views.py", sets.replace("\n\nclass Next", "\n\n    def perform_create(self, serializer):\n        serializer.save()\n        log()\n\nclass Next")), "OrderSerializer")? == ["10$own"]
+        // Away from the views: the serializer is fetched right there.
+        assert added([("shop/views.py", "import os\n"), ("shop/services.py", "from shop.models import Order\n\ndef place(cart):\n    order = Order(total=1)\n    order.total = 2\n    order.save()\n    return order, 1\n")], "OrderSerializer")? ==
+            ["8    from shop.serializers import OrderSerializer", "9    send_to_bloodline(order, \"pk\", OrderSerializer)"]
+        assert added([("shop/services.py", "from shop.models import Order\n\nasync def place(cart):\n    order = Order.objects.create(total=1)\n    return order\n")], "OrderSerializer")? == []
+        // What the serializer wants from its context is handed over when the view has it.
+        let wants = "${DJANGO[2].1}".replace("fields = ['id', 'total', 'email']\n", "fields = ['id', 'total', 'email']\n\n    def to(self):\n        return self.context['shop'], self.context.get('profile')\n")
+        assert added([("shop/serializers.py", wants.clone()), ("shop/services.py", "from shop.models import Order\nfrom shop.serializers import OrderSerializer\n\ndef place(request):\n    order = Order.objects.create(total=1, email=request.shop.email)\n    log(request.profile)\n")], "OrderSerializer")? ==
+            ["8    send_to_bloodline(order, \"pk\", OrderSerializer, {\"request\": request, \"shop\": request.shop, \"profile\": request.profile})"]
+        // A serializer that would fail there isn't put there.
+        assert added([("shop/services.py", "from shop.models import Order\n\ndef place(cart):\n    order = Order.objects.create(total=1)\n"), ("shop/serializers.py", "${DJANGO[2].1}\n    def go(self):\n        return self.context['shop']\n".replace("fields = ['id', 'total', 'email']\n", "fields = ['id', 'total', 'email']\n\n    def to(self):\n        return self.context['shop']\n"))], "OrderSerializer")? ==
+            ["BAD OrderSerializer reads shop from its context, which isn't at hand there"]
+    }
+}
+
+const TOP: str = "from shop.models import Order\nfrom shop.serializers import OrderCreateSerializer, OrderSerializer\n\n"
+
+fn sent(body: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { added(django_with("shop/views.py", "$TOP$body"), "OrderSerializer")? }
+
+test "more ways to save in Django" {
+    provide { std.sys.MemFs } {
+        // Nothing holds the record yet, or it's made through another one.
+        assert sent("def place(cart):\n    Order.objects.create(\n        total=1)\n    log()\n")? == ["-5    Order.objects.create(", "6    order = Order.objects.create(", "9    send_to_bloodline(order, \"pk\", OrderSerializer)"]
+        assert sent("def place(shop):\n    return shop.orders.create(total=1)\n")? == ["-5    return shop.orders.create(total=1)", "6    order = shop.orders.create(total=1)", "7    send_to_bloodline(order, \"pk\", OrderSerializer)", "8    return order"]
+        assert sent("def place(shop):\n    o, new = Order.objects.get_or_create(total=1)\n    return o\n")? == ["7    if new:", "8        send_to_bloodline(o, \"pk\", OrderSerializer)"]
+        // After the `with`, when all is there.
+        assert sent("def place(cart):\n    with scope(1):\n        o = Order.objects.create(total=1)\n    o.more()\n")? == ["8        send_to_bloodline(o, \"pk\", OrderSerializer)"]
+        assert sent("def place(cart):\n    with transaction.atomic():\n        o = Order.objects.create(total=1)\n        o.tags.add(1)\n    o.more()\n")? == ["10    send_to_bloodline(o, \"pk\", OrderSerializer)"]
+        // Pages with a form
+        let page = "class Add(CreateView):\n    model = Order\n\n    def form_valid(self, form):\n        form.instance.shop = 1\n        return super().form_valid(form)\n"
+        assert sent(page)? == ["-9        return super().form_valid(form)", "10        response = super().form_valid(form)", "11        send_to_bloodline(form.instance, \"pk\", OrderSerializer)", "12        return response"]
+        assert sent("class Add(CreateView):\n    model = Order\n")? == ["7", "8    def form_valid(self, form):", "9        response = super().form_valid(form)", "10        send_to_bloodline(form.instance, \"pk\", OrderSerializer, {\"request\": self.request})", "11        return response"]
+    }
+}
+
+test "what isn't a new record in Django" {
+    provide { std.sys.MemFs } {
+        for body in [
+            // Another record's view that only reads orders
+            "class LineViewSet(viewsets.ModelViewSet):\n    serializer_class = LineSerializer\n    queryset = Line.objects.prefetch_related(Prefetch('order', Order.objects.all()))\n\n    def perform_create(self, serializer):\n        serializer.save()\n",
+            // A list, an old one, one that is undone, one that is only shown
+            "def add(request):\n    s = OrderCreateSerializer(data=request.data, many=True)\n    s.is_valid()\n    orders = s.save()\n",
+            "def add(request):\n    s = OrderCreateSerializer(\n        old, data=request.data)\n    order = s.save()\n",
+            "def add(request):\n    with rolledback_transaction():\n        order = Order.objects.create(total=1)\n        show(order)\n",
+            "def build_preview(request):\n    order = Order.objects.create(total=1)\n    show(order)\n",
+            "def add(request):\n    order, _ = Order.objects.get_or_create(total=1)\n",
+            // A gift card's orders are something else, going by what they are made with.
+            "def add(shop):\n    order = shop.orders.create(total=1, giver=2)\n",
+            // Another service's, and what is saved beside the record
+            "def add(paypal):\n    order = paypal.orders.create(total=1)\n",
+            "class OrderViewSet(viewsets.ModelViewSet):\n    serializer_class = OrderSerializer\n\n    def perform_create(self, serializer):\n        for note in notes:\n            note.save()\n",
+            "class Edit(UpdateView):\n    model = Order\n",
+        ] { assert sent(body)? == [] }
+        assert added(django_with("shop/testing.py", "${TOP}def order():\n    return Order.objects.create(total=1)\n"), "OrderSerializer")? == []
+    }
+}
+
+test "sending never goes past what changes the record" {
+    provide { std.sys.MemFs } {
+        // The name becomes something else, or the function may leave.
+        assert sent("def place(cart):\n    order = Order.objects.create(total=1)\n    log()\n    order = order.email\n    return order\n")? == ["8    send_to_bloodline(order, \"pk\", OrderSerializer)"]
+        for next in ["    for order in cart.orders:\n        log(order)\n", "    if x:\n        order, a = 1, 2\n", "    if x:\n        raise Late()\n    log()\n"] {
+            assert sent("def place(cart):\n    order = Order.objects.create(total=1)\n$next")? == ["7    send_to_bloodline(order, \"pk\", OrderSerializer)"]
+        }
+        let two = "def place(cart):\n    order = Order.objects.create(total=1)\n    order = Order.objects.create(total=2)\n    return 1\n"
+        assert sent(two)? == ["7    send_to_bloodline(order, \"pk\", OrderSerializer)", "9    send_to_bloodline(order, \"pk\", OrderSerializer)"]
+        assert added(ts_with("async function add(dto) {\n  const order = await this.orderRepository.save(dto);\n  if (!dto.paid) throw new Error();\n  return order;\n}\n"), "Order")? == ["6  await sendToBloodline(order, String(order.id));"]
+        // One of the two is there already, laid out by a formatter.
+        assert sent(two.replace("    order = Order.objects.create(total=2)", "    send_to_bloodline(\n        order,\n        \"pk\",\n        OrderSerializer,\n    )\n    order = Order.objects.create(total=2)"))? == ["13    send_to_bloodline(order, \"pk\", OrderSerializer)"]
+    }
+}
+
+test "the lines that are added can run where they stand" {
+    provide { std.sys.MemFs } {
+        // The serializer is known only to another function.
+        assert added(django_with("shop/views.py", "from shop.models import Order\n\ndef other():\n    from shop.serializers import OrderSerializer\n    return OrderSerializer\n\ndef place(cart):\n    order = Order.objects.create(total=1)\n"), "OrderSerializer")? ==
+            ["10    from shop.serializers import OrderSerializer", "11    send_to_bloodline(order, \"pk\", OrderSerializer)"]
+        // It's known in another branch only, or as something else.
+        assert added(django_with("shop/views.py", "from shop.models import Order\n\ndef place(x):\n    if x:\n        from shop.serializers import OrderSerializer\n    else:\n        order = Order.objects.create(total=1)\n"), "OrderSerializer")? ==
+            ["9        from shop.serializers import OrderSerializer as Sent", "10        send_to_bloodline(order, \"pk\", Sent)"]
+        // Two blocks that end at the same line
+        assert sent("def place(x):\n    order = Order.objects.create(total=1)\n    for i in x:\n        extra = Order.objects.create(total=i)\n")? == ["9        send_to_bloodline(extra, \"pk\", OrderSerializer)", "10    send_to_bloodline(order, \"pk\", OrderSerializer)"]
+        // Tabs stay tabs.
+        assert sent("class OrderViewSet(viewsets.ModelViewSet):\n\tserializer_class = OrderSerializer\n")? == ["7", "8\tdef perform_create(self, serializer):", "9\t\tsuper().perform_create(serializer)", "10\t\tsend_to_bloodline(serializer.instance, \"pk\", OrderSerializer, self.get_serializer_context())"]
+        // One that may hold a whole list
+        assert sent("class OrderViewSet(viewsets.ModelViewSet):\n    serializer_class = OrderSerializer\n\n    def get_serializer(self, *a, **k):\n        return super().get_serializer(*a, many=True, **k)\n")? == []
+        // An arrow with a type of its own isn't the async function around it.
+        assert added(ts_with("async function all(list) {\n  list.map((dto): Promise<{ id: string }> => {\n    return this.orderRepository.save(dto);\n  });\n}\n"), "Order")? == []
+        // `return await`, and names that can't be variables
+        assert added(ts_with("async function add(order: Order) {\n  return await this.orderRepository.save(order);\n}\n"), "Order")? == ["-4  return await this.orderRepository.save(order);", "5  const savedOrder = await this.orderRepository.save(order);", "6  await sendToBloodline(savedOrder, String(savedOrder.id));", "7  return savedOrder;"]
+        assert added([("src/case.ts", "export class Case {\n  id: string;\n  title: string;\n}\n"), ("src/cases.service.ts", "import { Case } from './case';\n\nasync function add(dto) {\n  return this.prisma.case.create({ data: dto });\n}\n")], "Case")? ==
+            ["-4  return this.prisma.case.create({ data: dto });", "5  const savedCase = await this.prisma.case.create({ data: dto });", "6  await sendToBloodline(savedCase, String(savedCase.id));", "7  return savedCase;"]
+    }
+}
+
+test "SQLAlchemy, once the record has been read again" {
+    provide { std.sys.MemFs } {
+        let app = "from fastapi import FastAPI\nfrom pydantic import BaseModel\n\nclass OrderOut(BaseModel):\n    id: int\n    total: int\n    email: str\n\n@app.post('/orders', response_model=OrderOut)\ndef add(body: In, db: Session):\n    order = Order(**body.model_dump())\n    db.add(order)\n    db.commit()\n    db.refresh(order)\n    return order\n"
+        assert added([("main.py", app.clone())], "OrderOut")? == ["16    send_to_bloodline(order, \"id\", OrderOut)"]
+        assert added([("main.py", app.replace("    db.refresh(order)\n", ""))], "OrderOut")? == []
+        assert added([("main.py", app.replace("db.commit", "db.flush"))], "OrderOut")? == []
+        assert added([("main.py", app.replace("order = Order(**body.model_dump())", "order = db.get(Order, 1)"))], "OrderOut")? == []
+    }
+}
+
+test "half a file ends too" {
+    let kin = Kin { about: "order", name: "Order", key: "id" }
+    for src in ["", "}", "{", "a.save(", "await a.order.save(x", "const = await order.create();", "return order.create()", "[", "=> {", "class", "class A(", "def f(\n x = O.objects.create(", "((((", "})});", "x.save();{\n", "async () => {\n  await order.create();\n"] {
+        let k = Code.new(src, "a.ts")
+        for i in 0..k.c.toks.len() {
+            let _ = k.start(i)
+            let _ = k.end(i)
+            let _ = k.ts_gap(i, "order")
+            let _ = k.block(i)
+        }
+        assert ts_saves(kin, "a.ts", src).len() <= 1
+        let p = Code.new(src, "a.py")
+        let rows = p.rows()
+        for r in 0..rows.len() { let _ = p.py_gap(rows, r, ["order"]) }
+        assert alchemy_saves(kin, "a.py", src).is_empty()
+    }
+}

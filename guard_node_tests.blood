@@ -1,0 +1,78 @@
+namespace bloodline
+
+/// What the guard adds to an app with these files, as `file:line text`; `None` when the place isn't clear.
+fn node_guarded(files: Vec<(str, str)>, near: str) -> Option<Vec<str>> fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        for f in files {
+            std.sys.Fs.make_dir_all("/s/${folder(f.0)}")?
+            std.sys.write_text("/s/${f.0}", f.1)?
+        }
+        let .Some(all) = node_guard_near("/s", read_app("/s")?, near) else { return .None }
+        let out: Vec<str> = []
+        for c in all {
+            if c.old is .None { out.push(if c.new == ONCE_TS { "+ ${c.name}" } else { "? ${c.name}" }) }
+            for l in c.added { out.push("${c.name}:${l.0} ${l.1}") }
+        }
+        .Some(out)
+    }
+}
+
+fn main_ts(body: str) -> Vec<(str, str)> { [("src/main.ts", body.clone())] }
+
+const NEST: str = "import { NestFactory } from '@nestjs/core';\nimport { AppModule } from './app.module';\n\nasync function bootstrap() {\n  const app = await NestFactory.create(AppModule);\n  await app.listen(3000);\n}\nbootstrap();\n"
+
+test "the guard goes in front of a NestJS app" {
+    assert node_guarded(main_ts(NEST), "")? == .Some(["+ src/once-per-key.ts", "src/main.ts:1 import { oncePerKey } from './once-per-key';", "src/main.ts:7   app.use(oncePerKey());"])
+    // Options over several lines, a type, a comment at the end, the file that has to be first, and an Express app handed over.
+    let long = "import './instrument'; // first\nimport express from \"express\";\nimport { NestFactory } from \"@nestjs/core\";\nimport { AppModule } from \"./app.module.js\";\nconst server = express();\nexport async function bootstrap() {\n    const app: NestExpressApplication =\n        await NestFactory.create<NestExpressApplication<Map<string, X>>>(AppModule, new ExpressAdapter(server), {\n            rawBody: true, // kept; app = 1\n        }); // made\n    app.set('x', 1);\n}\n"
+    assert node_guarded(main_ts(long), "")? == .Some(["+ src/once-per-key.ts", "src/main.ts:2 import { oncePerKey } from \"./once-per-key.js\";", "src/main.ts:12     app.use(oncePerKey());"])
+    // Without semicolons.
+    assert node_guarded(main_ts("import { NestFactory } from '@nestjs/core'\n\nlet app: INestApplication\nasync function run() {\n  const app = await NestFactory.create(\n    AppModule,\n    { cors: true }\n  )\n\n  await app.listen(3000)\n}\n"), "")? ==
+        .Some(["+ src/once-per-key.ts", "src/main.ts:1 import { oncePerKey } from './once-per-key'", "src/main.ts:10   app.use(oncePerKey())"])
+}
+
+test "the guard goes in front of an Express and a Fastify app" {
+    assert node_guarded(main_ts("import express from 'express';\nimport { orders } from './orders.ts';\n\nexport const app = express();\napp.use(express.json());\n"), "")? ==
+        .Some(["+ src/once-per-key.ts", "src/main.ts:1 import { oncePerKey } from './once-per-key.ts';", "src/main.ts:6 app.use(oncePerKey());"])
+    assert node_guarded(main_ts("import express, { Express } from 'express';\n\nexport class Server {\n  app: Express;\n  constructor() {\n    this.app = express();\n    this.routes();\n  }\n}\n"), "")?.unwrap_or([])[2] == "src/main.ts:8     this.app.use(oncePerKey());"
+    assert node_guarded(main_ts("import Fastify from 'fastify'\n\nconst app = Fastify({\n  logger: true,\n}).withTypeProvider<X>()\n  .y()\napp.post('/x', f)\n"), "")?.unwrap_or([])[2] == "src/main.ts:8 app.addHook('onRequest', oncePerKey())"
+}
+
+test "how the guard is imported follows the other files" {
+    let app = "import express from 'express';\nconst app = express();\napp.listen(1);\n"
+    assert node_guarded([("src/app.ts", app.clone()), ("src/a.ts", "import { b } from './b.js';\n")], "")?.unwrap_or([])[1].ends_with("'./once-per-key.js';")
+    assert node_guarded([("src/app.ts", app.clone()), ("package.json", "{ \"type\": \"module\" }")], "")?.unwrap_or([])[1].ends_with("'./once-per-key.js';")
+    assert node_guarded([("src/app.ts", app.clone())], "")?.unwrap_or([])[1].ends_with("'./once-per-key';")
+}
+
+test "where the guard has no clear place" {
+    for body in [
+        "import { Module } from '@nestjs/common';\nexport class A {}\n",
+        "import express from 'express';\nexport function make() {\n  return express();\n}\n",
+        "import express from 'express';\nconst app = express(); app.use(x);\n",
+        "import express from 'express';\nlet app;\nif (x)\n  app = express();\n",
+        "import express from 'express';\nconst app = express();\nconst admin = express();\n",
+        "import { NestFactory } from '@nestjs/core';\nconst app = NestFactory.createApplicationContext(AppModule);\n",
+        "const express = require('express');\nconst app = express();\n"
+    ] { assert node_guarded(main_ts(body), "")? is .None }
+    // Somebody else's file has the name.
+    assert node_guarded([("src/main.ts", NEST.clone()), ("src/once-per-key.ts", "export const x = 1;\n")], "")? is .None
+    // It's there already, or only the line is missing.
+    assert node_guarded(main_ts(NEST.replace("(AppModule);\n", "(AppModule);\n  app.use(oncePerKey());\n")), "")? == .Some([])
+    assert node_guarded([("src/main.ts", NEST.clone()), ("src/once-per-key.ts", ONCE_TS.clone())], "")?.unwrap_or([]).len() == 2
+}
+
+test "which of several apps the guard is for" {
+    let command = NEST.replace("bootstrap();", "")
+    // A command and a test make an app too.
+    assert node_guarded([("src/main.ts", NEST.clone()), ("src/cli/export.command.ts", command.clone()), ("test/main.ts", NEST.clone())], "")?.unwrap_or([])[0] == "+ src/once-per-key.ts"
+    let two: Vec<(str, str)> = [("apps/api/package.json", "{}"), ("apps/api/src/main.ts", NEST.clone()), ("apps/ws/package.json", "{}"), ("apps/ws/src/main.ts", NEST.clone()), ("libs/dto/package.json", "{}"), ("libs/dto/order.ts", "export class Order {}\n")]
+    assert node_guarded(two, "")? is .None
+    assert node_guarded(two, "apps/ws/src/orders/order.dto.ts:12")?.unwrap_or([])[0] == "+ apps/ws/src/once-per-key.ts"
+    // Nothing says which app a shared package is used by.
+    assert node_guarded(two, "libs/dto/order.ts:1")? is .None
+    // One package for all of them.
+    let one: Vec<(str, str)> = [("package.json", "{}"), ("apps/api/src/main.ts", NEST.clone()), ("apps/ws/src/main.ts", NEST.clone())]
+    assert node_guarded(one, "apps/api/src/orders/order.dto.ts:3")?.unwrap_or([])[0] == "+ apps/api/src/once-per-key.ts"
+    assert node_guarded(one, "libs/order.dto.ts:3")? is .None
+}

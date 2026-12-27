@@ -67,11 +67,11 @@ try {
   await stop(b);                                      // killed with an event in the queue
   const blind = await order(2);                       // nobody listens: the shop answers all the same
   assert(blind.ms < 1000);
-  await until('on the shop\'s disk', async () => readdirSync(join(work, 'storefront/bloodline-unsent')).length === 1);
+  await until('on the shop\'s disk', async () => readdirSync(join(work, 'storefront/bloodline-unsent')).filter((n) => n.endsWith('.event')).length === 1);
   await stop(s);                                      // the shop is killed too
   b = bloodline(); s = shop(); w = warehouse();
   for (const o of [late, blind]) await until('delivery after the restart', async () => (await shipments(o)).length === 1, 25000);
-  await until('empty folder', async () => readdirSync(join(work, 'storefront/bloodline-unsent')).length === 0);
+  await until('empty folder', async () => readdirSync(join(work, 'storefront/bloodline-unsent')).filter((n) => n.endsWith('.event')).length === 0);
   said(`warehouse off, Bloodline and shop killed: no order lost; with Bloodline off the checkout answers in ${Math.round(blind.ms)} ms`);
 
   const { ms, ...again } = late;

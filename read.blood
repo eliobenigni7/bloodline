@@ -30,6 +30,7 @@ pub struct Use { out: bool, ty: str, file: str, line: u64 }
 
 /// `imports` says where a file gets a name from: `file name` to a path, without extension.
 /// `calls` are constants made by calling something that may or may not return a schema.
+/// `roots` are the folders where the names of Python modules start, and how many imports say so.
 pub struct App {
     decls: Vec<Decl>
     routes: Vec<Route>
@@ -38,9 +39,10 @@ pub struct App {
     uses: Vec<Use> = []
     files: Vec<str> = []
     calls: Vec<Decl> = []
+    roots: Map<str, u64>
 }
 
-pub fn App.new() -> App { App { decls: [], routes: [], by_name: Map.new(), imports: Map.new() } }
+pub fn App.new() -> App { App { decls: [], routes: [], by_name: Map.new(), imports: Map.new(), roots: Map.new() } }
 
 pub fn App.add(mut a: App, move d: Decl) {
     a.by_name.push_entry(d.name.clone(), a.decls.len())
@@ -1562,6 +1564,7 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
     let app = App.new()
     let todo: Vec<str> = [""]
     let left = most
+    let modules: Vec<(str, str)> = []
     while !todo.is_empty() && left > 0 {
         let dir = todo.pop() ?? ""
         // A folder or file below the root that can't be read says nothing. Links are neither `.Dir` nor `.File`.
@@ -1584,11 +1587,54 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
                     let size = if (try std.sys.Fs.stat("$root/$rel")) is .Ok(x) { x.len } else { 0 }
                     let src = if size > MAX_SOURCE { "" } else { std.bytes.to_str(std.sys.Fs.read("$root/$rel") ?? []) ?? "" }
                     app.files.push(rel.clone())
-                    if ts { read_ts(mut app, src, rel) } else if py { read_py(mut app, src, rel) } else { read_prisma(mut app, src, rel) }
+                    if ts { read_ts(mut app, src, rel) } else if py {
+                        read_py(mut app, src, rel)
+                        for m in modules_in(src) { modules.push((rel.clone(), m.clone())) }
+                    } else { read_prisma(mut app, src, rel) }
                 }
             }
         }
     }
     app.settle()
+    app.find_roots(modules)
     (move app, left == 0)
+}
+
+/// The modules that a Python file imports by their full names.
+fn modules_in(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in src.lines() {
+        let t = std.text.trim_start(l)
+        let rest = std.text.strip_prefix(t, "from ") ?? std.text.strip_prefix(t, "import ") ?? continue
+        let name = rest.split(" ")[0].trim().split(",")[0].clone()
+        if !name.is_empty() && !name.starts_with(".") && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// The folders that `modules` start from, going by which of the app's files they are.
+fn App.find_roots(mut app: App, modules: Vec<(str, str)>) {
+    let there = Set.new<str>()
+    for f in app.files {
+        if !f.ends_with(".py") { continue }
+        there.insert(f[0..f.len() - 3].clone())
+        let dir = f.clone()
+        while (try std.text.rfind(dir, "/")) is .Ok(i) {
+            dir = dir[0..i].clone()
+            if !there.insert(dir.clone()) { break }
+        }
+    }
+    for m in modules {
+        let path = m.1.replace(".", "/")
+        // `import logging` may well be Python's own, whatever stands beside the file.
+        let weight: u64 = if path.contains("/") { 1000 } else { 1 }
+        for base in folders_of(m.0) { if there.contains("$base$path") { app.roots.insert(base.clone(), (app.roots.get(base) ?? 0) + weight) } }
+    }
+}
+
+/// The folders around a file, from the root on, each with a `/` at its end; the root is empty.
+fn folders_of(file: str) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for i in 0..file.len() { if file.byte(i) == '/' { out.push(file[0..i + 1].clone()) } }
+    out
 }
