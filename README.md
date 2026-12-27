@@ -131,13 +131,28 @@ The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`,
 
 **4. Add the sender and run it.** Follow the folder's `README.md`, then `./bloodline run my-integration`.
 
+### Records that change
+
+To send changes too, give the destination's own address for the record in `contract.json`, with `PUT` or `PATCH`:
+
+```json
+"to": {"app": "path/to/warehouse", "type": "models.py:ShipmentIn", "method": "PUT", "url": "http://127.0.0.1:8001/shipments/{client_reference}"}
+```
+
+`{client_reference}` is a value that the rules fill. Values may stand only after the host, so a record never decides where it's sent. Senders made before this version don't number their changes: copy the new one into your app.
+
+Two more settings go beside `port`: `at_once` is how many events may be on their way together (8, at most 16), and `keep_days` how long delivered bodies are kept (30, or 0 for ever). With `at_once` at 1 they go one by one. One that has to be tried again still lets the others pass.
+
 ## What it promises
 
 - **Nothing uncertain without you.** Only a match that the fixed rules are sure of goes ahead by itself. What the agent proposes always waits for a person. A required value without an approved rule keeps the integration from starting; an optional one is left out.
 - **Nothing invented.** The agent has to quote the code it relies on, and Bloodline looks the quote up in the file. A value it can't work out stays empty and is reported.
 - **No lost events.** The sender writes to disk before it returns, so the source app doesn't wait for Bloodline or fail when it's down. Accepted events are in SQLite before they are acknowledged.
+- **The latest version wins.** Call the sender again when a record changes. The versions of one record go in order, one at a time, and one that was refused is dropped when a later one arrives. `POST` can only create, so a change of a delivered record stops there and waits for you: see [records that change](#records-that-change).
 - **At least one delivery.** After a crash an event may go out twice, always with the same `Idempotency-Key`. The destination has to recognise it, and `once_per_key.py` does that.
 - **Errors you can act on.** When the destination is down, Bloodline tries again for about a day. When it refuses an event, the event stops, and the window says which value was wrong and lets you send it again.
+
+- **Personal data doesn't pile up.** The body of a delivered event is erased from `events.db` after 30 days, at the daily clean-up of a running process. Its key and a digest stay, to recognise a repeat. Events that need a decision keep theirs.
 
 A contract holds no code: rules can only use the operations above, and their arithmetic is exact. The running process picks up a changed `contract.json` by itself. If the file breaks or disappears, it goes on with the last rules it could use, so stop the process to stop deliveries.
 
@@ -163,11 +178,11 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 ## Limits
 
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST.
-- It sends JSON over HTTP in one direction, one event at a time. It can't yet add credentials to its requests, so the destination must accept them without.
+- It sends JSON over HTTP in one direction, one event at a time. It can't yet add credentials to its requests, so the destination must accept them without. An address can only use values that the record has, not an id that the destination gave out.
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
-- The window has been used only on Windows 11. On Ubuntu 24.04 all the tests pass and the command line runs. The window builds there too, but we haven't opened it: it needs the Wayland, XCB and xkbcommon headers when it's built.
+- The window has been used only on Windows 11. On Ubuntu 24.04 every pull request and every push to `main` runs all the tests and both demos below, with real processes, but we haven't opened the window there: it needs the Wayland, XCB and xkbcommon headers when it's built.
 
 ## Commands
 
@@ -192,7 +207,7 @@ blood test
 blood lint
 ```
 
-`node demo/test.mjs` connects copies of the demo apps and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check.exe`. Both are written for Windows and use ports 3001, 8001 and 8787.
+`node demo/test.mjs` connects copies of the demo apps and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787.
 
 ### How the city is drawn
 

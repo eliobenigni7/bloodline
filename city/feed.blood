@@ -285,6 +285,8 @@ fn look_at_contract(mut l: Line) -> Paper needs { std.sys.Clock, std.sys.Fs } {
         let c = read_contract(l.dir)?
         l.look.contract = bloodline.settled(now)
         if l.look.blank || c.from.app != l.contract.from.app || c.from.type != l.contract.from.type || c.to.app != l.contract.to.app || c.to.type != l.contract.to.type { return .Moved }
+        // Read again only because it was written a moment ago: there is nothing new to show.
+        if c == l.contract && !l.look.lost && trouble(c) == was { return .Same }
         l.take(move c)
     } catch {
         // The last one that could be read stays on show.
@@ -362,7 +364,13 @@ fn read_queue(mut l: Line, path: str, file: bloodline.Stamp, at: u64, first: boo
     l.sent = counts.sent
     l.failed = counts.failed
     let last = one_number(mut db, "select id from news order by id desc limit 1")?
-    let same_file = if l.look.queue is .Some(old) { old.file == file.file } else { false }
+    // The queue says which one it is; Linux gives the number of a deleted file to the next. One that an older Bloodline made can't say.
+    let origin = try { one_number(mut db, "select id from origin")? } catch {
+        bsqlite.Error.NotFound => 0
+        e => fail e
+    }
+    let same_file = if l.look.queue is .Some(old) { old.file == file.file && (origin == l.look.origin || l.look.origin == 0) } else { false }
+    l.look.origin = origin
     if first { l.look.seen = last } else if !same_file && !(l.look.queue is .None && l.look.seen == 0 && last == 0) || last < l.look.seen {
         // Another queue took its place. If it was there before the last look, what it holds is history.
         l.look.seen = if one_number(mut db, "select received from events order by id limit 1")? >= l.look.since { 0 } else { last }
@@ -383,7 +391,7 @@ fn read_queue(mut l: Line, path: str, file: bloodline.Stamp, at: u64, first: boo
                     stuck = true
                     news.push(.Refused { line: at, key })
                 }
-                // Tried without an answer, or put back in the queue by a person.
+                // Tried without an answer, put back in the queue by a person, or gone because a later version arrived.
                 _ => { stuck = true }
             }
             l.look.seen = bloodline.number_at(rows, i, 0)
@@ -445,7 +453,8 @@ fn Line.read_samples(mut l: Line, mut db: bsqlite.Database) -> bool needs { std.
     if id == l.look.event { return false }
     let body = bloodline.text_at(db.query("select body from events where id = $id")?, 0, 0)
     l.look.event = id
-    let out = if id == 0 { [] } else { samples(l.contract, body) }
+    // Empty when there is no event, or its body was forgotten.
+    let out = if body.is_empty() { [] } else { samples(l.contract, body) }
     if out == l.samples { return false }
     l.samples = move out
     true

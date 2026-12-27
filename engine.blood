@@ -21,6 +21,20 @@ const IDLE_MS: i64 = 200
 const LOCK_TRIES: u64 = 1000
 const LOCK_WAIT_MS: i64 = 10
 
+/// The most events that a contract may have under way at once.
+const MAX_AT_ONCE: u64 = 16
+
+/// How many events that are due are looked at in one go, and in how many goes, to find one that needn't wait for another.
+const DUE_PAGE: i64 = 50
+const DUE_PAGES: i64 = 20
+
+/// How often delivered events are looked at to forget their bodies, how many in one write, and how much news is kept.
+const SWEEP_MS: i64 = 86400000
+const SWEEP_AT_ONCE: i64 = 100
+const NEWS_KEPT: i64 = 100000
+const DAY_MS: i64 = 86400000
+const MAX_KEEP_DAYS: u64 = 36500
+
 /// Two writes this close may leave the same time on a file.
 const SAME_TIME_MS: i64 = 100
 
@@ -37,9 +51,16 @@ const ASK_EVERY_MS: i64 = 2000
 /// or looking for what changed would take seconds. The triggers keep both right, whoever writes; the events are counted again at
 /// every start all the same, because a version without triggers may have written in between. All or nothing: a set-up cut short
 /// would leave a tally that nobody keeps.
+/// The versions of one record share `record`, the key that the source app gave, and have growing `version`s: the first is stored
+/// under that key, the others under a `key` of their own. `digest` stands in for a body that was forgotten. `origin` tells this
+/// queue from another one in its place: a file system may give both the same number. `loose` holds while the file may still have
+/// bodies that were forgotten.
 const TABLES: str = """
 begin immediate;
-create table if not exists events(id integer primary key, key text not null unique, body text not null, state text not null default 'pending', tries integer not null default 0, due integer not null, error text not null default '', answer integer, received integer not null, sent integer);
+create table if not exists events(id integer primary key, key text not null unique, body text not null, state text not null default 'pending', tries integer not null default 0, due integer not null, error text not null default '', answer integer, received integer not null, sent integer, record text not null default '', version integer not null default 0, digest text not null default '');
+create index if not exists events_record on events(record);
+create index if not exists events_kept on events(due) where state = 'sent' and body <> '';
+create table if not exists origin(id integer not null, loose integer not null default 0);
 create index if not exists events_due on events(state, due);
 create index if not exists events_stuck on events(id) where state = 'failed' or state = 'pending' and tries > 0;
 create table if not exists tally(state text primary key, n integer not null);
@@ -62,6 +83,16 @@ end;
 create trigger if not exists events_gone after delete on events begin
     update tally set n = n - 1 where state = old.state;
 end;
+commit;
+"""
+
+/// What a queue made before records had versions lacks.
+const NEW_COLUMNS: str = """
+begin immediate;
+alter table events add column record text not null default '';
+alter table events add column version integer not null default 0;
+alter table events add column digest text not null default '';
+update events set record = key;
 commit;
 """
 
@@ -233,10 +264,13 @@ pub fn problems(c: Contract) -> Vec<str> {
     if c.format != 1 { out.push("unknown contract format ${c.format}: this version reads format 1") }
     if c.port == 0 { out.push("port must not be 0") }
     if !is_url(c.to.url) { out.push("to.url must be a full http:// or https:// address") }
+    if c.at_once == 0 || c.at_once > MAX_AT_ONCE { out.push("at_once must be between 1 and $MAX_AT_ONCE") }
+    if c.keep_days > MAX_KEEP_DAYS { out.push("keep_days must be $MAX_KEEP_DAYS at most, or 0 to keep everything") }
     if !is_one(c.to.method, "POST PUT PATCH") { out.push("to.method must be POST, PUT or PATCH, not \"${c.to.method}\"") }
     for r in c.fields { if r.required && r.status != "ok" { out.push("${r.to} is required but its rule is \"${r.status}\", not \"ok\"") } }
     let rules = c.active()
     if rules.is_empty() { out.push("no rule is \"ok\", so there is nothing to send") }
+    for name in holes(c.to.url) { if !rules.any({ r => r.to == name && depth(name) == 0 }) { out.push("to.url needs $name, but no rule that is \"ok\" makes it a single value") } }
     let done: Vec<str> = []
     for i in 0..rules.len() {
         let r = rules[i]
@@ -279,7 +313,59 @@ fn Contract.active(c: Contract) -> Vec<Rule> { [r.clone() for r in c.fields if r
 
 fn is_one(s: str, words: str) -> bool { words.split(" ").contains(s) }
 
-fn is_url(s: str) -> bool { (s.starts_with("http://") || s.starts_with("https://")) && (try http.parse_url(s)) is .Ok }
+/// Holes such as `{client_reference}` may only stand after the host: a record never decides where it's sent.
+fn is_url(s: str) -> bool {
+    let rest = std.text.strip_prefix(s, "http://") ?? std.text.strip_prefix(s, "https://") ?? return false
+    let host = rest.split("/")[0]
+    if host.contains("{") || host.contains("}") { return false }
+    let whole = s.clone()
+    for name in holes(s) {
+        if !is_sound(name) { return false }
+        whole = whole.replace("{$name}", "x")
+    }
+    !whole.contains("{") && !whole.contains("}") && (try http.parse_url(whole)) is .Ok
+}
+
+/// The destination values that an address asks for: `client_reference` in `http://host/shipments/{client_reference}`.
+fn holes(url: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = url.split("{")
+    for i in 1..parts.len() { if (try parts[i].find("}")) is .Ok(end) { out.push(parts[i][0..end].clone()) } }
+    out
+}
+
+/// The address for one record: `body` is what it became.
+fn address(url: str, body: std.json.Value) -> str fails { Unfit } {
+    let out = url.clone()
+    for name in holes(url) {
+        let v = look(body, stops(name), 0, [], name)?
+        let said = if v is .Null { "" } else { text_of(v, name)? }
+        // A dot or two would lead to another address.
+        if said.is_empty() || said == "." || said == ".." { fail Unfit { to: name.clone(), why: "the destination's address needs it, and \"$said\" can't stand there" } }
+        out = out.replace("{$name}", escaped(said))
+    }
+    out
+}
+
+/// `s` as one piece of a path in an address.
+fn escaped(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b is '-' | '.' | '_' | '~' { out.push(s[i..i + 1]) } else { out.push("%${std.text.upper(hex([b]))}") }
+    }
+    out
+}
+
+fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        out.push(digits[(b / 16).to_u64()..(b / 16).to_u64() + 1])
+        out.push(digits[(b % 16).to_u64()..(b % 16).to_u64() + 1])
+    }
+    out
+}
 
 /// Whether one path needs a plain value or a list where the other needs something else.
 fn clashes(a: str, b: str) -> bool {
@@ -601,10 +687,15 @@ fn decimal_in(v: std.json.Value) -> Option<Decimal> { if v is .Number(n) { Decim
 fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
 
 /// Opens the queue. On Windows whoever writes has the file alone until it's closed, so it's opened for one short job at a time,
-/// by every task and process, and the others wait here.
+/// by every task and process, and the others wait here. Elsewhere anyone may open it, and whoever is second waits at the first thing
+/// that it reads or writes: for as long, hence the timeout.
 fn open(path: str, tries: u64) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     for _ in 0..tries {
-        try { return bsqlite.Database.open_rw_trusted(path)? } catch {
+        try {
+            let db = bsqlite.Database.open_rw_trusted(path)?
+            db.set_busy_timeout(std.time.millis(tries.to_i64() * LOCK_WAIT_MS))
+            return move db
+        } catch {
             bsqlite.Error.Busy => std.sys.Clock.sleep(std.time.millis(LOCK_WAIT_MS))
             e => fail e
         }
@@ -623,28 +714,55 @@ fn set_up(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error }
     fail .Busy
 }
 
-fn make_tables(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn make_tables(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     // Not the trusted way: once per start the whole file is checked for damage.
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
+    if !db.query("select 1 from sqlite_schema where type = 'table' and name = 'events'")?.is_empty() && !has_column(mut db, "record")? { let _ = db.exec(NEW_COLUMNS)? }
     let _ = db.exec(TABLES)?
+    if db.query("select id from origin limit 1")?.is_empty() { let _ = db.exec_params("insert into origin(id) values (?)", [bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns)])? }
+}
+
+fn has_column(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("pragma table_info(events)")?
+    for i in 0..rows.len() { if text_at(rows, i, 1) == name { return true } }
+    false
 }
 
 fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str { if rows.cell(row, column) is .Some(v) { v.as_str() ?? "" } else { "" } }
 
 fn number_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 { if rows.cell(row, column) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
 
-@derive(Copy)
-enum Stored { New, Same, Other }
+/// `Old`: a later version of the same record is here already.
+@derive(Copy, Eq, Show)
+enum Stored { New, Same, Other, Old }
 
-/// Keeps an event. When this returns `New` it's on the disk.
-fn store(path: str, key: str, body: str) -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+fn digest(body: str) -> str { hex(std.crypto.sha256(std.bytes.of_str(body))) }
+
+/// Keeps an event. When this returns `New` it's on the disk. With a `version`, another body under the same key is the record as it is
+/// now, and waits behind the one before it; without one (0) nothing tells a change from a mistake.
+fn store(path: str, key: str, body: str, version: i64) -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
-    let old = db.query_params("select body from events where key = ?", [bsqlite.OwnedVal.text(key)])?
-    if !old.is_empty() { return if text_at(old, 0, 0) == body { .Same } else { .Other } }
+    // Nobody may write between the look and the insert. Closing without a commit takes everything back.
+    let _ = db.exec("begin immediate")?
+    let sum = digest(body)
+    let name = key.clone()
+    let old = db.query_params("select body, digest, version from events where record = ? order by version desc, id desc limit 1", [bsqlite.OwnedVal.text(key)])?
+    // An event of an older Bloodline that ran on this queue in the meantime.
+    if old.is_empty() { old = db.query_params("select body, digest, version from events where key = ?", [bsqlite.OwnedVal.text(key)])? }
+    if !old.is_empty() {
+        if if text_at(old, 0, 1).is_empty() { text_at(old, 0, 0) == body } else { text_at(old, 0, 1) == sum } { return .Same }
+        if version == 0 { return .Other }
+        if version <= number_at(old, 0, 2) { return .Old }
+        let n: u64 = 2
+        while !db.query_params("select 1 from events where key = ?", [bsqlite.OwnedVal.text("$key#$n")])?.is_empty() { n += 1 }
+        name = "$key#$n"
+    }
     let now = bsqlite.OwnedVal.Int(now_ms())
-    let _ = db.exec_params("insert into events(key, body, due, received) values (?, ?, ?, ?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(body), now.clone(), now])?
+    let _ = db.exec_params("insert into events(key, body, due, received, record, version, digest) values (?, ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(body), now.clone(), now, bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.Int(version), bsqlite.OwnedVal.text(sum)])?
+    let _ = db.exec("commit")?
     .New
 }
 
@@ -719,12 +837,16 @@ fn receive(path: str, req: http.Request) -> http.Response needs { std.sys.Clock,
     let key = req.header("Idempotency-Key") ?? ""
     if key.is_empty() || key.len() > MAX_KEY { return http.Response.text(400, "Idempotency-Key must have 1 to $MAX_KEY bytes") }
     for i in 0..key.len() { if key.byte(i) < 32 || key.byte(i) > 126 { return http.Response.text(400, "Idempotency-Key must be plain ASCII") } }
+    let told = req.header("Bloodline-Version") ?? "0"
+    let version = std.num.parse_i64(told) ?? -1
+    if version < 0 { return http.Response.text(400, "Bloodline-Version must be a whole number that grows with every change of the record") }
     let body = std.bytes.to_str(req.body_bytes()) catch { std.Malformed { .. } => return http.Response.text(400, "the body isn't UTF-8") }
     if (try std.json.Value.parse(body)) is .Err { return http.Response.text(400, "the body isn't valid JSON") }
-    match store(path, key, body)? {
+    match store(path, key, body, version)? {
         .New => http.Response.text(202, "accepted")
         .Same => http.Response.text(200, "already accepted")
-        .Other => http.Response.text(409, "this Idempotency-Key was used with another body")
+        .Old => http.Response.text(200, "a later version is already here")
+        .Other => http.Response.text(409, "this Idempotency-Key was used with another body, and without a Bloodline-Version it can't be told which is the later one")
     }
 }
 
@@ -798,14 +920,14 @@ fn fault(x: std.json.Value) -> str {
 }
 
 /// One request; redirects aren't followed.
-fn send(to: End, key: str, body: str) -> Reached needs { http.Client } {
+fn send(to: End, url: str, key: str, body: str) -> Reached needs { http.Client } {
     let method = match to.method {
         "PUT" => http.Method.Put
         "PATCH" => http.Method.Patch
         _ => http.Method.Post
     }
     let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
-    let request = http.ClientRequest.new(method, to.url).with_header("Idempotency-Key", key) catch { e => return Reached { status: 0, why: "the key can't be sent: $e" } }
+    let request = http.ClientRequest.new(method, url).with_header("Idempotency-Key", key) catch { e => return Reached { status: 0, why: "the key can't be sent: $e" } }
     try {
         let r = http.Client.execute(request.with_json_body(body).with_timeout(limit))?
         answered(r.status, r.body)
@@ -815,19 +937,53 @@ fn send(to: End, key: str, body: str) -> Reached needs { http.Client } {
     }
 }
 
-/// Handles the event that has waited longest past its time. `false` when none is due.
-fn deliver_one(c: Contract, path: str) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bsqlite.Error } {
-    let rows = next_due(path)?
-    if rows.is_empty() { return false }
-    let key = text_at(rows, 0, 0)
-    let tries = number_at(rows, 0, 2) + 1
+/// An event on its way out. `again` holds when an earlier version of the same record may already have made something there.
+struct Errand { contract: Contract, key: str, record: str, body: str, tries: i64, again: bool }
+
+/// What the tasks that deliver share: the contract in force, the records that one of them has in hand, until when there was nothing to
+/// do and when the bodies of old events were last looked at.
+struct Desk { force: InForce, busy: Vec<str> = [], idle_until: i64 = 0, swept: i64 = 0 }
+
+/// The event to send next, now in hand, or `None` when none is due or enough are under way.
+fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let path = "$dir/events.db"
+    let now = now_ms()
+    // One look for all of them. A time further off means that the computer's clock was put back.
+    if d.idle_until > now && d.idle_until <= now + IDLE_MS { return .None }
+    d.force.look_again(dir, port)
+    let c = d.force.contract
+    if d.busy.len() >= c.at_once { return .None }
+    if now - d.swept >= SWEEP_MS || now < d.swept {
+        // Whatever is left goes at the next look, so that nobody waits long.
+        let s = sweep(path, c.keep_days, now)?
+        if !s.more {
+            d.swept = now
+            // Deliveries matter more than room: what fails here is tried again tomorrow.
+            if s.loose { try { compact(path)? } catch { e => note("can't take what was forgotten out of events.db, trying again tomorrow: ${bsqlite.error_text(e)}") } }
+        }
+    }
+    let job = next_due(path, c, d.busy)?
+    if job is .Some(j) { d.busy.push(j.record.clone()) } else { d.idle_until = now + IDLE_MS }
+    job
+}
+
+/// Sends one event and notes what came of it.
+fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let tries = j.tries + 1
     let next = Next.Failed
     let got = Reached { status: 0, why: "" }
     let log = ""
     try {
-        got = send(c.to, key, transform(c, std.json.Value.parse(text_at(rows, 0, 1))?)?.encode())
-        next = after(got.status, tries)
-        log = if got.status == 0 { "no answer" } else { "${got.status}" }
+        let to = j.contract.to
+        let body = transform(j.contract, std.json.Value.parse(j.body)?)?
+        if j.again && to.method == "POST" {
+            got.why = "this record changed after it was delivered, and POST would make a second one: let contract.json send it with PUT or PATCH to the record's own address"
+            log = "changed after delivery"
+        } else {
+            got = send(to, address(to.url, body)?, j.key, body.encode())
+            next = after(got.status, tries)
+            log = if got.status == 0 { "no answer" } else { "${got.status}" }
+        }
     } catch {
         Unfit { to, why } => {
             got.why = "$to: $why"
@@ -838,35 +994,52 @@ fn deliver_one(c: Contract, path: str) -> bool needs { http.Client, std.sys.Cloc
     // Delivery is at least once: if this process dies between the answer and the note below, the event goes out again at the
     // next start. The destination can tell by its Idempotency-Key, which never changes.
     loop {
-        try {
-            settle(path, key, next, tries, got)?
-            break
-        } catch { e => note("can't note what happened to $key, trying again: ${bsqlite.error_text(e)}") }
+        // One at a time, so that the tasks of this process don't wait for each other's locks.
+        let noted = desk.with { mut _d => try settle(path, j.key, next, tries, got) }
+        if noted is .Err(e) { note("can't note what happened to ${j.key}, trying again: ${bsqlite.error_text(e)}") } else { break }
         // Going on without the note would send it over and over.
-        std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return false }
+        std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return }
     }
     note(match next {
-        .Sent => "sent $key ($log, try $tries)"
-        .Again { wait_ms } => "retry $key in ${wait_ms / 1000} s ($log, try $tries)"
-        .Failed => "failed $key ($log, try $tries)"
+        .Sent => "sent ${j.key} ($log, try $tries)"
+        .Again { wait_ms } => "retry ${j.key} in ${wait_ms / 1000} s ($log, try $tries)"
+        .Failed => "failed ${j.key} ($log, try $tries)"
     })
-    true
 }
 
 fn note(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(shown(s)) }
 
-/// The pending event whose time comes first, if it has come: no rows or one. Sorting by `id` too would read every pending row.
-fn next_due(path: str) -> bsqlite.RowSet needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+/// The pending event whose time comes first, if it has come. The versions of one record go in order and one at a time: one waits while
+/// an earlier one is pending or in `busy` hands.
+fn next_due(path: str, c: Contract, busy: Vec<str>) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
-    let rows = db.query("select key, body, tries, due from events where state = 'pending' order by due limit 1")?
-    // No wait is longer than LONGEST_WAIT_MS: a later time means that the computer's clock was put back.
-    let wait_ms = number_at(rows, 0, 3) - now_ms()
-    if wait_ms > 0 && wait_ms <= LONGEST_WAIT_MS { rows.rows.clear() }
-    rows
+    let now = now_ms()
+    for page in 0..DUE_PAGES {
+        // Sorting by `id` too would read every pending row.
+        let rows = db.query("select id, key, record, tries, due from events where state = 'pending' order by due limit $DUE_PAGE offset ${page * DUE_PAGE}")?
+        for i in 0..rows.len() {
+            // No wait is longer than LONGEST_WAIT_MS: a later time means that the computer's clock was put back.
+            let wait_ms = number_at(rows, i, 4) - now
+            if wait_ms > 0 && wait_ms <= LONGEST_WAIT_MS { return .None }
+            let id = number_at(rows, i, 0)
+            let key = text_at(rows, i, 1)
+            let record = text_at(rows, i, 2)
+            if record.is_empty() { record = key.clone() }
+            if busy.contains(record) { continue }
+            let mine = bsqlite.OwnedVal.text(record)
+            if !db.query_params("select 1 from events where record = ? and state = 'pending' and id < $id limit 1", [mine.clone()])?.is_empty() { continue }
+            // One given up after a day without a clear answer may have arrived.
+            let again = !db.query_params("select 1 from events where record = ? and id < $id and (state = 'sent' or tries >= $MAX_TRIES) limit 1", [mine])?.is_empty()
+            return .Some(Errand { contract: c.clone(), key, record, body: text_at(db.query("select body from events where id = $id")?, 0, 0), tries: number_at(rows, i, 3), again })
+        }
+        if rows.len().to_i64() < DUE_PAGE { break }
+    }
+    .None
 }
 
 /// By key and not by id: SQLite gives the id of an event deleted by hand to the next one, which would pass for sent.
+/// A record that has arrived leaves behind what didn't get through of its earlier versions: sending that now would undo it.
 fn settle(path: str, key: str, next: Next, tries: i64, got: Reached) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
@@ -876,26 +1049,85 @@ fn settle(path: str, key: str, next: Next, tries: i64, got: Reached) needs { std
         .Again { .. } => "pending"
         .Failed => "failed"
     }
+    let _ = db.exec("begin immediate")?
     let _ = db.exec_params("update events set state = ?, tries = ?, due = ?, error = ?, answer = ?, sent = ? where key = ?", [
         bsqlite.OwnedVal.text(state), bsqlite.OwnedVal.Int(tries), bsqlite.OwnedVal.Int(if next is .Again { wait_ms } { now + wait_ms } else { now }),
         bsqlite.OwnedVal.text(got.why), if got.status == 0 { .Null } else { .Int(got.status.to_i64()) },
         if next is .Sent { .Int(now) } else { .Null }, bsqlite.OwnedVal.text(key)])?
-}
-
-/// Uses the contract as it is on disk when each event leaves. One that can't be used changes nothing.
-/// ponytail: one at a time, in order, so a destination that hangs holds the others for up to 30 s per try; a few tasks would fix it.
-fn deliver(first: Contract, dir: str, port: u16) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let f = InForce { contract: first.clone() }
-    loop {
-        f.look_again(dir, port)
-        let more = try { deliver_one(f.contract, "$dir/events.db")? } catch {
-            e => {
-                note("the queue can't be used now: ${bsqlite.error_text(e)}")
-                false
+    if next is .Sent {
+        let me = db.query_params("select id, record from events where key = ?", [bsqlite.OwnedVal.text(key)])?
+        if !text_at(me, 0, 1).is_empty() {
+            let past = db.query_params("select id, key from events where record = ? and id < ${number_at(me, 0, 0)} and state <> 'sent'", [bsqlite.OwnedVal.text(text_at(me, 0, 1))])?
+            for i in 0..past.len() {
+                let _ = db.exec("delete from events where id = ${number_at(past, i, 0)}")?
+                let _ = db.exec_params("insert into news(state, key) values ('gone', ?)", [bsqlite.OwnedVal.text(text_at(past, i, 1))])?
             }
         }
-        std.tasks.sleep(std.time.millis(if more { 0 } else { IDLE_MS })) catch { std.tasks.Cancelled { .. } => return }
     }
+    let _ = db.exec("commit")?
+}
+
+@derive(Copy)
+struct Swept { more: bool, loose: bool }
+
+/// Writes the file again without what was dropped: until then SQLite leaves it there, for anyone who opens the file to read.
+fn compact(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("vacuum")?
+    let _ = db.exec("update origin set loose = 0")?
+}
+
+/// Forgets the bodies of events delivered more than `days` ago, a part at a time; 0 keeps them.
+/// The key and the digest stay, or an event sent twice would pass for a new one.
+fn sweep(path: str, days: u64, now: i64) -> Swept needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let last = number_at(db.query("select id from news order by id desc limit 1")?, 0, 0)
+    let first = number_at(db.query("select id from news order by id limit 1")?, 0, 0)
+    let upto = std.num.min(last - NEWS_KEPT, first + 10 * SWEEP_AT_ONCE)
+    if upto > first { let _ = db.exec("delete from news where id < $upto")? }
+    let more = upto > first && upto < last - NEWS_KEPT
+    let loose = number_at(db.query("select loose from origin limit 1")?, 0, 0) == 1
+    if days == 0 { return Swept { more, loose } }
+    let old = db.query("select id, body, digest from events where state = 'sent' and body <> '' and due < ${now - days.to_i64() * DAY_MS} order by due limit $SWEEP_AT_ONCE")?
+    if old.is_empty() { return Swept { more, loose } }
+    let _ = db.exec("begin immediate")?
+    for i in 0..old.len() {
+        let sum = text_at(old, i, 2)
+        if sum.is_empty() { sum = digest(text_at(old, i, 1)) }
+        let _ = db.exec("update events set body = '', digest = '$sum' where id = ${number_at(old, i, 0)}")?
+    }
+    // In the same write, so that it's still known if this process dies before it compacts.
+    let _ = db.exec("update origin set loose = 1")?
+    let _ = db.exec("commit")?
+    Swept { more: more || old.len().to_i64() == SWEEP_AT_ONCE, loose: true }
+}
+
+/// Sends what is due, several events at a time, each with the contract as it is on disk when it leaves. One that can't be used changes
+/// nothing.
+fn deliver(first: Contract, dir: str, port: u16) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let path = "$dir/events.db"
+    let desk = std.sync.Mutex.new(Desk { force: InForce { contract: first.clone() } })
+    std.tasks.for_n_unordered(MAX_AT_ONCE, MAX_AT_ONCE) { _i =>
+        loop {
+            let got = desk.with { mut d => try d.take(dir, port) }
+            let more = match got {
+                .Ok(.Some(j)) => {
+                    deliver_one(j, path, desk)
+                    desk.with { mut d => d.busy.retain { r => r != j.record } }
+                    true
+                }
+                .Ok(.None) => false
+                .Err(e) => {
+                    note("the queue can't be used now: ${bsqlite.error_text(e)}")
+                    false
+                }
+            }
+            std.tasks.sleep(std.time.millis(if more { 0 } else { IDLE_MS })) catch { std.tasks.Cancelled { .. } => return }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move desk)
 }
 
 /// The contract that events leave with. `seen` tells the file it comes from, and is `None` when that has to be read again; `said` is
@@ -980,9 +1212,9 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std
         note("another process is already running $dir: stop it first")
         return 1
     }
-    let listener = http.listen(c.port) catch {
+    let listener = listen(c.port) catch {
         std.sys.IoError { .. } => {
-            note("cannot listen on port ${c.port}: is it already running?")
+            note("cannot listen on port ${c.port}: another program is using it")
             return 1
         }
     }
@@ -1027,6 +1259,15 @@ fn lock(held: std.os.Fd) -> bool needs { std.sys.Clock, std.sys.Fs } {
         std.sys.Clock.sleep(std.time.millis(50))
     }
     false
+}
+
+/// Linux too may take a moment, to let go of the port of a process that was killed.
+fn listen(port: u16) -> std.os.Fd needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..40 {
+        if (try http.listen(port)) is .Ok(fd) { return move fd }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    http.listen(port)?
 }
 
 /// Whether the process of the integration in `dir` answers: not another one, nor another program on the same port.

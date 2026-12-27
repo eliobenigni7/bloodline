@@ -129,16 +129,16 @@ test "news are what happened since the last look, in order" {
         lay_folders(root)?
         let q = "$root/link/events.db"
         bloodline.set_up(q)?
-        let _ = bloodline.store(q, "old", order_text(0))?
+        let _ = bloodline.store(q, "old", order_text(0), 0)?
         settle_as(q, "old", .Failed, "ref: no")?
         let w = open_world(["$root/link"])
         assert w.lines[0].failed == 1 && w.lines[0].stuck.len() == 1 && w.lines[0].stuck[0].body == order_text(0) && w.lines[0].stuck[0].why == "ref: no"
         assert told_news(refresh(mut w)) == ""
-        let _ = bloodline.store(q, "a", order_text(1))?
-        let _ = bloodline.store(q, "b", order_text(2))?
+        let _ = bloodline.store(q, "a", order_text(1), 0)?
+        let _ = bloodline.store(q, "b", order_text(2), 0)?
         settle_as(q, "b", .Again { wait_ms: 1000 }, "no answer")?
         settle_as(q, "a", .Sent, "")?
-        let _ = bloodline.store(q, "c", order_text(3))?
+        let _ = bloodline.store(q, "c", order_text(3), 0)?
         settle_as(q, "c", .Failed, "ref: bad")?
         assert told_news(refresh(mut w)) == "0+a 0+b 0>a 0+c 0!c"
         let l = w.lines[0]
@@ -150,11 +150,29 @@ test "news are what happened since the last look, in order" {
         std.sys.Fs.remove(q)?
         assert told_news(refresh(mut w)) == "" && w.lines[0].sent == 0 && w.lines[0].stuck.is_empty()
         bloodline.set_up(q)?
-        let _ = bloodline.store(q, "n", order_text(4))?
+        let _ = bloodline.store(q, "n", order_text(4), 0)?
         assert told_news(refresh(mut w)) == "0+n"
         std.sys.Fs.remove_tree("$root/link")?
         let _ = refresh(mut w)
         assert w.lines[0].issue.contains("can't be found") && (try std.sys.Fs.stat(q)) is .Err
+    }
+}
+
+test "a queue that takes another's place with more in it is told from its start" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        lay_folders(root)?
+        let q = "$root/link/events.db"
+        bloodline.set_up(q)?
+        let _ = bloodline.store(q, "old", order_text(0), 0)?
+        let w = open_world(["$root/link"])
+        // No look in between, and Linux may give the new file the number of the old one.
+        std.sys.Fs.remove(q)?
+        bloodline.set_up(q)?
+        for i in 1..4u64 { let _ = bloodline.store(q, "n$i", order_text(i), 0)? }
+        assert told_news(refresh(mut w)) == "0+n1 0+n2 0+n3"
     }
 }
 
@@ -235,7 +253,7 @@ test "a yes is written, unless the rule on disk is no longer the one on show" {
         let dir = "$root/link"
         let q = "$dir/events.db"
         bloodline.set_up(q)?
-        let _ = bloodline.store(q, "a", order_text(1))?
+        let _ = bloodline.store(q, "a", order_text(1), 0)?
         let w = open_world([dir.clone()])
         assert w.lines[0].samples.len() == 3 && w.lines[0].samples[1].becomes == "\"A1\"" && w.lines[0].samples[2].why.contains("note is missing")
         // Someone else edits another rule: their work stays.

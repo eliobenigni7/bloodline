@@ -220,23 +220,28 @@ fn is_base(u: str) -> bool {
     true
 }
 
-/// Both senders write the record to disk and return: the app never waits for Bloodline, nor fails because it's down.
+/// Both senders write the record to disk and return: the app never waits for Bloodline, nor fails because it's down. A record that
+/// changes is a file of its own, with a later version, so that no change is lost and the last one wins.
 const SEND_TS: str = r#"// Hands a record to Bloodline, which delivers it. Made by `bloodline make`; it needs Node 18 or later and nothing else.
 // The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 // after a restart. Two processes of the same app can share the folder.
-import { createHash, randomUUID } from "node:crypto";
+// Call it again with the same key whenever the record changes.
+import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const folder = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
 let sending = false;
 let again = false;
+let last = 0;
 
 export async function sendToBloodline(record: unknown, key: string): Promise<void> {
+  const version = (last = Math.max(Date.now() * 1000, last + 1));
+  const text = JSON.stringify({ key, version, record });
   await mkdir(folder, { recursive: true });
-  const file = join(folder, createHash("sha256").update(key).digest("hex"));
-  const part = `${file}.${randomUUID()}.part`;
-  await writeFile(part, JSON.stringify({ key, record }), { flush: true });
+  const file = join(folder, `${version}-${randomUUID()}`);
+  const part = `${file}.part`;
+  await writeFile(part, text, { flush: true });
   await rename(part, `${file}.json`);
   void sendWaiting();
 }
@@ -248,13 +253,13 @@ async function sendWaiting(): Promise<void> {
   try {
     while (again) {
       again = false;
-      for (const name of await readdir(folder).catch(() => [])) {
+      for (const name of (await readdir(folder).catch(() => [])).sort()) {
         if (!name.endsWith(".json")) continue;
         const file = join(folder, name);
-        const { key, record } = JSON.parse(await readFile(file, "utf8"));
+        const { key, version = 0, record } = JSON.parse(await readFile(file, "utf8"));
         const answer = await fetch("http://127.0.0.1:%PORT%/events", {
           method: "POST",
-          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key) },
+          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version) },
           body: JSON.stringify(record),
           signal: AbortSignal.timeout(5000),
         });
@@ -280,11 +285,12 @@ void sendWaiting();
 const SEND_PY: str = r#"# Hands a record to Bloodline, which delivers it. Made by `bloodline make`; it needs nothing but Python.
 # The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 # after a restart. Two processes of the same app can share the folder.
-import hashlib
+# Call it again with the same key whenever the record changes.
 import json
 import logging
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -292,17 +298,22 @@ import uuid
 
 FOLDER = os.environ.get("BLOODLINE_UNSENT", "bloodline-unsent")
 _wake = threading.Event()
+_lock = threading.Lock()
+_last = 0
 
 
 def send_to_bloodline(record, key):
     # `record` is a Pydantic model or anything `json.dumps` takes.
+    global _last
+    with _lock:
+        version = _last = max(time.time_ns() // 1000, _last + 1)
     if hasattr(record, "model_dump"):
         record = record.model_dump(mode="json")
     os.makedirs(FOLDER, exist_ok=True)
-    file = os.path.join(FOLDER, hashlib.sha256(str(key).encode()).hexdigest())
-    part = f"{file}.{uuid.uuid4()}.part"
+    file = os.path.join(FOLDER, f"{version}-{uuid.uuid4()}")
+    part = f"{file}.part"
     with open(part, "w", encoding="utf-8") as out:
-        json.dump({"key": str(key), "record": record}, out)
+        json.dump({"key": str(key), "version": version, "record": record}, out)
         out.flush()
         os.fsync(out.fileno())
     os.replace(part, f"{file}.json")
@@ -310,7 +321,7 @@ def send_to_bloodline(record, key):
 
 
 def _send_waiting():
-    for name in os.listdir(FOLDER) if os.path.isdir(FOLDER) else []:
+    for name in sorted(os.listdir(FOLDER)) if os.path.isdir(FOLDER) else []:
         if not name.endswith(".json"):
             continue
         file = os.path.join(FOLDER, name)
@@ -319,7 +330,11 @@ def _send_waiting():
         request = urllib.request.Request(
             "http://127.0.0.1:%PORT%/events",
             data=json.dumps(event["record"]).encode(),
-            headers={"content-type": "application/json", "idempotency-key": urllib.parse.quote(event["key"], safe="")},
+            headers={
+                "content-type": "application/json",
+                "idempotency-key": urllib.parse.quote(event["key"], safe=""),
+                "bloodline-version": str(event.get("version", 0)),
+            },
             method="POST",
         )
         try:
@@ -430,6 +445,7 @@ fn guide(d: Draft, from: Side, to: Side) -> str {
         // Nothing runs after a `return`.
         out.push(". The place looks like ${s.file}:${s.line}. Check that the record is already saved there:\n\n${if s.quote.trim().starts_with("return") { "$line$there" } else { "$there$line" }}\n")
     } else { out.push(". Give it the id of the record as the key.\n") }
+    out.push("   If the record can change later, call it again there with the same key. `POST` only creates: for changes, `to` in `contract.json` needs the method `PUT` or `PATCH` and the record's own address, such as `http://host/orders/{reference}`, where `reference` is a value that the rules fill. Until then a change of a delivered record stops, and the window says so.\n")
     if is_py(to.place) {
         out.push("4. Copy `once_per_key.py` next to the destination app and add `app.add_middleware(OncePerKey)`, if it is a FastAPI or Starlette app that doesn't recognise repeated requests by itself.\n")
     } else { out.push("4. Bloodline may repeat a request after a crash, always with the same `Idempotency-Key` header: the destination app has to recognise it.\n") }

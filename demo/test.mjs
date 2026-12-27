@@ -2,12 +2,13 @@
 // Uses ports 3001, 8001 and 8787. At the end it stops what it started and deletes the copies.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const demo = dirname(fileURLToPath(import.meta.url)), exe = join(demo, '..', 'bloodline.exe'), work = mkdtempSync(join(tmpdir(), 'bloodline-demo-'));
+const demo = dirname(fileURLToPath(import.meta.url)), ext = process.platform === 'win32' ? '.exe' : '', exe = join(demo, '..', 'bloodline' + ext), work = mkdtempSync(join(tmpdir(), 'bloodline-demo-'));
 for (const d of ['storefront', 'warehouse', 'integration']) cpSync(join(demo, d), join(work, d), { recursive: true, filter: (f) => !/\.db|__pycache__/.test(f) });
 const edit = (file, from, to) => { const t = readFileSync(join(work, file), 'utf8'); assert(t.includes(from), file); writeFileSync(join(work, file), t.replace(from, to)); };
 
@@ -78,6 +79,25 @@ try {
   const many = await Promise.all(Array.from({ length: 40 }, (_, i) => order(1 + (i % 4))));
   await until('40 shipments', async () => (await Promise.all(many.map(shipments))).every((l) => l.length === 1), 25000);
   said('40 orders at once: 40 shipments, one per order');
+
+  // The warehouse can only create, so for changes something that also takes PUT stands in for it.
+  const puts = [], store = createServer((q, r) => { let t = ''; q.on('data', (d) => { t += d; }).on('end', () => { puts.push(`${q.method} ${q.url} ${JSON.parse(t).driver_notes}`); setTimeout(() => r.writeHead(200).end(), 30); }); });
+  await new Promise((r) => store.listen(0, '127.0.0.1', r));
+  process.env.BLOODLINE_UNSENT = join(work, 'changes');
+  const { sendToBloodline } = await import(pathToFileURL(join(work, 'integration/send-to-bloodline.ts')).href);
+  const noted = (n) => sendToBloodline({ ...again, deliveryNote: n }, again.id), was = (await event()).counts.failed;
+  await noted('first change');
+  await until('a change that POST can\'t deliver', async () => (await event()).counts.failed === was + 1);
+  assert.equal((await shipments(late)).length, 1);
+  const file = join(work, 'integration/contract.json'), c = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...c, to: { ...c.to, method: 'PUT', url: `http://127.0.0.1:${store.address().port}/shipments/{client_reference}` } }));
+  await new Promise((r) => setTimeout(r, 1000));
+  for (let i = 1; i <= 10; i++) await noted(`change ${i}`);
+  await until('10 changes', async () => puts.length === 10 && (await event()).counts.pending === 0);
+  store.close();
+  assert.deepEqual(puts, Array.from({ length: 10 }, (_, i) => `PUT /shipments/${again.orderNumber} change ${i + 1}`));
+  assert.equal((await event()).counts.failed, was);
+  said('a changed order: never a second shipment by POST; by PUT ten changes arrive in order, and the one that had stopped is gone');
   console.log(spawnSync(exe, ['status', 'integration'], { cwd: work, encoding: 'utf8' }).stdout.trim().slice(0, 700));
 } finally {
   await Promise.all([...running].map(stop));
