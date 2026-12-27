@@ -1,0 +1,285 @@
+/// Says whether a contract still fits the apps as their code is now. It reads code only: nothing runs and nothing is sent.
+namespace bloodline
+
+/// What the apps looked like when a person last agreed, next to the contract: one line for each value, so that a review shows
+/// what changed. The contract alone can't tell a value that disappeared from one that the reader never saw.
+const SHAPES: str = "shapes.txt"
+
+/// How a value stands. `Blurred`: something above it is still there, but the reader can't see into it.
+enum Standing { Here(Leaf), Inside, Blurred(Leaf), Gone }
+
+fn no_lists(path: str) -> str { path.replace("[]", "") }
+
+fn standing(all: Vec<Leaf>, path: str) -> Standing {
+    let above: Option<Leaf> = .None
+    for l in all {
+        if l.path == path { return .Here(l.clone()) }
+        if l.path.starts_with("$path.") || l.path.starts_with("$path[].") { return .Inside }
+        // `answers` may have been `answers[]` when it could still be read.
+        if l.sort == .Unknown && no_lists(path).starts_with("${no_lists(l.path)}.") { above = .Some(l.clone()) }
+    }
+    if above is .Some(l) { .Blurred(l) } else { .Gone }
+}
+
+/// How a value is written in JSON: a choice and a moment are text there.
+fn written(s: Sort) -> str {
+    match s {
+        .Text | .Choice | .Moment => "text"
+        .Number => "number"
+        .Flag => "flag"
+        .Unknown => "unknown"
+    }
+}
+
+/// The highest part of `path` that is gone with it: `contacts[]` for `contacts[].email` when no contact is left.
+fn gone_from(now: Vec<Leaf>, path: str) -> str {
+    let top = ""
+    for part in path.split(".") {
+        top = if top.is_empty() { part.clone() } else { "$top.$part" }
+        if standing(now, top) is .Gone { return top }
+    }
+    path.clone()
+}
+
+/// The values lost with one part of a type: one cause, one line. `whole` when nothing of it is left.
+struct Loss { top: str, paths: Vec<str>, uses: Vec<str>, whole: bool = true }
+
+fn lose(mut all: Vec<Loss>, top: str, path: str, use: str) {
+    let k = all.find_index({ l => l.top == top }) ?? all.len()
+    if k == all.len() { all.push(Loss { top: top.clone(), paths: [], uses: [] }) }
+    if !all[k].paths.contains(path) { all[k].paths.push(path.clone()) }
+    if !use.is_empty() && !all[k].uses.contains(use) { all[k].uses.push(use.clone()) }
+}
+
+/// Puts together what went from the same object, when it's too much to tell one by one.
+fn gather(all: Vec<Loss>) -> Vec<Loss> {
+    let out: Vec<Loss> = []
+    for l in all {
+        let above = holder(l.top)
+        if above.is_empty() || all.count({ o => holder(o.top) == above }) <= 3 {
+            out.push(l.clone())
+            continue
+        }
+        for p in l.paths { lose(mut out, above, p, "") }
+        for u in l.uses { lose(mut out, above, l.paths[0], u) }
+        for o in mut out { if o.top == above { o.whole = false } }
+    }
+    out
+}
+
+/// `contacts[] is gone`, `contacts[].email is gone` or `9 values of contacts[] are gone (contacts[].email, ..)`.
+fn Loss.said(l: Loss) -> str {
+    if l.paths.len() == 1 { "${l.paths[0]} is gone" } else if l.whole { "${l.top} is gone, with ${l.paths.len()} values in use" } else { "${l.paths.len()} values of ${l.top} are gone (${few(l.paths)})" }
+}
+
+/// Where what was lost may be now; nothing for many values of an object that is still there.
+fn Loss.heir(l: Loss, was: Vec<Leaf>, now: Vec<Leaf>, spec: str) -> str { if l.paths.len() > 1 && !l.whole { "" } else { heir(if l.paths.len() == 1 { l.paths[0] } else { l.top }, was, now, spec) } }
+
+fn few(names: Vec<str>) -> str { if names.len() > 3 { "${std.text.join(names.slice(0, 3), ", ")} and ${names.len() - 3} more" } else { std.text.join(names, ", ") } }
+
+fn changed(was: str, now: str) -> bool { was != now && was != "unknown" && now != "unknown" }
+
+/// `breaks` stop the integration or empty a value; `fixable` tells how many of them only go away when the contract changes. `unsure`
+/// is what the reader can't tell, and `news` what the contract doesn't use yet.
+struct Finding { breaks: Vec<str> = [], fixable: u64 = 0, unsure: Vec<str> = [], news: Vec<str> = [] }
+
+fn Leaf.at(l: Leaf) -> str { if l.file.is_empty() { "" } else { " (${l.file}:${l.line})" } }
+
+/// The value that most likely took the place of the one that was at `path`: only among those that weren't there before.
+fn heir(path: str, was: Vec<Leaf>, now: Vec<Leaf>, spec: str) -> str {
+    for l in now { if no_lists(l.path) == no_lists(path) { return ": now it's ${l.path}${l.at()}" } }
+    let fresh = [l.clone() for l in now if !was.any({ w => w.path == l.path })]
+    if was.is_empty() || fresh.is_empty() { return "" }
+    let sort = if standing(was, path) is .Here(l) { l.sort } else { Sort.Unknown }
+    let links = propose(fresh, spec, [Leaf { path: path.clone(), sort, file: "", line: 0 }], spec)
+    if links.is_empty() || links[0].guesses.is_empty() { return "" }
+    let g = links[0].guesses[0]
+    ": perhaps now it's ${g.from} (${g.file}:${g.line})"
+}
+
+/// What changed in the source app under the rules. `was` is empty when nobody noted how it looked.
+fn check_from(c: Contract, was: Vec<Leaf>, now: Vec<Leaf>) -> Finding {
+    let out = Finding {}
+    let used: Vec<str> = []
+    let lost: Vec<Loss> = []
+    let dim: Vec<Loss> = []
+    for r in c.fields {
+        if r.status == "empty" { continue }
+        for p in r.sources() {
+            used.push(p.clone())
+            let before = standing(was, p)
+            match standing(now, p) {
+                .Here(l) => {
+                    let .Here(old) = before else { continue }
+                    if changed(written(old.sort), written(l.sort)) { out.breaks.push("from $p was a ${written(old.sort)} and is a ${written(l.sort)}, and ${r.to} is made from it${l.at()}") }
+                    if l.optional && !old.optional && r.required && !r.has("default") && !r.has("join") { out.breaks.push("from $p may be missing now, and ${r.to} is required: give it a default${l.at()}") }
+                }
+                .Inside => ()
+                .Blurred(l) => { if !(before is .Blurred(_)) { lose(mut dim, "${l.path}${l.at()}", p, r.to) } }
+                .Gone => {
+                    if !was.is_empty() && before is .Gone {
+                        out.unsure.push("from $p isn't in the code, and wasn't before: ${r.to} is made from it")
+                    } else {
+                        lose(mut lost, gone_from(now, p), p, r.to)
+                    }
+                }
+            }
+        }
+    }
+    for l in gather(lost) {
+        out.breaks.push("from ${l.said()}, and ${few(l.uses)} ${if l.uses.len() == 1 { "is" } else { "are" }} made from ${if l.paths.len() == 1 { "it" } else { "them" }}${l.heir(was, now, c.from.type)}")
+        out.fixable += 1
+    }
+    for d in dim { out.unsure.push("from ${d.top}: it's there, but not what's in it any more, and ${few(d.uses)} ${if d.uses.len() == 1 { "is" } else { "are" }} made from ${few(d.paths)}") }
+    if !was.is_empty() { for l in now { if standing(was, l.path) is .Gone && !used.contains(l.path) { out.news.push("from ${l.path}${l.at()}") } } }
+    out
+}
+
+/// What changed in the destination. The contract names all the values that it had, so nothing else is needed; `was` finds new names.
+fn check_to(c: Contract, was: Vec<Leaf>, now: Vec<Leaf>) -> Finding {
+    let out = Finding {}
+    let lost: Vec<Loss> = []
+    let dim: Vec<Loss> = []
+    let known: Vec<Leaf> = [Leaf { path: r.to.clone(), sort: if r.kind == "unknown" { Sort.Unknown } else { Sort.Text }, file: "", line: 0 } for r in c.fields]
+    for r in c.fields {
+        if r.status == "empty" { continue }
+        match standing(now, r.to) {
+            .Here(l) => {
+                if changed(if r.kind is "choice" | "moment" { "text" } else { r.kind.clone() }, written(l.sort)) {
+                    out.breaks.push("to ${r.to} was a ${r.kind} and is a ${l.sort.name()}${l.at()}")
+                    out.fixable += 1
+                }
+            }
+            .Inside => ()
+            .Blurred(l) => lose(mut dim, "${l.path}${l.at()}", r.to, "")
+            .Gone => lose(mut lost, gone_from(now, r.to), r.to, "")
+        }
+    }
+    for l in gather(lost) {
+        out.breaks.push("to ${l.said()}${l.heir(if was.is_empty() { known } else { was }, now, c.to.type)}")
+        out.fixable += 1
+    }
+    for d in dim { out.unsure.push("to ${d.top}: it's there, but not what's in it any more: ${few(d.paths)}") }
+    for l in now {
+        match c.fields.find_index({ r => r.to == l.path }) {
+            .Some(i) => {
+                let r = c.fields[i]
+                if l.optional || r.required { continue }
+                if r.status == "empty" {
+                    out.breaks.push("to ${l.path} is required now, and no rule fills it${l.at()}")
+                    out.fixable += 1
+                } else { out.unsure.push("to ${l.path} is required now, and the contract still says it may be left out${l.at()}") }
+            }
+            .None => {
+                // What the reader sees into only now, or no longer sees into, isn't new.
+                if !(standing(known, l.path) is .Gone) { continue }
+                if l.optional { out.news.push("to ${l.path}${l.at()}") } else {
+                    out.breaks.push("to ${l.path} is new and required, and no rule fills it${l.at()}")
+                    out.fixable += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+fn Finding.add(mut f: Finding, move more: Finding) {
+    let Finding { breaks, fixable, unsure, news } = move more
+    f.breaks.append_move(move breaks)
+    f.unsure.append_move(move unsure)
+    f.news.append_move(move news)
+    f.fixable += fixable
+}
+
+/// `from text? deliveryNote`: a value that may be missing. No line numbers: they change with every edit.
+fn shape_lines(end: str, all: Vec<Leaf>) -> Vec<str> { ["$end ${l.sort.name()}${if l.optional { "?" } else { "" }} ${l.path}" for l in all] }
+
+/// The values of one end in `text`. A line that isn't understood says nothing.
+fn read_shapes(text: str, end: str) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    for line in text.lines() {
+        let w = line.split_whitespace()
+        if w.len() != 3 || w[0] != end { continue }
+        let name = w[1].replace("?", "")
+        let sort = match name {
+            "text" => Sort.Text
+            "number" => Sort.Number
+            "flag" => Sort.Flag
+            "moment" => Sort.Moment
+            "choice" => Sort.Choice
+            _ => Sort.Unknown
+        }
+        out.push(Leaf { path: w[2].clone(), sort, file: "", line: 0, optional: w[1].ends_with("?") })
+    }
+    out
+}
+
+fn write_shapes(dir: str, from: Vec<Leaf>, to: Vec<Leaf>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = ["# What the two apps looked like when this contract was agreed. `bloodline check` compares with it; `--accept` writes it again."]
+    lines.append_move(shape_lines("from", from))
+    lines.append_move(shape_lines("to", to))
+    std.sys.write_text("$dir/$SHAPES", "${std.text.join(lines, "\n")}\n")?
+}
+
+/// Naming one app checks that end only: whoever changes one app rarely has the other at hand.
+fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let c = load(dir)?
+    let noted = std.sys.Fs.exists("$dir/$SHAPES")?
+    let text = if noted { std.sys.Fs.read_regular_bounded("$dir/$SHAPES", MAX_CONTRACT)?.to_str()? } else { "" }
+    let was_from = read_shapes(text, "from")
+    let was_to = read_shapes(text, "to")
+    let now_from = was_from.clone()
+    let now_to = was_to.clone()
+    let f = Finding {}
+    let both = from.is_empty() && to.is_empty()
+    if both || !from.is_empty() {
+        let s = side(if from.is_empty() { c.from.app } else { from }, c.from.type)?
+        if s.leaves.is_empty() { return not_found(s) }
+        f.add(check_from(c, was_from, s.leaves))
+        now_from = s.leaves.clone()
+    }
+    if both || !to.is_empty() {
+        let s = side(if to.is_empty() { c.to.app } else { to }, c.to.type)?
+        if s.leaves.is_empty() { return not_found(s) }
+        f.add(check_to(c, was_to, s.leaves))
+        now_to = s.leaves.clone()
+    }
+    for b in f.breaks { say("! $b")? }
+    for u in f.unsure { say("? $u")? }
+    for n in f.news { say("+ $n")? }
+    say("${f.breaks.len()} ${if f.breaks.len() == 1 { "break" } else { "breaks" }} (!), ${f.unsure.len()} to look at (?), ${f.news.len()} new (+)")?
+    if !accept {
+        if !noted { say("no $SHAPES in $dir: what changed kind or may be missing now can't be told. `--accept` writes it")? }
+        return if f.breaks.is_empty() { 0 } else { 1 }
+    }
+    if f.fixable > 0 {
+        std.sys.Stdio.eprintln("not accepted: ${f.fixable} of these need another rule in contract.json first")
+        return 1
+    }
+    write_shapes(dir, now_from, now_to)?
+    say("accepted: wrote $dir/$SHAPES")?
+    0
+}
+
+fn not_found(s: Side) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(shown("no fields found for ${s.spec} in ${s.root}: was it renamed or removed?"))
+    1
+}
+
+fn check_command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let from = ""
+    let to = ""
+    let accept = false
+    let i: u64 = 2
+    while i < a.len() {
+        if a[i] == "--accept" {
+            accept = true
+            i += 1
+            continue
+        }
+        if !(a[i] is "--from" | "--to") || i + 1 >= a.len() || a[i + 1].is_empty() || a[i + 1].starts_with("--") { return usage() }
+        if a[i] == "--from" { from = a[i + 1].clone() } else { to = a[i + 1].clone() }
+        i += 2
+    }
+    check_apps(a[1], from, to, accept)?
+}

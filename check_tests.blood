@@ -1,0 +1,80 @@
+namespace bloodline
+
+/// `text name, number? items[].qty`
+priv fn shape(text: str) -> Vec<Leaf> {
+    let lines: Vec<str> = ["from $l" for l in text.split(", ")]
+    let out = read_shapes(std.text.join(lines, "\n"), "from")
+    for l in mut out {
+        l.file = "a.ts"
+        l.line = 5
+    }
+    out
+}
+
+priv fn filled(to: str, kind: str, from: Vec<str>, required: bool, steps: Vec<Step>) -> Rule {
+    Rule { to: to.clone(), status: if from.is_empty() && steps.is_empty() { "empty" } else { "ok" }, required, kind: kind.clone(), from: [f.clone() for f in from], steps: [s.clone() for s in steps] }
+}
+
+priv fn paired(rules: Vec<Rule>) -> Contract {
+    Contract { name: "x", from: End { app: "shop", type: "Order" }, to: End { app: "store", type: "Parcel" }, fields: [r.clone() for r in rules] }
+}
+
+priv fn breaks_of(f: Finding) -> str { std.text.join(f.breaks, " | ") }
+
+test "a source value that is gone, renamed or can't be followed any more" {
+    let c = paired([filled("ref", "text", ["number"], true, []), filled("zip", "text", ["address.zipcode"], false, []), filled("notes", "text", ["answers[].text"], false, [])])
+    let was = shape("text number, text address.zipcode, text answers[].text, text old")
+    assert check_from(c, was, was).breaks.is_empty() && check_from(c, was, was).news.is_empty()
+    // What the contract doesn't use may go.
+    assert check_from(c, was, shape("text number, text address.zipcode, text answers[].text")).breaks.is_empty()
+    let f = check_from(c, was, shape("text number, text address.postcode, text answers[].text, text old"))
+    assert breaks_of(f) == "from address.zipcode is gone, and zip is made from it: perhaps now it's address.postcode (a.ts:5)" && f.fixable == 1
+    // Still there, but the reader can't see into it: that isn't the app's fault.
+    let g = check_from(c, was, shape("text number, text address.zipcode, unknown answers"))
+    assert g.breaks.is_empty() && g.unsure.len() == 1 && g.unsure[0] == "from answers (a.ts:5): it's there, but not what's in it any more, and notes is made from answers[].text" && g.news.is_empty()
+    assert breaks_of(check_from(c, was, shape("text number, text address[].zipcode, text answers[].text"))).contains("now it's address[].zipcode")
+    // Without a note of how it was, a value that isn't there may never have been: better to say so.
+    assert check_from(c, [], shape("text number, text address.zipcode")).breaks.len() == 1
+    assert check_from(c, shape("text number, text address.zipcode"), shape("text number, text address.zipcode")).unsure.len() == 1
+}
+
+test "what goes together is told once" {
+    let c = paired([filled("a", "text", ["contacts[].name"], false, []), filled("b", "text", ["contacts[].mail"], false, []), filled("c", "text", ["ref"], false, []), filled("d", "text", ["contacts[].mail"], false, []), filled("e", "text", ["contacts[].tel"], false, [])])
+    let was = shape("text contacts[].name, text contacts[].mail, text contacts[].tel, text ref")
+    assert breaks_of(check_from(c, was, shape("text ref"))) == "from contacts[] is gone, with 3 values in use, and a, b, d and 1 more are made from them"
+    assert breaks_of(check_from(c, was, shape("text ref, text contacts[].name, text contacts[].tel"))) == "from contacts[].mail is gone, and b, d are made from it"
+    let many = paired([filled(x, "text", ["who.$x"], false, []) for x in ["a", "b", "c", "d"]])
+    assert breaks_of(check_from(many, shape("text who.a, text who.b, text who.c, text who.d, text who.e"), shape("text who.e"))) == "from 4 values of who are gone (who.a, who.b, who.c and 1 more), and a, b, c and 1 more are made from them"
+    let to = paired([filled("lines[].sku", "text", ["x"], true, []), filled("lines[].qty", "number", ["y"], true, [])])
+    assert breaks_of(check_to(to, [], shape("text? ref"))) == "to lines[] is gone, with 2 values in use"
+}
+
+test "a source value of another kind, or that may be missing" {
+    let c = paired([filled("ref", "text", ["number"], true, []), filled("day", "moment", ["at"], false, []), filled("tag", "text", ["tag"], true, [Step { op: "default", arg: "\"x\"" }])])
+    let was = shape("text number, text at, text tag")
+    assert breaks_of(check_from(c, was, shape("number number, moment at, choice tag"))) == "from number was a text and is a number, and ref is made from it (a.ts:5)"
+    let f = check_from(c, was, shape("text? number, text? at, text? tag"))
+    assert breaks_of(f) == "from number may be missing now, and ref is required: give it a default (a.ts:5)" && f.fixable == 0
+    assert check_from(c, shape("text? number, text at, text tag"), shape("text? number, text at, text tag")).breaks.is_empty()
+}
+
+test "a destination that asks for more, or for something else" {
+    let c = paired([filled("ref", "text", ["number"], true, []), filled("site", "text", [], false, []), filled("weight", "number", ["grams"], false, []), filled("lines[].sku", "text", ["items[].sku"], true, [])])
+    let was = shape("text ref, text? site, number? weight, text lines[].sku")
+    assert check_to(c, was, was).breaks.is_empty() && check_to(c, was, was).unsure.is_empty() && check_to(c, was, was).news.is_empty()
+    let f = check_to(c, was, shape("text ref, text site, text? weight, text lines[].sku, text carrier, text? hint"))
+    assert f.breaks.len() == 3 && f.fixable == 3 && f.news.len() == 1 && f.news[0].contains("to hint")
+    let all = breaks_of(f)
+    assert all.contains("to weight was a number and is a text") && all.contains("to site is required now, and no rule fills it") && all.contains("to carrier is new and required")
+    assert breaks_of(check_to(paired([filled("zip", "text", ["x"], true, [])]), [], shape("text? postcode"))) == "to zip is gone: perhaps now it's postcode (a.ts:5)"
+    let g = check_to(c, was, shape("text ref, text? site, number? weight, unknown lines"))
+    assert g.breaks.is_empty() && g.unsure.len() == 1
+}
+
+test "what is noted reads back the same" {
+    let was = shape("text a, number? b[].c, flag d, moment e, choice? f, unknown g")
+    let text = std.text.join(shape_lines("to", was), "\n")
+    assert text.contains("to number? b[].c") && read_shapes(text, "from").is_empty()
+    let back = read_shapes("# to be read\n$text\nto what\n", "to")
+    assert back.len() == 6 && shape_lines("to", back) == shape_lines("to", was)
+}

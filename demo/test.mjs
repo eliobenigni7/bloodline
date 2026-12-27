@@ -98,6 +98,18 @@ try {
   assert.deepEqual(puts, Array.from({ length: 10 }, (_, i) => `PUT /shipments/${again.orderNumber} change ${i + 1}`));
   assert.equal((await event()).counts.failed, was);
   said('a changed order: never a second shipment by POST; by PUT ten changes arrive in order, and the one that had stopped is gone');
+
+  // A later version of each app, checked before it runs.
+  const check = (...a) => { const r = spawnSync(exe, ['check', join(work, 'integration'), ...a], { encoding: 'utf8' }); return [r.status, r.stdout]; };
+  const [shopDir, warehouseDir] = ['storefront', 'warehouse'].map((d) => join(work, d));
+  assert.equal(check('--from', shopDir, '--to', warehouseDir)[0], 0);
+  edit('storefront/src/types.ts', 'orderNumber: string', 'orderCode: string');
+  const [status, told] = check('--from', shopDir);
+  assert.equal(status, 1);
+  assert.match(told, /^! from orderNumber is gone, and client_reference is made from it: perhaps now it's orderCode \(src\/types\.ts:\d+\)$/m);
+  assert.equal(check('--from', shopDir, '--accept')[0], 1);
+  assert.equal(check('--to', warehouseDir)[0], 0);
+  said('a renamed value in the shop is found in its code, before any order is lost');
   console.log(spawnSync(exe, ['status', 'integration'], { cwd: work, encoding: 'utf8' }).stdout.trim().slice(0, 700));
 } finally {
   await Promise.all([...running].map(stop));

@@ -297,6 +297,11 @@ test "Django: in-house wrappers, field classes and functions that return a field
     assert show(app, "Box") == "zip Text; to[].zip Text?; by[].zip Text; cost Number; total Number; kind Choice; tags Text?; size Number?"
 }
 
+test "Django: a value made by a method is what the method says, not the model's column of that name" {
+    let src = "class Tag(models.Model):\n    id = models.IntegerField()\nclass Shop(models.Model):\n    tags = models.ManyToManyField(Tag)\n    boss = models.ForeignKey(Tag)\n    size = models.IntegerField()\n    note = models.CharField()\nclass TagOut(serializers.Serializer):\n    name = serializers.CharField()\nclass Out(serializers.ModelSerializer):\n    tags = serializers.SerializerMethodField()\n    boss = serializers.SerializerMethodField()\n    size = serializers.SerializerMethodField()\n    note = serializers.SerializerMethodField()\n    class Meta:\n        model = Shop\n        fields = ['tags', 'boss', 'size', 'note']\n    @extend_schema_field(TagOut(many=True))\n    def get_tags(self, obj):\n        return 1\n    @extend_schema_field(TagOut(allow_null=True))\n    def get_boss(self, obj):\n        return 1\n    @extend_schema_field(str)\n    def get_size(self, obj):\n        return 1\n    def get_note(self, obj):\n        return 1\n"
+    assert show(app_of([("a.py", src)]), "Out") == "tags[].name Text; boss.name Text?; size Text; note Unknown"
+}
+
 test "Django: the fields a serializer lists are all it has" {
     let src = "class User(models.Model):\n    id = models.UUIDField()\n    name = models.CharField()\n    age = models.IntegerField()\nclass Base(serializers.ModelSerializer):\n    id = serializers.PrimaryKeyRelatedField(read_only=True)\n    age = serializers.CharField()\n    seen = serializers.BooleanField()\nclass Brief(Base):\n    class Meta:\n        model = User\n        fields = ['id', 'age', 'extra']\nclass More(Brief):\n    class Meta(Brief.Meta):\n        fields = Brief.Meta.fields + [\n            'name',\n        ]\n"
     let app = app_of([("a.py", src)])

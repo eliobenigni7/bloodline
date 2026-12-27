@@ -450,6 +450,7 @@ fn guide(d: Draft, from: Side, to: Side) -> str {
         out.push("4. Copy `once_per_key.py` next to the destination app and add `app.add_middleware(OncePerKey)`, if it is a FastAPI or Starlette app that doesn't recognise repeated requests by itself.\n")
     } else { out.push("4. Bloodline may repeat a request after a crash, always with the same `Idempotency-Key` header: the destination app has to recognise it.\n") }
     out.push("5. `bloodline run DIR`, and `bloodline status DIR` to see what happened.\n")
+    out.push("6. Keep `contract.json` and `shapes.txt` in version control, and run `bloodline check DIR` when either app changes: it says which rules no longer fit the code.\n")
     out
 }
 
@@ -511,6 +512,7 @@ fn make(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> u8 n
     let d = if model.is_empty() { Draft { contract: move c } } else { plan(c, from, to, base, model) }
     std.sys.Fs.make_dir_all(dir)?
     write_contract(dir, d.contract)?
+    write_shapes(dir, from.leaves, to.leaves)?
     let send = if is_py(from.place) { ("send_to_bloodline.py", SEND_PY) } else { ("send-to-bloodline.ts", SEND_TS) }
     std.sys.write_text("$dir/${send.0}", send.1.replace("%PORT%", "${d.contract.port}"))?
     if is_py(to.place) { std.sys.write_text("$dir/once_per_key.py", ONCE_PY)? }

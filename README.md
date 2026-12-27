@@ -131,6 +131,22 @@ The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`,
 
 **4. Add the sender and run it.** Follow the folder's `README.md`, then `./bloodline run my-integration`.
 
+### When the apps change
+
+An integration breaks when someone who doesn't know about it changes one of the apps. `check` reads both apps again and says which rules no longer fit their code:
+
+```
+$ ./bloodline check my-integration
+! from delivered is gone, and shipped is made from it: perhaps now it's isDelivered (src/invoice.dto.ts:369)
+? from positions[].answers (order.py:848): it's there, but not what's in it any more, and notes is made from positions[].answers[].text
++ from dueDateFormatted (src/invoice.dto.ts:275)
+1 break (!), 1 to look at (?), 1 new (+)
+```
+
+It ends with 1 when something breaks, so it can stop a pull request. In the repository of one app, name that app and only its end is checked: `./bloodline check my-integration --from .`
+
+`?` is what Bloodline can't tell by reading. It never stops anything. `shapes.txt`, written by `make`, holds what the apps looked like when you agreed. After a change that's fine, `--accept` writes it again. Integrations made before this version have none: run `check my-integration --accept` once.
+
 ### Records that change
 
 To send changes too, give the destination's own address for the record in `contract.json`, with `PUT` or `PATCH`:
@@ -162,9 +178,13 @@ We measured the matching once on four open source apps that weren't used while b
 
 | | Rules only | With the agent (3 runs) |
 |---|---|---|
-| Right source as first proposal | 51 of 78 | 73 to 77 of 78 |
-| Matches marked as sure that were right | 9 of 9 | all, 26 to 35 per run |
+| Right source as first proposal | 50 of 78 | 73 to 77 of 78 |
+| Matches marked as sure that were right | 8 of 8 | all, 26 to 35 per run |
 | Values without a source left empty | 52 of 68 | 60 to 63 of 68 |
+
+The first column is from the current version. The runs with the agent are from an earlier one, when the rules found 51 of 78.
+
+`check` was replayed over the last year of the same four apps, with contracts that use every value of 15 types. In 56 comparisons, three or six months apart, it reported 9 breaks among 3,072 values. We looked each of them up in the code: all were real changes, 3 of them renames whose new name it suggested. One change it couldn't follow came out as `?`. This tells how rarely it's wrong when it speaks, not how much it misses.
 
 Complete contracts, constants and conversions included, were tested blind on two pairs of small apps written for the purpose, three times each:
 
@@ -179,6 +199,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST.
 - It sends JSON over HTTP in one direction, one event at a time. It can't yet add credentials to its requests, so the destination must accept them without. An address can only use values that the record has, not an id that the destination gave out.
+- `check` compares names, kinds and what may be missing. It doesn't see a new choice, such as a status that no `map` names, nor a value that keeps its name and changes meaning.
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
@@ -194,6 +215,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `make DIR FROM_APP TYPE TO_APP TYPE` | Writes an integration to `DIR` |
 | `approve DIR (--all \| VALUE...)` | Approves rules |
 | `try DIR RECORD.json` | Shows what a record becomes, waiting rules included |
+| `check DIR [--from APP] [--to APP] [--accept]` | Says which rules no longer fit the apps' code |
 | `run DIR` | Receives and delivers events until you stop it |
 | `status DIR`, `retry DIR` | Counts events, and sends the stopped ones again |
 

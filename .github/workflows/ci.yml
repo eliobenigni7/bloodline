@@ -36,5 +36,6 @@ jobs:
       - run: blood build bloodline.main
       - run: blood build city.main -o bloodline-city
       - run: blood build city.check.main -o city-check
+      - run: ./bloodline check demo/integration
       - run: node demo/test.mjs
       - run: node demo/test-city.mjs
