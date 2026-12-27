@@ -1,0 +1,36 @@
+{
+  "source": { "app": "app/caldaservice", "type": "WorkReport", "file": "models.py", "create": "POST /work-reports", "event": "on_report_completed" },
+  "destination": { "app": "app/fatturaufficio", "type": "InvoiceDraftInput", "file": "src/types.ts", "create": "POST /invoice-drafts" },
+  "send_condition": { "sources": ["job_type"], "rule": "don't send if job_type = warranty" },
+  "values": {
+    "series": { "required": true, "sources": [], "constant": "AT", "setting": true, "conversion": "constant: work at the customer's premises (BN is over-the-counter sales)" },
+    "supportingDoc": { "required": true, "sources": ["report_no"], "conversion": "copy", "wrong_sources": ["id", "call_ref", "customer_order_no", "customer.code"] },
+    "clientOrder": { "required": false, "sources": ["customer_order_no"], "conversion": "copy; if missing, leave the field out", "wrong_sources": ["call_ref"] },
+    "workKind": { "required": true, "sources": ["job_type"], "conversion": "annual_service→MO, breakdown→MS, installation→NI; warranty has no code: don't send", "codes": { "annual_service": "MO", "breakdown": "MS", "installation": "NI", "warranty": null } },
+    "performedOn": { "required": true, "sources": ["finished_at"], "conversion": "from UTC to the calendar day in Europe/Rome", "wrong_sources": ["filed_at", "started_at"] },
+    "payBy": { "required": true, "sources": ["finished_at", "payment_days"], "computed": true, "maybe_not_mechanical": true, "conversion": "Italian day of finished_at + payment_days calendar days" },
+    "vatCode": { "required": true, "sources": ["vat_regime"], "conversion": "ordinary→V22, reduced→V10, reverse_charge→N6", "codes": { "ordinary": "V22", "reduced": "V10", "reverse_charge": "N6" } },
+    "billTo.holder": { "required": true, "sources": ["customer.family_name", "customer.given_name"], "computed": true, "conversion": "family name + space + given name", "wrong_sources": ["technician.full_name"] },
+    "billTo.taxCode": { "required": false, "sources": ["customer.fiscal_code"], "conversion": "copy; if missing, leave the field out", "wrong_sources": ["customer.code"] },
+    "billTo.sdiCode": { "required": false, "sources": [], "conversion": "no source: always leave out", "wrong_sources": ["customer.code", "customer.email"] },
+    "billTo.addressLine": { "required": true, "sources": ["customer.home.street", "customer.home.house_number"], "computed": true, "conversion": "street + space + number", "wrong_sources": ["site.street", "site.house_number"] },
+    "billTo.zip": { "required": true, "sources": ["customer.home.postal_code"], "conversion": "copy as text (leading zeros)", "wrong_sources": ["site.postal_code"] },
+    "billTo.city": { "required": true, "sources": ["customer.home.town"], "conversion": "copy", "wrong_sources": ["site.town"] },
+    "labour.minutes": { "required": true, "sources": ["started_at", "finished_at", "break_minutes"], "computed": true, "conversion": "minutes between started_at and finished_at, minus break_minutes" },
+    "labour.hourlyRateCents": { "required": true, "sources": ["labour_rate"], "conversion": "euro × 100, rounded to an integer", "wrong_sources": ["technician.hourly_cost"] },
+    "callOutCents": { "required": true, "sources": ["callout_fee"], "conversion": "euro × 100, rounded to an integer; 0 if missing" },
+    "materials[].article": { "required": true, "sources": ["parts[].sku"], "conversion": "copy" },
+    "materials[].description": { "required": true, "sources": ["parts[].name"], "conversion": "copy" },
+    "materials[].quantity": { "required": true, "sources": ["parts[].qty"], "conversion": "copy" },
+    "materials[].unitPriceCents": { "required": true, "sources": ["parts[].list_price"], "conversion": "euro × 100, rounded to an integer, before the discount", "wrong_sources": ["parts[].purchase_price"] },
+    "materials[].discountPercent": { "required": false, "sources": ["parts[].discount"], "conversion": "fraction × 100, rounded to an integer; if missing, leave the field out" },
+    "taxableCents": {
+      "required": true,
+      "sources": ["started_at", "finished_at", "break_minutes", "labour_rate", "callout_fee", "parts[].qty", "parts[].list_price", "parts[].discount"],
+      "computed": true,
+      "maybe_not_mechanical": true,
+      "conversion": "labour (minutes × rate / 60) + call-out + discounted rows; labour and each row rounded to the cent (half up) before adding",
+      "wrong_sources": ["amount_due", "parts_total"]
+    }
+  }
+}

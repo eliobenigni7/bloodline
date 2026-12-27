@@ -1,0 +1,57 @@
+  firstName: expected ['contacts[].first_name'], proposed ['name', 'created_by.name', 'tags[].name'] Verdict.Ask
+  lastName: expected ['contacts[].last_name'], proposed ['name', 'created_by.name', 'tags[].name'] Verdict.Ask
+  companyName: expected ['name'], proposed [] Verdict.Missing
+  note: expected ['description'], proposed [] Verdict.Missing
+  billingAddress1: expected ['address_line'], proposed [] Verdict.Missing
+  billingAddressCountry: expected ['country', 'country_display'], proposed [] Verdict.Missing
+  billingAddressEmail: expected ['email'], proposed [] Verdict.Missing
+  billingAddressPostcode: expected ['postcode'], proposed [] Verdict.Missing
+  billingAddressPhone: expected ['phone'], proposed [] Verdict.Missing
+  billingAddressState: expected ['state'], proposed [] Verdict.Missing
+  shippingAddress1: expected ['address_line'], proposed [] Verdict.Missing
+  shippingAddressCountry: expected ['country', 'country_display'], proposed [] Verdict.Missing
+  shippingAddressEmail: expected ['email'], proposed [] Verdict.Missing
+  shippingAddressPostcode: expected ['postcode'], proposed [] Verdict.Missing
+  shippingAddressPhone: expected ['phone'], proposed [] Verdict.Missing
+  shippingAddressState: expected ['state'], proposed [] Verdict.Missing
+djcrm -> bigcapital: {'fields': 34, 'read': 34, 'with_source': 13, 'first': 7, 'top5': 7, 'sure': 1, 'sure_right': 1, 'no_source': 9, 'empty_right': 8, 'empty_sure_wrong': 0, 'optional': 12, 'optional_right': 10} | extra leaves 0 | 
+  invoice_title: expected ['invoiceNo'], proposed ['invoiceMessage'] Verdict.Ask
+  client_name: expected ['customer.displayName', 'customer.companyName'], proposed ['customer.firstName', 'customer.lastName', 'customer.displayName'] Verdict.Ask
+  client_address_line: expected ['customer.billingAddress1', 'customer.billingAddress2'], proposed ['entries[].description', 'entries[].item.name'] Verdict.Ask
+  payment_terms: expected ['dueDate', 'invoiceDate'], proposed [] Verdict.Missing
+  notes: expected ['invoiceMessage'], proposed ['customer.note', 'invoiceMessage'] Verdict.Ask
+  po_number: expected ['referenceNo'], proposed [] Verdict.Missing
+  line_items[].product: expected ['entries[].itemId'], proposed ['entries[].description', 'entries[].item.name', 'batches[].itemName'] Verdict.Ask
+  line_items[].unit_price: expected ['entries[].rate'], proposed ['entries[].amount', 'entries[].rate'] Verdict.Ask
+  line_items[].order: expected ['entries[].index'], proposed [] Verdict.Missing
+bigcapital -> djcrm: {'fields': 45, 'read': 45, 'with_source': 26, 'first': 20, 'top5': 23, 'sure': 0, 'sure_right': 0, 'no_source': 15, 'empty_right': 10, 'empty_sure_wrong': 0, 'optional': 4, 'optional_right': 3} | extra leaves 0 | 
+  first_name: expected ['invoice_address.name_parts', 'invoice_address.name'], proposed ['positions[].attendee_name'] Verdict.Ask
+  last_name: expected ['invoice_address.name_parts', 'invoice_address.name'], proposed ['positions[].attendee_name'] Verdict.Ask
+  source_detail: expected ['event', 'sales_channel'], proposed [] Verdict.Missing
+  source_ref: expected ['code', 'event'], proposed [] Verdict.Missing
+  address_line: expected ['invoice_address.street'], proposed ['positions[].item'] Verdict.Ask
+  description: expected ['comment'], proposed ['fees[].description'] Verdict.Ask
+pretix -> djcrm: {'fields': 21, 'read': 21, 'with_source': 10, 'first': 7, 'top5': 7, 'sure': 1, 'sure_right': 1, 'no_source': 8, 'empty_right': 6, 'empty_sure_wrong': 0, 'optional': 3, 'optional_right': 2} | extra leaves 0 | 
+  subscriberId: expected ['identifier'], proposed [] Verdict.Missing
+  data: expected ['external_identifier', 'is_verified', 'is_active', 'date_joined', 'last_login'], proposed [] Verdict.Missing
+pretix -> novu: {'fields': 9, 'read': 9, 'with_source': 6, 'first': 5, 'top5': 5, 'sure': 2, 'sure_right': 2, 'no_source': 2, 'empty_right': 2, 'empty_sure_wrong': 0, 'optional': 1, 'optional_right': 1} | extra leaves 0 | 
+  name_parts: expected ['firstName', 'lastName', 'salutation', 'displayName'], proposed [] Verdict.Missing
+bigcapital -> pretix: {'fields': 15, 'read': 15, 'with_source': 6, 'first': 5, 'top5': 5, 'sure': 2, 'sure_right': 2, 'no_source': 9, 'empty_right': 6, 'empty_sure_wrong': 0, 'optional': 0, 'optional_right': 0} | extra leaves 0 | 
+  description: expected ['sellDescription'], proposed [] Verdict.Missing
+  sku: expected ['code'], proposed [] Verdict.Missing
+  price: expected ['sellPrice'], proposed ['costPrice', 'sellPrice', 'costPriceFormatted'] Verdict.Ask
+  category: expected ['category.name'], proposed ['type', 'category.name'] Verdict.Ask
+bigcapital -> djcrm: {'fields': 7, 'read': 7, 'with_source': 7, 'first': 3, 'top5': 5, 'sure': 1, 'sure_right': 1, 'no_source': 0, 'empty_right': 0, 'empty_sure_wrong': 0, 'optional': 0, 'optional_right': 0} | extra leaves 0 | 
+  kind: expected ['channel', 'providerId'], proposed ['status', 'content[].type', 'cta.type'] Verdict.Ask
+  occurred_at: expected ['createdAt'], proposed [] Verdict.Missing
+  body: expected ['content', 'content[].content'], proposed ['title', 'subject', 'content'] Verdict.Ask
+  lead: expected ['subscriber.subscriberId', '_subscriberId', 'email', 'phone'], proposed [] Verdict.Missing
+  contact: expected ['subscriber.subscriberId', '_subscriberId', 'email', 'phone'], proposed [] Verdict.Missing
+novu -> djcrm: {'fields': 15, 'read': 15, 'with_source': 5, 'first': 1, 'top5': 2, 'sure': 0, 'sure_right': 0, 'no_source': 9, 'empty_right': 8, 'empty_sure_wrong': 0, 'optional': 1, 'optional_right': 1} | extra leaves 0 | 
+  sellPrice: expected ['default_price'], proposed [] Verdict.Missing
+  sellDescription: expected ['description'], proposed [] Verdict.Missing
+  categoryId: expected ['category'], proposed ['id'] Verdict.Ask
+  note: expected ['internal_name'], proposed [] Verdict.Missing
+  imageLinks[].id: expected ['picture'], proposed ['id'] Verdict.Ask
+pretix -> bigcapital: {'fields': 25, 'read': 25, 'with_source': 5, 'first': 3, 'top5': 3, 'sure': 2, 'sure_right': 2, 'no_source': 16, 'empty_right': 12, 'empty_sure_wrong': 0, 'optional': 4, 'optional_right': 2} | extra leaves 0 | 
+TOTAL {'fields': 171, 'read': 171, 'with_source': 78, 'first': 51, 'top5': 57, 'sure': 9, 'sure_right': 9, 'no_source': 68, 'empty_right': 52, 'empty_sure_wrong': 0, 'optional': 25, 'optional_right': 19}

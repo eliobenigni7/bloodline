@@ -1,0 +1,394 @@
+{
+ "integrations": [
+  {
+   "name": "medusa -> karrio (delivery address)",
+   "from": {
+    "app": "medusa",
+    "type": "FulfillmentDTO",
+    "file": "packages/core/types/src/fulfillment/common/fulfillment.ts"
+   },
+   "to": {
+    "app": "karrio",
+    "type": "AddressData",
+    "file": "modules/core/karrio/server/core/serializers.py"
+   },
+   "fields": {
+    "id": {
+     "from": [],
+     "note": "Karrio's internal id (template/JSON): don't write the medusa id."
+    },
+    "postal_code": {
+     "from": [
+      "delivery_address.postal_code"
+     ]
+    },
+    "city": {
+     "from": [
+      "delivery_address.city"
+     ]
+    },
+    "federal_tax_id": {
+     "from": []
+    },
+    "state_tax_id": {
+     "from": []
+    },
+    "person_name": {
+     "from": [
+      "delivery_address.first_name",
+      "delivery_address.last_name"
+     ],
+     "note": "Join first and last name (max 100)."
+    },
+    "company_name": {
+     "from": [
+      "delivery_address.company"
+     ]
+    },
+    "country_code": {
+     "from": [
+      "delivery_address.country_code"
+     ],
+     "note": "Convert to upper case."
+    },
+    "email": {
+     "from": [],
+     "note": "Not in the fulfillment: it's on the order."
+    },
+    "phone_number": {
+     "from": [
+      "delivery_address.phone"
+     ]
+    },
+    "state_code": {
+     "from": [
+      "delivery_address.province"
+     ],
+     "note": "From lower case ISO 3166-2 (us-ca) to the short code (CA)."
+    },
+    "residential": {
+     "from": [],
+     "note": "Not given by the source."
+    },
+    "street_number": {
+     "from": [],
+     "note": "Already part of the first address line."
+    },
+    "address_line1": {
+     "from": [
+      "delivery_address.address_1"
+     ]
+    },
+    "address_line2": {
+     "from": [
+      "delivery_address.address_2"
+     ]
+    },
+    "validate_location": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "meta": {
+     "from": [],
+     "note": "Internal metadata of karrio's templates."
+    }
+   }
+  },
+  {
+   "name": "karrio -> medusa (tracking)",
+   "from": {
+    "app": "karrio",
+    "type": "TrackingStatus",
+    "file": "modules/core/karrio/server/core/serializers.py"
+   },
+   "to": {
+    "app": "medusa",
+    "type": "UpdateFulfillmentWorkflowInput",
+    "file": "packages/core/types/src/workflow/fulfillment/update-fulfillment.ts"
+   },
+   "fields": {
+    "id": {
+     "from": [],
+     "note": "Medusa's internal id: look it up (by tracking number) or keep it separately."
+    },
+    "location_id": {
+     "from": [],
+     "note": "Medusa warehouse / configuration."
+    },
+    "packed_at": {
+     "from": [],
+     "note": "The carrier doesn't know the packaging."
+    },
+    "shipped_at": {
+     "from": [
+      "info.shipping_date",
+      "info.shipment_pickup_date",
+      "events[].timestamp",
+      "events[].date",
+      "events[].time"
+     ],
+     "note": "info.shipping_date preferred; otherwise the first pickup/transit event. Date of the tracking event with the matching status. Convert text -> Date."
+    },
+    "marked_shipped_by": {
+     "from": [],
+     "note": "Medusa user / configuration."
+    },
+    "created_by": {
+     "from": [],
+     "note": "Medusa user / configuration."
+    },
+    "delivered_at": {
+     "from": [
+      "info.shipment_delivery_date",
+      "events[].timestamp",
+      "events[].date",
+      "events[].time"
+     ],
+     "note": "Only if delivered; never the estimated date. Date of the tracking event with the matching status. Convert text -> Date."
+    },
+    "data": {
+     "from": [
+      "meta"
+     ],
+     "note": "Carrier-specific data. Leaving it empty is acceptable too."
+    },
+    "metadata": {
+     "from": [
+      "metadata"
+     ]
+    }
+   }
+  },
+  {
+   "name": "medusa -> dub (product link)",
+   "from": {
+    "app": "medusa",
+    "type": "ProductDTO",
+    "file": "packages/core/types/src/product/common.ts"
+   },
+   "to": {
+    "app": "dub",
+    "type": "createLinkBodySchema",
+    "file": "apps/web/lib/zod/schemas/links.ts"
+   },
+   "fields": {
+    "url": {
+     "from": [
+      "handle"
+     ],
+     "note": "Build it with the storefront's base URL."
+    },
+    "domain": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "key": {
+     "from": [
+      "handle"
+     ],
+     "note": "Readable slug of the link; if empty, dub generates it. Leaving it empty is acceptable too."
+    },
+    "keyLength": {
+     "from": []
+    },
+    "externalId": {
+     "from": [
+      "id"
+     ]
+    },
+    "tenantId": {
+     "from": []
+    },
+    "prefix": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "trackConversion": {
+     "from": [],
+     "note": "Constant true."
+    },
+    "archived": {
+     "from": [
+      "status",
+      "deleted_at"
+     ],
+     "note": "true if the product isn't published or is deleted. Leaving it empty is acceptable too."
+    },
+    "tagIds": {
+     "from": [],
+     "note": "Ids of dub tags, not medusa's."
+    },
+    "tagNames": {
+     "from": [
+      "tags[].value",
+      "type.value",
+      "collection.title",
+      "categories[].name"
+     ],
+     "note": "tags[].value preferred; list of names."
+    },
+    "folderId": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "comments": {
+     "from": []
+    },
+    "expiresAt": {
+     "from": []
+    },
+    "expiredUrl": {
+     "from": []
+    },
+    "password": {
+     "from": []
+    },
+    "proxy": {
+     "from": [],
+     "note": "Constant true to use the custom preview."
+    },
+    "title": {
+     "from": [
+      "title"
+     ]
+    },
+    "description": {
+     "from": [
+      "description",
+      "subtitle"
+     ],
+     "note": "description preferred."
+    },
+    "image": {
+     "from": [
+      "thumbnail",
+      "images[].url"
+     ],
+     "note": "thumbnail preferred, otherwise the first image."
+    },
+    "video": {
+     "from": []
+    },
+    "rewrite": {
+     "from": []
+    },
+    "ios": {
+     "from": []
+    },
+    "android": {
+     "from": []
+    },
+    "geo": {
+     "from": []
+    },
+    "doIndex": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "utm_source": {
+     "from": [],
+     "note": "Marketing configuration."
+    },
+    "utm_medium": {
+     "from": [],
+     "note": "Marketing configuration."
+    },
+    "utm_campaign": {
+     "from": [],
+     "note": "Marketing configuration."
+    },
+    "utm_term": {
+     "from": [],
+     "note": "Marketing configuration."
+    },
+    "utm_content": {
+     "from": [],
+     "note": "Marketing configuration."
+    },
+    "ref": {
+     "from": [],
+     "note": "Marketing configuration."
+    },
+    "testVariants[].url": {
+     "from": []
+    },
+    "testVariants[].percentage": {
+     "from": []
+    },
+    "testStartedAt": {
+     "from": []
+    },
+    "testCompletedAt": {
+     "from": []
+    },
+    "publicStats": {
+     "from": [],
+     "note": "Deprecated."
+    },
+    "tagId": {
+     "from": [],
+     "note": "Deprecated; id of a dub tag."
+    },
+    "webhookIds": {
+     "from": [],
+     "note": "Deprecated."
+    }
+   }
+  },
+  {
+   "name": "polar -> medusa (refund)",
+   "from": {
+    "app": "polar",
+    "type": "Refund",
+    "file": "server/polar/refund/schemas.py"
+   },
+   "to": {
+    "app": "medusa",
+    "type": "CreateRefundDTO",
+    "file": "packages/core/types/src/payment/mutations.ts"
+   },
+   "fields": {
+    "amount": {
+     "from": [
+      "amount",
+      "tax_amount"
+     ],
+     "note": "amount is net of tax: add tax_amount. From cents to decimal units."
+    },
+    "payment_id": {
+     "from": [
+      "order_id"
+     ],
+     "note": "Medusa's internal id: found through a lookup table from the polar order. Leaving it empty is acceptable too."
+    },
+    "refund_reason_id": {
+     "from": [
+      "reason"
+     ],
+     "note": "Lookup table between the polar code and the id of the medusa reason."
+    },
+    "note": {
+     "from": [
+      "reason"
+     ],
+     "note": "Readable text of the reason. Leaving it empty is acceptable too."
+    },
+    "created_by": {
+     "from": [],
+     "note": "Medusa user / configuration."
+    },
+    "metadata": {
+     "from": [
+      "metadata"
+     ]
+    },
+    "idempotency_key": {
+     "from": [
+      "id"
+     ],
+     "note": "Id of the polar refund, unique and stable."
+    }
+   }
+  }
+ ]
+}

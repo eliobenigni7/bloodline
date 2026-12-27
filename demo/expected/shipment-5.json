@@ -1,0 +1,4 @@
+{
+  "$RESULT": "no_shipment",
+  "reason": "deliveryMethod 'pickup': the customer collects in the shop, nothing is shipped and no service code matches. The integration must not POST: it skips the order or reports it, and never falls back on ECO/PRI/SDV (the warehouse would accept it and ship by mistake)."
+}

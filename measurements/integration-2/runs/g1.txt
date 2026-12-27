@@ -1,0 +1,31 @@
+agent: asking sonnet
+agent: 0.074 USD, 26 s
+agent: 22 answers, 0 rejected, 0 without proof in the code
+agent: asking sonnet for the exact steps
+agent: 0.103 USD, 25 s
+? series  <-  const "AT"  (types.ts says AT is work done at the client's premises, which is what every caldaservice work report is.)
+? supportingDoc  <-  report_no  (report_no (e.g. RI-2026-00042) is the printed document number and fits the 30-character limit.)
+? clientOrder  <-  customer_order_no  (Both are the customer's own order number; source max 30 matches the target max 30.)
+? workKind  <-  job_type | map installation=NI annual_service=MO breakdown=MS  (Warranty has no WORK_KINDS code and is not billed, so it has no case and nothing is sent.)
+? performedOn  <-  finished_at | date yyyy-mm-dd Europe/Rome  (finished_at is UTC and the target wants the Italian calendar day as YYYY-MM-DD.)
+! payBy  (Needs the finish day in Rome plus payment_days calendar days, and no operation adds days to a date.)
+? vatCode  <-  vat_regime | map ordinary=V22 reduced=V10 reverse_charge=N6  (The 22%, 10% and 0% regimes match V22, V10 and N6 in VAT_CODES.)
+? billTo.holder  <-  customer.family_name + customer.given_name | join    (Target wants surname first then first name, separated by a space.)
+? billTo.taxCode  <-  customer.fiscal_code  (Both are 16 characters matching [A-Z0-9]{16}.)
+- billTo.sdiCode  (No FROM value holds an SDI address; it would have to be looked up in the invoicing app or left empty.)
+? billTo.addressLine  <-  customer.home.street + customer.home.house_number | join    (Target wants street and number such as 'Via Roma 12', from the home address.)
+? billTo.zip  <-  customer.home.postal_code  (Both require five digits.)
+? billTo.city  <-  customer.home.town  (Both are text of at most 40 characters.)
+! labour.minutes  (Needs the minutes between two ISO moments minus break_minutes, and subtract works only on numbers, not moments.)
+? labour.hourlyRateCents  <-  labour_rate | scale 100 | round 0  (labour_rate is euro for one hour and the target wants whole euro cents.)
+? callOutCents  <-  callout_fee | default 0 | scale 100 | round 0  (callout_fee is in euro and missing when waived; the target wants whole cents, 0 when not charged.)
+? materials[].article  <-  parts[].sku  (Stock code is at most 20 characters, the same as the target limit.)
+? materials[].description  <-  parts[].name  (Both are text of at most 80 characters.)
+? materials[].quantity  <-  parts[].qty  (Same unit; source has up to 2 decimals and target allows 3.)
+? materials[].unitPriceCents  <-  parts[].list_price | scale 100 | round 0  (list_price is euro before discount and the target wants whole cents before discount.)
+? materials[].discountPercent  <-  parts[].discount | scale 100 | round 0  (The source discount is a fraction in whole hundredths and the target wants a whole percentage 0-100.)
+! taxableCents  (The server checks this control total against labour, call-out and discounted rows with its own rounding, and no operation can compute that.)
+0 ready (=), 18 to confirm (?), 4 left out, 3 of them required (!)
+POST http://127.0.0.1:3002/invoice-drafts
+send from main.py:39
+wrote measurements/integration-2/runs/g1: start with its README.md

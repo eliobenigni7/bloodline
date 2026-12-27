@@ -1,0 +1,963 @@
+{
+ "integrations": [
+  {
+   "name": "CRM account -> accounting customer",
+   "from": {
+    "app": "djcrm",
+    "type": "AccountSerializer",
+    "file": "backend/accounts/serializer.py"
+   },
+   "to": {
+    "app": "bigcapital",
+    "type": "CreateCustomerDto",
+    "file": "packages/server/src/modules/Customers/dtos/CreateCustomer.dto.ts"
+   },
+   "fields": {
+    "customerType": {
+     "from": [],
+     "note": "constant: 'business'"
+    },
+    "currencyCode": {
+     "from": [
+      "currency"
+     ]
+    },
+    "openingBalance": {
+     "from": []
+    },
+    "openingBalanceAt": {
+     "from": []
+    },
+    "openingBalanceExchangeRate": {
+     "from": []
+    },
+    "openingBalanceBranchId": {
+     "from": []
+    },
+    "salutation": {
+     "from": []
+    },
+    "firstName": {
+     "from": [
+      "contacts[].first_name"
+     ],
+     "note": "optional: contact person, only if a main contact is chosen"
+    },
+    "lastName": {
+     "from": [
+      "contacts[].last_name"
+     ],
+     "note": "optional: contact person, only if a main contact is chosen"
+    },
+    "companyName": {
+     "from": [
+      "name"
+     ]
+    },
+    "displayName": {
+     "from": [
+      "name"
+     ]
+    },
+    "website": {
+     "from": [
+      "website"
+     ]
+    },
+    "email": {
+     "from": [
+      "email"
+     ]
+    },
+    "workPhone": {
+     "from": [
+      "phone"
+     ]
+    },
+    "personalPhone": {
+     "from": []
+    },
+    "note": {
+     "from": [
+      "description"
+     ],
+     "note": "internal notes on the account"
+    },
+    "active": {
+     "from": [
+      "is_active"
+     ]
+    },
+    "code": {
+     "from": [
+      "id"
+     ],
+     "note": "optional: unique customer code, useful as an external reference"
+    },
+    "billingAddress1": {
+     "from": [
+      "address_line"
+     ]
+    },
+    "billingAddress2": {
+     "from": []
+    },
+    "billingAddressCity": {
+     "from": [
+      "city"
+     ]
+    },
+    "billingAddressCountry": {
+     "from": [
+      "country",
+      "country_display"
+     ],
+     "note": "the destination is free text (example: country name), country is the two-letter code"
+    },
+    "billingAddressEmail": {
+     "from": [
+      "email"
+     ],
+     "note": "optional: same email as the account"
+    },
+    "billingAddressPostcode": {
+     "from": [
+      "postcode"
+     ]
+    },
+    "billingAddressPhone": {
+     "from": [
+      "phone"
+     ],
+     "note": "optional: same phone as the account"
+    },
+    "billingAddressState": {
+     "from": [
+      "state"
+     ]
+    },
+    "shippingAddress1": {
+     "from": [
+      "address_line"
+     ],
+     "note": "optional: the source has a single address"
+    },
+    "shippingAddress2": {
+     "from": []
+    },
+    "shippingAddressCity": {
+     "from": [
+      "city"
+     ],
+     "note": "optional: the source has a single address"
+    },
+    "shippingAddressCountry": {
+     "from": [
+      "country",
+      "country_display"
+     ],
+     "note": "optional: the source has a single address"
+    },
+    "shippingAddressEmail": {
+     "from": [
+      "email"
+     ],
+     "note": "optional: same email as the account"
+    },
+    "shippingAddressPostcode": {
+     "from": [
+      "postcode"
+     ],
+     "note": "optional: the source has a single address"
+    },
+    "shippingAddressPhone": {
+     "from": [
+      "phone"
+     ],
+     "note": "optional: same phone as the account"
+    },
+    "shippingAddressState": {
+     "from": [
+      "state"
+     ],
+     "note": "optional: the source has a single address"
+    }
+   }
+  },
+  {
+   "name": "Accounting invoice -> CRM invoice",
+   "from": {
+    "app": "bigcapital",
+    "type": "SaleInvoiceResponseDto",
+    "file": "packages/server/src/modules/SaleInvoices/dtos/SaleInvoiceResponse.dto.ts"
+   },
+   "to": {
+    "app": "djcrm",
+    "type": "InvoiceCreateSerializer",
+    "file": "backend/invoices/serializer.py"
+   },
+   "fields": {
+    "invoice_title": {
+     "from": [
+      "invoiceNo"
+     ],
+     "note": "required; the invoice number can't be written, the title is printed as 'Reference'"
+    },
+    "status": {
+     "from": [],
+     "note": "read-only on the destination: always Draft"
+    },
+    "account_id": {
+     "from": [
+      "customerId",
+      "customer.id"
+     ],
+     "note": "required; needs a lookup table from customer id to account UUID"
+    },
+    "contact_id": {
+     "from": [
+      "customerId",
+      "customer.id",
+      "customer.email"
+     ],
+     "note": "required; to be resolved by finding the customer's contact, through a lookup table or by email"
+    },
+    "opportunity_id": {
+     "from": []
+    },
+    "client_name": {
+     "from": [
+      "customer.displayName",
+      "customer.companyName"
+     ]
+    },
+    "client_email": {
+     "from": [
+      "customer.email",
+      "customer.billingAddressEmail"
+     ]
+    },
+    "client_phone": {
+     "from": [
+      "customer.workPhone",
+      "customer.personalPhone",
+      "customer.billingAddressPhone"
+     ]
+    },
+    "billing_address_line": {
+     "from": [],
+     "note": "'From' address of the issuing company, not of the customer: not in the source"
+    },
+    "billing_city": {
+     "from": [],
+     "note": "'From' address of the issuing company, not of the customer: not in the source"
+    },
+    "billing_state": {
+     "from": [],
+     "note": "'From' address of the issuing company, not of the customer: not in the source"
+    },
+    "billing_postcode": {
+     "from": [],
+     "note": "'From' address of the issuing company, not of the customer: not in the source"
+    },
+    "billing_country": {
+     "from": [],
+     "note": "'From' address of the issuing company, not of the customer: not in the source"
+    },
+    "client_address_line": {
+     "from": [
+      "customer.billingAddress1",
+      "customer.billingAddress2"
+     ],
+     "note": "'Bill To' address; the two lines are joined"
+    },
+    "client_city": {
+     "from": [
+      "customer.billingAddressCity"
+     ]
+    },
+    "client_state": {
+     "from": [
+      "customer.billingAddressState"
+     ]
+    },
+    "client_postcode": {
+     "from": [
+      "customer.billingAddressPostcode"
+     ]
+    },
+    "client_country": {
+     "from": [
+      "customer.billingAddressCountry"
+     ],
+     "note": "from country name to two-letter code"
+    },
+    "discount_type": {
+     "from": [
+      "discountType"
+     ],
+     "note": "percentage -> PERCENTAGE, amount -> FIXED"
+    },
+    "discount_value": {
+     "from": [
+      "discount"
+     ]
+    },
+    "tax_rate": {
+     "from": [
+      "taxes[].taxRate"
+     ],
+     "note": "single tax rate for the document, which is the one charged; with several rates it has to be calculated"
+    },
+    "shipping_amount": {
+     "from": []
+    },
+    "currency": {
+     "from": [
+      "currencyCode",
+      "customer.currencyCode"
+     ],
+     "note": "the invoice's currency is copied from the customer"
+    },
+    "issue_date": {
+     "from": [
+      "invoiceDate"
+     ]
+    },
+    "due_date": {
+     "from": [
+      "dueDate"
+     ]
+    },
+    "payment_terms": {
+     "from": [
+      "dueDate",
+      "invoiceDate"
+     ],
+     "note": "optional: can be derived from the days between the two dates, otherwise constant CUSTOM"
+    },
+    "reminder_enabled": {
+     "from": [],
+     "note": "configuration of the destination"
+    },
+    "reminder_days_before": {
+     "from": [],
+     "note": "configuration of the destination"
+    },
+    "reminder_days_after": {
+     "from": [],
+     "note": "configuration of the destination"
+    },
+    "reminder_frequency": {
+     "from": [],
+     "note": "configuration of the destination"
+    },
+    "public_link_enabled": {
+     "from": [],
+     "note": "configuration of the destination"
+    },
+    "template_id": {
+     "from": [],
+     "note": "configuration of the destination"
+    },
+    "notes": {
+     "from": [
+      "invoiceMessage"
+     ],
+     "note": "message to the customer printed on the invoice"
+    },
+    "terms": {
+     "from": [
+      "termsConditions"
+     ]
+    },
+    "billing_period": {
+     "from": []
+    },
+    "po_number": {
+     "from": [
+      "referenceNo"
+     ],
+     "note": "optional: generic reference, often the customer's order number"
+    },
+    "line_items[].product": {
+     "from": [
+      "entries[].itemId"
+     ],
+     "note": "optional: needs a mapping between catalogues; the row already has its own name and price"
+    },
+    "line_items[].name": {
+     "from": [
+      "entries[].item.name"
+     ]
+    },
+    "line_items[].description": {
+     "from": [
+      "entries[].description"
+     ]
+    },
+    "line_items[].quantity": {
+     "from": [
+      "entries[].quantity"
+     ]
+    },
+    "line_items[].unit_price": {
+     "from": [
+      "entries[].rate"
+     ]
+    },
+    "line_items[].discount_type": {
+     "from": [
+      "entries[].discountType"
+     ],
+     "note": "percentage -> PERCENTAGE, amount -> FIXED"
+    },
+    "line_items[].discount_value": {
+     "from": [
+      "entries[].discount"
+     ]
+    },
+    "line_items[].tax_rate": {
+     "from": [
+      "taxes[].taxRate"
+     ],
+     "note": "optional: only shown next to the row; joined on entries[].taxRateId = taxes[].taxRateId"
+    },
+    "line_items[].order": {
+     "from": [
+      "entries[].index"
+     ]
+    }
+   }
+  },
+  {
+   "name": "Ticket buyer -> CRM contact",
+   "from": {
+    "app": "pretix",
+    "type": "OrderSerializer",
+    "file": "src/pretix/api/serializers/order.py"
+   },
+   "to": {
+    "app": "djcrm",
+    "type": "CreateContactSerializer",
+    "file": "backend/contacts/serializer.py"
+   },
+   "fields": {
+    "first_name": {
+     "from": [
+      "invoice_address.name_parts",
+      "invoice_address.name"
+     ],
+     "note": "name_parts.given_name, or splitting the full name"
+    },
+    "last_name": {
+     "from": [
+      "invoice_address.name_parts",
+      "invoice_address.name"
+     ],
+     "note": "name_parts.family_name, or splitting the full name"
+    },
+    "email": {
+     "from": [
+      "email"
+     ]
+    },
+    "phone": {
+     "from": [
+      "phone"
+     ]
+    },
+    "source": {
+     "from": [],
+     "note": "constant: key from the organisation's list of sources"
+    },
+    "source_detail": {
+     "from": [
+      "event",
+      "sales_channel"
+     ],
+     "note": "optional: event or channel the person comes from"
+    },
+    "source_ref": {
+     "from": [
+      "code",
+      "event"
+     ],
+     "note": "optional: order code or event as a reference to where it came from"
+    },
+    "organization": {
+     "from": [
+      "invoice_address.company"
+     ]
+    },
+    "title": {
+     "from": []
+    },
+    "department": {
+     "from": []
+    },
+    "do_not_call": {
+     "from": []
+    },
+    "marketing_consent": {
+     "from": []
+    },
+    "linkedin_url": {
+     "from": []
+    },
+    "address_line": {
+     "from": [
+      "invoice_address.street"
+     ]
+    },
+    "city": {
+     "from": [
+      "invoice_address.city"
+     ]
+    },
+    "state": {
+     "from": [
+      "invoice_address.state"
+     ]
+    },
+    "postcode": {
+     "from": [
+      "invoice_address.zipcode"
+     ]
+    },
+    "country": {
+     "from": [
+      "invoice_address.country"
+     ]
+    },
+    "description": {
+     "from": [
+      "comment"
+     ],
+     "note": "optional: internal comment on the order"
+    },
+    "account": {
+     "from": []
+    },
+    "is_active": {
+     "from": []
+    }
+   }
+  },
+  {
+   "name": "Ticketing customer -> notification subscriber",
+   "from": {
+    "app": "pretix",
+    "type": "CustomerSerializer",
+    "file": "src/pretix/api/serializers/organizer.py"
+   },
+   "to": {
+    "app": "novu",
+    "type": "CreateSubscriberRequestDto",
+    "file": "apps/api/src/app/subscribers-v2/dtos/create-subscriber.dto.ts"
+   },
+   "fields": {
+    "subscriberId": {
+     "from": [
+      "identifier"
+     ]
+    },
+    "firstName": {
+     "from": [
+      "name_parts",
+      "name"
+     ],
+     "note": "name_parts.given_name, or splitting the full name"
+    },
+    "lastName": {
+     "from": [
+      "name_parts",
+      "name"
+     ],
+     "note": "name_parts.family_name, or splitting the full name"
+    },
+    "email": {
+     "from": [
+      "email"
+     ]
+    },
+    "phone": {
+     "from": [
+      "phone"
+     ]
+    },
+    "avatar": {
+     "from": []
+    },
+    "locale": {
+     "from": [
+      "locale"
+     ],
+     "note": "to be normalised: values such as de-informal aren't valid locales"
+    },
+    "timezone": {
+     "from": []
+    },
+    "data": {
+     "from": [
+      "external_identifier",
+      "is_verified",
+      "is_active",
+      "date_joined",
+      "last_login"
+     ],
+     "note": "optional: free additional attributes"
+    }
+   }
+  },
+  {
+   "name": "Accounting customer -> ticketing customer",
+   "from": {
+    "app": "bigcapital",
+    "type": "CustomerResponseDto",
+    "file": "packages/server/src/modules/Customers/dtos/CustomerResponse.dto.ts"
+   },
+   "to": {
+    "app": "pretix",
+    "type": "CustomerCreateSerializer",
+    "file": "src/pretix/api/serializers/organizer.py"
+   },
+   "fields": {
+    "identifier": {
+     "from": [],
+     "note": "read-only on the destination: generated"
+    },
+    "external_identifier": {
+     "from": [
+      "id"
+     ],
+     "note": "the customer's identifier in the external system, from number to text"
+    },
+    "email": {
+     "from": [
+      "email",
+      "billingAddressEmail"
+     ]
+    },
+    "phone": {
+     "from": [
+      "personalPhone",
+      "workPhone",
+      "billingAddressPhone"
+     ],
+     "note": "in international format"
+    },
+    "name": {
+     "from": [],
+     "note": "read-only on the destination: calculated from name_parts"
+    },
+    "name_parts": {
+     "from": [
+      "firstName",
+      "lastName",
+      "salutation",
+      "displayName"
+     ],
+     "note": "object with given_name, family_name (or full_name) according to the name scheme"
+    },
+    "is_active": {
+     "from": [
+      "active"
+     ]
+    },
+    "is_verified": {
+     "from": []
+    },
+    "last_login": {
+     "from": [],
+     "note": "read-only on the destination"
+    },
+    "date_joined": {
+     "from": [],
+     "note": "read-only on the destination"
+    },
+    "locale": {
+     "from": []
+    },
+    "last_modified": {
+     "from": [],
+     "note": "read-only on the destination"
+    },
+    "notes": {
+     "from": [
+      "note"
+     ]
+    },
+    "send_email": {
+     "from": [],
+     "note": "configuration choice"
+    },
+    "password": {
+     "from": []
+    }
+   }
+  },
+  {
+   "name": "Accounting item -> CRM product",
+   "from": {
+    "app": "bigcapital",
+    "type": "ItemResponseDto",
+    "file": "packages/server/src/modules/Items/dtos/itemResponse.dto.ts"
+   },
+   "to": {
+    "app": "djcrm",
+    "type": "ProductCreateSerializer",
+    "file": "backend/invoices/serializer.py"
+   },
+   "fields": {
+    "name": {
+     "from": [
+      "name"
+     ]
+    },
+    "description": {
+     "from": [
+      "sellDescription"
+     ],
+     "note": "description shown on sales documents"
+    },
+    "sku": {
+     "from": [
+      "code"
+     ]
+    },
+    "price": {
+     "from": [
+      "sellPrice"
+     ]
+    },
+    "currency": {
+     "from": [
+      "currencyCode"
+     ]
+    },
+    "category": {
+     "from": [
+      "category.name"
+     ],
+     "note": "the destination is text, not an id"
+    },
+    "is_active": {
+     "from": [
+      "active"
+     ]
+    }
+   }
+  },
+  {
+   "name": "Message sent -> CRM interaction",
+   "from": {
+    "app": "novu",
+    "type": "MessageResponseDto",
+    "file": "apps/api/src/app/widgets/dtos/message-response.dto.ts"
+   },
+   "to": {
+    "app": "djcrm",
+    "type": "InteractionWriteSerializer",
+    "file": "backend/interactions/serializers.py"
+   },
+   "fields": {
+    "kind": {
+     "from": [
+      "channel",
+      "providerId"
+     ],
+     "note": "email -> email, sms -> sms; chat -> whatsapp only with a WhatsApp provider"
+    },
+    "direction": {
+     "from": [],
+     "note": "constant: outbound"
+    },
+    "occurred_at": {
+     "from": [
+      "createdAt"
+     ]
+    },
+    "duration_seconds": {
+     "from": []
+    },
+    "duration_estimated": {
+     "from": []
+    },
+    "outcome": {
+     "from": [],
+     "note": "only for calls"
+    },
+    "subject": {
+     "from": [
+      "subject"
+     ],
+     "note": "200 characters at most"
+    },
+    "body": {
+     "from": [
+      "content",
+      "content[].content"
+     ],
+     "note": "text, or email blocks to be joined"
+    },
+    "origin": {
+     "from": [],
+     "note": "constant"
+    },
+    "home": {
+     "from": [],
+     "note": "worked out by the server from the given record"
+    },
+    "lead": {
+     "from": [
+      "subscriber.subscriberId",
+      "_subscriberId",
+      "email",
+      "phone"
+     ],
+     "note": "optional: alternative to contact: only one record can be given"
+    },
+    "contact": {
+     "from": [
+      "subscriber.subscriberId",
+      "_subscriberId",
+      "email",
+      "phone"
+     ],
+     "note": "needs a record: subscriberId if it matches the contact's id, otherwise a lookup table or a search by email or phone; subscriber.email and subscriber.phone aren't filled in the message responses"
+    },
+    "account": {
+     "from": []
+    },
+    "opportunity": {
+     "from": []
+    },
+    "case": {
+     "from": []
+    }
+   }
+  },
+  {
+   "name": "Ticketing product -> accounting item",
+   "from": {
+    "app": "pretix",
+    "type": "ItemSerializer",
+    "file": "src/pretix/api/serializers/item.py"
+   },
+   "to": {
+    "app": "bigcapital",
+    "type": "CreateItemDto",
+    "file": "packages/server/src/modules/Items/dtos/Item.dto.ts"
+   },
+   "fields": {
+    "name": {
+     "from": [
+      "name",
+      "internal_name"
+     ],
+     "note": "name is multilingual: choose one language"
+    },
+    "type": {
+     "from": [],
+     "note": "constant: 'service'"
+    },
+    "inventoryTracking": {
+     "from": []
+    },
+    "code": {
+     "from": [
+      "id"
+     ],
+     "note": "optional: no SKU in the source; the id can serve as a reference"
+    },
+    "reorderPoint": {
+     "from": []
+    },
+    "unit": {
+     "from": []
+    },
+    "purchasable": {
+     "from": []
+    },
+    "costPrice": {
+     "from": []
+    },
+    "costAccountId": {
+     "from": []
+    },
+    "sellable": {
+     "from": [],
+     "note": "constant: true"
+    },
+    "sellPrice": {
+     "from": [
+      "default_price"
+     ]
+    },
+    "sellAccountId": {
+     "from": [],
+     "note": "accounting configuration"
+    },
+    "inventoryAccountId": {
+     "from": [],
+     "note": "accounting configuration"
+    },
+    "sellDescription": {
+     "from": [
+      "description"
+     ],
+     "note": "multilingual: choose one language"
+    },
+    "purchaseDescription": {
+     "from": []
+    },
+    "sellTaxRateId": {
+     "from": [
+      "tax_rule",
+      "tax_rate"
+     ],
+     "note": "needs a mapping to the accounting tax rates, by rule id or by percentage"
+    },
+    "purchaseTaxRateId": {
+     "from": []
+    },
+    "categoryId": {
+     "from": [
+      "category"
+     ],
+     "note": "optional: needs a mapping between categories"
+    },
+    "note": {
+     "from": [
+      "internal_name"
+     ],
+     "note": "optional: name used only in the backend"
+    },
+    "active": {
+     "from": [
+      "active"
+     ]
+    },
+    "mediaIds": {
+     "from": []
+    },
+    "imageLinks[].id": {
+     "from": [
+      "picture"
+     ],
+     "note": "optional: id obtained by uploading the image first"
+    },
+    "imageLinks[].type": {
+     "from": []
+    },
+    "removedImageIds": {
+     "from": []
+    },
+    "imageOrder": {
+     "from": []
+    }
+   }
+  }
+ ]
+}

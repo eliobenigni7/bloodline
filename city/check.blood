@@ -1,4 +1,4 @@
-/// The data without the window, for `demo/prova-citta.mjs`: `check DIR...` answers each line it reads with one line of JSON.
+/// The data without the window, for `demo/test-city.mjs`: `check DIR...` answers each line it reads with one line of JSON.
 /// The lines are `look`, `approve LINE [VALUE]` and `again LINE [KEY]`.
 namespace city.check
 

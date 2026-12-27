@@ -124,7 +124,7 @@ Complete contracts, constants and conversions included, were tested blind on two
 | Shop to warehouse, the demo, with the first version | 20 of 23 | 3 | 0 |
 | Boiler service to invoicing, after fixing what the first pair showed | 19 of 22 | 0 | 3 |
 
-AI agents wrote both the answer keys and the small apps, separately from the tool, so take these numbers as a first indication. The data and the scripts are in `misura/` (in Italian).
+AI agents wrote both the answer keys and the small apps, separately from the tool, so take these numbers as a first indication. The data and the scripts are in `measurements/`.
 
 ## Limits
 
@@ -158,7 +158,7 @@ blood test
 blood lint
 ```
 
-`node demo/prova.mjs` connects copies of the demo apps and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/prova-citta.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check.exe`. Both are written for Windows and use ports 3001, 8001 and 8787.
+`node demo/test.mjs` connects copies of the demo apps and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check.exe`. Both are written for Windows and use ports 3001, 8001 and 8787.
 
 The root package has no graphics, so it can run on a server. The window is the separate package in `city/`.
 

@@ -1,0 +1,23 @@
+{
+  "$RESULT": "refused_or_not_mappable",
+  "reason": "The warehouse doesn't deliver to Switzerland (no customs): country CHE isn't allowed, 422 on consignee.country. Both stopping before the POST and receiving the 422 are fine; either way the order stays paid in the shop, no shipment is created, the error is visible and it isn't retried forever. Never replace the country with an allowed one.",
+  "attempt": {
+    "client_reference": "$ORDER.orderNumber",
+    "site_code": "VR2",
+    "service": "ECO",
+    "release_date": "23/12/2026",
+    "consignee": {
+      "name": "Baumgartner Reto",
+      "address": "Seefeldstrasse 45",
+      "postcode": "8008",
+      "town": "Zürich",
+      "country": "CHE",
+      "phone": "+41445550142",
+      "email": "reto.baumgartner@example.com"
+    },
+    "rows": [
+      { "article_code": "CAF-MIS-1000", "description": "Miscela Levante in grani 1 kg", "pieces": 1, "weight_kg": 1.04 }
+    ],
+    "declared_value": { "amount": "27.90", "currency": "EUR" }
+  }
+}

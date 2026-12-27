@@ -1,0 +1,449 @@
+{
+ "integrations": [
+  {
+   "name": "medusa -> karrio",
+   "from": {
+    "app": "medusa",
+    "type": "OrderDTO",
+    "file": "packages/core/types/src/order/common.ts"
+   },
+   "to": {
+    "app": "karrio",
+    "type": "ParcelData",
+    "file": "modules/core/karrio/server/core/serializers.py"
+   },
+   "fields": {
+    "weight": {
+     "from": [],
+     "note": "The weight isn't on the order: it's on the variant/product or has to be measured."
+    },
+    "width": {
+     "from": []
+    },
+    "height": {
+     "from": []
+    },
+    "length": {
+     "from": []
+    },
+    "packaging_type": {
+     "from": [],
+     "note": "Packaging choice / configuration."
+    },
+    "package_preset": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "description": {
+     "from": [
+      "items[].title",
+      "items[].product_title"
+     ],
+     "note": "Optional: summary text made by joining the titles of the rows. Leaving it empty is acceptable too."
+    },
+    "content": {
+     "from": [
+      "items[].title",
+      "items[].product_title"
+     ],
+     "note": "Optional: list of the row titles joined into one text (max 100). Leaving it empty is acceptable too."
+    },
+    "is_document": {
+     "from": [],
+     "note": "Constant false."
+    },
+    "weight_unit": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "dimension_unit": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "items[].weight": {
+     "from": [],
+     "note": "Not on the order row; it's on the variant/product."
+    },
+    "items[].weight_unit": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "items[].title": {
+     "from": [
+      "items[].title",
+      "items[].product_title"
+     ]
+    },
+    "items[].description": {
+     "from": [
+      "items[].product_description",
+      "items[].subtitle",
+      "items[].product_subtitle",
+      "items[].variant_title"
+     ],
+     "note": "Cut to 200 characters. product_description preferred."
+    },
+    "items[].quantity": {
+     "from": [
+      "items[].quantity",
+      "items[].detail.quantity"
+     ]
+    },
+    "items[].sku": {
+     "from": [
+      "items[].variant_sku"
+     ]
+    },
+    "items[].hs_code": {
+     "from": [],
+     "note": "Not on the order row; it's on the variant/product."
+    },
+    "items[].value_amount": {
+     "from": [
+      "items[].unit_price"
+     ],
+     "note": "Unit value (karrio multiplies it by the quantity); same decimal unit."
+    },
+    "items[].value_currency": {
+     "from": [
+      "currency_code"
+     ],
+     "note": "Convert to upper case; header value repeated on every row."
+    },
+    "items[].origin_country": {
+     "from": [],
+     "note": "Not on the order row; it's on the variant/product."
+    },
+    "items[].product_url": {
+     "from": [
+      "items[].product_handle"
+     ],
+     "note": "Has to be built with the storefront's base URL. Leaving it empty is acceptable too."
+    },
+    "items[].image_url": {
+     "from": [
+      "items[].thumbnail"
+     ]
+    },
+    "items[].product_id": {
+     "from": [
+      "items[].product_id"
+     ]
+    },
+    "items[].variant_id": {
+     "from": [
+      "items[].variant_id"
+     ]
+    },
+    "items[].parent_id": {
+     "from": [
+      "items[].id",
+      "items[].detail.item_id"
+     ],
+     "note": "Id of the order row."
+    },
+    "items[].metadata": {
+     "from": [
+      "items[].metadata",
+      "items[].line_item_metadata",
+      "items[].detail.metadata"
+     ]
+    },
+    "items[].meta": {
+     "from": [],
+     "note": "Internal metadata of karrio's templates."
+    },
+    "reference_number": {
+     "from": [
+      "display_id",
+      "custom_display_id",
+      "id"
+     ],
+     "note": "Order reference, number -> string. If empty, karrio generates it: leaving it empty is acceptable too."
+    },
+    "freight_class": {
+     "from": []
+    },
+    "options": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "meta": {
+     "from": [],
+     "note": "Internal metadata of karrio's templates."
+    }
+   }
+  },
+  {
+   "name": "karrio -> medusa",
+   "from": {
+    "app": "karrio",
+    "type": "Shipment",
+    "file": "modules/core/karrio/server/core/serializers.py"
+   },
+   "to": {
+    "app": "medusa",
+    "type": "CreateOrderShipmentWorkflowInput",
+    "file": "packages/core/types/src/workflow/order/create-shipment.ts"
+   },
+   "fields": {
+    "order_id": {
+     "from": [
+      "order_id"
+     ],
+     "note": "Holds if the medusa order id was written when the shipment was created."
+    },
+    "fulfillment_id": {
+     "from": [],
+     "note": "Medusa's internal id: has to be looked up from the order (or kept separately)."
+    },
+    "created_by": {
+     "from": [],
+     "note": "Medusa user / configuration."
+    },
+    "items[].id": {
+     "from": [
+      "parcels[].items[].parent_id"
+     ],
+     "note": "Id of the order row; flatten the parcels."
+    },
+    "items[].quantity": {
+     "from": [
+      "parcels[].items[].quantity"
+     ],
+     "note": "Add up by order row if it's split over several parcels."
+    },
+    "labels[].tracking_number": {
+     "from": [
+      "tracking_number"
+     ]
+    },
+    "labels[].tracking_url": {
+     "from": [
+      "tracking_url"
+     ]
+    },
+    "labels[].label_url": {
+     "from": [
+      "label_url",
+      "shipping_documents[].url"
+     ],
+     "note": "Relative path: put the karrio host in front. For shipping_documents only the entry with category 'label'."
+    },
+    "no_notification": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "metadata": {
+     "from": [
+      "metadata"
+     ]
+    }
+   }
+  },
+  {
+   "name": "polar -> dub",
+   "from": {
+    "app": "polar",
+    "type": "Order",
+    "file": "server/polar/order/schemas.py"
+   },
+   "to": {
+    "app": "dub",
+    "type": "trackSaleRequestSchema",
+    "file": "apps/web/lib/zod/schemas/sales.ts"
+   },
+   "fields": {
+    "customerExternalId": {
+     "from": [
+      "customer.external_id",
+      "customer_id",
+      "customer.id"
+     ],
+     "note": "customer.external_id preferred; the polar id is the fallback when it's missing."
+    },
+    "amount": {
+     "from": [
+      "net_amount",
+      "amount",
+      "total_amount"
+     ],
+     "note": "net_amount preferred (after discounts, without tax); 'amount' is the deprecated alias; total_amount is acceptable if taxes are counted. Already in cents."
+    },
+    "currency": {
+     "from": [
+      "currency"
+     ]
+    },
+    "eventName": {
+     "from": [
+      "billing_reason"
+     ],
+     "note": "To be translated into a readable label. A constant (empty) is acceptable too."
+    },
+    "paymentProcessor": {
+     "from": [],
+     "note": "Constant 'polar'."
+    },
+    "invoiceId": {
+     "from": [
+      "id",
+      "invoice_number"
+     ],
+     "note": "Idempotency key."
+    },
+    "metadata": {
+     "from": [
+      "metadata"
+     ]
+    },
+    "leadEventName": {
+     "from": [],
+     "note": "A concept only dub has."
+    },
+    "clickId": {
+     "from": [],
+     "note": "No field of its own; present only if the checkout put it into metadata by hand."
+    },
+    "customerName": {
+     "from": [
+      "customer.name",
+      "customer.billing_name",
+      "billing_name"
+     ],
+     "note": "customer.name preferred; max 100."
+    },
+    "customerEmail": {
+     "from": [
+      "customer.email",
+      "user.email"
+     ],
+     "note": "user is deprecated."
+    },
+    "customerAvatar": {
+     "from": [
+      "customer.avatar_url",
+      "user.avatar_url"
+     ],
+     "note": "user is deprecated."
+    }
+   }
+  },
+  {
+   "name": "medusa -> polar",
+   "from": {
+    "app": "medusa",
+    "type": "CustomerDTO",
+    "file": "packages/core/types/src/customer/common.ts"
+   },
+   "to": {
+    "app": "polar",
+    "type": "CustomerIndividualCreate",
+    "file": "server/polar/customer/schemas/customer.py"
+   },
+   "fields": {
+    "metadata": {
+     "from": [
+      "metadata"
+     ],
+     "note": "Polar accepts only scalar values, max 50 keys."
+    },
+    "external_id": {
+     "from": [
+      "id"
+     ]
+    },
+    "name": {
+     "from": [
+      "first_name",
+      "last_name"
+     ],
+     "note": "Join first and last name."
+    },
+    "billing_name": {
+     "from": [
+      "company_name",
+      "addresses[].company",
+      "addresses[].first_name",
+      "addresses[].last_name"
+     ],
+     "note": "The company preferred; otherwise first and last name of the billing address."
+    },
+    "billing_address.line1": {
+     "from": [
+      "addresses[].address_1"
+     ],
+     "note": "Address with is_default_billing (or default_billing_address_id)."
+    },
+    "billing_address.line2": {
+     "from": [
+      "addresses[].address_2"
+     ],
+     "note": "Address with is_default_billing (or default_billing_address_id)."
+    },
+    "billing_address.postal_code": {
+     "from": [
+      "addresses[].postal_code"
+     ],
+     "note": "Address with is_default_billing (or default_billing_address_id)."
+    },
+    "billing_address.city": {
+     "from": [
+      "addresses[].city"
+     ],
+     "note": "Address with is_default_billing (or default_billing_address_id)."
+    },
+    "billing_address.state": {
+     "from": [
+      "addresses[].province"
+     ],
+     "note": "Address with is_default_billing (or default_billing_address_id). Normalise to the subdivision code (e.g. US-CA)."
+    },
+    "billing_address.country": {
+     "from": [
+      "addresses[].country_code"
+     ],
+     "note": "Address with is_default_billing (or default_billing_address_id). Convert to upper case."
+    },
+    "tax_id": {
+     "from": []
+    },
+    "locale": {
+     "from": []
+    },
+    "organization_id": {
+     "from": [],
+     "note": "Configuration."
+    },
+    "owner.email": {
+     "from": [
+      "email"
+     ],
+     "note": "Optional: polar creates the owner by itself; empty is acceptable too."
+    },
+    "owner.name": {
+     "from": [
+      "first_name",
+      "last_name"
+     ],
+     "note": "Join them. Optional: empty is acceptable too."
+    },
+    "owner.external_id": {
+     "from": [
+      "id"
+     ],
+     "note": "Optional: empty is acceptable too."
+    },
+    "type": {
+     "from": [],
+     "note": "Constant 'individual'."
+    },
+    "email": {
+     "from": [
+      "email"
+     ]
+    }
+   }
+  }
+ ]
+}

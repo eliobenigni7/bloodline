@@ -1,0 +1,4 @@
+{
+  "$RESULT": "none",
+  "reason": "Repair under warranty: the customer pays nothing (the manufacturer refunds it), so it must not be invoiced. The destination has no workKind code for warranty; sending the draft with MS would be accepted but wrong."
+}

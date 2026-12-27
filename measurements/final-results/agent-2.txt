@@ -1,0 +1,35 @@
+  firstName: expected ['contacts[].first_name'], proposed [] Verdict.Missing
+  lastName: expected ['contacts[].last_name'], proposed [] Verdict.Missing
+  shippingAddressEmail: expected ['email'], proposed [] Verdict.Missing
+  shippingAddressPhone: expected ['phone'], proposed [] Verdict.Missing
+djcrm -> bigcapital: {'fields': 34, 'read': 34, 'with_source': 13, 'first': 13, 'top5': 13, 'sure': 6, 'sure_right': 6, 'no_source': 9, 'empty_right': 9, 'empty_sure_wrong': 0, 'optional': 12, 'optional_right': 12} | extra leaves 0 | agent: asking sonnet
+agent: 0.102 USD, 33 s
+agent: 33 answers, 0 rejected, 0 without proof in the code
+  payment_terms: expected ['dueDate', 'invoiceDate'], proposed [] Verdict.Missing
+  line_items[].tax_rate: expected ['taxes[].taxRate'], proposed ['entries[].taxRateId', 'taxes[].taxRate', 'taxes[].taxRateAmount'] Verdict.Ask
+bigcapital -> djcrm: {'fields': 45, 'read': 45, 'with_source': 26, 'first': 26, 'top5': 26, 'sure': 14, 'sure_right': 14, 'no_source': 15, 'empty_right': 13, 'empty_sure_wrong': 0, 'optional': 4, 'optional_right': 3} | extra leaves 0 | agent: asking sonnet
+agent: 0.174 USD, 61 s
+agent: 45 answers, 0 rejected, 1 without proof in the code
+  source_detail: expected ['event', 'sales_channel'], proposed [] Verdict.Missing
+pretix -> djcrm: {'fields': 21, 'read': 21, 'with_source': 10, 'first': 10, 'top5': 10, 'sure': 1, 'sure_right': 1, 'no_source': 8, 'empty_right': 6, 'empty_sure_wrong': 0, 'optional': 3, 'optional_right': 3} | extra leaves 0 | agent: asking sonnet
+agent: 0.110 USD, 36 s
+agent: 20 answers, 0 rejected, 0 without proof in the code
+pretix -> novu: {'fields': 9, 'read': 9, 'with_source': 6, 'first': 6, 'top5': 6, 'sure': 2, 'sure_right': 2, 'no_source': 2, 'empty_right': 2, 'empty_sure_wrong': 0, 'optional': 1, 'optional_right': 1} | extra leaves 0 | agent: asking sonnet
+agent: 0.045 USD, 16 s
+agent: 7 answers, 0 rejected, 0 without proof in the code
+bigcapital -> pretix: {'fields': 15, 'read': 15, 'with_source': 6, 'first': 6, 'top5': 6, 'sure': 4, 'sure_right': 4, 'no_source': 9, 'empty_right': 6, 'empty_sure_wrong': 0, 'optional': 0, 'optional_right': 0} | extra leaves 0 | agent: asking sonnet
+agent: 0.063 USD, 21 s
+agent: 13 answers, 0 rejected, 2 without proof in the code
+bigcapital -> djcrm: {'fields': 7, 'read': 7, 'with_source': 7, 'first': 7, 'top5': 7, 'sure': 4, 'sure_right': 4, 'no_source': 0, 'empty_right': 0, 'empty_sure_wrong': 0, 'optional': 0, 'optional_right': 0} | extra leaves 0 | agent: asking sonnet
+agent: 0.051 USD, 15 s
+agent: 6 answers, 0 rejected, 0 without proof in the code
+  lead: expected ['subscriber.subscriberId', '_subscriberId', 'email', 'phone'], proposed [] Verdict.Missing
+  contact: expected ['subscriber.subscriberId', '_subscriberId', 'email', 'phone'], proposed ['subscriber.email'] Verdict.Ask
+novu -> djcrm: {'fields': 15, 'read': 15, 'with_source': 5, 'first': 4, 'top5': 4, 'sure': 1, 'sure_right': 1, 'no_source': 9, 'empty_right': 9, 'empty_sure_wrong': 0, 'optional': 1, 'optional_right': 1} | extra leaves 0 | agent: asking sonnet
+agent: 0.114 USD, 24 s
+agent: 15 answers, 0 rejected, 0 without proof in the code
+  note: expected ['internal_name'], proposed [] Verdict.Missing
+pretix -> bigcapital: {'fields': 25, 'read': 25, 'with_source': 5, 'first': 5, 'top5': 5, 'sure': 3, 'sure_right': 3, 'no_source': 16, 'empty_right': 15, 'empty_sure_wrong': 0, 'optional': 4, 'optional_right': 4} | extra leaves 0 | agent: asking sonnet
+agent: 0.110 USD, 34 s
+agent: 23 answers, 0 rejected, 1 without proof in the code
+TOTAL {'fields': 171, 'read': 171, 'with_source': 78, 'first': 77, 'top5': 77, 'sure': 35, 'sure_right': 35, 'no_source': 68, 'empty_right': 60, 'empty_sure_wrong': 0, 'optional': 25, 'optional_right': 24}
