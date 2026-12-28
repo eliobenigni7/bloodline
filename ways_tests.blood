@@ -59,3 +59,29 @@ test "texts that end too soon are no paths" {
     assert django_path("<int:c") == "{c}" && django_path("(?P<b") == "{b}"
     assert tidy("a//b/") == "/a/b/" && tidy("") == "/" && tidy("/a") == "/a"
 }
+
+test "an endpoint of FastAPI in a class, behind the routers that include it" {
+    provide { std.sys.MemFs } {
+        for d in ["/f/app/routes/admin", "/f/app/schema"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/f/app/main.py", "from app.routes import router\n\napp = FastAPI()\napp.include_router(router)\n")?
+        std.sys.write_text("/f/app/routes/__init__.py", "from . import admin\n\nrouter = APIRouter(prefix=\"/api\")\nrouter.include_router(admin.router, prefix=\"/v1\")\n")?
+        std.sys.write_text("/f/app/routes/admin/__init__.py", "from . import users\n\nrouter = AdminRouter(prefix=\"/admin\")\nrouter.include_router(users.router, tags=[\"Users\"])\n")?
+        std.sys.write_text("/f/app/routes/admin/users.py", "from app.schema.user import UserIn, UserOut\n\nrouter = APIRouter(prefix=\"/users\")\n\n@controller(router)\nclass UserRoutes(Base):\n    @router.get(\"/{id}\", response_model=UserOut)\n    def get_one(self, id: int):\n        return self.repo.get(id)\n\n    @router.post(\"\", response_model=UserOut, status_code=201)\n    def create_one(self, data: UserIn):\n        return self.repo.create(data)\n\n    @mock.patch(\"app.mail\")\n    def other(self, x: Mail):\n        pass\n")?
+        std.sys.write_text("/f/app/schema/user.py", "class UserIn(BaseModel):\n    name: str\nclass UserOut(UserIn):\n    id: int\nclass Mail(BaseModel):\n    to: str\n")?
+        let app = read_app("/f")?
+        assert [("${if e.out { "out" } else { "in" }} ${e.name}") for e in endpoint_types(app)] == ["out UserOut", "in UserIn"]
+        assert first_way("/f", "UserIn")? == "POST /api/v1/admin/users"
+    }
+}
+
+test "a Django endpoint behind a module under another name, and a router's list among other patterns" {
+    provide { std.sys.MemFs } {
+        for d in ["/d/site", "/d/parts"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/d/site/urls.py", "from parts import urls as part_urls\nfrom parts.views import CrateViewSet\n\napi_router = DefaultRouter()\napi_router.register(r\"crates\", CrateViewSet)\n\nurlpatterns = [\n    re_path(r\"^api/\", include([\n        path(\"parts/\", include(part_urls, namespace=\"parts\")),\n        *api_router.urls,\n    ])),\n]\n")?
+        std.sys.write_text("/d/parts/urls.py", "urlpatterns = [re_path(r\"^$\", PartsView.as_view())]\n")?
+        std.sys.write_text("/d/parts/views.py", "class PartsView(APIView):\n    def post(self, request):\n        s = PartSerializer(data=request.data)\n\nclass CrateViewSet(ModelViewSet):\n    serializer_class = CrateSerializer\n")?
+        std.sys.write_text("/d/parts/serializers.py", "class PartSerializer(serializers.Serializer):\n    name = serializers.CharField()\nclass CrateSerializer(serializers.Serializer):\n    name = serializers.CharField()\n")?
+        assert first_way("/d", "PartSerializer")? == "POST /api/parts/"
+        assert first_way("/d", "CrateSerializer")? == "POST /api/crates/"
+    }
+}

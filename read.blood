@@ -1578,7 +1578,8 @@ pub fn read_py(mut app: App, src: str, file: str) {
                 c.at = at
             }
             let path = c.solid(k + 2)
-            if top == 0 && k > c.at + 1 && c.at_is(k + 1, "(") && c.is_text(path) && (verb is "get" | "post" | "put" | "patch" | "delete") {
+            // A method of a class may answer too, but `@mock.patch("a.b")` is a test's.
+            if (top == 0 || in_body && (c.toks[std.num.min(path, c.toks.len() - 1)].text.is_empty() || c.toks[std.num.min(path, c.toks.len() - 1)].text.starts_with("/"))) && k > c.at + 1 && c.at_is(k + 1, "(") && c.is_text(path) && (verb is "get" | "post" | "put" | "patch" | "delete") {
                 app.routes.push(Route { verb, path: "$prefix${c.toks[path].text}", file: file.clone(), line })
                 route = true
                 if c.named(k, c.group_end(k + 1), "response_model") is .Some(v) {
@@ -1590,7 +1591,7 @@ pub fn read_py(mut app: App, src: str, file: str) {
             }
         } else if name == "def" || (name == "async" && c.is(1, "def")) {
             if route { py_handler(mut c, mut app) }
-            if in_body && (computed || name == "def" && c.word(1).starts_with("get_")) {
+            if !route && in_body && (computed || name == "def" && c.word(1).starts_with("get_")) {
                 while c.more() && !c.is(0, "(") { c.at += 1 }
                 let called = c.word_at(c.at - 1)
                 c.step()

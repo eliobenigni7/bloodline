@@ -767,7 +767,7 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
                 say("Your Claude Code can read both apps and work out most of the rest. It costs you money, usually some cents and at most 2 USD, and the code it reads goes to Anthropic.")?
                 if t.yes("Use it?", false)? { by = DEFAULT_MODEL.clone() }
             }
-            let d = drafted(p.from, p.to, route_for(to_app, p.to.spec), dir, if base.is_empty() { DEFAULT_BASE } else { base }, by)
+            let d = drafted(p.from, p.to, whole_way(to_app, to_root, p.to.spec), dir, if base.is_empty() { DEFAULT_BASE } else { base }, by)
             // The two apps' own ports are taken too, also while they are off.
             let busy = o.busy.clone()
             for u in [base.clone(), base_of(from_root, from_app), base_of(to_root, to_app)] { if port_of(u) is .Some(n) { busy.push(n) } }

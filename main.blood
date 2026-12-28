@@ -78,7 +78,7 @@ fn make_command(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { a[3] } else { a[5] }}")
         return 1
     }
-    let way = route_for(app, a[5])
+    let way = whole_way(app, a[4], a[5])
     if !way.mutation.is_empty() { way.path = graph_ways(app, a[4], a[5])[0].path.clone() }
     make(from, to, source.files, way, a[1], if o.base.is_empty() { DEFAULT_BASE } else { o.base }, o.model)?
 }

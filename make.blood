@@ -32,7 +32,7 @@ const PLAN_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"requi
 struct Planned { to: str, from: Vec<str>, steps: Vec<Step>, why: str }
 
 @derive(std.Json)
-struct Way { method: str, path: str, mutation: str = "" }
+struct Way { method: str, path: str, mutation: str = "", file: str = "" }
 
 @derive(std.Json)
 struct Emit { file: str, line: u64, quote: str, record: str, key: str, call: str = "" }
@@ -114,7 +114,7 @@ fn route_for(app: App, spec: str) -> Way {
         for r in app.routes {
             if r.file != u.file || r.line > u.line || r.line < near || !(r.verb is "post" | "put" | "patch") || r.path.contains("{") || r.path.contains(":") { continue }
             near = r.line
-            found = Way { method: std.text.upper(r.verb), path: r.path.clone() }
+            found = Way { method: std.text.upper(r.verb), path: r.path.clone(), file: r.file.clone() }
         }
     }
     found

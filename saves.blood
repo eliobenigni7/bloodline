@@ -146,7 +146,7 @@ fn is_for_trying(file: str) -> bool {
         for w in ["test", "testing", "conftest", "spec", "seed", "fixture", "mock", "factory", "factories", "demo", "example", "script", "management"] {
             // Django keeps its commands in folders of that name.
             if w == "management" && !file.ends_with(".py") { continue }
-            if split_name(name).any({ x => x == w || singular(x) == w }) { return true }
+            if split_name(p).any({ x => x == w || singular(x) == w }) { return true }
         }
     }
     false

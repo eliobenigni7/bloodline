@@ -378,3 +378,15 @@ test "the values of a choice are kept where the code lists them" {
     assert choices_of(app, "Z", "z") == "a|b" && choices_of(app, "Z", "l") == "only"
     assert choices_of(app, "P", "s") == "on|off" && choices_of(app, "P", "l") == "u|v" && choices_of(app, "P", "o") == "on|off"
 }
+
+test "models that all lead to each other are followed less deep" {
+    let src = ""
+    for i in 0..12u64 {
+        src.push("model M$i {\n  id String @id\n  name String\n")
+        for j in 0..12u64 { if i != j { src.push("  m$j M$j\n") } }
+        src.push("}\n")
+    }
+    let all = leaves(app_of([("schema.prisma", src)]), "M0")
+    assert all.len() > 24 && all.len() <= MOST_LEAVES
+    assert all.any({ l => l.path == "m1.name" })
+}
