@@ -5,7 +5,7 @@ namespace bloodline
 /// A place to send from. `saved` is the statement that saves, as a person would look for it.
 /// `lines` go before line `before`; without them the call goes next to `emit.line`. `swap` is what the line above them becomes.
 /// `note` is what a person should know about it, `bad` why it wouldn't work.
-/// `trx` is the transaction of Objection, Knex or Prisma that it saves in: the sender waits for that to end.
+/// `trx` is the transaction of Objection, Knex, Prisma or TypeORM that it saves in, or a repository of one: the sender waits for that to end.
 /// `clear` is false when something else than the app's own database may be meant; `typed` is the type that the code gives the record.
 /// `by` is the type and the method that save, as `OrderRepository.create`, when what they give back had no name before.
 /// `row` is where Prisma has the record, as `tx.order`, and `brings` the relations that it gives back along with it.
@@ -1048,16 +1048,20 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
         }
         if !k.is_all(way, i, args, end) { continue }
         // Who saves: every name on the way there.
-        let first = c.word_at(args + 1)
-        let alone = !first.is_empty() && c.at_is(args + 2, ")")
-        let owner = by_name
+        // `manager.save(Order, order)` of TypeORM says first what it saves.
+        let named = saver == "save" && k.is_type(c.solid(args + 1), about) && c.at_is(c.solid(args + 1) + 1, ",")
+        let what = if named { c.solid(c.solid(args + 1) + 2) } else { args + 1 }
+        let first = c.word_at(what)
+        let alone = !first.is_empty() && c.at_is(what + 1, ")")
+        // `getRepository(Order).save(dto)` says it where the value doesn't; `save(updatedOrder)` says enough by itself.
+        let owner = by_name || named || stem(first).is_empty() && k.has_repository(at, i, about)
         let chain = false
         for j in at..i - 1 { if k.up[j] == k.up[i] && !c.word_at(j).is_empty() && !(c.word_at(j) is "await" | "this") && k.is_about(c.word_at(j), about) { owner = true } }
         for j in i..end { if k.up[j] == k.up[i] && c.at_is(j, "returning") { chain = true } }
         // `Account.query().insert(..)` gives back the record.
         let asked = false
         for j in from..i { if k.up[j] == k.up[i] && c.at_is(j, "query") { asked = true } }
-        if !chain && k.is_list(args, about) { continue }
+        if !chain && k.is_list(args, what, about) { continue }
         // One record at a time: no `save(orders)`, no `const rows = await db.insert(..).returning()`.
         if alone && saver != "insert" && singular(first) != first && std.text.lower(first) != about || !into.is_empty() && singular(into) != into && !ends_alike(into, name) || chain && !asked && !first_one { continue }
         let record = ""
@@ -1118,9 +1122,10 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
             if !path.is_empty() { row = "$path.${c.word_at(k.back(i - 1) ?? 0)}" }
         }
         let low = std.text.lower(src)
-        if trx.is_empty() && !prisma && ["prisma", "knex", "objection"].any({ w => low.contains(w) }) {
-            for j in args + 1..end { if (k.up[j] == args + 1 || k.up[j] > 0 && c.at_is(k.up[j] - 1, "{") && k.up[k.up[j] - 1] == args + 1) && (c.word_at(j) is "tx" | "trx") && (k.text(j + 1) is "," | "}" | ")") && !c.at_is(j - 1, ".") { trx = c.word_at(j).clone() } }
+        if trx.is_empty() && !prisma && ["prisma", "knex", "objection", "typeorm"].any({ w => low.contains(w) }) {
+            for j in args + 1..end { if (k.up[j] == args + 1 || k.up[j] > 0 && c.at_is(k.up[j] - 1, "{") && k.up[k.up[j] - 1] == args + 1) && (c.word_at(j) is "tx" | "trx" || low.contains("typeorm") && is_manager(c.word_at(j)) && k.is_given(c.word_at(j), from)) && (k.text(j + 1) is "," | "}" | ")") && !c.at_is(j - 1, ".") { trx = c.word_at(j).clone() } }
         }
+        if trx.is_empty() && !prisma && saver == "save" { trx = k.typeorm(if c.at_is(way, "await") { c.solid(way + 1) } else { way }, i - 1, from, src.contains("@Transactional(")) }
         let line = c.toks[from].line
         let pad = indent_of(line_of(lines, line))
         let e = Emit { file: file.clone(), line, quote: line_of(lines, line).trim(), record: record.clone(), key: "$record.${k.id_of(record, key)}" }
@@ -1160,10 +1165,10 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
     out
 }
 
-/// Whether the first argument of the call whose `(` is at `args` is a list: `[..]`, `orders`, `sale.entries`, `rows.map(..)`, `x as Order[]`.
-fn Code.is_list(k: Code, args: u64, about: str) -> bool {
+/// Whether the argument at `at` of the call whose `(` is at `args` is a list: `[..]`, `orders`, `sale.entries`, `rows.map(..)`, `x as Order[]`.
+fn Code.is_list(k: Code, args: u64, at: u64, about: str) -> bool {
     let c = k.c
-    let first = c.solid(args + 1)
+    let first = c.solid(at)
     if c.at_is(first, "[") { return true }
     if c.word_at(first).is_empty() { return false }
     let last = c.dotted(first)
@@ -1346,6 +1351,68 @@ fn Code.client(k: Code, at: u64, dot: u64, from: u64) -> str {
     if (c.word_at(last) is "tx" | "trx" | "transaction") || last == at && k.is_given(c.word_at(at), from) { path } else { "" }
 }
 
+/// The calls of TypeORM that give a repository.
+fn is_repository(call: str) -> bool { call is "getRepository" | "getCustomRepository" | "getTreeRepository" | "withRepository" }
+
+/// Names for what TypeORM saves with inside a transaction.
+fn is_manager(name: str) -> bool { name is "tx" | "trx" | "em" || std.text.lower(name).ends_with("manager") || std.text.lower(name).ends_with("queryrunner") }
+
+/// Whether the word at `i` names the type that `about` is about, and not a value.
+fn Code.is_type(k: Code, i: u64, about: str) -> bool {
+    let w = k.c.word_at(i)
+    !w.is_empty() && std.text.upper(w[0..1]) == w[0..1] && stem(w) == about
+}
+
+/// Whether `getRepository(Order)` stands between `at` and `i`.
+fn Code.has_repository(k: Code, at: u64, i: u64, about: str) -> bool {
+    for j in at..i { if k.up[j] == k.up[i] && is_repository(k.c.word_at(j)) && k.c.at_is(j + 1, "(") { for q in j + 2..k.c.group_end(j + 1) { if k.is_type(q, about) { return true } } } }
+    false
+}
+
+/// What tells the sender which transaction of TypeORM it is: the manager, or the repository, between `at` and the `.` at `dot`. Empty for
+/// the app's own, which saves at once, unless `quiet`: then a decorator puts the transaction where the code doesn't show it.
+fn Code.typeorm(k: Code, at: u64, dot: u64, from: u64, quiet: bool) -> str {
+    let c = k.c
+    // `(manager ?? this.orders)`
+    if c.at_is(at, "(") { return if (k.text(at + 2) is "?" | "|") && k.is_given(c.word_at(at + 1), from) { c.word_at(at + 1).clone() } else { "" } }
+    let call: Option<u64> = .None
+    for j in at..dot { if call is .None && k.up[j] == k.up[dot] && is_repository(c.word_at(j)) && c.at_is(j + 1, "(") { call = .Some(j) } }
+    let last = k.back(call ?? dot) ?? 0
+    if call is .Some(_) { last = k.back(last) ?? 0 }
+    let base = k.path(at, last + 1)
+    if base.is_empty() || last < at { return "" }
+    // `manager`, `queryRunner.manager`, `this.host.tx`
+    let whose = [std.text.lower(w) for w in base.split(".")]
+    if is_manager(c.word_at(last)) && (k.is_given(c.word_at(at), from) || c.word_at(last) is "tx" | "trx" || whose.any({ w => w.contains("transaction") || w.contains("queryrunner") })) { return base }
+    let .Some(g) = call else {
+        // `const orders = manager.getRepository(Order)`, `orders: Repository<Order>`
+        let own = last == at && k.is_given(base, from) && k.is_repository_of(base, from)
+        return if own || quiet && (whose[whose.len() - 1].contains("repo") || is_manager(c.word_at(last))) { base } else { "" }
+    }
+    // `getRepository(ctx, Order)`: the app's own way to hand the transaction on.
+    let whole = "$base.${c.word_at(g)}("
+    let more = false
+    for j in g + 2..c.group_end(g + 1) - 1 {
+        if c.toks[j].kind == .Line { continue }
+        if c.at_is(j, ",") {
+            more = true
+            whole.push(", ")
+        } else if !c.word_at(j).is_empty() || c.at_is(j, ".") { whole.push(k.text(j)) } else { return "" }
+    }
+    if more || quiet { "$whole)" } else { "" }
+}
+
+/// Whether the value called `name` is made or declared before `from` as a repository of TypeORM.
+fn Code.is_repository_of(k: Code, name: str, from: u64) -> bool {
+    let c = k.c
+    for j in 1..from {
+        if !c.at_is(j, name) || c.at_is(j - 1, ".") { continue }
+        if c.at_is(j + 1, ":") && c.word_at(j + 2) == "Repository" { return true }
+        if c.at_is(j + 1, "=") { for q in j + 2..k.end(k.start(j)) ?? j + 2 { if is_repository(c.word_at(q)) { return true } } }
+    }
+    false
+}
+
 /// Whether a function around the statement at `from` is given `name`, or makes it before that.
 fn Code.is_given(k: Code, name: str, from: u64) -> bool {
     let c = k.c
@@ -1398,16 +1465,19 @@ fn Code.is_found(k: Code, at: u64, who: str) -> bool {
     let i = at
     while i > 0 {
         i -= 1
+        // `manager.getRepository(Order).create(dto)` finds nothing.
         if !k.c.at_is(i, who) || !k.c.at_is(i + 1, "=") && !k.c.at_is(i + 1, ":") { continue }
         let end = k.end(k.start(i)) ?? return false
-        for j in i..end { if verb_of(k.c.word_at(j)) is "find" | "get" | "load" | "fetch" { return true } }
+        let makes = false
+        for j in i..end { if k.c.at_is(j, "create") { makes = true } }
+        for j in i..end { if verb_of(k.c.word_at(j)) is "find" | "get" | "load" | "fetch" && !(makes && is_repository(k.c.word_at(j))) { return true } }
         return false
     }
     false
 }
 
 /// Whether the function already sends the record that the statement on line `at` saves.
-fn Code.sends(k: Code, at: u64, record: str) -> bool {
+fn Code.sends(k: Code, at: u64, record: str, send: str) -> bool {
     let c = k.c
     let first = c.toks.find_index({ t => t.line == at && t.kind != .Line }) ?? return false
     let from: u64 = 0
@@ -1440,7 +1510,7 @@ fn Code.sends(k: Code, at: u64, record: str) -> bool {
     let words = [t.text.clone() for t in want.c.toks if t.kind != .Line]
     for j in (if whole { from } else { after })..to {
         if !whole && c.at_is(j, who) && c.at_is(j + 1, "=") && !c.at_is(j + 2, "=") && !c.at_is(j - 1, ".") { return false }
-        if !(c.word_at(j) is "send_to_bloodline" | "sendToBloodline") || !c.at_is(j + 1, "(") { continue }
+        if c.word_at(j) != send || !c.at_is(j + 1, "(") { continue }
         let p = c.solid(j + 2)
         let n: u64 = 0
         while n < words.len() && c.at_is(p + n, words[n]) { n += 1 }

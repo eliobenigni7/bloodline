@@ -264,6 +264,7 @@ pub fn problems(c: Contract) -> Vec<str> {
     let out: Vec<str> = []
     if c.format != 1 { out.push("unknown contract format ${c.format}: this version reads format 1") }
     if c.port == 0 { out.push("port must not be 0") }
+    if c.scope != slug(c.scope) && !c.scope.is_empty() { out.push("scope can only have small letters, digits and -") }
     if !is_url(c.to.url) { out.push("to.url must be a full http:// or https:// address") }
     if !c.to.auth.is_empty() && header_of(c.to.auth, "x") is .None { out.push("to.auth must be a header with the place of the key, such as \"Authorization: Bearer {key}\"") }
     if c.at_once == 0 || c.at_once > MAX_AT_ONCE { out.push("at_once must be between 1 and $MAX_AT_ONCE") }
@@ -1018,13 +1019,14 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>) needs { http.Cl
     let log = ""
     try {
         let to = j.contract.to
+        let to_scope = j.contract.scope
         unsent(j.contract, j.used, std.text.strip_suffix(path, "/events.db") ?? path)?
         let body = transform(j.contract, std.json.Value.parse(j.body)?)?
         if j.again && to.method == "POST" {
             got.why = "this record changed after it was delivered, and POST would make a second one: let contract.json send it with PUT or PATCH to the record's own address"
             log = "changed after delivery"
         } else {
-            got = send(to, address(to.url, body)?, j.key, key_in(std.text.strip_suffix(path, "/events.db") ?? path), body)
+            got = send(to, address(to.url, body)?, if to_scope.is_empty() { j.key } else { "$to_scope:${j.key}" }, key_in(std.text.strip_suffix(path, "/events.db") ?? path), body)
             next = after(got.status, tries)
             log = if got.status == 0 { "no answer" } else { "${got.status}" }
         }
@@ -1044,11 +1046,12 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>) needs { http.Cl
         // Going on without the note would send it over and over.
         std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return }
     }
-    note(match next {
+    // Several integrations may share this output, and give their records the same keys.
+    note("${j.contract.name}: ${match next {
         .Sent => "sent ${j.key} ($log, try $tries)"
         .Again { wait_ms } => "retry ${j.key} in ${wait_ms / 1000} s ($log, try $tries)"
         .Failed => "failed ${j.key} ($log, try $tries)"
-    })
+    }}")
 }
 
 fn note(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(shown(s)) }
@@ -1188,10 +1191,10 @@ fn InForce.look_again(mut f: InForce, dir: str, port: u16) needs { std.sys.Clock
     f.seen = if next is .Ok { settled(now) } else { .None }
     if next is .Ok(c) && c != f.contract {
         f.contract = c.clone()
-        note("contract.json changed: from now on the new one is used")
+        note("${c.name}: contract.json changed: from now on the new one is used")
     }
     let why = remark(dir, port)
-    if why != f.said && !why.is_empty() { note(why) }
+    if why != f.said && !why.is_empty() { note("${f.contract.name}: $why") }
     f.said = why
 }
 
@@ -1241,7 +1244,7 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std
     let path = "$dir/events.db"
     let c = try { usable(dir)? } catch {
         Unusable { why } => {
-            for w in why.split("\n") { note(w) }
+            for w in why.split("\n") { note("$dir: $w") }
             return 1
         }
     }
@@ -1260,7 +1263,7 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std
     }
     let listener = listen(c.port) catch {
         std.sys.IoError { .. } => {
-            note("cannot listen on port ${c.port}: another program is using it")
+            note("cannot listen on port ${c.port}: another program is using it. If that is another integration, give this one a `port` of its own in $dir/contract.json, then: bloodline sender $dir")
             return 1
         }
     }
@@ -1270,8 +1273,8 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std
         std.sys.Fs.truncate(held, 0)?
         let _ = std.sys.Fs.write_at(held, 0, "${c.port}")?
         note("${c.name}: ${c.from.app} ${c.from.type} -> ${c.to.app} ${c.to.type}, listening on 127.0.0.1:${c.port}")
-        for r in c.fields { if r.status != "ok" { note("left out: ${r.to} (${r.status})") } }
-        note("${queue(path, "'pending'")?.counts.pending} pending")
+        for r in c.fields { if r.status != "ok" { note("${c.name}: left out: ${r.to} (${r.status})") } }
+        note("${c.name}: ${queue(path, "'pending'")?.counts.pending} pending")
     } catch {
         std.sys.IoError { .. } => {
             note("cannot write in $dir")
@@ -1293,6 +1296,24 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std
         }
     }
     1
+}
+
+/// Runs several integrations until they are stopped. One that can't start doesn't keep the others from running.
+fn serve_all(dirs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    if dirs.len() < 2 { return serve(if dirs.is_empty() { "" } else { dirs[0] }) }
+    let ends = std.tasks.for_n_bounded(dirs.len(), dirs.len()) { i => serve(dirs[i]) }
+    for n in ends { if n != 0 { return n } }
+    0
+}
+
+/// The ports, among those that integrations get, that something listens on now.
+fn busy_ports() -> Vec<u16> needs { std.sys.Net } {
+    let out: Vec<u16> = []
+    for p in 8787..8803u16 { match try http.listen(p) {
+        .Ok(fd) => std.sys.Net.close_quiet(move fd)
+        .Err(_) => out.push(p)
+    } }
+    out
 }
 
 /// Holds the port of the process that runs the integration, and is locked while it does.

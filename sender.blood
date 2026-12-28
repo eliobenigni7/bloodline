@@ -64,11 +64,46 @@ fn unsent(c: Contract, given: str, dir: str) fails { Unfit } {
     for l in c.lacks(sent, false) { fail Unfit { to: l.0.clone(), why: "it's made from ${l.1}, which ${c.from.app} didn't send: run `bloodline sender $dir`, restart ${c.from.app} and save the record again" } }
 }
 
-/// What the source app sends with: the name of the file, and what is in it.
-fn sender(py: bool, c: Contract) -> (str, str) {
+/// `name` in small letters, digits and `-`, for a folder, a file and a header.
+fn slug(name: str) -> str {
+    let out = ""
+    let low = std.text.lower(name)
+    for i in 0..low.len() {
+        if std.text.is_ascii_alnum(low.byte(i)) { out.push(low[i..i + 1]) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    let end = "${std.text.strip_suffix(out, "-") ?? out}"
+    if end.is_empty() { "integration" } else { end }
+}
+
+/// How a file of the source app calls the sender: the module beside it, and the name of its function there.
+struct Named { module: str, call: str, usual: str }
+
+/// `sendToBloodline`, unless the sender of another integration has that name beside `file`: then this one's name is part of its own.
+fn Named.beside(root: str, file: str, c: Contract) -> Named needs { std.sys.Fs } {
+    let py = file.ends_with(".py")
+    let (module, call, end) = if py { ("send_to_bloodline", "send_to_bloodline", ".py") } else { ("send-to-bloodline", "sendToBloodline", ".ts") }
+    let of = slug(c.name)
+    let more = if py { "_${of.replace("-", "_")}" } else { std.text.join(["${std.text.upper(w[0..1])}${w[1..w.len()]}" for w in of.split("-")], "") }
+    let longer = Named { module: if py { "$module$more" } else { "$module-$of" }, call: "$call$more", usual: call }
+    let first = std.bytes.to_str(std.sys.Fs.read("$root/${folder(file)}$module$end") ?? []) ?? ""
+    let second = std.bytes.to_str(std.sys.Fs.read("$root/${folder(file)}${longer.module}$end") ?? []) ?? ""
+    if is_sender_of(second, c) || is_sender(first) && !is_sender_of(first, c) { longer } else { Named { module, call: longer.usual.clone(), usual: longer.usual.clone() } }
+}
+
+/// A line that calls the sender, by the name that it has here.
+fn Named.called(n: Named, line: str) -> str { line.replace("${n.usual}(", "${n.call}(") }
+
+/// What to import.
+fn Named.what(n: Named) -> str { if n.call == n.usual { n.call.clone() } else { "${n.usual} as ${n.call}" } }
+
+fn Named.is_imported(n: Named, text: str) -> bool { text.contains("{ ${n.what()} }") || text.contains("${n.module} import ${n.what()}") }
+
+/// What the source app sends with: the name of the file, and what is in it. `older` when it takes the place of a sender from before
+/// each had a folder of its own.
+priv fn sender(py: bool, c: Contract, older: bool = false) -> (str, str) {
     // Between quotes in Python, and in a comment.
     let used = c.used().encode().replace("'", "\\u0027")
-    let text = (if py { SEND_PY } else { SEND_TS }).replace("%PORT%", "${c.port}").replace("%NAME%", clean(c.name, 100)).replace("%USED%", used)
+    let text = (if py { SEND_PY } else { SEND_TS }).replace("%PORT%", "${c.port}").replace("%NAME%", clean(c.name, 100)).replace("%USED%", used).replace("%FOLDER%", slug(c.name)).replace("%OLDER%", if !older { if py { "False" } else { "false" } } else if py { "True" } else { "true" })
     (if py { "send_to_bloodline.py" } else { "send-to-bloodline.ts" }, move text)
 }
 
@@ -84,9 +119,34 @@ fn after_mark(text: str, mark: str) -> str {
     "${line.trim()}"
 }
 
+fn is_sender(text: str) -> bool { text.contains("Hands a record to Bloodline, which delivers it. Made by `bloodline make`") }
+
+fn is_sender_name(path: str) -> bool {
+    let name = std.path.file_name(path) ?? ""
+    name.starts_with("send_to_bloodline") && name.ends_with(".py") || name.starts_with("send-to-bloodline") && name.ends_with(".ts")
+}
+
+/// The port that a sender sends to.
+fn port_in(text: str) -> Option<u16> { if is_sender(text) { port_of("http://127.0.0.1:${after_mark(text, "http://127.0.0.1:")}") } else { .None } }
+
+/// The port that an address names.
+fn port_of(url: str) -> Option<u16> {
+    let rest = std.text.strip_prefix(url, "http://") ?? std.text.strip_prefix(url, "https://") ?? return .None
+    let host = rest.split("/")[0].clone()
+    let at = std.text.rfind(host, ":") ?? return .None
+    let n = std.num.parse_u64(host[at + 1..host.len()]) ?? return .None
+    if n > 0 && n < 65536 { .Some(n.to_u16()) } else { .None }
+}
+
+/// Whether the sender `text` shares its folder with others, as those of older versions did, or took the place of one that did.
+fn is_older(text: str) -> bool { is_shared(text) || text.contains("const older = true") || text.contains("\n_older = True") }
+
+/// Whether it keeps its records where any other of that kind does.
+fn is_shared(text: str) -> bool { !text.contains("const older = ") && !text.contains("\n_older = ") }
+
 /// Whether `text` is the sender of this integration, perhaps of an older Bloodline or with other values.
 fn is_sender_of(text: str, c: Contract) -> bool {
-    if !text.contains("Hands a record to Bloodline, which delivers it. Made by `bloodline make`") { return false }
+    if !is_sender(text) { return false }
     // Those of older versions don't say whose they are.
     if text.contains(FOR) { after_mark(text, FOR) == clean(c.name, 100) } else { text.contains("http://127.0.0.1:${c.port}/events") }
 }
@@ -115,9 +175,11 @@ fn renewed(path: (str, str), text: str, own: str) -> Change {
 
 /// The sender beside `file`, like `ours_beside`; one that this integration put there before is brought up to date.
 fn sender_beside(root: str, file: str, c: Contract) -> Option<Vec<Change>> needs { std.sys.Fs } {
-    let own = sender(file.ends_with(".py"), c)
-    let rel = "${folder(file)}${own.0}"
+    let py = file.ends_with(".py")
+    let name = "${Named.beside(root, file, c).module}${if py { ".py" } else { ".ts" }}"
+    let rel = "${folder(file)}$name"
     let text = std.bytes.to_str(std.sys.Fs.read("$root/$rel") ?? []) ?? ""
+    let own = (name, sender(py, c, !text.is_empty() && is_older(text)).1)
     if text.replace("\r\n", "\n") == own.1 { return .Some([]) }
     if is_sender_of(text, c) { .Some([renewed((root.clone(), rel), text, own.1)]) } else { ours_beside(root, file, own) }
 }
@@ -126,7 +188,7 @@ fn sender_beside(root: str, file: str, c: Contract) -> Option<Vec<Change>> needs
 fn senders_in(root: str, files: Vec<str>, c: Contract) -> Vec<(str, str)> needs { std.sys.Fs } {
     let out: Vec<(str, str)> = []
     for f in files {
-        if !((std.path.file_name(f) ?? "") is "send_to_bloodline.py" | "send-to-bloodline.ts") { continue }
+        if !is_sender_name(f) { continue }
         let text = std.bytes.to_str(std.sys.Fs.read("$root/$f") ?? []) ?? ""
         if is_sender_of(text, c) { out.push((f.clone(), move text)) }
     }
@@ -148,6 +210,15 @@ fn check_senders(root: str, files: Vec<str>, c: Contract, dir: str) -> Finding n
         if !lost.is_empty() {
             out.breaks.push("$root/${s.0} doesn't send ${few([l.1.clone() for l in lost])}, and ${few([l.0.clone() for l in lost])} ${if lost.len() == 1 { "is" } else { "are" }} made from ${if lost.len() == 1 { "it" } else { "them" }}: $fix")
         } else if sent.encode() != c.used().encode() { out.unsure.push("$root/${s.0} sends values that no rule uses any more: $fix") }
+        if is_shared(s.1) { out.unsure.push("$root/${s.0} keeps its records where those of other integrations wait too, so they may reach the wrong one: $fix") }
+        if port_in(s.1) != .Some(c.port) { out.breaks.push("$root/${s.0} doesn't send to port ${c.port}, where the contract listens: $fix") }
+    }
+    for f in files {
+        if !is_sender_name(f) { continue }
+        let text = std.bytes.to_str(std.sys.Fs.read("$root/$f") ?? []) ?? ""
+        if !is_sender(text) || is_sender_of(text, c) { continue }
+        if is_shared(text) { out.unsure.push("$root/$f, of another integration, keeps its records where those of any other may wait too, so they may reach the wrong one: run `bloodline sender` with the folder of that integration") }
+        if port_in(text) == .Some(c.port) { out.breaks.push("$root/$f, of another integration, sends to port ${c.port} too: give this one a `port` of its own in $dir/contract.json, then `bloodline sender $dir`") }
     }
     out
 }
@@ -156,7 +227,7 @@ fn check_senders(root: str, files: Vec<str>, c: Contract, dir: str) -> Finding n
 fn stale(root: str, files: Vec<str>, c: Contract) -> Vec<Change> needs { std.sys.Fs } {
     let out: Vec<Change> = []
     for s in senders_in(root, files, c) {
-        let own = sender(s.0.ends_with(".py"), c).1
+        let own = sender(s.0.ends_with(".py"), c, is_older(s.1)).1
         if s.1.replace("\r\n", "\n") != own { out.push(renewed((root.clone(), s.0.clone()), s.1, own)) }
     }
     out

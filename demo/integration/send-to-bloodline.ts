@@ -12,14 +12,19 @@ import { basename, join } from "node:path";
 // value, `bloodline sender` brings this up to date.
 const used = {"orderNumber":true,"deliveryMethod":true,"paidAt":true,"deliveryAddress":{"lastName":true,"firstName":true,"company":true,"street":true,"houseNumber":true,"addressLine2":true,"postalCode":true,"city":true,"province":true,"country":true},"customer":{"phone":true,"email":true},"lines":[{"sku":true,"title":true,"quantity":true,"unitWeightGrams":true}],"subtotalCents":true,"discountCents":true,"currency":true,"deliveryNote":true};
 
-const folder = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
+// A folder of its own, since the app may feed other integrations too. Before that one, whatever a sender of an older version, which
+// this one took the place of, left in the folder that all of them shared.
+const older = false;
+const base = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
+const folder = join(base, "storefront-warehouse");
+const folders = older ? [base, folder] : [folder];
 let sending = false;
 let again = false;
 let last = 0;
 const held = new Set<string>();
 const ends = new WeakMap<object, Promise<boolean>>();
 
-/** `trx` is the transaction of Knex or Prisma that saves the record, if there is one: the record goes when that is over, and only if it stays. */
+/** `trx` is the transaction of Knex, Prisma or TypeORM that saves the record, or a repository inside it, if there is one: the record goes when that is over, and only if it stays. */
 export async function sendToBloodline(record: unknown, key: string, trx?: unknown): Promise<void> {
   if (!key || key === "undefined" || key === "null") {
     console.error("Not sent to Bloodline: the record has no id to tell it from the others");
@@ -80,11 +85,23 @@ function plain(): (this: any, name: string, value: unknown) => unknown {
 
 // Whether what a transaction saves stays, once it and those around it are over. Nothing when it's no transaction.
 function stays(trx: any): Promise<boolean> | undefined {
-  return trx ? (staysPrisma(trx) ?? staysKnex(trx)) : undefined;
+  return trx ? (staysPrisma(trx) ?? staysKnex(trx) ?? staysTypeorm(trx)) : undefined;
+}
+
+// After an error that the app passes over, PostgreSQL undoes the whole transaction at its end and still calls it committed. Until then it
+// refuses everything with this code: `ask` is a question to it, right before the end.
+async function isLost(database: unknown, ask: () => Promise<unknown>): Promise<boolean> {
+  if (!/postgres|cockroach/.test(String(database))) return false;
+  try {
+    await ask();
+  } catch (error: any) {
+    return [error?.code, error?.driverError?.code, error?.meta?.code, error?.meta?.driverAdapterError?.cause?.originalCode, error?.message].some((said) => String(said).includes("25P02"));
+  }
+  return false;
 }
 
 type Waiting = { level: number; done: (kept: boolean) => void };
-type Ending = { waiting: Waiting[]; stack: unknown[]; undone?: { scope: unknown; level: number } };
+type Ending = { waiting: Waiting[]; stack: unknown[]; lost: () => Promise<boolean>; undone?: { scope: unknown; level: number } };
 const engines = new WeakMap<object, Map<string, Ending>>();
 let told = false;
 
@@ -108,7 +125,7 @@ function staysPrisma(tx: any): Promise<boolean> | undefined {
     listen(engine, open);
   }
   const stack: unknown[] = scope?.scopeState?.stack ?? [];
-  const ending = open.get(id) ?? { waiting: [], stack };
+  const ending = open.get(id) ?? { waiting: [], stack, lost: () => isLost(tx._activeProvider, () => tx.$queryRawUnsafe("SELECT 1")) };
   open.set(id, ending);
   const level = Math.max(1, stack.indexOf(scope?.scopeId) + 1);
   return new Promise((done) => ending.waiting.push({ level, done }));
@@ -124,10 +141,12 @@ function listen(engine: any, open: Map<string, Ending>): void {
     const scope = ending.stack.at(-1);
     let level = Math.max(1, ending.stack.length);
     let answer: unknown;
+    let lost = false;
     if (action === "rollback") {
       if (ending.undone && ending.undone.scope === scope) level = Math.max(1, ending.undone.level - 1);
       ending.undone = { scope, level };
     } else {
+      if (level === 1 && ending.waiting.length > 0) lost = await ending.lost();
       // When this fails, Prisma undoes the transaction and says so.
       answer = await transaction.call(this, action, headers, info);
     }
@@ -135,7 +154,7 @@ function listen(engine: any, open: Map<string, Ending>): void {
     if (action === "rollback" || level === 1) {
       ending.waiting = ending.waiting.filter((w) => w.level < level);
       if (!ending.waiting.length && level === 1) open.delete(info.id);
-      for (const w of inside) w.done(action !== "rollback");
+      for (const w of inside) w.done(action !== "rollback" && !lost);
     } else for (const w of inside) w.level = level - 1;
     return action === "rollback" ? transaction.call(this, action, headers, info) : answer;
   };
@@ -147,7 +166,13 @@ function staysKnex(trx: any): Promise<boolean> | undefined {
   if (known) return known;
   // Undone without an error, as after a preview, it ends like one that is kept.
   let undone = false;
-  const rollback = trx.rollback;
+  const { commit, rollback } = trx;
+  if (!trx.parentTransaction && typeof commit === "function" && /postgres/.test(trx.client?.dialect)) {
+    trx.commit = async (...value: unknown[]) => {
+      undone = (await isLost(trx.client.dialect, () => trx.raw("SELECT 1"))) || undone;
+      return commit.apply(trx, value);
+    };
+  }
   trx.rollback = (...why: unknown[]) => {
     undone = true;
     return rollback.apply(trx, why);
@@ -156,6 +181,49 @@ function staysKnex(trx: any): Promise<boolean> | undefined {
   const end: Promise<boolean> = trx.executionPromise.then(() => !undone && around, () => false);
   ends.set(trx, end);
   return end;
+}
+
+const runners = new WeakMap<object, Waiting[]>();
+
+// A manager or a repository of TypeORM that stands in a transaction has its query runner, and every end goes through that.
+function staysTypeorm(given: any): Promise<boolean> | undefined {
+  const runner = given.manager?.queryRunner ?? given.queryRunner ?? given;
+  if (!runner.isTransactionActive || typeof runner.commitTransaction !== "function" || typeof runner.rollbackTransaction !== "function") return undefined;
+  // Transactions can stand in each other: the depth says how many are open.
+  const depth = () => Math.max(1, runner.transactionDepth ?? 1);
+  let waiting = runners.get(runner);
+  if (!waiting) {
+    const all: Waiting[] = (waiting = []);
+    runners.set(runner, all);
+    const { commitTransaction, rollbackTransaction, release } = runner;
+    const end = (level: number, kept: boolean) => {
+      for (const w of all.splice(0)) {
+        if (w.level < level) all.push(w);
+        else if (kept && level > 1) all.push({ ...w, level: level - 1 });
+        else w.done(kept);
+      }
+    };
+    runner.commitTransaction = async function (this: unknown, ...how: unknown[]) {
+      const level = depth();
+      const lost = level === 1 && all.length > 0 && (await isLost((runner.dataSource ?? runner.connection)?.options?.type, () => runner.query("SELECT 1")));
+      // When this fails, whoever asked for it undoes the transaction or lets go of the connection.
+      const answer = await commitTransaction.apply(this, how);
+      end(level, !lost);
+      return answer;
+    };
+    runner.rollbackTransaction = async function (this: unknown, ...how: unknown[]) {
+      end(depth(), false);
+      return rollbackTransaction.apply(this, how);
+    };
+    // The database undoes what is still open then. With SQLite all share one connection, which this leaves as it is.
+    runner.release = async function (this: unknown, ...how: unknown[]) {
+      const answer = await release.apply(this, how);
+      if (runner.isReleased) end(1, false);
+      return answer;
+    };
+  }
+  const all = waiting;
+  return new Promise((done) => all.push({ level: depth(), done }));
 }
 
 async function settle(file: string, yes: boolean): Promise<void> {
@@ -171,14 +239,21 @@ async function settle(file: string, yes: boolean): Promise<void> {
 // Records whose transaction was open when the app stopped: nothing here tells whether they were kept.
 async function tellHeld(): Promise<void> {
   const left: string[] = [];
-  for (const name of await readdir(folder).catch(() => [] as string[])) {
-    if (!name.endsWith(".held") || held.has(name)) continue;
-    const from = await stat(join(folder, name)).catch(() => undefined);
-    if (!from || Date.now() - from.mtimeMs < 600_000) continue;
-    held.add(name);
-    left.push(name);
+  for (const where of folders) {
+    for (const name of await readdir(where).catch(() => [] as string[])) {
+      if (!name.endsWith(".held") || held.has(name)) continue;
+      const from = await stat(join(where, name)).catch(() => undefined);
+      if (!from || Date.now() - from.mtimeMs < 600_000) continue;
+      held.add(name);
+      left.push(name);
+    }
   }
-  if (left.length) console.error(`${left.length} records in ${folder} were NOT sent to Bloodline: the app stopped while it was saving them. Where the record is there after all, rename the file to end in .event; delete the others: ${left.slice(0, 5).join(", ")}${left.length > 5 ? " and the rest that end in .held" : ""}`);
+  if (left.length) console.error(`${left.length} records in ${folders.join(" and ")} were NOT sent to Bloodline: the app stopped while it was saving them. Where the record is there after all, rename the file to end in .event; delete the others: ${left.slice(0, 5).join(", ")}${left.length > 5 ? " and the rest that end in .held" : ""}`);
+}
+
+async function waiting(): Promise<string[]> {
+  const all = await Promise.all(folders.map(async (where) => (await readdir(where).catch(() => [] as string[])).filter((name) => /\.(event|json)$/.test(name)).sort().map((name) => join(where, name))));
+  return all.flat();
 }
 
 async function sendWaiting(): Promise<void> {
@@ -188,9 +263,7 @@ async function sendWaiting(): Promise<void> {
   try {
     while (again) {
       again = false;
-      for (const name of (await readdir(folder).catch(() => [])).sort()) {
-        if (!/\.(event|json)$/.test(name)) continue;
-        const file = join(folder, name);
+      for (const file of await waiting()) {
         const { key, version = 0, used, record } = JSON.parse(await readFile(file, "utf8"));
         const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:8787/events", {

@@ -4,10 +4,12 @@ Order -> ShipmentIn
 
 1. Read `contract.json`. Every rule marked `confirm` waits for you: correct it if needed, then `bloodline approve DIR`, with the names of the values or `--all`.
 2. See what a real record becomes, without sending it: `bloodline try DIR record.json`.
-3. Copy `send-to-bloodline.ts` into the source app and call it where the record is complete. It writes the values that the rules use to the folder `bloodline-unsent` and returns; what waits there is sent even after a restart. The place looks like src/orders.ts:62. Check that the record is already saved there:
+3. Copy `send-to-bloodline.ts` into the source app and call it where the record is complete. It writes the values that the rules use to a folder of its own in `bloodline-unsent` and returns; what waits there is sent even after a restart. The place looks like src/orders.ts:62. Check that the record is already saved there:
 
        await onOrderPaid(order);
        await sendToBloodline(order, String(order.id));
+
+   Where another integration's sender has that name already, give this file another one, and import its function under another name.
 
    When a rule in `contract.json` starts to use another value of the record, run `bloodline sender DIR`: it brings this file up to date, here and in the source app.
    If the record can change later, call it again there with the same key. `POST` only creates: for changes, `to` in `contract.json` needs the method `PUT` or `PATCH` and the record's own address, such as `http://host/orders/{reference}`, where `reference` is a value that the rules fill. Until then a change of a delivered record stops, and the window says so.
