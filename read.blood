@@ -2,8 +2,8 @@
 namespace bloodline
 
 /// `ty` is the declared type as space-separated tokens, such as `Address [ ]` or `string | null`.
-/// `doc` is what the code says about the field: its comment, `help_text`, `description` or `.describe()`.
-pub struct Field { name: str, ty: str, file: str, line: u64, doc: str = "", optional: bool = false }
+/// `doc` is what the code says about the field: its comment, `help_text`, `description` or `.describe()`. `example` is a text that the code gives as one.
+pub struct Field { name: str, ty: str, file: str, line: u64, doc: str = "", optional: bool = false, example: str = "" }
 
 /// `from_types` are the declarations this one extends; `alias` is what a `type X = ..` stands for.
 /// `only` lists the inherited fields it keeps, as `'a 'b`, when not all.
@@ -455,7 +455,11 @@ fn ts_class(mut c: Cur, mut app: App, owner: str) -> Vec<Field> {
             let ty = ts_type(mut c, mut app, "$owner.${c.toks[at].text}")
             for k in from..to { if c.word_at(k) is "IsOptional" | "ApiPropertyOptional" { optional = true } }
             optional = optional || c.is(0, "=") || c.given(from, to, "required", "false") || c.given(from, to, "nullable", "true")
-            if !hidden { ts_field(c, ty, from, at, optional, c.described(from, to), mut fields) }
+            if !hidden {
+                let had = fields.len()
+                ts_field(c, ty, from, at, optional, c.described(from, to), mut fields)
+                if fields.len() > had && c.named(from, to, "example") is .Some(k) { fields[had].example = c.text_at(k) }
+            }
         }
         // What is left: a default, or the parameters and the body of a method.
         while c.at < end && !c.is(0, ";") && c.kind() != .Line { c.step() }

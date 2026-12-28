@@ -1,3 +1,4 @@
+/* eslint-disable */
 // Hands a record to Bloodline, which delivers it. Made by `bloodline make`; it needs Node 18 or later and nothing else.
 // The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 // after a restart. Two processes of the same app can share the folder.

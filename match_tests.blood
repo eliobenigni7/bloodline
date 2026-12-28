@@ -81,6 +81,14 @@ test "crm contact to payroll employee" {
         "id=Missing external_source=Missing full_name=Ask=first_name date_of_birth=Ask=birth_date tax_id=Missing external_id=Ask=id state=Ask=status")
 }
 
+test "a record's own name and only address come before those of its lists" {
+    check("name address_line city state postcode country:c contacts[].first_name contacts[].last_name", "Account",
+        "displayName billingAddress1 billingAddress2 billingAddressCity billingAddressState billingAddressPostcode billingAddressCountry billingAddressPhone", "CustomerCreate",
+        "displayName=Ask=name billingAddress1=Ask=address_line billingAddress2=Missing billingAddressCity=Ask=city billingAddressState=Ask=state billingAddressPostcode=Ask=postcode billingAddressCountry=Ask=country billingAddressPhone=Missing")
+    // Someone's whole name isn't put together when it's there.
+    check("customer.firstName customer.lastName customer.displayName", "Invoice", "client_name", "InvoiceCreate", "client_name=Ask=customer.displayName")
+}
+
 test "state is a region next to a city and a status elsewhere" {
     check("site.city site.province phase:c status:c", "Job", "address.town address.state", "VisitCreate", "address.state=Ask=site.province")
     check("city province status:c", "Job", "state:c", "JobUpdate", "state=Ask=status")

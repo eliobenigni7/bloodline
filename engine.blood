@@ -336,7 +336,10 @@ fn header_of(auth: str, key: str) -> Option<(str, str)> {
     for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '-' { return .None } }
     for i in 0..value.len() { if value.byte(i) < 32 || value.byte(i) > 126 { return .None } }
     if name.is_empty() || value.split("{key}").len() != 2 || is_one(std.text.lower(name), "idempotency-key content-type content-length transfer-encoding connection host") { return .None }
-    .Some((name, value.replace("{key}", key)))
+    // Whoever copies a whole header brings its first word along.
+    let before = value.split("{key}")[0].clone()
+    let own = if !before.is_empty() && std.text.lower(key).starts_with(std.text.lower(before)) { key[before.len()..key.len()].trim() } else { key.clone() }
+    .Some((name, value.replace("{key}", own)))
 }
 
 /// The key that the destination asks for, or nothing when it isn't there or can't be one.

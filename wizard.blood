@@ -259,7 +259,7 @@ fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>) -> Rule needs 
     for r in others { if r.status != "empty" && holder(r.to) == holder(old.to) { for f in r.from { likely.push(f.clone()) } } }
     say("")?
     say("${old.to}  ${kind_of(to)}${if old.required { ", required" } else { "" }}")?
-    if !to.doc.is_empty() { say("  ${clean(to.doc, 200)}")? }
+    if !to.doc.is_empty() || !to.example.is_empty() { say("  ${clean(to.doc, 200)}${if to.example.is_empty() { "" } else { "${if to.doc.is_empty() { "" } else { ", " }}such as ${clean(to.example, 60)}" }}")? }
     for i in 0..near.len() { say("    ${i + 1}  ${near[i]}")? }
     loop {
         let said = t.ask("  >")?
@@ -269,11 +269,19 @@ fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>) -> Rule needs 
             for l in p.from.leaves { say("    ${l.path}  ${clean(kind_of(l), 80)}${if l.doc.is_empty() { "" } else { "  ${clean(l.doc, 80)}" }}")? }
             continue
         }
+        // `currency or =EUR`: what goes out when there's none.
+        let none = ""
+        if (try said.find(" or =")) is .Ok(at) {
+            none = said[at + 4..said.len()].clone()
+            said = said[0..at].trim()
+        }
         let k = std.num.parse_u64(said) ?? 0
         try {
+            let usual: Option<Step> = if none.is_empty() { .None } else { .Some(answered_rule(none, old, to, p.from.leaves, p.from.spec, p.to.spec, likely)?.steps[0].clone()) }
             let r = answered_rule(if k > 0 && k <= near.len() { near[k - 1].clone() } else { said }, old, to, p.from.leaves, p.from.spec, p.to.spec, likely)?
             let done = t.cents(t.cases(r, to, p.from.leaves)?, p)?
             if done.has("date") { done = t.zone(done)? }
+            if usual is .Some(s) { done.steps.push(Step { op: "default", arg: s.arg.clone() }) }
             say("  ${done.to}  <-  ${done.plainly()}")?
             return done
         } catch {
@@ -311,6 +319,9 @@ fn Talk.zone(mut t: Talk, r: Rule) -> Rule needs { std.sys.Stdio } fails { std.s
     }
 }
 
+/// Whether a required value comes from one that a record may not have, with nothing to send instead.
+fn may_stop(r: Rule, from: Vec<Leaf>) -> bool { r.required && !r.has("default") && !r.has("const") && r.from.any({ p => from.any({ l => l.path == p && l.optional }) }) }
+
 /// A guess that rests on little: shown, never taken for granted.
 fn is_weak(r: Rule) -> bool { r.why.contains("related:") || r.why.contains("as likely:") || r.why.contains(" as well") || r.from.len() > r.sources().len() }
 
@@ -347,7 +358,7 @@ fn strays(rules: Vec<Rule>) -> Vec<str> {
 }
 
 fn help() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    say("For each, a number or the name of a value will do. Also: a - b, a * b, a + b    =the same text every time    ? to see all values    - for nothing    Enter to go on")?
+    say("For each, a number or the name of a value will do. Also: a - b, a * b, a + b    =the same text every time    a or =text, for when a is empty    ? to see all values    - for nothing    Enter to go on")?
 }
 
 /// The rules after the questions: first what is required and open, then everything on one page to say yes to.
@@ -384,14 +395,21 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool) n
     for r in c.fields { wide = std.num.min(std.num.max(wide, r.to.len()), 40) }
     for i in 0..c.fields.len() {
         let r = c.fields[i]
-        let line = if r.status == "empty" { "${if r.required { "MISSING" } else { "left out" }}${if r.why.is_empty() { "" } else { "  (${clean(r.why, 120)})" }}" } else { "${r.plainly()}${if by_agent && r.status == "confirm" { "  (${clean(r.why, 160)})" } else { "" }}" }
+        let line = if r.status == "empty" { "${if r.required { "MISSING" } else { "left out" }}${if r.why.is_empty() { "" } else { "  (${clean(r.why, 120)})" }}" } else { "${r.plainly()}${if by_agent && r.status == "confirm" { "  (${clean(r.why, 160)})" } else { "" }}${if may_stop(r, p.from.leaves) { "  (when it's empty, nothing is sent: see a or =text)" } else { "" }}" }
         say("${if i < 9 { "  " } else { " " }}${i + 1}  ${r.to}${" ".repeat(wide - std.num.min(r.to.len(), wide))}  $line")?
     }
     let idle = [l.path.clone() for l in p.from.leaves if !c.fields.any({ r => r.from.contains(l.path) })]
     if !idle.is_empty() { say("Not sent: ${clean(std.text.join(idle, ", "), 600)}")? }
+    let warned = false
     loop {
         let said = t.ask("Enter if it's right, or the number of a line to change >")?
-        if said.is_empty() { break }
+        if said.is_empty() {
+            let open = [r.to.clone() for r in c.fields if r.required && r.status == "empty"]
+            if warned || open.is_empty() { break }
+            warned = true
+            say("  Nothing can be sent without ${std.text.join(open, ", ")}: give its number, or Enter again to leave it for later")?
+            continue
+        }
         let k = std.num.parse_u64(said) ?? 0
         if k == 0 || k > c.fields.len() { continue }
         if !told {

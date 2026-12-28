@@ -4,7 +4,8 @@ namespace bloodline
 /// Bloodline delivers at least once: after a crash it may repeat a request whose answer it never saw. The keys are files: Node's own
 /// SQLite is only there from 22.5 on, while a file that only one process can make works everywhere. A folder holds nothing about who
 /// is alive, so a process that works on a key keeps touching its file.
-const ONCE_TS: str = r#"// Carries out each delivery from Bloodline once, even when it is repeated. Made by `bloodline connect`; it needs Node 16 or later and nothing else.
+const ONCE_TS: str = r#"/* eslint-disable */
+// Carries out each delivery from Bloodline once, even when it is repeated. Made by `bloodline connect`; it needs Node 16 or later and nothing else.
 //
 //     app.use(oncePerKey());                     // NestJS with either adapter, Express
 //     app.addHook("onRequest", oncePerKey());    // Fastify

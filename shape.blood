@@ -6,7 +6,7 @@ pub enum Sort { Text, Number, Flag, Moment, Choice, Unknown }
 
 /// One value a type carries, such as `items[].unit_price`.
 /// `optional` holds when the value, or anything above it, may be left out. `choices` are all that a choice may be, or none if they can't be told.
-pub struct Leaf { path: str, sort: Sort, file: str, line: u64, doc: str = "", optional: bool = false, choices: Vec<str> = [] }
+pub struct Leaf { path: str, sort: Sort, file: str, line: u64, doc: str = "", optional: bool = false, choices: Vec<str> = [], example: str = "" }
 
 /// What a type expression comes down to once names, lists and wrappers are followed.
 /// `names` are the declarations it went through; `own` the ones it stands for: not what they are put together from, nor wrappers such as `Maybe<T>`.
@@ -474,7 +474,7 @@ fn walk(app: App, fields: Vec<Field>, path: str, depth: u64, optional: bool, mut
         let inside = !s.fields.is_empty() && depth < 4 && !again
         // `string | Address` can be filled either way, so both are values.
         if !inside || s.sort != .Unknown {
-            out.push(Leaf { path: at.clone(), sort: s.sort, file: f.file.clone(), line: f.line, doc: if f.doc.is_empty() { s.doc.clone() } else { f.doc.clone() }, optional: may_miss, choices: s.choices.clone() })
+            out.push(Leaf { path: at.clone(), sort: s.sort, file: f.file.clone(), line: f.line, doc: if f.doc.is_empty() { s.doc.clone() } else { f.doc.clone() }, optional: may_miss, choices: s.choices.clone(), example: f.example.clone() })
         }
         if inside {
             let before = open.len()

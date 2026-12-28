@@ -223,7 +223,8 @@ fn is_base(u: str) -> bool {
 
 /// Both senders write the record to disk and return: the app never waits for Bloodline, nor fails because it's down. A record that
 /// changes is a file of its own, with a later version, so that no change is lost and the last one wins.
-const SEND_TS: str = r#"// Hands a record to Bloodline, which delivers it. Made by `bloodline make`; it needs Node 18 or later and nothing else.
+const SEND_TS: str = r#"/* eslint-disable */
+// Hands a record to Bloodline, which delivers it. Made by `bloodline make`; it needs Node 18 or later and nothing else.
 // The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 // after a restart. Two processes of the same app can share the folder.
 // Call it again with the same key whenever the record changes.

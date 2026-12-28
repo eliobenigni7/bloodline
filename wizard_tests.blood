@@ -99,12 +99,12 @@ test "stopping halfway keeps the answers, and nothing goes into the apps unseen"
         assert words_for("service")? == "ok always \"FAST\"" && words_for("reference")? == "confirm id" && words_for("value")? == "empty "
         std.sys.Stdio.Capture.clear_stdout()
         // Now the rest: a value left for later, one always the same, a key, and no to the changes.
-        typed(["", "=31/01/2026", "", "https://depot.example.com/", "X-Api-Key", "n"])
+        typed(["", "=31/01/2026", "", "", "https://depot.example.com/", "X-Api-Key", "n"])
         assert guided(("/shop", "/depot"), "/link", Options { })? == ""
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("Going on with /link: Sale to ParcelIn") && !out.contains("What should shop send")
         assert load("/link")?.to == End { app: "/depot", type: "main.py:ParcelIn", method: "POST", url: "https://depot.example.com/parcels", auth: "X-Api-Key: {key}" }
-        assert out.contains("MISSING") && out.contains("! value is required")
+        assert out.contains("MISSING") && out.contains("Nothing can be sent without value: give its number") && out.contains("! value is required")
         assert std.sys.Fs.read("/shop/src/sales.ts")?.to_str()? == SHOP_TS && !std.sys.Fs.exists("/shop/src/send-to-bloodline.ts")?
     }
 }
@@ -166,6 +166,8 @@ test "a file that changes while the person reads isn't written over" {
 
 test "the header of the key" {
     assert header_of("Authorization: Bearer {key}", "s3") == .Some(("Authorization", "Bearer s3"))
+    // The key is the same with the word before it.
+    assert header_of("Authorization: Bearer {key}", "bearer s3") == .Some(("Authorization", "Bearer s3"))
     assert header_of("X-Api-Key:{key}", "s3") == .Some(("X-Api-Key", "s3"))
     for bad in ["", "Authorization", ": {key}", "Bad Name: {key}", "A: b", "A: {key}{key}", "Host: {key}", "Idempotency-Key: {key}", "A: x\r\nB: {key}"] { assert header_of(bad, "s3") is .None }
     provide { std.sys.MemFs } {
@@ -213,6 +215,24 @@ test "with the agent's plan there's only a page to say yes to" {
             assert problems(c).is_empty() && c.to.url == "http://127.0.0.1:8055/v1/parcels"
             assert std.sys.Fs.read("$root/shop/src/sales.ts")?.to_str()?.contains("  await save(sale);\n  await sendToBloodline(sale, String(sale.id));\n")
         }?
+    }
+}
+
+test "a required value that a record may lack is pointed out" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/a/src")?
+        std.sys.Fs.make_dir_all("/b/src")?
+        std.sys.write_text("/a/src/account.ts", "export interface Account { id: string; name: string; currency: string | null }\n")?
+        std.sys.write_text("/b/src/customer.ts", "export class CreateCustomer {\n  @ApiProperty({ description: 'Customer type', example: 'business' })\n  customerType: string;\n  @ApiProperty({ example: 'USD' })\n  currencyCode: string;\n  name: string;\n}\n")?
+        typed(["account", "", "customer", "", "=business", "2", "currency or =", "currency or =USD", ""])
+        let _ = guided(("/a", "/b"), "/link", Options { })?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("  Customer type, such as business\n") && out.contains("  such as USD\n")
+        assert out.contains("currency  (when it's empty, nothing is sent: see a or =text)")
+        assert out.contains("write the value after =")
+        assert words_for("currencyCode")? == "ok currency, or \"USD\" when there's none"
+        let c = Contract { fields: [r.clone() for r in load("/link")?.fields if r.to == "currencyCode"], ..load("/link")? }
+        assert transform(c, std.json.Value.parse("{\"currency\":null}")?)?.encode() == "{\"currencyCode\":\"USD\"}"
     }
 }
 

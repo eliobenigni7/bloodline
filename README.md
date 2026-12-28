@@ -217,13 +217,15 @@ We measured the matching once on four open source apps that weren't used while b
 
 | | Rules only | With the agent (3 runs) |
 |---|---|---|
-| Right source as first proposal | 50 of 78 | 73 to 77 of 78 |
+| Right source as first proposal | 58 of 78 | 73 to 77 of 78 |
 | Matches marked as sure that were right | 8 of 8 | all, 26 to 35 per run |
-| Values without a source left empty | 52 of 68 | 60 to 63 of 68 |
+| Values without a source left empty | 51 of 68 | 60 to 63 of 68 |
 
-The first column is from the current version. The runs with the agent are from an earlier one, when the rules found 51 of 78.
+The runs with the agent are from an earlier version, when the rules found 51 of 78 without having seen these apps. The first column is from the current version, whose rules were since improved on one of the 8, so on apps of your own expect something closer to 51.
 
 `connect` has to offer the right records before anything else. On the same 8 integrations, with a plain word for each record (`order`, `customer`), the right one is among the six it shows every time: first for 4 of 8 records to send, and for 7 of 8 that they become. Without a word it shows none of the records to send, so on a big app type one. From there it asked 0 to 3 questions about required values, 11 in all, and proposed the right endpoint 8 times out of 8. For all 8 it now proposes at least one place to send from, where at first it found none. We tuned it on these same apps, so expect a bit less on yours. `measurements/pick.py` runs it again.
+
+One of the 8 was run for real: Django-CRM with PostgreSQL, sending new accounts to BigCapital with MariaDB, where they become customers. We changed nothing by hand in either app. `connect` took 12 answers, and `customerType` was the one value to look up. Of 113 accounts created while the processes were being killed with `kill -9`, 65 of them with the current rules, all 113 arrived, each once. An account made by converting a lead arrived too. The first attempt took 20 answers and proposed the wrong name, which is what the rules were improved on.
 
 `check` was replayed over the last year of the same four apps, with contracts that use every value of 15 types. In 56 comparisons, three or six months apart, it reported 9 breaks among 3,072 values. We looked each of them up in the code: all were real changes, 3 of them renames whose new name it suggested. One change it couldn't follow came out as `?`. This tells how rarely it's wrong when it speaks, not how much it misses.
 
