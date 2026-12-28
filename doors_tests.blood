@@ -1,0 +1,61 @@
+namespace bloodline
+
+/// The places to sign in to an app of these files, in words.
+fn doors_in(files: Vec<(str, str)>, to: End) -> Vec<Door> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        std.sys.Fs.make_dir_all("/w/${f.0[0..std.text.rfind(f.0, "/") ?? 0]}")?
+        std.sys.write_text("/w/${f.0}", f.1)?
+    }
+    let c = deal([])
+    c.to = End { app: "/w", ..to.clone() }
+    doors_of(read_app("/w")?, c, "http://h")
+}
+
+fn plain_end() -> End { End { app: "", type: "x.py:X", method: "POST", url: "http://h/x" } }
+
+test "a type with a name and a password at an endpoint that lets in" {
+    provide { std.sys.MemFs } {
+        let dto = "export class SignInDto {\n  password: string;\n  email: string;\n  rememberMe?: boolean;\n}\nexport class SignUpDto {\n  password: string;\n  email: string;\n}\nexport class OddDto {\n  password: string;\n  email: string;\n  tenant: string;\n}\n"
+        let ctl = "@Controller('auth')\nexport class AuthController {\n  @Post('signup')\n  up(@Body() dto: SignUpDto) {}\n  @Post('signin')\n  sign(@Body() dto: SignInDto) {}\n  @Post('login')\n  odd(@Body() dto: OddDto) {}\n}\n"
+        let d = doors_in([("src/auth.dto.ts", dto), ("src/auth.controller.ts", ctl), ("src/main.ts", "const app = await NestFactory.create(AppModule);\napp.setGlobalPrefix('api');\n")], plain_end())?
+        assert d.len() == 1 && d[0].said() == "POST /api/auth/signin, with email and password"
+        assert d[0].login == Login { url: "http://h/api/auth/signin", send: "{\"email\":\"{user}\",\"password\":\"{password}\"}" }
+    }
+}
+
+test "what Django REST brings along" {
+    provide { std.sys.MemFs } {
+        let urls = "from rest_framework.authtoken import views\nurlpatterns = [\n    path(\"api/token/\", MyTokenView.as_view()),\n    path(\"api-token-auth/\", views.obtain_auth_token),\n]\n"
+        let d = doors_in([("p/urls.py", urls), ("p/views.py", "class MyTokenView(TokenObtainPairView):\n    pass\n"), ("p/models.py", "class User(AbstractUser):\n    USERNAME_FIELD = \"email\"\n")], plain_end())?
+        assert [x.said() for x in d] == ["POST /api/token/, with email and password", "POST /api-token-auth/, with username and password"]
+        assert d[0].header == "Authorization: Bearer" && d[1].header == "Authorization: Token"
+    }
+}
+
+test "FastAPI's form, and a handler without types" {
+    provide { std.sys.MemFs } {
+        let py = "oauth2 = OAuth2PasswordBearer(tokenUrl=\"v1/token\")\nrouter = APIRouter()\n\n@router.post(\"/token\")\nasync def login(form: Annotated[OAuth2PasswordRequestForm, Depends()]):\n    pass\n"
+        let js = "app.post('/login', (req, res) => {\n  const { user_name, password } = req.body;\n});\napp.post('/token', (req, res) => {\n  res.json({});\n});\n"
+        let d = doors_in([("a/api.py", py), ("b/app.ts", js)], plain_end())?
+        assert [x.said() for x in d] == ["POST /v1/token, with username and password", "POST /login, with user_name and password"]
+        assert d[0].login.send == "grant_type=password&username={user}&password={password}"
+    }
+}
+
+test "a mutation that signs in, from the schema that the record's own is in" {
+    provide { std.sys.MemFs } {
+        let admin = "type Mutation {\n  login(input: LoginInput!, remember: Boolean): LoginResult!\n  add(a: ID!): ID\n  resetPassword(token: String!, password: String!, email: String!): ID\n}\ninput LoginInput { email: String!, password: String!, code: String }\nunion LoginResult = Session | WrongError\ntype Session { user: User, tokens: Tokens, expiresIn: Int }\ntype User { key: String }\ntype Tokens { accessToken: String!, refreshToken: String! }\ntype WrongError { message: String! }\n"
+        let to = End { type: "s/admin/a.graphql:add", url: "http://h/admin", mutation: "mutation { x }", ..plain_end() }
+        let d = doors_in([("s/admin/a.graphql", admin), ("s/shop/b.graphql", "type Mutation { signIn(username: String!, password: String!): String }")], to)?
+        assert d.len() == 1 && d[0].said() == "the mutation login, with email and password" && d[0].login.url == "http://h/admin"
+        let sent = std.json.Value.parse(login_text(d[0].login, "ann", "pw"))?
+        assert sent.get("query")?.as_str() == .Some("mutation (\u{24}input: LoginInput!) { bloodline: login(input: \u{24}input) { __typename ... on Session { tokens { accessToken } expiresIn } ... on WrongError { message } } }")
+        assert sent.get("variables")?.encode() == "{\"input\":{\"email\":\"ann\",\"password\":\"pw\"}}"
+    }
+}
+
+test "what a person types" {
+    assert door_said("POST /login mail pw", "http://h") is .Some(d) && d.login.url == "http://h/login" && d.user == "mail" && d.password == "pw"
+    assert door_said("https://id.example.com/in user pass", "http://h") is .Some(d) && d.login.url == "https://id.example.com/in"
+    for bad in ["", "/login", "/login a", "login a b", "/a/{b} c d", "PUT /login a b"] { assert door_said(bad, "http://h") is .None }
+}

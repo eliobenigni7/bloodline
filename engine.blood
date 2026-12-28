@@ -276,6 +276,7 @@ pub fn problems(c: Contract) -> Vec<str> {
         for name in tops(c.active()) { if !takes(c.to.mutation, name) { out.push("to.mutation has no variable \u{24}$name, which a rule fills") } }
     }
     for r in c.fields { if r.required && r.status != "ok" { out.push("${r.to} is required but its rule is \"${r.status}\", not \"ok\"") } }
+    for w in login_problems(c) { out.push(w.clone()) }
     let rules = c.active()
     if rules.is_empty() { out.push("no rule is \"ok\", so there is nothing to send") }
     for name in holes(c.to.url) { if !rules.any({ r => r.to == name && depth(name) == 0 }) { out.push("to.url needs $name, but no rule that is \"ok\" makes it a single value") } }
@@ -927,7 +928,8 @@ fn after(status: u16, tries: i64) -> Next {
 
 /// `why` is one line for a person. When that leaves out part of what the destination wrote, its own words are on a second one.
 /// `counts` is what the answer comes down to where that isn't its status, else 0: a GraphQL server also says no with 200.
-struct Reached { status: u16, why: str, counts: u16 = 0 }
+/// `who` holds when it's about who asks, not about what.
+struct Reached { status: u16, why: str, counts: u16 = 0, who: bool = false }
 
 /// A longer answer isn't looked into, and of a list of faults only the first ones are told.
 const MAX_ANSWER: u64 = 100000
@@ -939,8 +941,11 @@ fn answered(status: u16, body: Vec<u8>) -> Reached {
     let v: std.json.Value = if body.len() > MAX_ANSWER { .Null } else { std.json.Value.parse(std.text.from_utf8_lossy(body.view_of())) ?? .Null }
     let said = clean(refusal(v, true), 600)
     if said.is_empty() { said = clean(raw, 297) }
-    Reached { status, why: "the destination answered $status${if said.is_empty() { "" } else { ": $said" }}${if said == raw { "" } else { "\n$raw" }}" }
+    Reached { status, why: "the destination answered $status${if said.is_empty() { "" } else { ": $said" }}${if said == raw { "" } else { "\n$raw" }}", who: status is 401 | 403 || is_about_who(graph_code(v)) }
 }
+
+/// Whether an error code of GraphQL says that whoever asks isn't let in.
+fn is_about_who(code: str) -> bool { code is "UNAUTHENTICATED" | "UNAUTHORIZED" | "FORBIDDEN" | "NOT_AUTHENTICATED" | "ACCESS_DENIED" }
 
 /// An answer to a GraphQL request. Those with another status than 2xx are like any other.
 fn answered_graph(status: u16, body: Vec<u8>) -> Reached {
@@ -951,7 +956,7 @@ fn answered_graph(status: u16, body: Vec<u8>) -> Reached {
     let said = clean(graph_refusal(v), 600)
     // What isn't the record's fault may pass, as with 500 and 429 elsewhere.
     let counts: u16 = match graph_code(v) { "INTERNAL_SERVER_ERROR" | "SERVICE_UNAVAILABLE" | "TIMEOUT" => 500, "THROTTLED" | "RATE_LIMITED" | "TOO_MANY_REQUESTS" => 429, _ => 422 }
-    Reached { status, why: "the destination ${if counts == 422 { "refused it" } else { "failed" }}${if said.is_empty() { "" } else { ": $said" }}${if said == raw || raw.is_empty() { "" } else { "\n$raw" }}", counts }
+    Reached { status, why: "the destination ${if counts == 422 { "refused it" } else { "failed" }}${if said.is_empty() { "" } else { ": $said" }}${if said == raw || raw.is_empty() { "" } else { "\n$raw" }}", counts, who: is_about_who(graph_code(v)) }
 }
 
 /// Whether the answer to a mutation says that nothing was made. The guards against repeats have the same rule, so that they don't keep such an answer.
@@ -1093,7 +1098,7 @@ fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys
 }
 
 /// Sends one event and notes what came of it.
-fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.Mutex<Pass>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let tries = j.tries + 1
     let next = Next.Failed
     let got = Reached { status: 0, why: "" }
@@ -1107,9 +1112,12 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>) needs { http.Cl
             got.why = if to.mutation.is_empty() { "this record changed after it was delivered, and POST would make a second one: let contract.json send it with PUT or PATCH to the record's own address" } else { "this record changed after it was delivered, and the mutation would make a second one: change it there by hand" }
             log = "changed after delivery"
         } else {
-            got = send(to, address(to.url, body)?, if to_scope.is_empty() { j.key } else { "$to_scope:${j.key}" }, key_in(std.text.strip_suffix(path, "/events.db") ?? path), body)
+            let dir = std.text.strip_suffix(path, "/events.db") ?? path
+            let own = if to_scope.is_empty() { j.key.clone() } else { "$to_scope:${j.key}" }
+            let there = address(to.url, body)?
+            got = if to.login is .None { send(to, there, own, key_in(dir), body) } else { send_as(door, j.contract, dir, there, own, body) }
             next = after(if got.counts == 0 { got.status } else { got.counts }, tries)
-            log = if got.status == 0 { "no answer" } else { "${got.status}${if got.counts == 0 { "" } else { " but refused" }}" }
+            log = if got.why.starts_with("can't sign in") { "not signed in" } else if got.status == 0 { "no answer" } else { "${got.status}${if got.counts == 0 { "" } else { " but refused" }}" }
         }
     } catch {
         Unfit { to, why } => {
@@ -1238,12 +1246,18 @@ fn sweep(path: str, days: u64, now: i64) -> Swept needs { std.sys.Clock, std.sys
 fn deliver(first: Contract, dir: str, port: u16) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let path = "$dir/events.db"
     let desk = std.sync.Mutex.new(Desk { force: InForce { contract: first.clone() } })
+    let door = std.sync.Mutex.new(Pass { })
+    // Now rather than with the first record, so that whoever just wrote the password sees whether it's right.
+    if first.to.login is .Some(l) {
+        let e = door.with { mut p => p.enter(first, dir) }
+        note("${first.name}: ${if e.token.is_empty() { e.no.why.split("\n")[0].clone() } else { "signed in at ${l.url}" }}")
+    }
     std.tasks.for_n_unordered(MAX_AT_ONCE, MAX_AT_ONCE) { _i =>
         loop {
             let got = desk.with { mut d => try d.take(dir, port) }
             let more = match got {
                 .Ok(.Some(j)) => {
-                    deliver_one(j, path, desk)
+                    deliver_one(j, path, desk, door)
                     desk.with { mut d => d.busy.retain { r => r != j.record } }
                     true
                 }
@@ -1257,6 +1271,7 @@ fn deliver(first: Contract, dir: str, port: u16) needs { http.Client, std.sys.Cl
         }
     }
     let _ = std.sync.Mutex.into_inner(move desk)
+    let _ = std.sync.Mutex.into_inner(move door)
 }
 
 /// The contract that events leave with. `seen` tells the file it comes from, and is `None` when that has to be read again; `said` is
@@ -1303,7 +1318,8 @@ fn usable(dir: str) -> Contract needs { std.sys.Fs } fails { Unusable } {
         std.json.Bad { .. } | std.Malformed { .. } => fail Unusable { why: "$dir/contract.json isn't a contract" }
     }
     let wrong = problems(c)
-    if !c.to.auth.is_empty() && key_in(dir).is_empty() { wrong.push("${c.to.app} wants a key: write it in $dir/key") }
+    let missing = lacks(dir, c)
+    if !missing.is_empty() { wrong.push(missing) }
     if !wrong.is_empty() { fail Unusable { why: std.text.join(wrong, "\n") } }
     c
 }

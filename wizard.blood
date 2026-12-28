@@ -477,9 +477,15 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
     }
     c.to.method = way.method.clone()
     c.to.url = "$at${way.path}"
+    let doors = doors_of(app, c, at)
+    if !doors.is_empty() { say("  $name lets people in at ${doors[0].said()}")? }
     loop {
-        let said = t.ask("Does it want a key? Enter for no, or the header it goes in, such as Authorization: Bearer >")?
+        let said = t.ask("Does it want a key? Enter for no, the header it goes in, such as Authorization: Bearer, or login to sign in with a name and a password >")?
         if said.is_empty() { break }
+        if std.text.lower(said) == "login" {
+            t.login(dir, mut c, doors, at)?
+            break
+        }
         let auth = if said.contains("{key}") { said } else if said.contains(":") { "$said {key}" } else { "$said: {key}" }
         if header_of(auth, "x") is .Some(_) {
             c.to.auth = auth
@@ -489,6 +495,41 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
         say("  the name of a header, then : and what comes before the key")?
     }
     write_contract(dir, c)?
+}
+
+/// Where one signs in, in which header the token goes, and as whom. The name and the password go into the file `key`, nowhere else.
+fn Talk.login(mut t: Talk, dir: str, mut c: Contract, doors: Vec<Door>, base: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let name = short_name(c.to.app)
+    let n = std.num.min(doors.len(), SCREEN)
+    let door: Option<Door> = if n == 1 { .Some(doors[0].clone()) } else { .None }
+    if n > 1 { for i in 0..n { say("  ${i + 1}  ${doors[i].said()}")? } }
+    if n == 1 {
+        let said = t.ask("Enter to sign in there, or another place, such as POST /login email password >")?
+        if !said.is_empty() { door = door_said(said, base) }
+    }
+    while door is .None {
+        let said = t.ask(if n == 0 { "Where does one sign in to $name, and what are the name and the password called there? Such as POST /login email password >" } else { "Where to sign in? Enter for 1, a number, or another place, such as POST /login email password >" })?
+        let k = if said.is_empty() { 1 } else { std.num.parse_u64(said) ?? 0 }
+        door = if k > 0 && k <= n { .Some(doors[k - 1].clone()) } else { door_said(said, base) }
+    }
+    let .Some(d) = door else { return }
+    c.to.login = .Some(d.login.clone())
+    while c.to.auth.is_empty() {
+        let said = t.ask("In which header does the token go? Enter for ${d.header}, or another one >")?
+        let auth = if said.is_empty() { "${d.header} {key}" } else if said.contains("{key}") { said } else if said.contains(":") { "$said {key}" } else { "$said: {key}" }
+        if header_of(auth, "x") is .Some(_) { c.to.auth = auth } else { say("  the name of a header, then : and what comes before the token")? }
+    }
+    let user = t.ask("Who should it sign in as? Enter to write the name and the password in $dir/key yourself, on a line each >")?
+    if user.is_empty() {
+        say("  git leaves $dir/key out")?
+        return
+    }
+    let password = ""
+    while password.is_empty() { password = t.ask("The password, which shows as you type >")? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/key"), .Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$user\n$password\n").view_of())?
+    say("  kept in $dir/key, which git leaves out")?
 }
 
 /// Offers to put the pieces into the apps. True when both ends are done.
@@ -663,7 +704,7 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
             say("It can't start yet. To go on from here, run the same command again.")?
             return ""
         }
-        if !ready || !c.to.auth.is_empty() && key_in(dir).is_empty() {
+        if !ready || !lacks(dir, c).is_empty() {
             say("The integration is in $dir. When that is done: bloodline run $dir")?
             return ""
         }

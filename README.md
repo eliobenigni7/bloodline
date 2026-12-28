@@ -101,7 +101,7 @@ It reads the code of both and asks only what the code doesn't say:
 1. **What to send.** Pick a record from a short list, or type a word such as `order`.
 2. **The values it can't be sure of.** Answer with a number, a name or a small sum. It knows units, dates and lists of choices, so it asks what `standard` becomes and offers `ECO` and `PRI`.
 3. **One page with everything that will be sent**, to correct or accept. What stays out is listed too.
-4. **Where the warehouse answers.** It works out the endpoint, prefixes and versions included, and proposes the address. If the warehouse wants a key, say in which header.
+4. **Where the warehouse answers.** It works out the endpoint, prefixes and versions included, and proposes the address. If the warehouse wants a key, say in which header. If it wants a name and a password, answer `login`: it finds where to sign in.
 5. **The lines that go into your apps.** You see each of them first. If you say no, nothing is touched.
 
 ```
@@ -134,7 +134,7 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 | `once_per_key.py` or `once-per-key.ts` | A guard against duplicates for the destination |
 | `shapes.txt` | What both apps looked like when the rules were made, for [`check`](#when-the-apps-change) |
 | `README.md` | Where each piece goes, for when you'd rather do it by hand |
-| `key` | The destination's key, if it wants one. You write it, and git leaves it out |
+| `key` | The destination's key, or the name and the password to sign in with, if it wants them. Git leaves it out |
 
 **Where it sends from.** It looks for the places where your code saves a new record and puts the line there, after what belongs to the record and before the function returns. If there are several, such as a web page and an API, you choose which ones.
 
@@ -148,6 +148,8 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Prisma, TypeORM, Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along, with Prisma only the values that the rules use. Prisma doesn't say when a transaction ends, so the file listens inside it: that works with versions 4 to 7, and a version where it no longer does is in the app's log. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
 
 **GraphQL.** When the destination has a schema, in `.graphql` files or in its TypeScript, its mutations are offered like any other type: a `Buyer` becomes `createCustomer`, and the values fill `input.firstName` and the rest. `connect` asks at which path GraphQL is answered, since no schema says it, and proposes what it finds in the code. A GraphQL server also says no with status 200. So the request asks for the type of the answer and for `errors`, `userErrors` or `success` where the schema has them, and only the answer that is the record counts as delivered. `EmailInUse` stops the event, and the window says why. An app that keeps its schema only in code, as NestJS, type-graphql, Strawberry and Graphene can, has to write it to a file first: `connect` says how.
+
+**Signing in.** Many apps have no key to give out, only a login. `connect` looks for it in the code: a type with a name and a password at an endpoint such as `/auth/signin`, a GraphQL mutation, the token views of Django REST, FastAPI's form. You confirm the place and give the name and the password once. Bloodline then signs in by itself, keeps the token in memory only, and gets a new one before it runs out, or when the destination stops taking it. The record that was refused for it goes again at once. When signing in itself is refused, `status` says why; that isn't tried again for 5 minutes, or until you change the file `key`, so that the account doesn't get locked. Then `./bloodline retry my-integration` sends what stopped. Give Bloodline an account of its own, with no more rights than it needs.
 
 **More than one destination.** Run `connect` again, from the same app to another one: each integration gets a free port, a waiting folder and a sender of its own, and its line goes beside the first, as `sendToBloodlineShopToCrm(..)` where the name is taken. Records of one never reach the other, and one destination that is down doesn't hold up the rest. `./bloodline run shop-to-warehouse shop-to-crm` runs both in one process.
 
@@ -176,6 +178,15 @@ Approve the rules in the window, or with `./bloodline approve my-integration --a
 The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`, `upper`, `join`, `first_word`, `rest_words`, `date`, `iso_to_unix`, `unix_to_iso`, `scale`, `round`, `fixed`, `add`, `subtract`, `multiply`, `first`, `count` and `sum`. Check the result on a real record with `./bloodline try my-integration record.json`, follow the folder's `README.md`, then `./bloodline run my-integration`.
 
 If the destination wants a key, `to` in `contract.json` says in which header, as in `"auth": "Authorization: Bearer {key}"`. The key stays in the file `key`, never in the contract. It goes only to the address in `to.url`: redirects aren't followed.
+
+With `login`, the header takes the token that signing in gives. `send` is what goes to `url`, as JSON or as a form, with the two lines of the file `key` in the places of `{user}` and `{password}`. Without `{user}` the file has one line, as for a client secret:
+
+```json
+"auth": "Authorization: Bearer {key}",
+"login": {"url": "https://id.example.com/oauth/token", "send": "grant_type=client_credentials&client_id=bloodline&client_secret={password}", "token": ""}
+```
+
+The token is found under the names that apps use, such as `access_token`. When it's somewhere else, say so in `token`, as in `data.session.id` or `header x-auth-token`.
 
 For a GraphQL destination `to` also has `mutation`, the whole request, whose variables the rules fill. The result has to be called `bloodline` in it, and `made` has to be there only when the record was made:
 
@@ -271,7 +282,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - Senders made before each integration had a folder of its own share `bloodline-unsent`, so with two of them in one app records meant for one may reach the other. `check` says so, and `./bloodline sender my-integration`, once for each, puts that right. What waited in the shared folder until then goes to whichever looks first.
 - Integrations are told apart by the name in `contract.json`, which `connect` takes from the folder. Two with the same name in one app count as one.
 - It sends a record when it's created. A later state, such as an order that is placed or paid, needs the line put there by hand.
-- It sends JSON over HTTP in one direction, one event at a time. It can send a fixed key in a header, but not sign in or renew a token. An address can only use values that the record has, not an id that the destination gave out.
+- It sends JSON over HTTP in one direction, one event at a time. It can send a key, or the token of a login, in one header. It can't sign in with a second step, a cookie or a single sign-on page, and an app that wants another header besides the token, such as BigCapital with `organization-id`, needs a key of its own. An address can only use values that the record has, not an id that the destination gave out.
 - It finds single records that are saved, not lists (`bulk_create`, `insertMany`, `insert(rows)`), those made inside `Promise.all([..])`, or triggers. What it adds has to be read before you say yes: a place that it finds may be one of several, or save the record before it's finished.
 - With Mongoose, Sequelize and Drizzle it doesn't wait for a transaction to end: `connect` says when a save is inside one, and the record has gone even if that is undone. With TypeORM it waits when the save goes through the transaction's manager or repository, or in a file that uses `@Transactional()`. Where a method of your own hides that, hand it to the line as the third argument.
 - The values that the rules use wait in a folder of the integration's own, inside `bloodline-unsent` of the source app, until Bloodline has them, readable by whoever can read that folder. Senders made before this version write and send the whole record: `./bloodline sender my-integration` replaces them. What such a sender has already put in the queue stays whole, until 30 days after its delivery or, for an event that stopped, until you decide about it.
@@ -310,7 +321,7 @@ blood lint
 
 CI runs these and all the demos below. `python demo/test-django.py` connects a small Django app and checks what it sends (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 

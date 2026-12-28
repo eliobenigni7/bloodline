@@ -1,0 +1,77 @@
+namespace bloodline
+
+const FORM: Login = Login { url: "https://a.example.com/token", send: "username={user}&password={password}" }
+const JSON_LOGIN: Login = Login { url: "https://a.example.com/login", send: "{\"email\":\"{user}\",\"password\":\"{password}\"}" }
+
+/// The token in the answer `body`, or why there's none.
+fn got_token(body: str, headers: Vec<(str, str)>, place: str) -> str {
+    let (t, life, no) = token_in(200, headers, std.bytes.of_str(body), place)
+    if t.is_empty() { "no: ${no.why}" } else if life == 0 { t } else { "$t for $life" }
+}
+
+test "the name and the password go into the request as what they are" {
+    assert login_text(JSON_LOGIN, "a\"{password}", "p\\{user}") == "{\"email\":\"a\\\"{password}\",\"password\":\"p\\\\{user}\"}"
+    assert login_text(FORM, "a b", "&=è") == "username=a%20b&password=%26%3D%C3%A8"
+}
+
+test "the password isn't told, however the destination writes it" {
+    assert hushed("no p&\"q, p%26%22q or p&\\\"q", JSON_LOGIN, "p&\"q") == "no ***, *** or ***"
+}
+
+test "the token is found under the names that apps use" {
+    assert got_token("{\"access_token\":\"T\",\"expires_in\":3600,\"refresh_token\":\"R\"}", [], "") == "T for 3600"
+    assert got_token("{\"refresh\":\"R\",\"access\":\"T\"}", [], "") == "T"
+    assert got_token("{\"key\":\"T\"}", [], "") == "T" && got_token("\"T\"", [], "") == "T"
+    assert got_token("{\"user\":{\"token\":\"U\",\"key\":\"K\"},\"data\":{\"tokens\":{\"accessToken\":\"T\"}}}", [], "") == "T"
+    assert got_token("{\"id\":1}", [("vendure-auth-token", "T")], "") == "T"
+    assert got_token("{\"id\":1,\"token\":\"A\"}", [("x-own", "T")], "header X-Own") == "T"
+    assert got_token("{\"a\":{\"b\":\"T\"},\"token\":\"A\"}", [], "a.b") == "T"
+    // exp - iat = 900
+    assert got_token("{\"token\":\"e30.eyJleHAiOjE5MDAsImlhdCI6MTAwMH0.x\"}", [], "") == "e30.eyJleHAiOjE5MDAsImlhdCI6MTAwMH0.x for 900"
+}
+
+test "an answer without a token says what it has, never the values" {
+    let second = got_token("{\"two_factor_required\":true,\"challenge_token\":\"C\"}", [], "")
+    assert second.starts_with("no: there's no token in the answer, which has two_factor_required, challenge_token.") && !second.contains("\"C\"")
+    assert got_token("{\"challenge\":{\"token\":\"C\"}}", [], "").starts_with("no: ")
+    assert got_token("{\"token\":\"a\\nb\"}", [], "").starts_with("no: ") && got_token("<html>", [], "").contains("no names at all")
+    assert got_token("{\"data\":{\"bloodline\":{\"__typename\":\"InvalidCredentialsError\",\"message\":\"wrong\"}}}", [("x-auth-token", "T")], "") == "no: the destination refused it: InvalidCredentialsError: wrong"
+    assert got_token("{\"errors\":[{\"message\":\"wrong\"}],\"data\":null}", [("x-auth-token", "T")], "") == "no: the destination refused it: wrong"
+}
+
+test "which refusals need a person" {
+    for s in [400u16, 401, 403, 404, 422] { assert not_in(s, []).counts == 401 }
+    for s in [429u16, 500, 503] { assert not_in(s, []).counts == s }
+    assert answered(401, []).who && answered(403, []).who && !answered(422, []).who
+    assert answered_graph(200, std.bytes.of_str("{\"errors\":[{\"message\":\"x\",\"extensions\":{\"code\":\"UNAUTHENTICATED\"}}]}")).who
+}
+
+test "the file with the name and the password" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        for t in ["ann\n p w \n", "\u{feff}ann\r\n p w \r\n\r\n", " ann \n p w "] {
+            std.sys.write_text("/l/key", t)?
+            assert login_in("/l", FORM) == ("ann", " p w ")
+        }
+        let c = deal([rule("a", "a", [])])
+        c.to.login = .Some(FORM.clone())
+        for t in ["", "ann", "ann\n", "a\nb\nc", "a\n\tb"] {
+            std.sys.write_text("/l/key", t)?
+            assert login_in("/l", FORM).1.is_empty() && lacks("/l", c).contains("a name and a password")
+        }
+        std.sys.write_text("/l/key", "only\n")?
+        assert login_in("/l", Login { send: "client_secret={password}", ..FORM.clone() }) == ("", "only")
+    }
+}
+
+test "problems of a contract that signs in" {
+    let c = deal([rule("a", "a", [])])
+    c.to.login = .Some(JSON_LOGIN.clone())
+    assert problems(c).len() == 1 && problems(c)[0].starts_with("to.auth must say")
+    c.to.auth = "Authorization: Bearer {key}"
+    assert problems(c).is_empty()
+    for bad in [Login { url: "/login", ..JSON_LOGIN.clone() }, Login { url: "http://a/{x}", ..JSON_LOGIN.clone() }, Login { send: "{\"a\":\"{user}\"}", ..JSON_LOGIN.clone() }, Login { send: "{\"a\":{password}}", ..JSON_LOGIN.clone() }] {
+        c.to.login = .Some(bad.clone())
+        assert problems(c).len() == 1
+    }
+}

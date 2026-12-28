@@ -280,3 +280,21 @@ test "a mutation is made with the values, and its path is asked for" {
         assert out.contains("Filed or Queued. Which means that the record was made?") && out.contains("Only the answer Queued counts as made. Filed, Refusal stop the record")
     }
 }
+
+test "signing in is asked for once, and only the file `key` has the password" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/link")?
+        std.sys.Fs.make_dir_all("/depot")?
+        std.sys.write_text("/depot/main.py", DEPOT_PY)?
+        let c = port_only()
+        c.to = End { app: "/depot", type: "main.py:ParcelIn", method: "POST", url: "/parcels" }
+        typed(["", "login", "nonsense", "/enter mail pw", "X-Session", "ann", "", "p w"])
+        let t = Talk { }
+        t.address("/link", mut c, read_app("/depot")?, "")?
+        assert c.to.auth == "X-Session: {key}"
+        assert c.to.login == .Some(Login { url: "http://127.0.0.1:8055/enter", send: "{\"mail\":\"{user}\",\"pw\":\"{password}\"}" })
+        assert std.sys.Fs.read_text("/link/key")? == "ann\np w\n"
+        assert !std.sys.Fs.read_text("/link/contract.json")?.contains("p w") && load("/link")?.to == c.to
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("p w")
+    }
+}

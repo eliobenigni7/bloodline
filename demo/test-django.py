@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory() as dir:
                 # As if the rules used the tags and the total too: what a transaction adds later shows in them.
                 used = {**json.loads(sender.split("json.loads(r'")[1].split("')")[0]), "total": True, "tags": True}
                 before, after = sender.split("json.loads(r'")[0], sender.split("json.loads(r'")[1].split("')", 1)[1]
-                file.write_text(f"{before}json.loads(r'{json.dumps(used)}'){after}".replace("127.0.0.1:8787", f"127.0.0.1:{listener.server_port}"))
+                file.write_text(f"{before}json.loads(r'{json.dumps(used)}'){after}".replace(f"127.0.0.1:{json.loads((root / 'link/contract.json').read_text())['port']}", f"127.0.0.1:{listener.server_port}"))
         elif line.startswith("  ") and not line.startswith("    "):
             file = None
         elif file and " + " in f"{line} ":
