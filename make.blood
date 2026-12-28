@@ -248,6 +248,7 @@ const folder = join(base, "%FOLDER%");
 const folders = older ? [base, folder] : [folder];
 let sending = false;
 let again = false;
+let astray = false;
 let last = 0;
 const held = new Set<string>();
 const ends = new WeakMap<object, Promise<boolean>>();
@@ -503,12 +504,18 @@ async function sendWaiting(): Promise<void> {
         const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:%PORT%/events", {
           method: "POST",
-          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(change ? { "bloodline-change": "1" } : {}), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
+          headers: { "content-type": "application/json", "bloodline-for": "%FOLDER%", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(change ? { "bloodline-change": "1" } : {}), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
           body: JSON.stringify(record),
           signal: AbortSignal.timeout(5000),
         });
         if (answer.ok) {
+          astray = false;
           await rm(file, { force: true });
+        } else if (answer.status === 421) {
+          // Another integration has the port: what is meant for this one waits here.
+          if (!astray) console.error(`Not sent to Bloodline yet: ${await answer.text()}`);
+          astray = true;
+          return;
         } else if (answer.status < 500) {
           console.error(`Bloodline refused ${key}: ${answer.status} ${await answer.text()}`);
           await rename(file, `${file}.refused`);
@@ -555,6 +562,7 @@ FOLDER = os.path.join(_BASE, "%FOLDER%")
 _wake = threading.Event()
 _lock = threading.Lock()
 _last = 0
+_astray = False
 
 
 def send_to_bloodline(record, key, serializer=None, context=None, change=False):
@@ -631,6 +639,7 @@ def _waiting():
 
 
 def _send_waiting():
+    global _astray
     for file in _waiting():
         with open(file, encoding="utf-8") as text:
             event = json.load(text)
@@ -640,6 +649,7 @@ def _send_waiting():
             data=json.dumps(event["record"]).encode(),
             headers={
                 "content-type": "application/json",
+                "bloodline-for": "%FOLDER%",
                 "idempotency-key": urllib.parse.quote(event["key"], safe=""),
                 "bloodline-version": str(event.get("version", 0)),
                 **({"bloodline-change": "1"} if event.get("change") else {}),
@@ -649,8 +659,15 @@ def _send_waiting():
         )
         try:
             urllib.request.urlopen(request, timeout=5).close()
+            _astray = False
             os.remove(file)
         except urllib.error.HTTPError as answer:
+            if answer.code == 421:
+                # Another integration has the port: what is meant for this one waits here.
+                if not _astray:
+                    logging.error("Not sent to Bloodline yet: %s", answer.read(300).decode())
+                _astray = True
+                return
             if answer.code >= 500:
                 return
             logging.error("Bloodline refused %s: %s %s", event["key"], answer.code, answer.read(300))

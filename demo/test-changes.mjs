@@ -223,6 +223,19 @@ try {
   await until('made after all', async () => (await parcel('12'))?.[1].city === 'Bari');
   assert.equal((await counts()).failed, 0);
   said('one that was refused is made when a change puts it right');
+
+  await stop(b);
+  mkdirSync(join(work, 'other'));
+  writeFileSync(join(work, 'other/contract.json'), JSON.stringify({ ...contract(), name: 'other' }));
+  const other = run(exe, ['run', 'other'], '.');
+  await until('the other', counts);
+  await does('createOrder', order('13'));
+  await until('told in the log of the shop', () => log.includes('is answered by the integration other, not by link'));
+  assert.deepEqual(await counts(), { pending: 0, sent: 0, failed: 0 });
+  await stop(other);
+  b = await bloodline();
+  await until('delivered', () => parcel('13'));
+  said('another integration that answers on the same port refuses the order, which waits for its own');
 } finally {
   await Promise.all([...running].map(stop));
   rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

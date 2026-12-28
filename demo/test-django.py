@@ -99,11 +99,18 @@ urlpatterns = [path("api/", include(router.urls)), path("checkout/", views.Check
 }
 came = {}
 changed = []
+astray = []
 
 
 class Bloodline(BaseHTTPRequestHandler):
     def do_POST(self):
         record = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if astray and len(astray) < 3:
+            # As another integration on this port does, twice.
+            astray.append(self.headers["bloodline-for"])
+            self.send_response(421)
+            self.end_headers()
+            return
         if self.headers["bloodline-change"]:
             changed.append((self.headers["idempotency-key"], record))
         else:
@@ -121,8 +128,8 @@ def check(what, true):
         sys.exit(1)
 
 
-def wait_for(n, what=came):
-    end = time.time() + 10
+def wait_for(n, what=came, most=10):
+    end = time.time() + most
     while len(what) < n and time.time() < end:
         time.sleep(0.02)
 
@@ -207,3 +214,8 @@ with tempfile.TemporaryDirectory() as dir:
     web.post(f"/discount/{done.json()['id']}/", {"total": "2.00"}, content_type="application/json")
     wait_for(2, changed)
     check("a change by the framework and one by hand are sent once each, as changes", [(k, r["total"]) for k, r in changed] == [(whole["id"], "8.00"), (done.json()["id"], "2.00")] and len(came) == 2)
+
+    astray.append("")
+    web.post("/api/orders/", {"code": "A4", "total": "1.00"}, content_type="application/json")
+    wait_for(3, came, 20)
+    check("one that another integration on the port refuses waits, and is sent again", astray == ["", "link", "link"] and len(came) == 3)

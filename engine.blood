@@ -903,7 +903,12 @@ layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.
         if host != "127.0.0.1:$port" && host != "localhost:$port" { return http.Response.text(403, "wrong Host") }
         try {
             match req.route_id {
-                1 => receive("$dir/events.db", req)?
+                1 => {
+                    // Two integrations on one port: whoever answers there must not take what is meant for the other. Older senders don't say.
+                    let meant = req.header("Bloodline-For") ?? ""
+                    if !meant.is_empty() && meant != slug(name) { return http.Response.text(421, "port $port is answered by the integration ${slug(name)}, not by $meant") }
+                    receive("$dir/events.db", req)?
+                }
                 2 => {
                     let q = queue("$dir/events.db", "'pending', 'sent', 'failed'")?
                     http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), counts: q.counts, latest: q.latest.clone() })
