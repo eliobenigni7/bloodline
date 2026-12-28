@@ -29,7 +29,7 @@ test "the ways to save in TypeScript" {
             ["-5    return this.prisma.order.create({", "6    const order = await this.prisma.order.create({", "9    await sendToBloodline(order, String(order.id));", "10    return order;"]
         // Objection inside a transaction, as late as it can be.
         let objection = "export class A {\n  createOrder = async (dto) => {\n    return this.uow.withTransaction<number>(async (trx) => {\n      const row = await this.orderModel()\n        .query(trx)\n        .insertAndFetch({ ...dto });\n      if (dto.tags) {\n        await this.tag(row, dto.tags.map((t) => { return t.id; }));\n      }\n      return row.id;\n    }, trx);\n  };\n}\n"
-        assert added(ts_with(objection), "Order")? == ["13      await sendToBloodline(row, String(row.id));"]
+        assert added(ts_with(objection), "Order")? == ["13      await sendToBloodline(row, String(row.id), trx);"]
         // TypeORM completes what it's given; Mongoose and Sequelize save themselves.
         assert added(ts_with("export async function add(order: Order) {\n  await this.ordersRepository.save(order);\n}\n"), "Order")? == ["6  await sendToBloodline(order, String(order.id));"]
         assert added(ts_with("async function add(dto) {\n  const order = new OrderModel(dto);\n  await order.save();\n  if (dto.x) return;\n  await more(order);\n}\n"), "Order")? == ["7  await sendToBloodline(order, String(order.id));"]
@@ -224,5 +224,29 @@ test "half a file ends too" {
         let rows = p.rows()
         for r in 0..rows.len() { let _ = p.py_gap(rows, r, ["order"]) }
         assert alchemy_saves(kin, "a.py", src).is_empty()
+    }
+}
+
+test "relations of an Objection model are read along with the record" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/src")?
+        std.sys.write_text("/r/src/order.dto.ts", "export class OrderResponseDto {\n  id: string;\n  total: number;\n  buyer: { name: string };\n  shop: { name: string };\n}\n")?
+        std.sys.write_text("/r/src/Order.ts", "export class Order extends Model {\n  id: string;\n  total: number;\n  static get relationMappings() {\n    return {\n      buyer: {\n        relation: Model.BelongsToOneRelation,\n      },\n    };\n  }\n}\n")?
+        std.sys.write_text("/r/src/orders.service.ts", "import { Order } from './Order';\n\nexport async function add(dto, trx) {\n  const order = await Order.query(trx).insertAndFetch(dto);\n  return order.id;\n}\n")?
+        let app = read_app("/r")?
+        let from = side_of(app, "/r", "OrderResponseDto")
+        let site = places(app, from)[0].clone()
+        let rule = Rule { to: "a", status: "ok", required: false, kind: "text", from: ["buyer.name", "total"] }
+        let c = Contract { name: "x", from: End { app: "/r", type: from.spec.clone() }, to: End { app: "", type: "" }, fields: [rule.clone(), Rule { from: ["shop.name"], ..rule.clone() }] }
+        let lost = not_saved(app, from, c, site)
+        assert lost == ["buyer", "shop"]
+        let read = with_relations(app, from, site, lost)
+        assert read.lines == ["  await sendToBloodline(", "    order.$$clone().$$fetchGraph('buyer', { transaction: trx }),", "    String(order.id),", "    trx,", "  );"]
+        // Written once, it's found again.
+        let more = sending(app, "/r", [read.clone()], 8787) ?? []
+        for m in more { if m.path.ends_with("orders.service.ts") { std.sys.write_text("/r/src/orders.service.ts", m.new)? } }
+        assert std.sys.Fs.read("/r/src/orders.service.ts")?.to_str()?.split("sendToBloodline(").len() == 2
+        let k = Code.new(std.sys.Fs.read("/r/src/orders.service.ts")?.to_str()?, "src/orders.service.ts")
+        assert k.sends(5, "order")
     }
 }

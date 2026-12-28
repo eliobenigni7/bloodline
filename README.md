@@ -144,7 +144,7 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 | TypeScript | `create`, `save` and `insert` of Prisma, TypeORM, Mongoose, Sequelize, Objection, Drizzle and repositories of your own, if statements end in `;` |
 | All | A function such as `createOrder` that says in its signature that it gives back an `Order` |
 
-With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. In TypeScript the line can't know that: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
+With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
 
 ### In a script, or by hand
 
@@ -217,15 +217,17 @@ We measured the matching once on four open source apps that weren't used while b
 
 | | Rules only | With the agent (3 runs) |
 |---|---|---|
-| Right source as first proposal | 58 of 78 | 73 to 77 of 78 |
+| Right source as first proposal | 64 of 78 | 73 to 77 of 78 |
 | Matches marked as sure that were right | 8 of 8 | all, 26 to 35 per run |
 | Values without a source left empty | 51 of 68 | 60 to 63 of 68 |
 
-The runs with the agent are from an earlier version, when the rules found 51 of 78 without having seen these apps. The first column is from the current version, whose rules were since improved on one of the 8, so on apps of your own expect something closer to 51.
+The runs with the agent are from an earlier version, when the rules found 51 of 78 without having seen these apps. The first column is from the current version, whose rules were since improved on two of the 8, so on apps of your own expect something closer to 51.
 
-`connect` has to offer the right records before anything else. On the same 8 integrations, with a plain word for each record (`order`, `customer`), the right one is among the six it shows every time: first for 4 of 8 records to send, and for 7 of 8 that they become. Without a word it shows none of the records to send, so on a big app type one. From there it asked 0 to 3 questions about required values, 11 in all, and proposed the right endpoint 8 times out of 8. For all 8 it now proposes at least one place to send from, where at first it found none. We tuned it on these same apps, so expect a bit less on yours. `measurements/pick.py` runs it again.
+`connect` has to offer the right records before anything else. On the same 8 integrations, with a plain word for each record (`order`, `customer`), the right one is among the six it shows every time: first for 7 of 8 records to send, and for 7 of 8 that they become. Without a word it shows none of the records to send, so on a big app type one. From there it asked 0 to 3 questions about required values, 11 in all, and proposed the right endpoint 8 times out of 8. For all 8 it now proposes at least one place to send from, where at first it found none. We tuned it on these same apps, so expect a bit less on yours. `measurements/pick.py` runs it again.
 
-One of the 8 was run for real: Django-CRM with PostgreSQL, sending new accounts to BigCapital with MariaDB, where they become customers. We changed nothing by hand in either app. `connect` took 12 answers, and `customerType` was the one value to look up. Of 113 accounts created while the processes were being killed with `kill -9`, 65 of them with the current rules, all 113 arrived, each once. An account made by converting a lead arrived too. The first attempt took 20 answers and proposed the wrong name, which is what the rules were improved on.
+Two of the 8 were run for real, with both apps up. The first is Django-CRM with PostgreSQL, sending new accounts to BigCapital with MariaDB, where they become customers. We changed nothing by hand in either app. `connect` took 12 answers, and `customerType` was the one value to look up. Of 113 accounts created while the processes were being killed with `kill -9`, 65 of them with the current rules, all 113 arrived, each once. An account made by converting a lead arrived too. The first attempt took 20 answers and proposed the wrong name, which is what the rules were improved on.
+
+The second is the way back: new items of BigCapital become products of Django-CRM, with 8 answers and no value to look up. In the last run 335 items were created, 200 of them in one import, while the processes were being killed; all 335 arrived, each once. An import cut off halfway sent nothing, and neither did a preview, which BigCapital saves and then undoes. When the CRM is killed in the middle of a request, Bloodline can't tell whether the record was made: it stops that event with a 409 and says how to go on. That was 3 of 476 deliveries, and one of them needed sending again.
 
 `check` was replayed over the last year of the same four apps, with contracts that use every value of 15 types. In 56 comparisons, three or six months apart, it reported 9 breaks among 3,072 values. We looked each of them up in the code: all were real changes, 3 of them renames whose new name it suggested. One change it couldn't follow came out as `?`. This tells how rarely it's wrong when it speaks, not how much it misses.
 

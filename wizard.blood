@@ -529,10 +529,16 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         }
     }
     if !sites.is_empty() { for s in all_sites { if !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line} saves a new $name too, and nothing sends that one: ${s.bad}.")? } } }
+    // Values that hang from the record and aren't there when it's saved.
+    let lost: Vec<str> = []
+    for i in 0..at.len() {
+        let gone = not_saved(from_app, from, c, at[i])
+        at[i] = with_relations(from_app, from, at[i], gone)
+        for w in gone { if !at[i].lines.any({ l => l.contains("fetchGraph(") && l.contains(w) }) && !lost.contains(w) { lost.push(w.clone()) } }
+    }
     if !at.is_empty() { send = sending(from_app, c.from.app, at, c.port) }
     if send is .Some(_) {
         for s in at { if !s.note.is_empty() || !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line}: ${if s.bad.is_empty() { s.note } else { s.bad }}")? } }
-        let lost = not_saved(from_app, from, c, at[0])
         if !lost.is_empty() { say("? What is saved there may lack ${std.text.join(lost, ", ")}, which $name has and the rules use: check, or add it to the record.")? }
     }
     let guard = guarding(c.to.app, to_app)

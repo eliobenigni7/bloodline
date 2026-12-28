@@ -106,10 +106,14 @@ class Turn:
         self.lock = lock
         row = find(lock.db, self.id)
         if row:
-            return again(row[0]) if row[0] else HttpResponse("stopped halfway through this key: check whether the record exists", status=409, content_type="text/plain")
+            return again(row[0]) if row[0] else self.halfway()
         change(db, f"insert into {TABLE} (id) values (%s)", self.id)
         self.running = True
         return None
+
+    def halfway(self):
+        text = f"stopped halfway through this key: check whether the record exists, and if it doesn't, delete from {TABLE} where id = '{self.id}' and send it again"
+        return HttpResponse(text, status=409, content_type="text/plain")
 
     def end(self, answer, body):
         if not is_success(answer):

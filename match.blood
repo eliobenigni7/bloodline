@@ -179,6 +179,7 @@ order invoice pay transaction checkout
 invoice bill
 bill customer payer
 location address warehouse store city
+sku code barcode
 address street
 event appointment session
 ticket task issue case
@@ -262,6 +263,12 @@ createdate=create at
 birthdate=birth
 streetaddress=street
 ship from=sender
+sell price=price
+selling price=price
+default price=price
+sell description=description
+purchase price=cost
+cost price=cost
 item item=item
 job title=jobtitle
 house number=street number
@@ -875,15 +882,22 @@ fn judge(lex: Lexicon, d: Seen, s: Seen) -> Fit {
     if clash(lex, dm, if s.parents.is_empty() { sm } else { sf }) && clash(lex, sm, if d.parents.is_empty() { dm } else { df }) { v *= 0.7 }
     // The only address of a record is its billing address too, and each part of it goes the same way.
     if s.parents.is_empty() && is_whole_address(s.leaf.words, dw) { v = std.num.max(v, 0.5) }
+    // A text called `category` is what the source's category is called.
+    let called = d.sort == .Text && s.sort == .Text && s.leaf.words == ["name"] && !s.parents.is_empty() && !dw.is_empty() && same_words(s.parents[s.parents.len() - 1], dw) && s.depth <= d.depth
+    if called { v = std.num.max(v, 0.75) }
     if last_name(d.path) == last_name(s.path) { v *= 1.06 }
     if s.avoid { v *= 0.9 }
     if halves { v *= if s.leaf.words.contains("last") { 0.89 } else { 0.9 } }
     // Someone whose whole name is there too needs no putting together.
     if halves && s.whole && (s.leaf.words.contains("first") || s.leaf.words.contains("last")) { v *= 0.7 }
-    let why = if halves { if sw.len() < s.leaf.words.len() { "join first and last name" } else { "split the full name" } } else { explain(lex, d, s) }
+    let why = if halves { if sw.len() < s.leaf.words.len() { "join first and last name" } else { "split the full name" } } else if called { "its name" } else { explain(lex, d, s) }
     if said > 0 {
         v += 0.05
-        why.push("; comment mentions it")
+        // `code`, described as "The item code/SKU", for a `sku`.
+        if s.parents.is_empty() && !without(dw, sw).is_empty() && mentions(s.doc, d.leaf.words) > 0 && best(lex, dw[0], sw) > 0.0 && dw.len() == 1 && sw.len() == 1 {
+            v = std.num.max(v, 0.6)
+            why = "described as ${std.text.join(d.leaf.raw, " ")}"
+        } else { why.push("; comment mentions it") }
     }
     Fit { score: v, sure: true, why }
 }

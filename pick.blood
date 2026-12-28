@@ -93,7 +93,11 @@ fn role(spec: str, name: str, out: bool, word: str) -> f64 {
         if any_of(ws, "edit update patch delete response read out filter query params list bulk") { score -= 0.3 }
     }
     // Words beyond the one asked for make it something more particular.
-    if !asked.is_empty() { for w in words_of(Lexicon.new(), name).words { if !is_role(w) && !asked.contains(w) { score -= 0.12 } } }
+    if !asked.is_empty() {
+        let more = [w.clone() for w in words_of(Lexicon.new(), name).words if !is_role(w) && !asked.contains(w)]
+        score -= 0.12 * more.len().to_f64()
+        if out && more.is_empty() { score += 0.3 }
+    }
     score
 }
 

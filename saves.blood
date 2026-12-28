@@ -5,8 +5,9 @@ namespace bloodline
 /// A place to send from. `saved` is the statement that saves, as a person would look for it.
 /// `lines` go before line `before`; without them the call goes next to `emit.line`. `swap` is what the line above them becomes.
 /// `note` is what a person should know about it, `bad` why it wouldn't work.
+/// `trx` is the Objection transaction that it saves in.
 /// `clear` is false when something else than the app's own database may be meant; `typed` is the type that the code gives the record.
-struct Site { emit: Emit, saved: str = "", before: u64 = 0, lines: Vec<str> = [], swap: Option<(u64, str)> = .None, note: str = "", bad: str = "", clear: bool = true, typed: str = "" }
+struct Site { emit: Emit, saved: str = "", before: u64 = 0, lines: Vec<str> = [], swap: Option<(u64, str)> = .None, note: str = "", bad: str = "", clear: bool = true, typed: str = "", trx: str = "" }
 
 /// Functions named so change or remove a record that is already there.
 const CHANGERS: str = "update edit change patch put modify delete remove destroy cancel archive restore set mark sync merge seed replace toggle rename move partial get find load"
@@ -942,10 +943,13 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
         if around is "execute" | "handle" | "run" && verb_of(k.class_around(from)) is "promote" | "copy" | "clone" { continue }
         for j in i..end { if c.word_at(j) is "session" | "trx" | "tx" | "queryRunner" { trade = true } }
         if saver == "save" && !record.is_empty() && k.is_found(from, if first.is_empty() { record } else { first }) { continue }
+        // `.query(trx)` of Objection: the sender waits for that transaction to end.
+        let trx = ""
+        for j in from..i { if k.up[j] == k.up[i] && c.at_is(j, "query") && c.at_is(j + 1, "(") && !c.word_at(j + 2).is_empty() && c.at_is(j + 3, ")") { trx = c.word_at(j + 2).clone() } }
         let line = c.toks[from].line
         let pad = indent_of(line_of(lines, line))
         let e = Emit { file: file.clone(), line, quote: line_of(lines, line).trim(), record: record.clone(), key: "$record.${k.id_of(record, key)}" }
-        let s = Site { saved: e.quote.clone(), emit: e.clone(), typed: typed.clone(), note: if trade { "it's inside a transaction: if that is undone at its very end, the record has gone all the same" } else { "" } }
+        let s = Site { saved: e.quote.clone(), emit: e.clone(), typed: typed.clone(), trx: trx.clone(), note: if trade && trx.is_empty() { "it's inside a transaction: if that is undone at its very end, the record has gone all the same" } else { "" } }
         for j in args..end {
             // `select: { id: true }`, `returning({ id })`
             if c.at_is(j, "select") && k.up[j] > 0 && k.up[k.up[j] - 1] == args + 1 && !c.at_is(j - 1, ".") || c.at_is(j, "returning") && c.at_is(j + 1, "(") && !c.at_is(j + 2, ")") && !c.is_text(j + 2) { s.note = "it gives back only some of the values: check that those the rules use are among them" }
@@ -962,11 +966,11 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
             s.swap = .Some((line, "${pad}const $as_ = ${if waits { "" } else { "await " }}$rest"))
             s.emit = Emit { record: as_.clone(), key: "$as_.${k.id_of("", key)}", ..e.clone() }
             s.before = c.toks[end + 1].line
-            s.lines = ["${pad}await sendToBloodline($as_, String(${s.emit.key}));", "${pad}return $as_;"]
+            s.lines = ["${pad}await sendToBloodline($as_, String(${s.emit.key})${also(trx)});", "${pad}return $as_;"]
         } else {
             s.before = k.ts_gap(end, e.record)
             if s.before == 0 { continue }
-            s.lines = ["$pad${if is_async { "await sendToBloodline(${e.record}, String(${e.key}));" } else { "sendToBloodline(${e.record}, String(${e.key})).catch(console.error);" }}"]
+            s.lines = ["$pad${if is_async { "await sendToBloodline(${e.record}, String(${e.key})${also(trx)});" } else { "sendToBloodline(${e.record}, String(${e.key})${also(trx)}).catch(console.error);" }}"]
         }
         // What a payment service or the like calls by the same name comes after the app's own.
         let own = [std.text.lower(c.word_at(j)) for j in at..i if k.up[j] == k.up[i]]
@@ -1118,7 +1122,8 @@ fn Code.sends(k: Code, at: u64, record: str) -> bool {
         let p = c.solid(j + 2)
         let n: u64 = 0
         while n < words.len() && c.at_is(p + n, words[n]) { n += 1 }
-        if n == words.len() && c.at_is(p + n, ",") { return true }
+        // `record.$clone()` is that record too.
+        if n == words.len() && (c.at_is(p + n, ",") || c.at_is(p + n, ".") && c.at_is(p + n + 1, "$$clone")) { return true }
     }
     false
 }
@@ -1162,6 +1167,42 @@ fn not_saved(app: App, from: Side, c: Contract, s: Site) -> Vec<str> {
             let top = f.replace("[]", "").split(".")[0].clone()
             if !has.contains(top) && !out.contains(top) { out.push(top) }
         }
+    }
+    out
+}
+
+/// One more argument of a call, if there is one.
+fn also(x: str) -> str { if x.is_empty() { "" } else { ", $x" } }
+
+/// The place `s` with those of `lost` that are relations of its Objection model read along with the record.
+fn with_relations(app: App, from: Side, s: Site, lost: Vec<str>) -> Site needs { std.sys.Fs } {
+    let out = s.clone()
+    if s.trx.is_empty() { return out }
+    let want = camel(stem(type_name(from.spec)))
+    let plain = "${std.text.upper(want[0..1])}${want[1..want.len()]}"
+    let rows: Vec<str> = []
+    for t in [s.typed.clone(), plain] {
+        if t.is_empty() || !rows.is_empty() { continue }
+        if app.find(t, s.emit.file) is .Some(at) {
+            let src = std.bytes.to_str(std.sys.Fs.read("${from.root}/${app.decls[at].file}") ?? []) ?? ""
+            let p = std.text.find(src, "relationMappings") ?? src.len()
+            rows = [l.trim() for l in src[p..src.len()].lines()]
+        }
+    }
+    let read = [l.clone() for l in lost if rows.contains("$l: {")]
+    if read.is_empty() { return out }
+    let graph = if read.len() == 1 { read[0].clone() } else { "[${std.text.join(read, ", ")}]" }
+    let whole = "${s.emit.record}.$$clone().$$fetchGraph('$graph', { transaction: ${s.trx} })"
+    out.lines = []
+    for l in s.lines {
+        let long = l.replace("sendToBloodline(${s.emit.record}, ", "sendToBloodline($whole, ")
+        if long == l || long.len() <= 80 || !long.ends_with(");") || long.contains(".catch(") {
+            out.lines.push(long)
+            continue
+        }
+        // As Prettier breaks it.
+        let pad = indent_of(l)
+        for x in ["${pad}await sendToBloodline(", "$pad  $whole,", "$pad  String(${s.emit.key}),", "$pad  ${s.trx},", "$pad);"] { out.lines.push(x.clone()) }
     }
     out
 }

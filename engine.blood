@@ -513,6 +513,8 @@ fn made_by(r: Rule, spots: Vec<Spot>, event: std.json.Value) -> Option<std.json.
         return .None
     }
     if v is .Number(n) { v = number(n.text, n.text.lower().contains("e"), r.to)? }
+    // MySQL and SQLite keep true and false as 1 and 0.
+    if r.kind == "flag" && v is .Number(n) && n.text is "0" | "1" { v = .Bool(n.text == "1") }
     let fits = match r.kind {
         "number" => v.is_number()
         "flag" => v.is_bool()

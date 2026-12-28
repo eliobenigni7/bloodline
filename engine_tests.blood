@@ -89,6 +89,10 @@ test "the result must be of the destination's kind" {
     assert of("moment", "1700000000")?.starts_with("v: ")
     assert of("choice", "\"a\"")? == r#"{"v":"a"}"#
     assert of("flag", "false")? == r#"{"v":false}"#
+    // As MySQL and SQLite keep them
+    assert of("flag", "1")? == r#"{"v":true}"#
+    assert of("flag", "0")? == r#"{"v":false}"#
+    assert of("flag", "2")?.starts_with("v: ")
 }
 
 test "lists give one item per source item and repeat what is outside" {

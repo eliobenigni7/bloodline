@@ -89,6 +89,12 @@ test "a record's own name and only address come before those of its lists" {
     check("customer.firstName customer.lastName customer.displayName", "Invoice", "client_name", "InvoiceCreate", "client_name=Ask=customer.displayName")
 }
 
+test "a product is what is sold, not what is bought" {
+    check("costPrice:n sellPrice:n purchaseDescription sellDescription type categoryId:n category.id:n category.name", "Item", "price:n description category", "ProductCreate",
+        "price=Ask=sellPrice description=Ask=sellDescription category=Ask=category.name")
+    check("costPrice:n sellPrice:n", "Item", "cost:n", "ProductCreate", "cost=Ask=costPrice")
+}
+
 test "state is a region next to a city and a status elsewhere" {
     check("site.city site.province phase:c status:c", "Job", "address.town address.state", "VisitCreate", "address.state=Ask=site.province")
     check("city province status:c", "Job", "state:c", "JobUpdate", "state=Ask=status")

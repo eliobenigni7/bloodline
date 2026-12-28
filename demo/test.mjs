@@ -100,10 +100,31 @@ try {
   await new Promise((r) => setTimeout(r, 1000));
   for (let i = 1; i <= 10; i++) await noted(`change ${i}`);
   await until('10 changes', async () => puts.length === 10 && (await event()).counts.pending === 0);
-  store.close();
   assert.deepEqual(puts, Array.from({ length: 10 }, (_, i) => `Bearer s3cret PUT /shipments/${again.orderNumber} change ${i + 1}`));
   assert.equal((await event()).counts.failed, was);
   said('a changed order: never a second shipment by POST; by PUT ten changes arrive in order, with the key that this address wants, and the one that had stopped is gone');
+
+  // What Knex hands to the code inside a transaction. Undone without an error, it ends like one that is kept.
+  const open = (parentTransaction) => {
+    const t = { parentTransaction };
+    t.executionPromise = new Promise((yes, no) => { t.commit = yes; t.rollback = (why) => (why ? no(why) : yes()); });
+    return t;
+  };
+  puts.length = 0;
+  const inside = async (n, t) => { await sendToBloodline(Promise.resolve({ ...again, orderNumber: n, deliveryNote: n }), n, t); return t; };
+  const kept = await inside('kept', open()), undone = await inside('preview', open()), failed = await inside('failed', open());
+  const outer = open(), inner = await inside('inner', open(outer)), around = open(), within = await inside('within', open(around));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(puts.length, 0);
+  assert.equal(readdirSync(join(work, 'changes')).filter((f) => f.endsWith('.held')).length, 5);
+  kept.commit(), undone.rollback(), failed.rollback(new Error('no')), inner.commit(), within.commit(), outer.rollback();
+  await until('what a transaction kept', async () => puts.length === 1);
+  around.commit();
+  await until('what the transaction around it kept', async () => puts.length === 2);
+  store.close();
+  assert.deepEqual(puts.map((p) => p.split(' ').pop()), ['kept', 'within']);
+  assert.deepEqual(readdirSync(join(work, 'changes')).filter((f) => f !== '.gitignore'), []);
+  said('a record saved in a transaction goes when that and those around it are kept, and never when one is undone, as a preview is');
 
   // A later version of each app, checked before it runs.
   const check = (...a) => { const r = spawnSync(exe, ['check', join(work, 'integration'), ...a], { encoding: 'utf8' }); return [r.status, r.stdout]; };
