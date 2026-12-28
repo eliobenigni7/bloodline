@@ -1,6 +1,6 @@
 // node demo/test-city.mjs : the two real apps and Bloodline, with city/check.blood watching them as the window does. What it tells
 // must be what happened. Uses ports 3001, 8001 and 8787; at the end it stops what it started and deletes the copies.
-// First: blood build bloodline.main -o bloodline.exe ; blood build city.check.main -o city-check.exe
+// First: blood build bloodline.main ; blood build city.check.main -o city-check (on Windows, -o city-check.exe).
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const demo = dirname(fileURLToPath(import.meta.url)), exe = join(demo, '..', 'bloodline.exe'), work = mkdtempSync(join(tmpdir(), 'bloodline-city-'));
+const demo = dirname(fileURLToPath(import.meta.url)), ext = process.platform === 'win32' ? '.exe' : '', exe = join(demo, '..', 'bloodline' + ext), work = mkdtempSync(join(tmpdir(), 'bloodline-city-'));
 const at = (...p) => join(work, 'demo', ...p), dir = at('integration'), file = join(dir, 'contract.json');
 for (const d of ['storefront', 'warehouse', 'integration']) cpSync(join(demo, d), at(d), { recursive: true, filter: (f) => !/\.db|\.lock$|__pycache__/.test(f) });
 const edit = (f, from, to) => { const t = readFileSync(f, 'utf8'); assert(t.includes(from), f); writeFileSync(f, t.replace(from, to)); };
@@ -37,7 +37,7 @@ const said = (s) => console.log('ok  ' + s);
 
 // Every question to check is also a look: what is new piles up in `news`.
 let news = [], times = [], line;
-const eye = run(join(demo, '..', 'city-check.exe'), [dir], work, {}, ['pipe', 'pipe', 'inherit']);
+const eye = run(join(demo, '..', 'city-check' + ext), [dir], work, {}, ['pipe', 'pipe', 'inherit']);
 const answers = createInterface({ input: eye.stdout })[Symbol.asyncIterator]();
 const ask = async (q = 'look') => { eye.stdin.write(q + '\n'); const a = JSON.parse((await answers.next()).value); if (a.changes === ask.last) times.push(a.us); ask.last = a.changes; news.push(...a.news); line = a.lines[0]; return a; };
 const see = (what, test, ms) => until(what, async () => test(await ask()), ms);

@@ -34,13 +34,14 @@ pub struct Line {
 }
 
 /// What `feed.blood` remembers of an integration's folder between one look and the next. For it alone.
-/// `contract` and `queue` tell when the files were last written, `seen` is the last piece of news told and `event` the event the samples
+/// `contract` and `queue` tell when the files were last written, `origin` which queue it is, `seen` is the last piece of news told and `event` the event the samples
 /// come from. `again` asks for another look even if nothing changes, `since` is the time of the last one, `busy_ms` when the queue
 /// began to be locked and `back_until` up to when refused events still have to go back. `wrong` and `off` make up `issue`, and with
 /// `lost` the contract on show isn't on disk, or can't be read. `done` events were answered by `moved_ms`, when the last one was.
 pub struct Look {
     contract: Option<bloodline.Stamp> = .None
     queue: Option<bloodline.Stamp> = .None
+    origin: i64 = 0
     seen: i64 = 0
     event: i64 = 0
     again: bool = false

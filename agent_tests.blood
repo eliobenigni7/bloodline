@@ -35,7 +35,7 @@ priv fn connected(reply: str, code: u8, kind: Option<std.sys.IoKind>) -> str nee
         std.r#test.with_temp_dir("bloodline-test") { root =>
             apps(root)?
             let from = side("$root/shop", "Part")?
-            let to = side("$root/ship", "Crate")?
+            let to = goal("$root/ship", "Crate")?
             let links = propose(from.leaves, "Part", to.leaves, "Crate")
             for i in 0..links.len() { if links[i].to == "email" { links[i].verdict = "Verdict.Sure" } }
             let after = provide { std.sys.Env.Test } {

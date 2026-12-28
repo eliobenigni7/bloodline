@@ -89,6 +89,10 @@ test "the result must be of the destination's kind" {
     assert of("moment", "1700000000")?.starts_with("v: ")
     assert of("choice", "\"a\"")? == r#"{"v":"a"}"#
     assert of("flag", "false")? == r#"{"v":false}"#
+    // As MySQL and SQLite keep them
+    assert of("flag", "1")? == r#"{"v":true}"#
+    assert of("flag", "0")? == r#"{"v":false}"#
+    assert of("flag", "2")?.starts_with("v: ")
 }
 
 test "lists give one item per source item and repeat what is outside" {
@@ -150,6 +154,9 @@ test "problems: a sound contract has none, and the rest are named" {
     }
 }
 
+/// The key of the event that is next, or nothing.
+priv fn next_key(path: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } { if next_due(path, deal([]), [])? is .Some(e) { e.key.clone() } else { "" } }
+
 test "what follows a try" {
     assert after(200, 1) == .Sent && after(204, 9) == .Sent
     for s in [0u16, 408, 425, 429, 500, 503] { assert after(s, 1) == .Again { wait_ms: 1000 } }
@@ -166,14 +173,14 @@ test "the queue keeps an event once and knows its state" {
     let path = "events.db"
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         set_up(path)?
-        assert store(path, "k1", "{}")? is .New
-        assert store(path, "k1", "{}")? is .Same
-        assert store(path, "k1", "{ }")? is .Other
-        assert text_at(next_due(path)?, 0, 0) == "k1"
+        assert store(path, "k1", "{}", 0)? is .New
+        assert store(path, "k1", "{}", 0)? is .Same
+        assert store(path, "k1", "{ }", 0)? is .Other
+        assert next_key(path)? == "k1"
         settle(path, "k1", .Again { wait_ms: 60000 }, 1, Reached { status: 503, why: "busy" })?
-        assert next_due(path)?.is_empty()
-        assert store(path, "k2", "[1.0]")? is .New
-        assert text_at(next_due(path)?, 0, 1) == "[1.0]"
+        assert next_key(path)? == ""
+        assert store(path, "k2", "[1.0]", 0)? is .New
+        assert next_due(path, deal([]), [])? is .Some(e) && e.body == "[1.0]"
         settle(path, "k2", .Failed, 1, Reached { status: 422, why: "no" })?
         set_up(path)?
         assert std.json.encode(queue(path, "'pending', 'failed'")?) == r#"{"counts":{"pending":1,"sent":0,"failed":1},"latest":[{"key":"k2","state":"failed","tries":1,"error":"no"},{"key":"k1","state":"pending","tries":1,"error":"busy"}]}"#
@@ -184,7 +191,7 @@ test "the tally and the news follow what happens, and failed events go back" {
     let path = "events.db"
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         set_up(path)?
-        for k in ["a", "b", "c"] { let _ = store(path, k, "{}")? }
+        for k in ["a", "b", "c"] { let _ = store(path, k, "{}", 0)? }
         settle(path, "a", .Sent, 1, Reached { status: 200, why: "" })?
         settle(path, "b", .Failed, 1, Reached { status: 422, why: "no" })?
         settle(path, "c", .Again { wait_ms: 1000 }, 1, Reached { status: 0, why: "no answer" })?
@@ -211,15 +218,15 @@ test "every start counts the events again" {
     let path = "events.db"
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         set_up(path)?
-        let _ = store(path, "a", "{}")?
+        let _ = store(path, "a", "{}", 0)?
         // As a set-up cut short, followed by a version that knows nothing of the tally.
         for t in ["new", "moved", "tried", "gone"] { by_hand(path, "drop trigger events_$t")? }
-        let _ = store(path, "b", "{}")?
+        let _ = store(path, "b", "{}", 0)?
         settle(path, "a", .Sent, 1, Reached { status: 200, why: "" })?
         set_up(path)?
         let n = queue(path, "'sent'")?.counts
         assert n.pending == 1 && n.sent == 1 && n.failed == 0
-        let _ = store(path, "c", "{}")?
+        let _ = store(path, "c", "{}", 0)?
         assert queue(path, "'sent'")?.counts.pending == 2
     }
 }
@@ -228,11 +235,11 @@ test "an event that takes the id of a deleted one isn't taken for sent" {
     let path = "events.db"
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         set_up(path)?
-        let _ = store(path, "gone", "{}")?
+        let _ = store(path, "gone", "{}", 0)?
         by_hand(path, "delete from events")?
-        let _ = store(path, "next", "{}")?
+        let _ = store(path, "next", "{}", 0)?
         settle(path, "gone", .Sent, 1, Reached { status: 200, why: "" })?
-        assert text_at(next_due(path)?, 0, 0) == "next"
+        assert next_key(path)? == "next"
     }
 }
 
@@ -324,4 +331,108 @@ test "a refusal is told in words, whatever the destination writes" {
     let deep = r#"{"error":"#.repeat(30000)
     assert told(deep).len() < 2500 && told("{\"detail\":\"${"x".repeat(90000)}\"}").len() < 2700
     assert answered(201, std.bytes.of_str("{\"error\":\"no\"}")).why == ""
+}
+
+test "the versions of a record go in order, and what the last one replaces is gone" {
+    let path = "events.db"
+    let c = deal([])
+    let no = Reached { status: 422, why: "no" }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        assert store(path, "r", "[1]", 10)? is .New && store(path, "r", "[1]", 11)? is .Same && store(path, "r", "[2]", 0)? is .Other
+        assert store(path, "r", "[2]", 12)? is .New && store(path, "r", "[1]", 10)? is .Old && store(path, "r", "[0]", 12)? is .Old
+        assert store(path, "s", "[9]", 5)? is .New
+        // While the first is under way or waits for another try, only other records go.
+        assert next_key(path)? == "r" && next_due(path, c, ["r"])? is .Some(e) && e.key == "s"
+        settle(path, "r", .Again { wait_ms: 60000 }, 1, Reached { status: 503, why: "busy" })?
+        assert next_key(path)? == "s"
+        settle(path, "s", .Sent, 1, Reached { status: 200, why: "" })?
+        assert next_key(path)? == ""
+        // Refused, so nothing is there yet: the second may still create it.
+        settle(path, "r", .Failed, 1, no)?
+        assert next_due(path, c, [])? is .Some(e) && e.key == "r#2" && e.record == "r" && !e.again
+        settle(path, "r#2", .Sent, 1, Reached { status: 201, why: "" })?
+        let q = queue(path, "'failed', 'pending', 'sent'")?
+        assert q.counts.failed == 0 && q.counts.sent == 2 && std.text.join([r.key.clone() for r in q.latest], " ") == "s r#2"
+        // It has arrived: from here on a change is a change.
+        assert store(path, "r", "[1]", 20)? is .New
+        assert next_due(path, c, [])? is .Some(e) && e.key == "r#3" && e.again
+        // A key that looks like a version doesn't get in the way.
+        assert store(path, "t#2", "[]", 1)? is .New && store(path, "t", "[1]", 1)? is .New && store(path, "t", "[2]", 2)? is .New
+        settle(path, "r#3", .Sent, 1, Reached { status: 200, why: "" })?
+        settle(path, "t#2", .Sent, 1, Reached { status: 200, why: "" })?
+        settle(path, "t", .Sent, 1, Reached { status: 200, why: "" })?
+        assert next_key(path)? == "t#3"
+    }
+}
+
+test "the body of a delivered event is forgotten, the event isn't" {
+    let path = "events.db"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        for k in ["old", "stuck", "new"] { let _ = store(path, k, "{\"mail\":\"$k@example.com\"}", 0)? }
+        settle(path, "old", .Sent, 1, Reached { status: 200, why: "" })?
+        settle(path, "stuck", .Failed, 1, Reached { status: 422, why: "no" })?
+        by_hand(path, "update events set digest = ''")?
+        std.sys.Clock.Test.advance(std.time.seconds(31 * 86400))
+        settle(path, "new", .Sent, 1, Reached { status: 200, why: "" })?
+        assert !sweep(path, 0, now_ms())?.loose && sweep(path, 30, now_ms())?.loose
+        assert body_of(path, "old")? == "" && body_of(path, "stuck")?.contains("stuck@") && body_of(path, "new")?.contains("new@")
+        // Bodies of every size, up to those that take pages of their own.
+        for i in 0..60u64 {
+            let _ = store(path, "m$i", "{\"mail\":\"${"past@example,".repeat(1 + i * i)}\"}", 0)?
+            settle(path, "m$i", .Sent, 1, Reached { status: 200, why: "" })?
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(31 * 86400))
+        assert !sweep(path, 30, now_ms())?.more
+        // Not in the file either, and until then every look says so.
+        assert sweep(path, 30, now_ms())?.loose
+        compact(path)?
+        assert !sweep(path, 30, now_ms())?.loose
+        assert !std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()).contains("past@example")
+        assert store(path, "old", "{\"mail\":\"old@example.com\"}", 0)? is .Same && store(path, "old", "{}", 0)? is .Other
+    }
+}
+
+test "a queue made before records had versions goes on" {
+    let path = "events.db"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        by_hand_new(path, "create table events(id integer primary key, key text not null unique, body text not null, state text not null default 'pending', tries integer not null default 0, due integer not null, error text not null default '', answer integer, received integer not null, sent integer); insert into events(key, body, due, received) values ('a', '[1]', 0, 0)")?
+        set_up(path)?
+        set_up(path)?
+        assert next_key(path)? == "a" && store(path, "a", "[1]", 7)? is .Same && store(path, "a", "[2]", 7)? is .New
+        settle(path, "a", .Sent, 1, Reached { status: 200, why: "" })?
+        assert next_key(path)? == "a#2" && queue(path, "'sent'")?.counts.pending == 1
+    }
+}
+
+priv fn body_of(path: str, key: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, 1)?
+    defer bsqlite.Database.close(move db)
+    text_at(db.query_params("select body from events where key = ?", [bsqlite.OwnedVal.text(key)])?, 0, 0)
+}
+
+priv fn at_address(url: str, v: std.json.Value) -> str { address(url, v) catch { Unfit { to, why } => "$to: $why" } }
+
+priv fn by_hand_new(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "an address takes values from the record, and never the host" {
+    let v = std.json.Value.parse(r#"{"ref":"A/1 è","n":42,"up":"..","no":"","deep":{"id":"x"}}"#)?
+    assert at_address("http://h/a/{ref}?v={n}", v) == "http://h/a/A%2F1%20%C3%A8?v=42" && at_address("http://h/{deep.id}", v) == "http://h/x" && at_address("http://h/a", v) == "http://h/a"
+    for bad in ["up", "no", "gone"] { assert at_address("http://h/{$bad}", v).starts_with("$bad: the destination's address needs it") }
+    for good in ["http://h/{a}", "https://h:1/x/{a.b}/y"] { assert is_url(good) }
+    for bad in ["http://{a}/x", "http://h{a}/x", "http://h/{a", "http://h/a}", "http://h/{}", "http://h/{a{b}}"] { assert !is_url(bad) }
+    let c = pair([step("join", " ")])
+    c.to.url = "http://h/{v}"
+    assert problems(c).is_empty()
+    c.to.url = "http://h/{w}"
+    assert problems(c).len() == 1 && problems(c)[0].contains("to.url needs w")
+    c.to.url = "http://h/"
+    c.at_once = 0
+    c.keep_days = 99999
+    assert problems(c).len() == 2
 }

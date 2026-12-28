@@ -1,6 +1,6 @@
 # <img src="docs/bloodline.svg" width="32" height="32" alt=""> Bloodline
 
-**Connect two apps by pointing Bloodline at their source code.** It works out how a record in one app becomes a request to the other, writes the integration and runs it on your machine. You approve every uncertain rule before it takes effect.
+**Connect two apps by pointing Bloodline at their source code.** `bloodline connect shop warehouse` works out how a record in one app becomes a request to the other, asks what the code doesn't say, puts the pieces in place and runs. Nothing uncertain takes effect before you approve it.
 
 ![The Order building opens into individual floors. Floor 07 holds customer.email. Two other buildings open together to trace a rule from report_no to supportingDoc.](docs/exploded.gif)
 
@@ -90,33 +90,75 @@ Add `--reduced-motion` to either launch command to open floors instantly and tur
 
 ## Connect your own apps
 
-**1. Find the types.** `types` lists the data that goes in and out of an app's endpoints.
+One command, with the folders of the two apps:
 
 ```sh
-./bloodline types path/to/shop
-./bloodline types path/to/warehouse
+./bloodline connect path/to/shop path/to/warehouse
 ```
 
-**2. Make the integration.** Name the record that leaves one app and the one the other app takes in. If the source type isn't listed, any type declared in the code will do.
+It reads the code of both and asks only what the code doesn't say:
 
-```sh
-./bloodline make my-integration path/to/shop Order path/to/warehouse ShipmentIn --url http://127.0.0.1:8001 --agent
+1. **What to send.** Pick a record from a short list, or type a word such as `order`.
+2. **The values it can't be sure of.** Answer with a number, a name or a small sum. It knows units, dates and lists of choices, so it asks what `standard` becomes and offers `ECO` and `PRI`.
+3. **One page with everything that will be sent**, to correct or accept. What stays out is listed too.
+4. **Where the warehouse answers.** It works out the endpoint, prefixes and versions included, and proposes the address. If the warehouse wants a key, say in which header.
+5. **The lines that go into your apps.** You see each of them first. If you say no, nothing is touched.
+
+```
+declared_value.amount  text, required
+  > subtotalCents - discountCents
+  subtotalCents counts cents. Does declared_value.amount want whole units, so 1990 becomes 19.90? [Y/n]
+
+To connect them, these lines go into your apps, and nothing else:
+  shop/src/send-to-bloodline.ts  (new file)
+  shop/src/orders.ts
+    1 + import { sendToBloodline } from './send-to-bloodline.ts';
+    64 +   await sendToBloodline(order, String(order.id));
+  warehouse/once_per_key.py  (new file)
+  warehouse/main.py
+    3 + from once_per_key import OncePerKey
+    22 + app.add_middleware(OncePerKey)
+Write them? [Y/n]
 ```
 
-Without `--agent` only fixed rules are used. They work offline, but on real apps they leave much more for you to do. With it, your own [Claude Code](https://claude.com/claude-code) reads both apps too, so what it reads goes to Anthropic under your account. It gets tools for reading only, and at most 1 USD per request. In our runs an integration cost about 0.20 USD and took about a minute.
+Then it starts. Restart the two apps, and the next order arrives. Stop halfway and the same command goes on from where you were.
 
-Your apps aren't touched. The new folder holds:
+**Let Claude Code do more of it.** If you have [Claude Code](https://claude.com/claude-code), `connect` offers to use it, or add `--agent`. It reads both apps and works out most of what you'd be asked, conversions included, and you check its page. What it reads goes to Anthropic under your account. It gets tools for reading only, and at most 1 USD per request. In our runs an integration cost about 0.20 USD and took about a minute.
+
+**What it writes.** The integration is a folder, `shop-to-warehouse` unless you give a third argument:
 
 | File | What it's for |
 |---|---|
 | `contract.json` | The rules, one for each value of the destination |
-| `send-to-bloodline.ts` or `send_to_bloodline.py` | A sender to copy into the source app |
-| `once_per_key.py` | A guard against duplicates for the destination, if it's FastAPI or Starlette |
-| `README.md` | Where each piece goes, with the line of code where the sender fits |
+| `send-to-bloodline.ts` or `send_to_bloodline.py` | The sender for the source app, with the list of the values that it lets out |
+| `once_per_key.py` or `once-per-key.ts` | A guard against duplicates for the destination |
+| `shapes.txt` | What both apps looked like when the rules were made, for [`check`](#when-the-apps-change) |
+| `README.md` | Where each piece goes, for when you'd rather do it by hand |
+| `key` | The destination's key, if it wants one. You write it, and git leaves it out |
 
-**3. Approve the rules.** Open the window, or use `./bloodline approve my-integration --all`. Each rule shows where the value comes from, how it changes, why, and the lines of code behind it.
+**Where it sends from.** It looks for the places where your code saves a new record and puts the line there, after what belongs to the record and before the function returns. If there are several, such as a web page and an API, you choose which ones.
 
-A required value left empty needs a rule of yours in `contract.json`. This one turns the shop's delivery method into the warehouse's service code:
+| In the source app | What it recognises |
+|---|---|
+| Django | `save()` of a serializer, a form or a model, `objects.create`, `order.payments.create`, `get_or_create`, and viewsets and create views that leave saving to the framework |
+| SQLAlchemy | `add`, `commit` and `refresh` in one function |
+| TypeScript | `create`, `save` and `insert` of Prisma, TypeORM, Mongoose, Sequelize, Objection, Drizzle and repositories of your own, with or without `;`. What is saved without a name, as in `await orders.create(..)`, gets one |
+| All | A function such as `createOrder` that says in its signature that it gives back an `Order` |
+
+With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Prisma, Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along, with Prisma only the values that the rules use. Prisma doesn't say when a transaction ends, so the file listens inside it: that works with versions 4 to 7, and a version where it no longer does is in the app's log. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
+
+**What leaves the app.** Only the values that the rules use, those that wait for your yes included. The sender drops the rest before it writes anything, so a password's hash that was loaded with a customer stays where it is. The list is the line `const used = ..` of the file. When you let a rule in `contract.json` use another value, run `./bloodline sender my-integration`: it shows what changes in the app's copy and writes it after your yes. Until then an event that lacks the value stops and says which one, instead of arriving without it.
+
+### In a script, or by hand
+
+`make` does the same without questions, and leaves your apps alone. Name the two types; `types` lists those at an app's endpoints.
+
+```sh
+./bloodline types path/to/warehouse
+./bloodline make my-integration path/to/shop Order path/to/warehouse ShipmentIn --url http://127.0.0.1:8001 --agent
+```
+
+Approve the rules in the window, or with `./bloodline approve my-integration --all`. Each shows where the value comes from, how it changes, why, and the lines of code behind it. A required value left empty needs a rule of yours in `contract.json`:
 
 ```json
 {
@@ -127,17 +169,47 @@ A required value left empty needs a rule of yours in `contract.json`. This one t
 }
 ```
 
-The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`, `upper`, `join`, `first_word`, `rest_words`, `date`, `iso_to_unix`, `unix_to_iso`, `scale`, `round`, `fixed`, `add`, `subtract`, `multiply`, `first`, `count` and `sum`. Check the result on a real record with `./bloodline try my-integration record.json`.
+The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`, `upper`, `join`, `first_word`, `rest_words`, `date`, `iso_to_unix`, `unix_to_iso`, `scale`, `round`, `fixed`, `add`, `subtract`, `multiply`, `first`, `count` and `sum`. Check the result on a real record with `./bloodline try my-integration record.json`, follow the folder's `README.md`, then `./bloodline run my-integration`.
 
-**4. Add the sender and run it.** Follow the folder's `README.md`, then `./bloodline run my-integration`.
+If the destination wants a key, `to` in `contract.json` says in which header, as in `"auth": "Authorization: Bearer {key}"`. The key stays in the file `key`, never in the contract. It goes only to the address in `to.url`: redirects aren't followed.
+
+### When the apps change
+
+An integration breaks when someone who doesn't know about it changes one of the apps. `check` reads both apps again and says which rules no longer fit their code:
+
+```
+$ ./bloodline check my-integration
+! from delivered is gone, and shipped is made from it: perhaps now it's isDelivered (src/invoice.dto.ts:369)
+? from positions[].answers (order.py:848): it's there, but not what's in it any more, and notes is made from positions[].answers[].text
++ from dueDateFormatted (src/invoice.dto.ts:275)
+1 break (!), 1 to look at (?), 1 new (+)
+```
+
+It ends with 1 when something breaks, so it can stop a pull request. In the repository of one app, name that app and only its end is checked: `./bloodline check my-integration --from .`
+
+It also reads the sender in the source app, and says so when it leaves out a value that a rule uses. `?` is what Bloodline can't tell by reading. It never stops anything. `shapes.txt`, written by `make`, holds what the apps looked like when you agreed. After a change that's fine, `--accept` writes it again. Integrations made before this version have none: run `check my-integration --accept` once.
+
+### Records that change
+
+To send changes too, give the destination's own address for the record in `contract.json`, with `PUT` or `PATCH`:
+
+```json
+"to": {"app": "path/to/warehouse", "type": "models.py:ShipmentIn", "method": "PUT", "url": "http://127.0.0.1:8001/shipments/{client_reference}"}
+```
+
+`{client_reference}` is a value that the rules fill. Values may stand only after the host, so a record never decides where it's sent. Senders made by the first versions don't number their changes: `./bloodline sender my-integration` replaces them.
+
+Two more settings go beside `port`, the one that Bloodline listens on (8787; after changing it, run `./bloodline sender my-integration`): `at_once` is how many events may be on their way together (8, at most 16), and `keep_days` how long delivered bodies are kept (30, or 0 for ever). With `at_once` at 1 they go one by one. One that has to be tried again still lets the others pass.
 
 ## What it promises
 
 - **Nothing uncertain without you.** Only a match that the fixed rules are sure of goes ahead by itself. What the agent proposes always waits for a person. A required value without an approved rule keeps the integration from starting; an optional one is left out.
 - **Nothing invented.** The agent has to quote the code it relies on, and Bloodline looks the quote up in the file. A value it can't work out stays empty and is reported.
 - **No lost events.** The sender writes to disk before it returns, so the source app doesn't wait for Bloodline or fail when it's down. Accepted events are in SQLite before they are acknowledged.
-- **At least one delivery.** After a crash an event may go out twice, always with the same `Idempotency-Key`. The destination has to recognise it, and `once_per_key.py` does that.
+- **The latest version wins.** Call the sender again when a record changes. The versions of one record go in order, one at a time, and one that was refused is dropped when a later one arrives. `POST` can only create, so a change of a delivered record stops there and waits for you: see [records that change](#records-that-change).
+- **At least one delivery.** After a crash an event may go out twice, always with the same `Idempotency-Key`. The destination has to recognise it, and the guard that `connect` adds does that for FastAPI, Starlette, Django, NestJS, Express and Fastify: a repeat gets the first answer again, one that is still running gets 425, and one that stopped halfway gets 409 for a person to look at. With Django it keeps a table `bloodline_done` in the app's database, with Node.js a folder `bloodline-keys`, which has to outlive a restart.
 - **Errors you can act on.** When the destination is down, Bloodline tries again for about a day. When it refuses an event, the event stops, and the window says which value was wrong and lets you send it again.
+- **Personal data doesn't pile up.** Only what the rules use leaves the source app. The body of a delivered event is erased from `events.db` after 30 days, at the daily clean-up of a running process. Its key and a digest stay, to recognise a repeat. Events that need a decision keep theirs.
 
 A contract holds no code: rules can only use the operations above, and their arithmetic is exact. The running process picks up a changed `contract.json` by itself. If the file breaks or disappears, it goes on with the last rules it could use, so stop the process to stop deliveries.
 
@@ -147,9 +219,30 @@ We measured the matching once on four open source apps that weren't used while b
 
 | | Rules only | With the agent (3 runs) |
 |---|---|---|
-| Right source as first proposal | 51 of 78 | 73 to 77 of 78 |
-| Matches marked as sure that were right | 9 of 9 | all, 26 to 35 per run |
-| Values without a source left empty | 52 of 68 | 60 to 63 of 68 |
+| Right source as first proposal | 64 of 78 | 73 to 77 of 78 |
+| Matches marked as sure that were right | 8 of 8 | all, 26 to 35 per run |
+| Values without a source left empty | 48 of 62 | 60 to 63 of 68 |
+
+The runs with the agent are from an earlier version, when the rules found 51 of 78 without having seen these apps. The first column is from the current version, whose rules were since improved on two of the 8, so on apps of your own expect something closer to 51. The other 6 of the 68 are values that the destination only shows, which are no longer proposed.
+
+`connect` has to offer the right records before anything else. On the same 8 integrations, with a plain word for each record (`order`, `customer`), the right one is among the six it shows every time: first for 7 of 8 records to send, and for 7 of 8 that they become. Without a word it shows none of the records to send, so on a big app type one. From there it asked 0 to 3 questions about required values, 9 in all, and proposed the right endpoint 8 times out of 8. For all 8 it now proposes at least one place to send from, where at first it found none. We tuned it on these same apps, so expect a bit less on yours. `measurements/pick.py` runs it again.
+
+Two of the 8 were run for real, with both apps up. The first is Django-CRM with PostgreSQL, sending new accounts to BigCapital with MariaDB, where they become customers. We changed nothing by hand in either app. `connect` took 12 answers, and `customerType` was the one value to look up. Of 113 accounts created while the processes were being killed with `kill -9`, 65 of them after the rules were improved, all 113 arrived, each once. An account made by converting a lead arrived too. The first attempt took 20 answers and proposed the wrong name, which is what the rules were improved on.
+
+The second is the way back: new items of BigCapital become products of Django-CRM, with 8 answers and no value to look up. In the last run 335 items were created, 200 of them in one import, while the processes were being killed; all 335 arrived, each once. An import cut off halfway sent nothing, and neither did a preview, which BigCapital saves and then undoes. When the CRM is killed in the middle of a request, Bloodline can't tell whether the record was made: it stops that event with a 409 and says how to go on. That was 3 of 476 deliveries, and one of them needed sending again.
+
+**A blind test on two more apps.** Vendure and InvenTree had never been opened before, the version was frozen, and an answer key was written from their code alone by an agent that hadn't seen Bloodline. We tried customer to company, product variant to part, order to sales order, and company to customer.
+
+| | Frozen version | After fixing what it showed |
+|---|---|---|
+| The app's own record is offered first, given its name | 2 of 4 | 4 of 4 |
+| Values wrongly called required | 16 | 0 |
+| Endpoint proposed | 0 of 4 | 3 of 4 |
+| Customers that arrived, run for real | 0 of 5 | 5 of 5, with 15 answers |
+
+The right column isn't blind any more. What is still wrong: Vendure takes customers in by GraphQL, which Bloodline doesn't speak. An order is proposed when the cart is opened, not when it's placed, and its code isn't recognised as the customer's reference. For a variant the first place to send from is one of its tools, not the service that saves it. A customer whose TypeORM transaction was undone was sent all the same.
+
+`check` was replayed over the last year of the same four apps, with contracts that use every value of 15 types. In 56 comparisons, three or six months apart, it reported 9 breaks among 3,072 values. We looked each of them up in the code: all were real changes, 3 of them renames whose new name it suggested. One change it couldn't follow came out as `?`. This tells how rarely it's wrong when it speaks, not how much it misses.
 
 Complete contracts, constants and conversions included, were tested blind on two pairs of small apps written for the purpose, three times each:
 
@@ -158,16 +251,23 @@ Complete contracts, constants and conversions included, were tested blind on two
 | Shop to warehouse, the demo, with the first version | 20 of 23 | 3 | 0 |
 | Boiler service to invoicing, after fixing what the first pair showed | 19 of 22 | 0 | 3 |
 
-AI agents wrote both the answer keys and the small apps, separately from the tool, so take these numbers as a first indication. The data and the scripts are in `measurements/`.
+AI agents wrote both the answer keys and the small apps, separately from the tool, so take these numbers as a first indication. The data and the scripts are in `measurements/`, except those of the blind test on Vendure and InvenTree and of the runs with real apps.
 
 ## Limits
 
-- It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST.
-- It sends JSON over HTTP in one direction, one event at a time. It can't yet add credentials to its requests, so the destination must accept them without.
+- It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST, not in GraphQL.
+- One app can feed one destination for now. The senders of two integrations in the same app share the folder `bloodline-unsent`, so records meant for one also reach the other. Every new integration also listens on port 8787, so two of them can't run side by side until you change `port` in one `contract.json` and run `./bloodline sender` on it.
+- It sends a record when it's created. A later state, such as an order that is placed or paid, needs the line put there by hand.
+- It sends JSON over HTTP in one direction, one event at a time. It can send a fixed key in a header, but not sign in or renew a token. An address can only use values that the record has, not an id that the destination gave out.
+- It finds single records that are saved, not lists (`bulk_create`, `insertMany`, `insert(rows)`), those made inside `Promise.all([..])`, or triggers. What it adds has to be read before you say yes: a place that it finds may be one of several, or save the record before it's finished.
+- With TypeORM, Mongoose, Sequelize and Drizzle it doesn't wait for a transaction to end: `connect` says when a save is inside one, and the record has gone even if that is undone.
+- The values that the rules use wait in the folder `bloodline-unsent` of the source app until Bloodline has them, readable by whoever can read that folder. Senders made before this version write and send the whole record: `./bloodline sender my-integration` replaces them. What such a sender has already put in the queue stays whole, until 30 days after its delivery or, for an event that stopped, until you decide about it.
+- A rule that uses a whole object, such as `customer`, sends all that is in it.
+- `check` compares names, kinds and what may be missing. It doesn't see a new choice, such as a status that no `map` names, nor a value that keeps its name and changes meaning.
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
-- The window has been used only on Windows 11. On Ubuntu 24.04 all the tests pass and the command line runs. The window builds there too, but we haven't opened it: it needs the Wayland, XCB and xkbcommon headers when it's built.
+- The window has been used only on Windows 11. On Ubuntu 24.04 every pull request and every push to `main` runs all the tests and the demos below, with real processes, but we haven't opened the window there: it needs the Wayland, XCB and xkbcommon headers when it's built.
 
 ## Commands
 
@@ -175,10 +275,13 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 |---|---|
 | `scan APP` | Counts types and lists routes |
 | `types APP` | Lists the types its endpoints use |
+| `connect FROM_APP TO_APP [DIR] [--url BASE] [--agent]` | Connects two apps from start to end, asking what it needs |
 | `connect FROM_APP TYPE TO_APP TYPE` | Shows proposed matches without writing anything |
 | `make DIR FROM_APP TYPE TO_APP TYPE` | Writes an integration to `DIR` |
 | `approve DIR (--all \| VALUE...)` | Approves rules |
 | `try DIR RECORD.json` | Shows what a record becomes, waiting rules included |
+| `check DIR [--from APP] [--to APP] [--accept]` | Says which rules no longer fit the apps' code |
+| `sender DIR [--from APP]` | Brings the sender in the source app up to date with the rules |
 | `run DIR` | Receives and delivers events until you stop it |
 | `status DIR`, `retry DIR` | Counts events, and sends the stopped ones again |
 
@@ -192,7 +295,9 @@ blood test
 blood lint
 ```
 
-`node demo/test.mjs` connects copies of the demo apps and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check.exe`. Both are written for Windows and use ports 3001, 8001 and 8787.
+CI runs these and all the demos below. `python demo/test-django.py` connects a small Django app and checks what it sends (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs` gets Prisma 6 and 7 from npm and checks that only what a transaction keeps is sent; it needs Node 22.18 or later, and takes other versions as arguments.
+
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787.
 
 ### How the city is drawn
 

@@ -42,7 +42,7 @@ fn put_on_disk(mut w: World, root: str) needs { std.sys.Clock, std.sys.Fs } fail
         bloodline.write_contract(dir, w.lines[i].contract)?
         bloodline.set_up("$dir/events.db")?
         for e in w.lines[i].stuck {
-            let _ = bloodline.store("$dir/events.db", e.key, e.body)?
+            let _ = bloodline.store("$dir/events.db", e.key, e.body, 0)?
         }
         let db = bloodline.open("$dir/events.db", 5)?
         defer bsqlite.Database.close(move db)

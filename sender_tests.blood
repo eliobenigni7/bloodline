@@ -1,0 +1,84 @@
+namespace bloodline
+
+priv fn using(from: Vec<(str, str)>, status: str) -> Contract {
+    let c = Contract { name: "a-to-b", from: End { app: "/a", type: "x.ts:A" }, to: End { app: "/b", type: "B" }, fields: [] }
+    for f in from { c.fields.push(Rule { to: "to_${f.0}", status: status.clone(), required: false, kind: "text", from: f.0.split(" "), steps: if f.1.is_empty() { [] } else { [Step { op: f.1.clone() }] } }) }
+    c
+}
+
+test "the sender lets out what the rules read, and nothing beside it" {
+    assert using([("id", ""), ("buyer.name", ""), ("lines[].sku", ""), ("lines[].tax[].rate", ""), ("buyer.mail", "")], "ok").used().encode() == r#"{"id":true,"buyer":{"name":true,"mail":true},"lines":[{"sku":true,"tax":[{"rate":true}]}]}"#
+    // Of a list that is only counted, no item says anything; only the arithmetic and `join` read more than the first source.
+    assert using([("lines", "count"), ("tags[]", "first"), ("a b", "join"), ("c d", "trim")], "ok").used().encode() == r#"{"lines":[{}],"tags":[true],"a":true,"b":true,"c":true}"#
+    assert using([("lines[]", "count"), ("lines[].sku", "first")], "ok").used().encode() == r#"{"lines":[{"sku":true}]}"#
+    // The whole wins over a part of it, and rules that don't agree get all of it.
+    assert using([("buyer.name", ""), ("buyer", "")], "ok").used().encode() == r#"{"buyer":true}"# && using([("x[].a", ""), ("x.b", "")], "ok").used().encode() == r#"{"x":true}"#
+    // What waits for a yes goes too, so that the yes needs no change in the app; what is left out doesn't.
+    assert using([("a", "")], "confirm").used().encode() == r#"{"a":true}"# && using([("a", "")], "empty").used().encode() == "{}"
+}
+
+priv fn refusal_of(c: Contract, given: str) -> str {
+    unsent(c, given, "link") catch { Unfit { to, why } => return "$to: $why" }
+    ""
+}
+
+test "a rule that needs what the app didn't send stops the event and says so" {
+    let c = using([("id", ""), ("lines[].sku", ""), ("lines", "count")], "ok")
+    // Senders that say nothing send everything.
+    assert refusal_of(c, "") == "" && refusal_of(c, c.used().encode()) == "" && refusal_of(c, r#"{"id":true,"lines":true}"#) == ""
+    assert refusal_of(c, r#"{"lines":[{"sku":true}]}"#) == "to_id: it's made from id, which /a didn't send: run `bloodline sender link`, restart /a and save the record again"
+    assert refusal_of(c, r#"{"id":true,"lines":[{}]}"#).starts_with("to_lines[].sku: it's made from lines[].sku") && refusal_of(c, r#"{"id":true}"#).contains("lines[].sku")
+    // A rule that isn't in force needs nothing yet.
+    c.fields[0].status = "confirm"
+    assert c.lacks(std.json.Value.parse(r#"{"lines":[{"sku":true}]}"#)?, false).is_empty() && c.lacks(std.json.Value.parse(r#"{"lines":[{"sku":true}]}"#)?, true).len() == 1
+}
+
+test "the same values from a sender that now sends more wake an event that stopped" {
+    let path = "events.db"
+    let c = Contract { name: "x", from: End { app: "a", type: "A" }, to: End { app: "b", type: "B" }, fields: [] }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        assert store(path, "r", "{}", 1, "{}")? is .New && next_due(path, c, [])? is .Some(e) && e.used == "{}"
+        settle(path, "r", .Failed, 1, Reached { status: 0, why: "no" })?
+        assert store(path, "r", "{}", 2, "{}")? is .Same && next_due(path, c, [])? is .None
+        assert store(path, "r", "{}", 3, r#"{"a":true}"#)? is .Same && next_due(path, c, [])? is .Some(e) && e.used == r#"{"a":true}"#
+        // What has arrived stays as it is.
+        settle(path, "r", .Sent, 1, Reached { status: 200, why: "" })?
+        assert store(path, "r", "{}", 4, r#"{"b":true}"#)? is .Same && next_due(path, c, [])? is .None
+    }
+}
+
+test "the sender follows the rules, here and in the app, and nobody else's is touched" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let c = using([("id", ""), ("it's", "")], "ok")
+        for d in ["/link", "/a/src", "/a/old", "/a/other", "/a/py"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/a/src/x.ts", "export interface A {\n  id: string;\n  mail: string;\n}\n")?
+        write_contract("/link", c)?
+        let own = sender(false, c).1
+        assert !own.contains("%") || !own.contains("%USED%") && !own.contains("%NAME%") && !own.contains("%PORT%")
+        assert own.contains(r#"const used = {"id":true,"it\u0027s":true};"#) && sender(true, c).1.contains(r#"json.loads(r'{"id":true,"it\u0027s":true}')"#)
+        for d in ["/link", "/a/src"] { std.sys.write_text("$d/send-to-bloodline.ts", own)? }
+        // One of an older version, one of another integration, and one that has only the name.
+        std.sys.write_text("/a/old/send-to-bloodline.ts", "// Hands a record to Bloodline, which delivers it. Made by `bloodline make`; x\nfetch(\"http://127.0.0.1:8787/events\")\n")?
+        let foreign = sender(false, Contract { name: "a-to-c", ..c.clone() }).1
+        std.sys.write_text("/a/other/send-to-bloodline.ts", foreign)?
+        std.sys.write_text("/a/py/send_to_bloodline.py", "mine")?
+        let files = read_app("/a")?.files
+        let f = check_senders("/a", files, c, "/link")
+        assert f.breaks.is_empty() && f.unsure == ["/a/old/send-to-bloodline.ts sends whole records, also the values that no rule uses: `bloodline sender /link` puts that right"]
+        c.fields[1].from = ["mail"]
+        write_contract("/link", c)?
+        assert check_senders("/a", ["src/send-to-bloodline.ts"], c, "/link").breaks == ["/a/src/send-to-bloodline.ts doesn't send mail, and to_it's is made from it: `bloodline sender /link` puts that right"]
+        // Without a yes only the folder's own copy changes.
+        assert renew_senders("/link", "")? == 1
+        assert std.sys.Fs.read("/link/send-to-bloodline.ts")?.to_str()? == sender(false, c).1 && std.sys.Fs.read("/a/src/send-to-bloodline.ts")?.to_str()? == own
+        std.sys.Stdio.Capture.feed_text("y\n")
+        assert renew_senders("/link", "")? == 0
+        for d in ["src", "old"] { assert std.sys.Fs.read("/a/$d/send-to-bloodline.ts")?.to_str()? == sender(false, c).1 }
+        assert std.sys.Fs.read("/a/other/send-to-bloodline.ts")?.to_str()? == foreign && std.sys.Fs.read("/a/py/send_to_bloodline.py")?.to_str()? == "mine"
+        assert std.sys.Stdio.Capture.stdout_text()?.contains(r#" + const used = {"id":true,"mail":true};"#)
+        assert check_senders("/a", files, c, "/link").breaks.is_empty() && renew_senders("/link", "/a")? == 0
+        c.fields[1].status = "empty"
+        assert check_senders("/a", ["src/send-to-bloodline.ts"], c, "/link").unsure == ["/a/src/send-to-bloodline.ts sends values that no rule uses any more: `bloodline sender /link` puts that right"]
+    }
+}

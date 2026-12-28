@@ -1,0 +1,45 @@
+The commits that history.py ran on, by app and months before 2026-12-27:
+bigcapital 12 054cd1fae4ae72aa0e8463acaf54bdd3720ab39f
+bigcapital 9 e9747f4f9ed2009acaac60d9b3c4ab4e3ce9e94a
+bigcapital 6 6fd97610c95d9b477ba52d843d7884648b5a9c2c
+bigcapital 3 d2a0bf153a0f11dc4250df504105d3fea74356bd
+bigcapital 0 4c2fcdb25c536c9eb525cd545b3e6fd609d6c2bd
+djcrm 12 62fb884c36904870bd28c2995f71bfb6907ffbf2
+djcrm 9 24ccf66546aa4440d3153ccc5c48da257a3d287f
+djcrm 6 d9608333cc070a2328b2b39d8db4eae60644b3d4
+djcrm 3 d920cc294feb572d42c5fb970aa651a1611f136b
+djcrm 0 9bde954e06125261f76eb091452bcb1bab6fc68a
+pretix 12 ef7433dbcd952b75eb2c2d4336235d0378440dd1
+pretix 9 4c0c775baa7ed2688e0983bca58dd1f4bc55c93f
+pretix 6 1f5fe1b237a69a92adcb68544f5b51045e7e3d9b
+pretix 3 2af8d29ca99510612fdb005d4ec7d39d83aed6ba
+pretix 0 8dcb625506a15b14844488c6c48b9198f7b8dfb3
+novu 12 3dca0112dd6d3bd9199cb50f3f4054cf8db01a79
+novu 6 a0eb49890f1e99b0c3667b08a1536cac8e8969b1
+novu 0 e0d9dc3a273b7495e50ba064a53cc4267229c9fc
+
+bigcapital SaleInvoiceResponseDto (from), 6 to 3 months ago
+  ! from delivered is gone, and delivered is made from it: perhaps now it's isDelivered (packages/server/src/modules/SaleInvoices/dtos/SaleInvoiceResponse.dto.ts:369)
+bigcapital SaleInvoiceResponseDto (from), 3 to 0 months ago
+  ! from entries[].itemId may be missing now, and entries[].itemId is required: give it a default (packages/server/src/modules/TransactionItemEntry/dto/ItemEntry.dto.ts:57)
+djcrm AccountSerializer (from), 6 to 3 months ago
+  ! from contacts[].org.api_key is gone, and contacts[].org.api_key is made from it
+  ! from org.api_key is gone, and org.api_key is made from it
+djcrm AccountSerializer (from), 3 to 0 months ago
+  ! from country_display may be missing now, and country_display is required: give it a default (backend/accounts/serializer.py:79)
+  ! from contacts[].contact_attachment[] is gone, with 8 values in use, and contacts[].contact_attachment[].created_at, contacts[].contact_attachment[].created_by, contacts[].contact_attachment[].id and 5 more are made from them
+  ! from account_attachment[] is gone, with 8 values in use, and account_attachment[].created_at, account_attachment[].created_by, account_attachment[].id and 5 more are made from them
+pretix OrderSerializer (from), 3 to 0 months ago
+  ? from positions[].answers (src/pretix/api/serializers/order.py:848): it's there, but not what's in it any more, and positions[].answers[].question, positions[].answers[].options[], positions[].answers[].answer and 2 more are made from positions[].answers[].question, positions[].answers[].options[], positions[].answers[].answer and 2 more
+bigcapital CreateCustomerDto (to), 12 to 9 months ago
+  ! to billingAddressZipcode is gone: perhaps now it's billingAddressPostcode (packages/server/src/modules/Customers/dtos/ContactAddress.dto.ts:34)
+  ! to shippingAddressZipcode is gone: perhaps now it's shippingAddressPostcode (packages/server/src/modules/Customers/dtos/ContactAddress.dto.ts:74)
+djcrm InteractionWriteSerializer (to), 12 to 9 months ago
+  the type isn't there yet
+djcrm InteractionWriteSerializer (to), 9 to 6 months ago
+  the type isn't there yet
+djcrm InteractionWriteSerializer (to), 6 to 3 months ago
+  the type isn't there yet
+djcrm InteractionWriteSerializer (to), 3 to 0 months ago
+  the type isn't there yet
+TOTAL {'comparisons': 56, 'values': 3072, 'breaks': 9, 'doubts': 1}

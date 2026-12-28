@@ -1,5 +1,5 @@
 /// Turns the proposed links into an integration: the contract, a sender for the source app, a guard against duplicates for the
-/// destination app, and a page that says where they go. The apps themselves are never touched.
+/// destination app, and a page that says where they go. It never touches the apps themselves: only `connect` does, and asks first.
 namespace bloodline
 
 const PLAN: str = """
@@ -35,7 +35,7 @@ struct Planned { to: str, from: Vec<str>, steps: Vec<Step>, why: str }
 struct Way { method: str, path: str }
 
 @derive(std.Json)
-struct Emit { file: str, line: u64, quote: str, record: str, key: str }
+struct Emit { file: str, line: u64, quote: str, record: str, key: str, call: str = "" }
 
 @derive(std.Json)
 struct Plan { rules: Vec<Planned>, route: Way, emit: Emit }
@@ -95,7 +95,8 @@ fn draft_rule(l: Link, d: Leaf, from: Vec<Leaf>) -> Rule {
         }
         if !by.is_empty() { r.steps.push(Step { op: "scale", arg: by }) }
     }
-    if sort == .Number && d.sort == .Text { r.steps.push(Step { op: "text" }) }
+    // Cents become an amount, and an amount written out has its two decimals.
+    if sort == .Number && d.sort == .Text { r.steps.push(if l.convert == "minor units -> ?" { Step { op: "fixed", arg: "2" } } else { Step { op: "text" } }) }
     if sort == .Text && d.sort == .Number { r.steps.push(Step { op: "number" }) }
     r
 }
@@ -220,25 +221,189 @@ fn is_base(u: str) -> bool {
     true
 }
 
-/// Both senders write the record to disk and return: the app never waits for Bloodline, nor fails because it's down.
-const SEND_TS: str = r#"// Hands a record to Bloodline, which delivers it. Made by `bloodline make`; it needs Node 18 or later and nothing else.
+/// Both senders write the record to disk and return: the app never waits for Bloodline, nor fails because it's down. A record that
+/// changes is a file of its own, with a later version, so that no change is lost and the last one wins.
+const SEND_TS: str = r#"/* eslint-disable */
+// Hands a record to Bloodline, which delivers it. Made by `bloodline make`; it needs Node 18 or later and nothing else.
 // The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 // after a restart. Two processes of the same app can share the folder.
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+// Call it again with the same key whenever the record changes.
+// Bloodline integration: %NAME%
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+
+// The values that its rules use. Nothing else of a record leaves the app, or is written down: after a rule starts to use another
+// value, `bloodline sender` brings this up to date.
+const used = %USED%;
 
 const folder = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
 let sending = false;
 let again = false;
+let last = 0;
+const held = new Set<string>();
+const ends = new WeakMap<object, Promise<boolean>>();
 
-export async function sendToBloodline(record: unknown, key: string): Promise<void> {
-  await mkdir(folder, { recursive: true });
-  const file = join(folder, createHash("sha256").update(key).digest("hex"));
-  const part = `${file}.${randomUUID()}.part`;
-  await writeFile(part, JSON.stringify({ key, record }), { flush: true });
-  await rename(part, `${file}.json`);
-  void sendWaiting();
+/** `trx` is the transaction of Knex or Prisma that saves the record, if there is one: the record goes when that is over, and only if it stays. */
+export async function sendToBloodline(record: unknown, key: string, trx?: unknown): Promise<void> {
+  if (!key || key === "undefined" || key === "null") {
+    console.error("Not sent to Bloodline: the record has no id to tell it from the others");
+    return;
+  }
+  const version = (last = Math.max(Date.now() * 1000, last + 1));
+  const kept = stays(trx);
+  try {
+    const all = JSON.stringify(await record, plain());
+    const text = JSON.stringify({ key, version, used, record: only(all === undefined ? null : JSON.parse(all), used) });
+    // People's data doesn't belong in version control.
+    if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
+    const file = join(folder, `${version}-${randomUUID()}`);
+    const part = `${file}.part`;
+    const out = await open(part, "w");
+    try {
+      await out.writeFile(text);
+      await out.sync();
+    } finally {
+      await out.close();
+    }
+    if (kept) {
+      held.add(`${basename(file)}.held`);
+      await rename(part, `${file}.held`);
+      void kept.then((yes) => settle(file, yes));
+      return;
+    }
+    await rename(part, `${file}.event`);
+    void sendWaiting();
+  } catch (error) {
+    // The record is saved already, so the app goes on: its own work must not fail for this.
+    console.error(`Bloodline couldn't keep ${key}, so it was NOT sent`, error);
+  }
+}
+
+// The part of a value that `form` names. What isn't what the rules take it for stays wrong, so that Bloodline says so.
+function only(value: any, form: any): unknown {
+  if (form === true || value === null) return value;
+  if (Array.isArray(form)) return Array.isArray(value) ? value.map((item) => only(item, form[0])) : {};
+  if (typeof value !== "object" || Array.isArray(value)) return null;
+  return Object.fromEntries(Object.keys(form).filter((name) => Object.prototype.hasOwnProperty.call(value, name)).map((name) => [name, only(value[name], form[name])]));
+}
+
+// What JSON can't hold as it is: the large and the exact numbers of a database become a number, or text where a number would lose
+// digits, and a record that points back to one it is in, as an order's lines do to their order, isn't repeated there.
+function plain(): (this: any, name: string, value: unknown) => unknown {
+  const around: unknown[] = [];
+  return function (name, value) {
+    const from = this[name];
+    if (typeof from === "bigint" || /Decimal/.test(Object.prototype.toString.call(from))) return String(Number(from)) === String(from) ? Number(from) : String(from);
+    if (typeof value !== "object" || value === null) return value;
+    while (around.length > 0 && around[around.length - 1] !== this) around.pop();
+    if (around.includes(value)) return undefined;
+    around.push(value);
+    return value;
+  };
+}
+
+// Whether what a transaction saves stays, once it and those around it are over. Nothing when it's no transaction.
+function stays(trx: any): Promise<boolean> | undefined {
+  return trx ? (staysPrisma(trx) ?? staysKnex(trx)) : undefined;
+}
+
+type Waiting = { level: number; done: (kept: boolean) => void };
+type Ending = { waiting: Waiting[]; stack: unknown[]; undone?: { scope: unknown; level: number } };
+const engines = new WeakMap<object, Map<string, Ending>>();
+let told = false;
+
+// Prisma doesn't say when a transaction ends, but every end goes through its engine: that is where this listens.
+function staysPrisma(tx: any): Promise<boolean> | undefined {
+  // Only the client of a transaction can't connect.
+  if (typeof tx.$queryRaw !== "function" || typeof tx.$connect === "function") return undefined;
+  // From version 7 on transactions can stand in each other: `stack` has those that are open.
+  const scope = tx[Symbol.for("prisma.client.transaction.scope_context")];
+  const id = scope?.txId ?? tx[Symbol.for("prisma.client.transaction.id")];
+  const engine = tx._engine;
+  if (typeof id !== "string" || typeof engine?.transaction !== "function") {
+    if (!told) console.error("Bloodline can't tell when a transaction of this version of Prisma ends: its records are sent at once, also when it's undone");
+    told = true;
+    return undefined;
+  }
+  let open = engines.get(engine);
+  if (!open) {
+    open = new Map();
+    engines.set(engine, open);
+    listen(engine, open);
+  }
+  const stack: unknown[] = scope?.scopeState?.stack ?? [];
+  const ending = open.get(id) ?? { waiting: [], stack };
+  open.set(id, ending);
+  const level = Math.max(1, stack.indexOf(scope?.scopeId) + 1);
+  return new Promise((done) => ending.waiting.push({ level, done }));
+}
+
+function listen(engine: any, open: Map<string, Ending>): void {
+  const transaction = engine.transaction;
+  engine.transaction = async function (this: unknown, action: string, headers: unknown, info: any) {
+    const ending = action === "start" ? undefined : open.get(info?.id);
+    if (!ending) return transaction.call(this, action, headers, info);
+    // Which of the transactions in each other ends: the last one that is open. When one that wasn't closed is undone with
+    // those around it, Prisma says so once for each.
+    const scope = ending.stack.at(-1);
+    let level = Math.max(1, ending.stack.length);
+    let answer: unknown;
+    if (action === "rollback") {
+      if (ending.undone && ending.undone.scope === scope) level = Math.max(1, ending.undone.level - 1);
+      ending.undone = { scope, level };
+    } else {
+      // When this fails, Prisma undoes the transaction and says so.
+      answer = await transaction.call(this, action, headers, info);
+    }
+    const inside = ending.waiting.filter((w) => w.level >= level);
+    if (action === "rollback" || level === 1) {
+      ending.waiting = ending.waiting.filter((w) => w.level < level);
+      if (!ending.waiting.length && level === 1) open.delete(info.id);
+      for (const w of inside) w.done(action !== "rollback");
+    } else for (const w of inside) w.level = level - 1;
+    return action === "rollback" ? transaction.call(this, action, headers, info) : answer;
+  };
+}
+
+function staysKnex(trx: any): Promise<boolean> | undefined {
+  if (!trx.executionPromise || typeof trx.rollback !== "function") return undefined;
+  const known = ends.get(trx);
+  if (known) return known;
+  // Undone without an error, as after a preview, it ends like one that is kept.
+  let undone = false;
+  const rollback = trx.rollback;
+  trx.rollback = (...why: unknown[]) => {
+    undone = true;
+    return rollback.apply(trx, why);
+  };
+  const around = stays(trx.parentTransaction) ?? true;
+  const end: Promise<boolean> = trx.executionPromise.then(() => !undone && around, () => false);
+  ends.set(trx, end);
+  return end;
+}
+
+async function settle(file: string, yes: boolean): Promise<void> {
+  try {
+    if (yes) await rename(`${file}.held`, `${file}.event`);
+    else await rm(`${file}.held`, { force: true });
+  } catch (error) {
+    console.error(`Bloodline couldn't go on with ${file}.held`, error);
+  }
+  if (yes) void sendWaiting();
+}
+
+// Records whose transaction was open when the app stopped: nothing here tells whether they were kept.
+async function tellHeld(): Promise<void> {
+  const left: string[] = [];
+  for (const name of await readdir(folder).catch(() => [] as string[])) {
+    if (!name.endsWith(".held") || held.has(name)) continue;
+    const from = await stat(join(folder, name)).catch(() => undefined);
+    if (!from || Date.now() - from.mtimeMs < 600_000) continue;
+    held.add(name);
+    left.push(name);
+  }
+  if (left.length) console.error(`${left.length} records in ${folder} were NOT sent to Bloodline: the app stopped while it was saving them. Where the record is there after all, rename the file to end in .event; delete the others: ${left.slice(0, 5).join(", ")}${left.length > 5 ? " and the rest that end in .held" : ""}`);
 }
 
 async function sendWaiting(): Promise<void> {
@@ -248,13 +413,14 @@ async function sendWaiting(): Promise<void> {
   try {
     while (again) {
       again = false;
-      for (const name of await readdir(folder).catch(() => [])) {
-        if (!name.endsWith(".json")) continue;
+      for (const name of (await readdir(folder).catch(() => [])).sort()) {
+        if (!/\.(event|json)$/.test(name)) continue;
         const file = join(folder, name);
-        const { key, record } = JSON.parse(await readFile(file, "utf8"));
+        const { key, version = 0, used, record } = JSON.parse(await readFile(file, "utf8"));
+        const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:%PORT%/events", {
           method: "POST",
-          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key) },
+          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
           body: JSON.stringify(record),
           signal: AbortSignal.timeout(5000),
         });
@@ -274,52 +440,119 @@ async function sendWaiting(): Promise<void> {
 }
 
 setInterval(sendWaiting, 5000).unref();
+setInterval(tellHeld, 60_000).unref();
 void sendWaiting();
+void tellHeld();
 "#
 
 const SEND_PY: str = r#"# Hands a record to Bloodline, which delivers it. Made by `bloodline make`; it needs nothing but Python.
 # The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 # after a restart. Two processes of the same app can share the folder.
-import hashlib
+# Call it again with the same key whenever the record changes.
+# Bloodline integration: %NAME%
 import json
 import logging
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
+# The values that its rules use. Nothing else of a record leaves the app, or is written down: after a rule starts to use another
+# value, `bloodline sender` brings this up to date.
+_used = json.loads(r'%USED%')
+
 FOLDER = os.environ.get("BLOODLINE_UNSENT", "bloodline-unsent")
 _wake = threading.Event()
+_lock = threading.Lock()
+_last = 0
 
 
-def send_to_bloodline(record, key):
-    # `record` is a Pydantic model or anything `json.dumps` takes.
+def send_to_bloodline(record, key, serializer=None, context=None):
+    # `record` is a Pydantic model or anything `json.dumps` takes, and `key` tells it from the others. A record of a database comes with
+    # its `serializer`, a Pydantic model or one of Django REST; then `key` is the name of what identifies it.
+    try:
+        if serializer is not None:
+            key = str(getattr(record, key))
+        if hasattr(serializer, "model_validate"):
+            record = serializer.model_validate(record, from_attributes=True)
+        elif hasattr(serializer, "from_orm"):
+            record = json.loads(serializer.from_orm(record).json())
+        elif hasattr(serializer, "to_representation"):
+            return _keep_later(record, key, serializer, context or {})
+        _keep(record, key)
+    except Exception:
+        # The record is saved already, so the app goes on: its own work must not fail for this.
+        logging.exception("Bloodline couldn't read %s, so it was NOT sent", key)
+
+
+def _keep_later(record, key, serializer, context):
+    # Read again once the transaction is over: complete, and never when it was undone or deleted.
+    from django.db import transaction
+    from rest_framework.utils.encoders import JSONEncoder
+
+    rows, pk = type(record)._base_manager.using(record._state.db), record.pk
+
+    def read():
+        try:
+            saved = rows.filter(pk=pk).first()
+            if saved is not None:
+                data = serializer(saved, context=context).data
+                _keep(json.loads(json.dumps(data, cls=JSONEncoder)), key)
+        except Exception:
+            logging.exception("Bloodline couldn't read %s, so it was NOT sent", key)
+
+    transaction.on_commit(read, using=record._state.db)
+
+
+def _only(value, form):
+    # The part of a value that `form` names. What isn't what the rules take it for stays wrong, so that Bloodline says so.
+    if form is True or value is None:
+        return value
+    if isinstance(form, list):
+        return [_only(item, form[0]) for item in value] if isinstance(value, (list, tuple)) else {}
+    return {name: _only(value[name], form[name]) for name in form if name in value} if isinstance(value, dict) else None
+
+
+def _keep(record, key):
+    global _last
+    with _lock:
+        version = _last = max(time.time_ns() // 1000, _last + 1)
     if hasattr(record, "model_dump"):
         record = record.model_dump(mode="json")
-    os.makedirs(FOLDER, exist_ok=True)
-    file = os.path.join(FOLDER, hashlib.sha256(str(key).encode()).hexdigest())
-    part = f"{file}.{uuid.uuid4()}.part"
+    if not os.path.isdir(FOLDER):
+        os.makedirs(FOLDER, exist_ok=True)
+        with open(os.path.join(FOLDER, ".gitignore"), "w", encoding="utf-8") as out:
+            out.write("*\n")  # People's data doesn't belong in version control.
+    file = os.path.join(FOLDER, f"{version}-{uuid.uuid4()}")
+    part = f"{file}.part"
     with open(part, "w", encoding="utf-8") as out:
-        json.dump({"key": str(key), "record": record}, out)
+        json.dump({"key": str(key), "version": version, "used": _used, "record": _only(record, _used)}, out)
         out.flush()
         os.fsync(out.fileno())
-    os.replace(part, f"{file}.json")
+    os.replace(part, f"{file}.event")
     _wake.set()
 
 
 def _send_waiting():
-    for name in os.listdir(FOLDER) if os.path.isdir(FOLDER) else []:
-        if not name.endswith(".json"):
+    for name in sorted(os.listdir(FOLDER)) if os.path.isdir(FOLDER) else []:
+        if not name.endswith((".event", ".json")):
             continue
         file = os.path.join(FOLDER, name)
         with open(file, encoding="utf-8") as text:
             event = json.load(text)
+        sent = json.dumps(event.get("used") or None, separators=(",", ":"))
         request = urllib.request.Request(
             "http://127.0.0.1:%PORT%/events",
             data=json.dumps(event["record"]).encode(),
-            headers={"content-type": "application/json", "idempotency-key": urllib.parse.quote(event["key"], safe="")},
+            headers={
+                "content-type": "application/json",
+                "idempotency-key": urllib.parse.quote(event["key"], safe=""),
+                "bloodline-version": str(event.get("version", 0)),
+                **({"bloodline-used": sent} if event.get("used") and len(sent) < 6000 else {}),
+            },
             method="POST",
         )
         try:
@@ -339,6 +572,8 @@ def _keep_sending():
             _send_waiting()
         except OSError:
             pass  # Bloodline is down, or another process sent the file: try again.
+        except Exception:
+            logging.exception("What answers on port %PORT% doesn't seem to be Bloodline")
         _wake.wait(5)
 
 
@@ -361,6 +596,7 @@ class OncePerKey:
         self.app = app
         self.running = set()
         # ponytail: one connection on the event loop, a thread of its own if the disk is ever slow enough to matter.
+        self.path = path
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.execute("create table if not exists done (key text primary key, status integer, headers text, body blob)")
 
@@ -375,7 +611,8 @@ class OncePerKey:
             return await answer(send, 425, "still working on this key")
         row = self.db.execute("select status, headers, body from done where key = ?", (key,)).fetchone()
         if row and row[0] is None:
-            return await answer(send, 409, "stopped halfway through this key: check whether the record exists")
+            what = f"stopped halfway through this key: check whether the record exists, and if it doesn't, delete the row of '{key}' from the table done of {self.path} and send it again"
+            return await answer(send, 409, what)
         if row:
             headers = [(n.encode("latin-1"), v.encode("latin-1")) for n, v in json.loads(row[1])]
             await send({"type": "http.response.start", "status": row[0], "headers": headers})
@@ -413,7 +650,7 @@ async def answer(send, status, text):
 
 fn is_py(place: str) -> bool { place.contains(".py:") }
 
-fn guide(d: Draft, from: Side, to: Side) -> str {
+fn guide(d: Draft, from: Side, to: Side, django: bool) -> str {
     let c = d.contract
     let py = is_py(from.place)
     let call = if py { "send_to_bloodline" } else { "sendToBloodline" }
@@ -423,17 +660,23 @@ fn guide(d: Draft, from: Side, to: Side) -> str {
         out.push("   No rule can make these, and the destination requires them: ${std.text.join(lost, ", ")}. `why` says what is missing. Compute them in the source app, add them to the record you send, and name them there in `from`, with status `ok`.\n")
     }
     out.push("2. See what a real record becomes, without sending it: `bloodline try DIR record.json`.\n")
-    out.push("3. Copy `${if py { "send_to_bloodline.py" } else { "send-to-bloodline.ts" }}` into the source app and call it where the record is complete. It writes the record to the folder `bloodline-unsent` and returns; what waits there is sent even after a restart")
+    out.push("3. Copy `${if py { "send_to_bloodline.py" } else { "send-to-bloodline.ts" }}` into the source app and call it where the record is complete. It writes the values that the rules use to the folder `bloodline-unsent` and returns; what waits there is sent even after a restart")
     if d.spot is .Some(s) {
-        let line = "       ${if py { "" } else { "await " }}$call(${s.record}, ${if py { "str(${s.key})" } else { "String(${s.key})" }})${if py { "" } else { ";" }}\n"
+        let line = if !s.call.is_empty() { "       ${s.call}\n" } else { "       ${if py { "" } else { "await " }}$call(${s.record}, ${if py { "str(${s.key})" } else { "String(${s.key})" }})${if py { "" } else { ";" }}\n" }
         let there = "       ${clean(s.quote, 300)}\n"
         // Nothing runs after a `return`.
         out.push(". The place looks like ${s.file}:${s.line}. Check that the record is already saved there:\n\n${if s.quote.trim().starts_with("return") { "$line$there" } else { "$there$line" }}\n")
     } else { out.push(". Give it the id of the record as the key.\n") }
-    if is_py(to.place) {
+    out.push("   When a rule in `contract.json` starts to use another value of the record, run `bloodline sender DIR`: it brings this file up to date, here and in the source app.\n")
+    out.push("   If the record can change later, call it again there with the same key. `POST` only creates: for changes, `to` in `contract.json` needs the method `PUT` or `PATCH` and the record's own address, such as `http://host/orders/{reference}`, where `reference` is a value that the rules fill. Until then a change of a delivered record stops, and the window says so.\n")
+    if django {
+        out.push("4. Copy `once_per_key.py` next to the destination app's settings and put `\"yourproject.once_per_key.OncePerKey\"` first in `MIDDLEWARE`, unless the app recognises repeated requests by itself. It makes a table `bloodline_done` in the app's database.\n")
+    } else if is_py(to.place) {
         out.push("4. Copy `once_per_key.py` next to the destination app and add `app.add_middleware(OncePerKey)`, if it is a FastAPI or Starlette app that doesn't recognise repeated requests by itself.\n")
-    } else { out.push("4. Bloodline may repeat a request after a crash, always with the same `Idempotency-Key` header: the destination app has to recognise it.\n") }
-    out.push("5. `bloodline run DIR`, and `bloodline status DIR` to see what happened.\n")
+    } else { out.push("4. Bloodline may repeat a request after a crash, always with the same `Idempotency-Key` header. If the destination app doesn't recognise it by itself, copy `once-per-key.ts` next to the file that starts it, and add `app.use(oncePerKey());` right after the app is made, or `app.addHook(\"onRequest\", oncePerKey());` with Fastify.\n") }
+    out.push("5. If the destination asks for a key, say in which header in `contract.json`, as `\"auth\": \"Authorization: Bearer {key}\"` inside `to`, and write the key in a file named `key` here. Git leaves it out.\n")
+    out.push("6. `bloodline run DIR`, and `bloodline status DIR` to see what happened.\n")
+    out.push("7. Keep `contract.json` and `shapes.txt` in version control, and run `bloodline check DIR` when either app changes: it says which rules no longer fit the code.\n")
     out
 }
 
@@ -477,12 +720,8 @@ fn show_rules(c: Contract) needs { std.sys.Stdio } fails { std.sys.IoError } {
     say("$ok ready (=), $wait to confirm (?), ${c.fields.len() - ok - wait} left out, $lost of them required (!)")?
 }
 
-fn make(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
-    // An approved contract is someone's work.
-    if std.sys.Fs.exists("$dir/contract.json")? {
-        std.sys.Stdio.eprintln("$dir already holds a contract: choose another folder")
-        return 1
-    }
+/// The contract as the rules propose it, or the agent when there is a `model`.
+fn drafted(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> Draft needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let links = propose(from.leaves, from.spec, to.leaves, to.spec)
     if !model.is_empty() { links = ask_agent(from, to, links, model) }
     let rules: Vec<Rule> = []
@@ -492,13 +731,31 @@ fn make(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> u8 n
         name: name.clone(), from: End { app: from.root.clone(), type: from.spec.clone() }, fields: move rules
         to: End { app: to.root.clone(), type: to.spec.clone(), method: way.method.clone(), url: if way.path.is_empty() { "" } else { "$base${way.path}" } }
     }
-    let d = if model.is_empty() { Draft { contract: move c } } else { plan(c, from, to, base, model) }
+    if model.is_empty() { Draft { contract: move c } } else { plan(c, from, to, base, model) }
+}
+
+/// Everything that the folder of an integration holds.
+fn write_folder(dir: str, d: Draft, from: Side, to: Side) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     std.sys.Fs.make_dir_all(dir)?
     write_contract(dir, d.contract)?
-    let send = if is_py(from.place) { ("send_to_bloodline.py", SEND_PY) } else { ("send-to-bloodline.ts", SEND_TS) }
-    std.sys.write_text("$dir/${send.0}", send.1.replace("%PORT%", "${d.contract.port}"))?
-    if is_py(to.place) { std.sys.write_text("$dir/once_per_key.py", ONCE_PY)? }
-    std.sys.write_text("$dir/README.md", guide(d, from, to))?
+    write_shapes(dir, from.leaves, to.leaves)?
+    let send = sender(is_py(from.place), d.contract)
+    std.sys.write_text("$dir/${send.0}", send.1)?
+    // The key to the destination and people's data don't belong in version control.
+    std.sys.write_text("$dir/.gitignore", "key\nevents.db*\n*.lock\n")?
+    let django = is_py(to.place) && !django_module(to.root, to.place.split(":")[0]).is_empty()
+    if is_py(to.place) { std.sys.write_text("$dir/once_per_key.py", if django { ONCE_DJANGO } else { ONCE_PY })? } else { std.sys.write_text("$dir/once-per-key.ts", ONCE_TS)? }
+    std.sys.write_text("$dir/README.md", guide(d, from, to, django))?
+}
+
+fn make(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    // An approved contract is someone's work.
+    if std.sys.Fs.exists("$dir/contract.json")? {
+        std.sys.Stdio.eprintln("$dir already holds a contract: choose another folder")
+        return 1
+    }
+    let d = drafted(from, to, way, dir, base, model)
+    write_folder(dir, d, from, to)?
     show_rules(d.contract)?
     say(if d.contract.to.url.is_empty() { "no endpoint found for ${to.spec}: write its method and url in contract.json" } else { "${d.contract.to.method} ${d.contract.to.url}" })?
     if d.spot is .Some(s) { say("send from ${s.file}:${s.line}")? }

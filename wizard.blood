@@ -1,0 +1,659 @@
+/// `bloodline connect FROM_APP TO_APP`: from two folders to an integration that runs, one plain question at a time.
+/// What the rules are sure of isn't asked. Stopped halfway, the same command goes on from there.
+namespace bloodline
+
+/// The person stopped answering.
+@derive(Copy, Show)
+struct Gone { }
+
+/// What the person has typed and wasn't read yet.
+struct Talk { held: Vec<u8> = [] }
+
+/// One answer, without the spaces around it.
+fn Talk.ask(mut t: Talk, question: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    std.sys.Stdio.write_out("${shown(question)} ")?
+    loop {
+        for i in 0..t.held.len() {
+            if t.held[i] != '\n' { continue }
+            let line = std.bytes.to_str(t.held[0..i]) ?? ""
+            t.held = t.held[i + 1..t.held.len()].to_vec()
+            return line.trim()
+        }
+        let more = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut more)? == 0 {
+            say("")?
+            fail Gone { }
+        }
+        for b in more.view_of() { t.held.push(b) }
+    }
+}
+
+fn Talk.yes(mut t: Talk, question: str, usual: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    loop {
+        match std.text.lower(t.ask("$question ${if usual { "[Y/n]" } else { "[y/N]" }}")?) {
+            "" => return usual
+            "y" | "yes" => return true
+            "n" | "no" => return false
+            _ => say("  y or n")?
+        }
+    }
+}
+
+/// What the rule does, in words.
+fn Rule.plainly(r: Rule) -> str {
+    let out = std.text.join(r.from, " and ")
+    for s in r.steps {
+        if is_sum(s.op) { out = std.text.join(r.from, match s.op { "add" => " + ", "subtract" => " - ", _ => " * " }) }
+        out = match s.op {
+            "const" => "always ${s.arg}"
+            "default" => "$out, or ${s.arg} when there's none"
+            "scale" => if s.arg == "0.01" { "$out, divided by 100" } else if s.arg == "0.001" { "$out, divided by 1000" } else { "$out, times ${s.arg}" }
+            "round" | "fixed" => "$out, with ${s.arg} decimals"
+            "map" => "$out: ${std.text.join([if c.is == c.then { c.is.clone() } else { "${c.is} is ${c.then}" } for c in s.cases], ", ")}"
+            "date" => "the day of $out${if s.arg.is_empty() { "" } else { " as ${s.arg}" }}"
+            "sum" | "count" | "first" => "${s.op} of $out"
+            "upper" => "$out in capitals"
+            "lower" => "$out in small letters"
+            "first_word" => "the first word of $out"
+            "rest_words" => "$out without its first word"
+            "unix_to_iso" | "iso_to_unix" => "$out as ${if s.op == "unix_to_iso" { "a date" } else { "a number" }}"
+            _ => out
+        }
+    }
+    out
+}
+
+/// How many types are shown at once.
+const SCREEN: u64 = 6
+
+/// Lets the person take one of the types, by its number or by a word to look for.
+fn Talk.pick(mut t: Talk, question: str, first: Vec<Choice>, look: str -> Vec<Choice>) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let all = first.clone()
+    loop {
+        say("")?
+        say(question)?
+        let n = std.num.min(all.len(), SCREEN)
+        for i in 0..n { say("  ${i + 1}  ${all[i].name}  ${clean(all[i].spec[0..all[i].spec.len() - all[i].name.len() - 1], 80)}")? }
+        if n == 0 { say("  nothing found")? }
+        let said = t.ask(if n == 0 { "A word to look for, such as order >" } else { "Enter for 1, a number, or a word to look for >" })?
+        if said.is_empty() && n > 0 { return all[0].spec.clone() }
+        let k = std.num.parse_u64(said) ?? 0
+        if k > 0 && k <= n { return all[k - 1].spec.clone() }
+        if !said.is_empty() && k == 0 { all = look(said) }
+    }
+}
+
+/// The value of the source that `said` stands for: its path, or enough of it to tell it from the others. Of several, the one in `likely`,
+/// which are the likely paths, or the only one that sits beside one of them.
+fn named_leaf(said: str, from: Vec<Leaf>, likely: Vec<str>) -> Leaf fails { NotNow } {
+    for l in from { if bare(l.path) == bare(said) { return l.clone() } }
+    let low = std.text.lower(said)
+    let ends = [l.clone() for l in from if std.text.lower(bare(last_name(l.path))) == low]
+    let near = if ends.is_empty() { [l.clone() for l in from if std.text.lower(l.path).contains(low)] } else { ends }
+    if near.len() == 1 { return near[0].clone() }
+    if !ends.is_empty() && !likely.is_empty() {
+        for p in likely { for l in near { if l.path == p { return l.clone() } } }
+        for p in likely {
+            let same = [l.clone() for l in near if holder(l.path) == holder(p)]
+            if same.len() == 1 { return same[0].clone() }
+        }
+    }
+    fail NotNow { why: if near.is_empty() { "there's no value named $said: ? lists them all" } else { "$said could be ${std.text.join([l.path.clone() for l in near].slice(0, std.num.min(near.len(), 6)), ", ")}" } }
+}
+
+/// What has to be converted, such as `g -> kg`; a `?` stands for a unit that the code doesn't say.
+fn units_between(l: Leaf, from_type: str, to: Leaf, to_type: str) -> str {
+    let lex = Lexicon.new()
+    let a = all_seen(lex, [l.clone()], from_type)[0].leaf.unit.clone()
+    let b = all_seen(lex, [to.clone()], to_type)[0].leaf.unit.clone()
+    let change = convert(a, b)
+    if change.contains("?") && !change.contains("minor units") { "" } else { change }
+}
+
+/// The steps that take one source value to the destination as the rules know them: units, numbers written as text.
+fn usual_steps(l: Leaf, from_type: str, to: Leaf, to_type: str) -> Vec<Step> {
+    let link = Link { to: to.path.clone(), verdict: "Verdict.Ask", required: false, guesses: [Guess { from: l.path.clone(), score: 1.0, why: "", file: l.file.clone(), line: l.line }], convert: units_between(l, from_type, to, to_type) }
+    draft_rule(link, to, [l.clone()]).steps
+}
+
+/// How the destination's own words write a day, such as `dd/mm/yyyy`, or nothing.
+fn day_form(doc: str) -> str {
+    for w in std.text.lower(doc).replace(",", " ").replace("(", " ").replace(")", " ").split_whitespace() {
+        let form = (std.text.strip_suffix(w, ".") ?? w).clone()
+        if form.contains("yyyy") && form.contains("mm") && form.contains("dd") && is_day_form(form) { return form }
+    }
+    ""
+}
+
+/// The rule that an answer stands for: `a`, `a + b`, `a - b`, `a * b`, `sum list[].x`, `upper a`, or `=text` for the same value every time.
+fn answered_rule(said: str, old: Rule, to: Leaf, from: Vec<Leaf>, from_type: str, to_type: str, near: Vec<str>) -> Rule fails { NotNow } {
+    let r = Rule { status: "ok", from: [], steps: [], why: "chosen by hand", seen: ["to ${to.file}:${to.line}"], ..old.clone() }
+    if said.starts_with("=") {
+        let text = said[1..said.len()].trim()
+        if text.is_empty() { fail NotNow { why: "write the value after =, such as =EUR" } }
+        if !to.choices.is_empty() && !to.choices.contains(text) { fail NotNow { why: "${to.path} takes ${std.text.join(to.choices, ", ")}" } }
+        let v = std.json.Value.parse(text) ?? .Null
+        r.steps.push(Step { op: "const", arg: if to.sort is .Number | .Flag && !(v is .Null) { text } else { std.json.encode(text) } })
+        return r
+    }
+    let words = said.split_whitespace()
+    let doing = ""
+    if words.len() > 1 && words[0] is "sum" | "count" | "first" | "upper" | "lower" {
+        doing = words[0].clone()
+        words = words.slice(1, words.len())
+    }
+    let used: Vec<Leaf> = []
+    let sign = ""
+    for i in 0..words.len() {
+        if i % 2 == 0 {
+            let l = named_leaf(words[i], from, if used.is_empty() { near } else { [used[0].path.clone()] })?
+            r.from.push(l.path.clone())
+            r.seen.push("from ${l.file}:${l.line}")
+            used.push(l)
+        } else if !(words[i] is "+" | "-" | "*") || !sign.is_empty() && sign != words[i] {
+            fail NotNow { why: "put one of + - * between the values, and always the same one" }
+        } else { sign = words[i].clone() }
+    }
+    if words.len() % 2 == 0 { fail NotNow { why: "a value is missing at the end" } }
+    if doing is "sum" | "count" | "first" {
+        if !used[0].path.contains("[]") { fail NotNow { why: "${used[0].path} isn't a list" } }
+        if doing == "sum" && used[0].sort != .Number { fail NotNow { why: "${used[0].path} isn't a list of numbers" } }
+    }
+    if doing is "sum" | "count" | "first" { r.steps.push(Step { op: doing.clone() }) }
+    let numbers = used.all({ l => l.sort == .Number })
+    if used.len() > 1 {
+        if !numbers && sign != "+" { fail NotNow { why: "$sign needs numbers on both sides" } }
+        r.steps.push(if numbers { Step { op: match sign { "+" => "add", "-" => "subtract", _ => "multiply" } } } else { Step { op: "join", arg: " " } })
+    }
+    if doing != "count" && (used.len() == 1 || numbers) {
+        // Of a price times a quantity, only one has a unit.
+        let best: Vec<Step> = []
+        for l in used {
+            let s = usual_steps(l, from_type, to, to_type)
+            if best.is_empty() || s.len() > best.len() { best = s }
+        }
+        for s in best { r.steps.push(s.clone()) }
+    }
+    if doing is "upper" | "lower" { r.steps.push(Step { op: doing.clone() }) }
+    let form = day_form(to.doc)
+    if !form.is_empty() && used.len() == 1 && used[0].sort is .Text | .Moment { r.steps.push(Step { op: "date", arg: form }) }
+    let alone = Contract { name: "x", from: End { app: "", type: "" }, to: End { app: "", type: "", method: "POST", url: "http://127.0.0.1/" }, fields: [r.clone()] }
+    let wrong = problems(alone)
+    if !wrong.is_empty() { fail NotNow { why: wrong[0].replace("add first, join, count or sum", "write first, count or sum before it") } }
+    r
+}
+
+fn kind_of(l: Leaf) -> str { if l.choices.is_empty() { l.sort.name() } else { "one of ${clean(std.text.join(l.choices, ", "), 200)}" } }
+
+/// The one choice that `x` is most likely another spelling of, such as `ITA` for `IT`.
+fn likely_choice(x: str, all: Vec<str>) -> str {
+    let low = std.text.lower(x)
+    for c in all { if std.text.lower(c) == low { return c.clone() } }
+    let near = [c.clone() for c in all if std.text.lower(c).starts_with(low) || low.starts_with(std.text.lower(c))]
+    if x.len() > 1 && near.len() == 1 { near[0].clone() } else { "" }
+}
+
+/// Asks what each value that the source can have becomes, where the destination takes only some of its own.
+fn Talk.cases(mut t: Talk, r: Rule, to: Leaf, from: Vec<Leaf>) -> Rule needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    if to.choices.is_empty() || r.from.len() != 1 || !r.steps.is_empty() { return r.clone() }
+    let can = (from.find_index { l => l.path == r.from[0] }).map({ move i => from[i].choices.clone() }) ?? []
+    if !can.is_empty() && can.all({ x => to.choices.contains(x) }) { return r.clone() }
+    let step = Step { op: "map" }
+    say("")?
+    say("${r.to}  <-  ${r.from[0]}")?
+    if can.is_empty() {
+        say("  ${to.path} takes only ${std.text.join(to.choices, ", ")}, and the code doesn't say what ${r.from[0]} can be.")?
+        loop {
+            let said = t.ask("  What becomes what, such as x=${to.choices[0]}, y=${to.choices[to.choices.len() - 1]}, or Enter if they're the same >")?
+            if said.is_empty() { return r.clone() }
+            step.cases.clear()
+            for p in said.split(",") {
+                let two = p.split("=")
+                if two.len() == 2 && !two[0].trim().is_empty() && to.choices.contains(two[1].trim()) { step.cases.push(Case { is: two[0].trim(), then: two[1].trim() }) } else {
+                    say("  \"${p.trim()}\" doesn't end in one of ${std.text.join(to.choices, ", ")}")?
+                    step.cases.clear()
+                    break
+                }
+            }
+            if !step.cases.is_empty() { break }
+        }
+    } else {
+        say("  ${to.path} takes only ${std.text.join(to.choices, ", ")}.")?
+        for x in can {
+            if to.choices.contains(x) {
+                step.cases.push(Case { is: x.clone(), then: x.clone() })
+                continue
+            }
+            loop {
+                let likely = likely_choice(x, to.choices)
+                let said = t.ask("  $x becomes? ${if likely.is_empty() { "Enter if such a record must stop" } else { "Enter for $likely, - if such a record must stop" }} >")?
+                if said.is_empty() { said = likely }
+                if said.is_empty() || said == "-" { break }
+                if to.choices.contains(said) {
+                    step.cases.push(Case { is: x.clone(), then: said })
+                    break
+                }
+                say("  one of ${std.text.join(to.choices, ", ")}")?
+            }
+        }
+        if step.cases.is_empty() { return Rule { status: "empty", ..r.clone() } }
+    }
+    Rule { steps: [step], ..r.clone() }
+}
+
+/// What the questions about one pair of types go by.
+struct Pair { from: Side, to: Side, links: Vec<Link> }
+
+fn Pair.to_leaf(p: Pair, r: Rule) -> Leaf {
+    for l in p.to.leaves { if l.path == r.to { return l.clone() } }
+    Leaf { path: r.to.clone(), sort: .Unknown, file: "?", line: 0 }
+}
+
+/// Asks where one value comes from. Enter leaves the rule as it is.
+fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>) -> Rule needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let to = p.to_leaf(old)
+    let near: Vec<str> = []
+    for l in p.links { if l.to == old.to { for g in l.guesses { if near.len() < 4 { near.push(g.from.clone()) } } } }
+    // What sits next to it is likely made from the same part of the record.
+    let likely = near.clone()
+    for r in others { if r.status != "empty" && holder(r.to) == holder(old.to) { for f in r.from { likely.push(f.clone()) } } }
+    say("")?
+    say("${old.to}  ${kind_of(to)}${if old.required { ", required" } else { "" }}")?
+    if !to.doc.is_empty() || !to.example.is_empty() { say("  ${clean(to.doc, 200)}${if to.example.is_empty() { "" } else { "${if to.doc.is_empty() { "" } else { ", " }}such as ${clean(to.example, 60)}" }}")? }
+    for i in 0..near.len() { say("    ${i + 1}  ${near[i]}")? }
+    loop {
+        let said = t.ask("  >")?
+        if said.is_empty() { return old.clone() }
+        if said == "-" { return Rule { status: "empty", from: [], steps: [], why: "left out by hand", ..old.clone() } }
+        if said == "?" {
+            for l in p.from.leaves { say("    ${l.path}  ${clean(kind_of(l), 80)}${if l.doc.is_empty() { "" } else { "  ${clean(l.doc, 80)}" }}")? }
+            continue
+        }
+        // `currency or =EUR`: what goes out when there's none.
+        let none = ""
+        if (try said.find(" or =")) is .Ok(at) {
+            none = said[at + 4..said.len()].clone()
+            said = said[0..at].trim()
+        }
+        let k = std.num.parse_u64(said) ?? 0
+        try {
+            let usual: Option<Step> = if none.is_empty() { .None } else { .Some(answered_rule(none, old, to, p.from.leaves, p.from.spec, p.to.spec, likely)?.steps[0].clone()) }
+            let r = answered_rule(if k > 0 && k <= near.len() { near[k - 1].clone() } else { said }, old, to, p.from.leaves, p.from.spec, p.to.spec, likely)?
+            let done = t.cents(t.cases(r, to, p.from.leaves)?, p)?
+            if done.has("date") { done = t.zone(done)? }
+            if usual is .Some(s) { done.steps.push(Step { op: "default", arg: s.arg.clone() }) }
+            say("  ${done.to}  <-  ${done.plainly()}")?
+            return done
+        } catch {
+            NotNow { why } => say("  $why")?
+            _ => ?
+        }
+    }
+}
+
+/// Cents on one side only: whether the other counts in whole units is for the person to say.
+fn Talk.cents(mut t: Talk, r: Rule, p: Pair) -> Rule needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    if !r.steps.any({ s => s.op == "scale" && s.arg is "0.01" | "100" }) { return r.clone() }
+    let down = r.steps.any({ s => s.op == "scale" && s.arg == "0.01" })
+    say("")?
+    say("${r.to}  <-  ${r.plainly()}")?
+    if t.yes(if down { "  ${r.from[0]} counts cents. Does ${r.to} want whole units, so 1990 becomes 19.90?" } else { "  ${r.to} counts cents. Is ${r.from[0]} in whole units, so 19.90 becomes 1990?" }, true)? { return r.clone() }
+    let steps: Vec<Step> = []
+    for s in r.steps { if s.op != "scale" { steps.push(if s.op == "fixed" { Step { op: "text" } } else { s.clone() }) } }
+    Rule { steps, ..r.clone() }
+}
+
+/// A moment is another day elsewhere: asks where the day is meant.
+fn Talk.zone(mut t: Talk, r: Rule) -> Rule needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let k = r.steps.len() - 1
+    loop {
+        let said = t.ask("  The day in which time zone, such as Europe/Rome? Enter for the day as the record writes it >")?
+        if said.is_empty() { return r.clone() }
+        let step = Step { op: "date", arg: "${r.steps[k].arg} $said" }
+        if step.problem() is .None {
+            let steps = r.steps.slice(0, k)
+            steps.push(step)
+            return Rule { steps, ..r.clone() }
+        }
+        say("  only UTC, offsets such as +02:00, and the capitals of the EU, London, Oslo and Zurich as Europe/Name")?
+    }
+}
+
+/// Whether a required value comes from one that a record may not have, with nothing to send instead.
+fn may_stop(r: Rule, from: Vec<Leaf>) -> bool { r.required && !r.has("default") && !r.has("const") && r.from.any({ p => from.any({ l => l.path == p && l.optional }) }) }
+
+/// A guess that rests on little: shown, never taken for granted.
+fn is_weak(r: Rule) -> bool { r.why.contains("related:") || r.why.contains("as likely:") || r.why.contains(" as well") || r.from.len() > r.sources().len() }
+
+/// Whether the rule can be carried out by itself.
+fn works(r: Rule) -> bool {
+    problems(Contract { name: "x", from: End { app: "", type: "" }, to: End { app: "", type: "", method: "POST", url: "http://127.0.0.1/" }, fields: [Rule { status: "ok", ..r.clone() }] }).is_empty()
+}
+
+fn list_of_path(p: str) -> str { if (try std.text.rfind(p, "[]")) is .Ok(i) { p[0..i + 2].clone() } else { "" } }
+
+/// The rules that fill a list from another one than most of their neighbours do: only one list can go through it.
+fn strays(rules: Vec<Rule>) -> Vec<str> {
+    let times: Map<str, u64> = Map.new()
+    for r in rules {
+        if r.status == "empty" || r.from.is_empty() || list_of_path(r.from[0]).is_empty() { continue }
+        let k = "${list_of_path(r.to)} ${list_of_path(r.from[0])}"
+        times.insert(k.clone(), (times.lookup(k) ?? 0) + if r.status == "ok" { 100 } else { 1 })
+    }
+    let out: Vec<str> = []
+    for r in rules {
+        if r.status != "confirm" || r.from.is_empty() || list_of_path(r.to).is_empty() || list_of_path(r.from[0]).is_empty() { continue }
+        let own = list_of_path(r.from[0])
+        let mine = times.lookup("${list_of_path(r.to)} $own") ?? 0
+        for o in rules {
+            if o.from.is_empty() || o.status == "empty" || list_of_path(o.to) != list_of_path(r.to) { continue }
+            let other = list_of_path(o.from[0])
+            let theirs = times.lookup("${list_of_path(r.to)} $other") ?? 0
+            if other.is_empty() || other == own || theirs < mine || theirs == mine && other.cmp(own) != .Less { continue }
+            out.push(r.to.clone())
+            break
+        }
+    }
+    out
+}
+
+fn help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("For each, a number or the name of a value will do. Also: a - b, a * b, a + b    =the same text every time    a or =text, for when a is empty    ? to see all values    - for nothing    Enter to go on")?
+}
+
+/// The rules after the questions: first what is required and open, then everything on one page to say yes to.
+fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let told = false
+    let astray = strays(c.fields)
+    for i in 0..c.fields.len() {
+        let r = c.fields[i].clone()
+        if r.status == "ok" { continue }
+        let weak = r.status == "empty" || !works(r) || astray.contains(r.to) || !by_agent && is_weak(r)
+        if weak && !r.required {
+            c.fields[i] = Rule { status: "empty", from: [], steps: [], why: if r.from.is_empty() { r.why.clone() } else { "perhaps ${r.plainly()}" }, ..r.clone() }
+            continue
+        }
+        if !weak {
+            // The agent has already looked at what each value becomes.
+            if !by_agent { c.fields[i] = Rule { status: "confirm", ..t.cents(t.cases(r, p.to_leaf(r), p.from.leaves)?, p)? } }
+            continue
+        }
+        if !told {
+            told = true
+            say("")?
+            say("${p.to.name()} requires some values that I can't be sure of.")?
+            help()?
+        }
+        let a = t.value(p, r, c.fields)?
+        c.fields[i] = if a == r { Rule { status: "empty", from: [], steps: [], why: if r.from.is_empty() { r.why.clone() } else { "perhaps ${r.plainly()}" }, ..r.clone() } } else { a }
+        // Each answer is kept, so that nobody has to give it twice.
+        write_contract(dir, c)?
+    }
+    say("")?
+    say("What ${p.to.name()} will get:")?
+    let wide: u64 = 0
+    for r in c.fields { wide = std.num.min(std.num.max(wide, r.to.len()), 40) }
+    for i in 0..c.fields.len() {
+        let r = c.fields[i]
+        let line = if r.status == "empty" { "${if r.required { "MISSING" } else { "left out" }}${if r.why.is_empty() { "" } else { "  (${clean(r.why, 120)})" }}" } else { "${r.plainly()}${if by_agent && r.status == "confirm" { "  (${clean(r.why, 160)})" } else { "" }}${if may_stop(r, p.from.leaves) { "  (when it's empty, nothing is sent: see a or =text)" } else { "" }}" }
+        say("${if i < 9 { "  " } else { " " }}${i + 1}  ${r.to}${" ".repeat(wide - std.num.min(r.to.len(), wide))}  $line")?
+    }
+    let idle = [l.path.clone() for l in p.from.leaves if !c.fields.any({ r => r.from.contains(l.path) })]
+    if !idle.is_empty() { say("Not sent: ${clean(std.text.join(idle, ", "), 600)}")? }
+    let warned = false
+    loop {
+        let said = t.ask("Enter if it's right, or the number of a line to change >")?
+        if said.is_empty() {
+            let open = [r.to.clone() for r in c.fields if r.required && r.status == "empty"]
+            if warned || open.is_empty() { break }
+            warned = true
+            say("  Nothing can be sent without ${std.text.join(open, ", ")}: give its number, or Enter again to leave it for later")?
+            continue
+        }
+        let k = std.num.parse_u64(said) ?? 0
+        if k == 0 || k > c.fields.len() { continue }
+        if !told {
+            told = true
+            help()?
+        }
+        c.fields[k - 1] = t.value(p, c.fields[k - 1], c.fields)?
+        write_contract(dir, c)?
+    }
+    for r in mut c.fields { if r.status == "confirm" { r.status = "ok" } }
+    write_contract(dir, c)?
+}
+
+fn Side.name(s: Side) -> str { short_name(s.root) }
+
+fn short_name(root: str) -> str {
+    let p = root.replace("\\", "/")
+    while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    std.path.file_name(p) ?? p
+}
+
+/// Where the destination answers, and what lets a request in. Until that is said, `to.url` holds only the path, if it's known.
+fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let name = short_name(c.to.app)
+    let way = Way { method: c.to.method.clone(), path: c.to.url.clone() }
+    say("")?
+    let ways: Vec<Way> = if way.path.is_empty() { likely_ways(app, c.to.app, c.to.type) } else { [] }
+    if ways.len() > 1 { for i in 0..std.num.min(ways.len(), SCREEN) { say("  ${i + 1}  ${ways[i].method} ${ways[i].path}")? } }
+    while way.path.is_empty() {
+        let answer = t.ask("Which endpoint of $name takes in a new ${type_name(c.to.type)}? ${if ways.is_empty() { "Such as POST /orders" } else { "Enter for ${ways[0].method} ${ways[0].path}, ${if ways.len() > 1 { "a number, " } else { "" }}or another one" }} >")?
+        let said = answer.split_whitespace()
+        let k = if said.is_empty() { 1 } else { std.num.parse_u64(answer) ?? 0 }
+        if k > 0 && k <= std.num.min(ways.len(), SCREEN) {
+            way = ways[k - 1].clone()
+            // A part of the path that is the same for every record, such as the account.
+            for hole in holes(way.path) {
+                loop {
+                    let v = t.ask("  $hole in ${way.path} is >")?
+                    if v.is_empty() || !is_route(v) || v.contains("/") { continue }
+                    way.path = way.path.replace("{$hole}", v)
+                    break
+                }
+            }
+        } else if said.len() == 2 && is_route(said[1]) && said[1].starts_with("/") && std.text.upper(said[0]) is "POST" | "PUT" | "PATCH" { way = Way { method: std.text.upper(said[0]), path: said[1].clone() } }
+    }
+    let at = base.clone()
+    while at.is_empty() {
+        let likely = base_of(c.to.app, app)
+        let said = t.ask("Where does $name answer? Enter for $likely >")?
+        let u = if said.is_empty() { likely } else if said.ends_with("/") { said[0..said.len() - 1].clone() } else { said }
+        if is_base(u) { at = u } else { say("  a full address, such as https://warehouse.example.com")? }
+    }
+    c.to.method = way.method.clone()
+    c.to.url = "$at${way.path}"
+    loop {
+        let said = t.ask("Does it want a key? Enter for no, or the header it goes in, such as Authorization: Bearer >")?
+        if said.is_empty() { break }
+        let auth = if said.contains("{key}") { said } else if said.contains(":") { "$said {key}" } else { "$said: {key}" }
+        if header_of(auth, "x") is .Some(_) {
+            c.to.auth = auth
+            say("  write the key in $dir/key: git leaves it out")?
+            break
+        }
+        say("  the name of a header, then : and what comes before the key")?
+    }
+    write_contract(dir, c)?
+}
+
+/// Offers to put the pieces into the apps. True when both ends are done.
+fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side, spot: Option<Emit>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let source = short_name(c.from.app)
+    let target = short_name(c.to.app)
+    let name = type_name(c.from.type)
+    let all_sites: Vec<Site> = if spot is .Some(s) { [Site { emit: s.clone(), saved: s.quote.clone() }] } else { places(from_app, from) }
+    let sites = [s.clone() for s in all_sites if s.bad.is_empty()]
+    let send: Option<Vec<Change>> = .None
+    let at: Vec<Site> = []
+    let shown = std.num.min(sites.len(), SCREEN)
+    if sites.len() > 1 {
+        say("")?
+        say("$source saves a new $name in more than one place. Which should send it?")?
+        for i in 0..shown { say("  ${i + 1}  ${sites[i].emit.file}:${sites[i].emit.line}  ${clean(sites[i].saved, 100)}")? }
+        if sites.len() > shown { say("  and ${sites.len() - shown} more, which \"all\" takes in too")? }
+        loop {
+            let said = t.ask("Enter for 1, numbers such as 1 3, all, or none >")?
+            if said == "none" { break }
+            if said == "all" { at = sites.clone() } else if said.is_empty() { at.push(sites[0].clone()) } else {
+                for w in said.replace(",", " ").split_whitespace() {
+                    let k = std.num.parse_u64(w) ?? 0
+                    if k == 0 || k > shown {
+                        at = []
+                        break
+                    }
+                    at.push(sites[k - 1].clone())
+                }
+            }
+            if !at.is_empty() { break }
+        }
+    } else if sites.len() == 1 { at.push(sites[0].clone()) } else {
+        say("")?
+        for s in all_sites { say("${s.emit.file}:${s.emit.line} saves a new $name, but ${s.bad}.")? }
+        if all_sites.is_empty() { say("The code doesn't tell me where $source has a new $name complete and saved.")? }
+        loop {
+            let said = t.ask("The line, and what holds it there, such as src/orders.ts:62 order, or Enter to do it yourself >")?
+            if said.is_empty() { break }
+            let two = said.split_whitespace()
+            let k = std.text.rfind(two[0], ":") ?? 0
+            if two.len() == 2 && k > 0 && is_expr(two[1]) && from_app.files.contains(two[0][0..k]) {
+                if pointed(from_app, from, (two[0][0..k].clone(), std.num.parse_u64(two[0][k + 1..two[0].len()]) ?? 0), two[1]) is .Some(s) {
+                    if sending(from_app, c.from.app, [s.clone()], c) is .Some(_) {
+                        at = [s.clone()]
+                        break
+                    }
+                }
+                say("  I can't put a line after that one safely: it has to be a whole statement, and the file needs an import")?
+            } else { say("  a file as it's called in $source, the number of a line, and a variable")? }
+        }
+    }
+    if !sites.is_empty() { for s in all_sites { if !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line} saves a new $name too, and nothing sends that one: ${s.bad}.")? } } }
+    // Values that hang from the record and aren't there when it's saved.
+    let lost: Vec<str> = []
+    for i in 0..at.len() {
+        let gone = not_saved(from_app, from, c, at[i])
+        at[i] = with_related(from_app, with_relations(from_app, from, at[i], gone), c, gone)
+        for w in gone { if !at[i].lines.any({ l => (l.contains("fetchGraph(") || l.contains(" include: { ")) && l.contains(w) }) && !lost.contains(w) { lost.push(w.clone()) } }
+    }
+    if !at.is_empty() { send = sending(from_app, c.from.app, at, c) }
+    if send is .Some(_) {
+        for s in at { if !s.note.is_empty() || !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line}: ${if s.bad.is_empty() { s.note } else { s.bad }}")? } }
+        if !lost.is_empty() { say("? What is saved there may lack ${std.text.join(lost, ", ")}, which $name has and the rules use: check, or add it to the record.")? }
+    }
+    let guard = guarding(c.to.app, to_app)
+    let django = guard is .None
+    if django { guard = django_guard(c.to.app, to_app) }
+    django = django && guard is .Some(_)
+    if guard is .None { guard = node_guard_near(c.to.app, to_app, side_of(to_app, c.to.app, c.to.type).place) }
+    let all: Vec<Change> = []
+    say("")?
+    if send is .Some(xs) { for x in xs { all.push(Change { name: "$source/${x.name}", ..x.clone() }) } }
+    if guard is .Some(xs) { for x in xs { all.push(Change { name: "$target/${x.name}", ..x.clone() }) } }
+    if !all.is_empty() {
+        say("To connect them, these lines go into your apps, and nothing else:")?
+        for x in all { x.show()? }
+        if django && all.any({ x => x.name.ends_with("once_per_key.py") }) { say("The guard against repeats makes a table bloodline_done in the database of $target, at the first request from Bloodline.")? }
+        if !t.yes("Write them?", true)? {
+            say("Left as they are. The README.md of the integration says what goes where.")?
+            return false
+        }
+        if !carry_out(all)? {
+            say("A file changed meanwhile, so nothing was written: run the command again.")?
+            return false
+        }
+        say("Written.")?
+    }
+    if send is .None { say("The line that sends is yours to add where a new ${type_name(c.from.type)} is complete and saved: step 3 of the integration's README.md has it.")? }
+    if guard is .None { say("After a crash Bloodline may repeat a request, with the same Idempotency-Key header: $target should recognise it, see step 4 of the integration's README.md.")? }
+    send is .Some(_)
+}
+
+/// Whether `claude` can be started from here.
+fn has_claude() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for d in path.split(if path.contains(";") { ";" } else { ":" }) { for n in ["claude", "claude.exe"] { if !d.is_empty() && (std.sys.Fs.exists("$d/$n") ?? false) { return true } } }
+    false
+}
+
+/// Goes through all of it. Gives back the folder of the integration to run, or nothing when it isn't to be run now.
+fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let t = Talk { }
+    let (from_root, to_root) = apps.clone()
+    let base = o.base.clone()
+    let from_app = read_app(from_root)?
+    let to_app = read_app(to_root)?
+    let source = short_name(std.sys.Fs.resolve(from_root) ?? from_root)
+    let target = short_name(std.sys.Fs.resolve(to_root) ?? to_root)
+    let dir = if folder.is_empty() { "$source-to-$target" } else { folder.clone() }
+    try {
+        let by = o.model.clone()
+        let spot: Option<Emit> = .None
+        let again = std.sys.Fs.exists("$dir/contract.json")?
+        let from = Side { root: from_root.clone(), spec: "", place: "", leaves: [] }
+        let to = from.clone()
+        let c: Contract = Contract { name: "", from: End { app: "", type: "" }, to: End { app: "", type: "" }, fields: [] }
+        if again {
+            c = load(dir)?
+            say("Going on with $dir: ${type_name(c.from.type)} to ${type_name(c.to.type)}")?
+            from = side_of(from_app, from_root, c.from.type)
+            to = goal_of(to_app, to_root, c.to.type)
+        } else {
+            let a = t.pick("What should $source send to $target?", records(from_app, to_app, ""), { w => records(from_app, to_app, w) })?
+            from = side_of(from_app, from_root, a)
+            let ways = targets(from_app, a, to_app, "")
+            let b = if ways.len() == 1 { ways[0].spec.clone() } else { t.pick("What does ${type_name(a)} become in $target?", ways, { w => targets(from_app, a, to_app, w) })? }
+            to = goal_of(to_app, to_root, b)
+            say("")?
+            say("${type_name(a)} of $source becomes ${type_name(b)} of $target.")?
+        }
+        if from.leaves.is_empty() || to.leaves.is_empty() {
+            std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { from.spec } else { to.spec }}")
+            return ""
+        }
+        let links = propose(from.leaves, from.spec, to.leaves, to.spec)
+        let p = Pair { from, to, links }
+        if !again {
+            if by.is_empty() && has_claude() {
+                say("Your Claude Code can read both apps and work out most of the rest. It costs you money, usually some cents and at most 2 USD, and the code it reads goes to Anthropic.")?
+                if t.yes("Use it?", false)? { by = DEFAULT_MODEL.clone() }
+            }
+            let d = drafted(p.from, p.to, route_for(to_app, p.to.spec), dir, if base.is_empty() { DEFAULT_BASE } else { base }, by)
+            // The agent may know the path better than the reader; the rest of the address is still to be asked.
+            d.contract.to.url = (std.text.strip_prefix(d.contract.to.url, if base.is_empty() { DEFAULT_BASE } else { base }) ?? "").clone()
+            spot = d.spot.clone()
+            if d.spot is .None {
+                let found = [s.clone() for s in places(from_app, p.from) if s.bad.is_empty() && s.swap is .None]
+                if found.len() == 1 { d.spot = .Some(found[0].emit.clone()) }
+            }
+            write_folder(dir, d, p.from, p.to)?
+            c = d.contract.clone()
+        }
+        if c.fields.any({ r => r.status == "confirm" || r.required && r.status != "ok" }) { t.rules(dir, mut c, p, !by.is_empty())? }
+        if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? }
+        // The answers decide what the source app sends.
+        let own = sender(is_py(p.from.place), c)
+        std.sys.write_text("$dir/${own.0}", own.1)?
+        let ready = t.install(c, from_app, to_app, p.from, spot)?
+        say("")?
+        let wrong = problems(c)
+        if !wrong.is_empty() {
+            for w in wrong { say("! $w")? }
+            say("It can't start yet. To go on from here, run the same command again.")?
+            return ""
+        }
+        if !ready || !c.to.auth.is_empty() && key_in(dir).is_empty() {
+            say("The integration is in $dir. When that is done: bloodline run $dir")?
+            return ""
+        }
+        say("Done: every new ${type_name(c.from.type)} of $source goes to $target. The integration is in $dir.")?
+        say("Restart both apps, so that they run the new lines. To start Bloodline later: bloodline run $dir")?
+        if t.yes("Start it now?", true)? { dir } else { "" }
+    } catch {
+        Gone { } => {
+            if std.sys.Fs.exists("$dir/contract.json")? { say("Stopped. What you said is kept: the same command goes on from here.")? }
+            ""
+        }
+        _ => ?
+    }
+}

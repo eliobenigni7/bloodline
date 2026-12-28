@@ -2,11 +2,15 @@
 namespace bloodline
 
 /// `ty` is the declared type as space-separated tokens, such as `Address [ ]` or `string | null`.
-/// `doc` is what the code says about the field: its comment, `help_text`, `description` or `.describe()`.
-pub struct Field { name: str, ty: str, file: str, line: u64, doc: str = "", optional: bool = false }
+/// `doc` is what the code says about the field: its comment, `help_text`, `description` or `.describe()`. `example` is a text that the code gives as one.
+/// `shown` is one that the app gives back but never takes in, such as `read_only=True`.
+pub struct Field { name: str, ty: str, file: str, line: u64, doc: str = "", optional: bool = false, example: str = "", shown: bool = false }
 
 /// `from_types` are the declarations this one extends; `alias` is what a `type X = ..` stands for.
 /// `only` lists the inherited fields it keeps, as `'a 'b`, when not all.
+/// `keyed` is a model of Prisma: a record of its own, where a `type` is a part of another.
+/// `locked` and `eased` name the inherited fields that it only shows, or that may be left out; `is_shown` and `is_eased` say so of every
+/// field that holds this type.
 /// `params` are its type parameters, or those of the function that `makes` a schema.
 pub struct Decl {
     name: str
@@ -16,10 +20,16 @@ pub struct Decl {
     from_types: Vec<str> = []
     alias: str = ""
     choice: bool = false
+    keyed: bool = false
+    choices: Vec<str> = []
     only: str = ""
     params: Vec<str> = []
     doc: str = ""
     makes: bool = false
+    locked: Vec<str> = []
+    eased: Vec<str> = []
+    is_shown: bool = false
+    is_eased: bool = false
 }
 
 pub struct Route { verb: str, path: str, file: str, line: u64 }
@@ -29,16 +39,19 @@ pub struct Use { out: bool, ty: str, file: str, line: u64 }
 
 /// `imports` says where a file gets a name from: `file name` to a path, without extension.
 /// `calls` are constants made by calling something that may or may not return a schema.
+/// `roots` are the folders where the names of Python modules start, and how many imports say so.
 pub struct App {
     decls: Vec<Decl>
     routes: Vec<Route>
     by_name: Map<str, Vec<u64>>
     imports: Map<str, str>
     uses: Vec<Use> = []
+    files: Vec<str> = []
     calls: Vec<Decl> = []
+    roots: Map<str, u64>
 }
 
-pub fn App.new() -> App { App { decls: [], routes: [], by_name: Map.new(), imports: Map.new() } }
+pub fn App.new() -> App { App { decls: [], routes: [], by_name: Map.new(), imports: Map.new(), roots: Map.new() } }
 
 pub fn App.add(mut a: App, move d: Decl) {
     a.by_name.push_entry(d.name.clone(), a.decls.len())
@@ -129,7 +142,23 @@ priv fn put(mut out: str, t: str) {
 }
 
 /// A string literal as one type token, whatever it contains.
-fn quoted(t: str) -> str { "'${std.text.join(t.split_whitespace(), "_")}" }
+fn quoted(t: str) -> str { "'${std.text.join(t.split_whitespace(), "\u{2423}")}" }
+
+fn unquoted(t: str) -> str { t[1..t.len()].clone().replace("\u{2423}", " ") }
+
+/// The texts from `from` to `to` that come right after `sign`, or all of them; none when something else stands in such a place.
+fn Cur.texts_after(c: Cur, from: u64, to: u64, sign: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in from + 1..to {
+        if sign.is_empty() {
+            if c.is_text(k) { out.push(c.text_at(k)) } else if !c.word_at(k).is_empty() { return [] }
+        } else if c.at_is(k, sign) {
+            if !c.is_text(c.solid(k + 1)) { return [] }
+            out.push(c.text_at(c.solid(k + 1)))
+        }
+    }
+    out
+}
 
 /// Adds the current token to a type.
 fn Cur.copy_to(c: Cur, mut out: str) {
@@ -435,7 +464,11 @@ fn ts_class(mut c: Cur, mut app: App, owner: str) -> Vec<Field> {
             let ty = ts_type(mut c, mut app, "$owner.${c.toks[at].text}")
             for k in from..to { if c.word_at(k) is "IsOptional" | "ApiPropertyOptional" { optional = true } }
             optional = optional || c.is(0, "=") || c.given(from, to, "required", "false") || c.given(from, to, "nullable", "true")
-            if !hidden { ts_field(c, ty, from, at, optional, c.described(from, to), mut fields) }
+            if !hidden {
+                let had = fields.len()
+                ts_field(c, ty, from, at, optional, c.described(from, to), mut fields)
+                if fields.len() > had && c.named(from, to, "example") is .Some(k) { fields[had].example = c.text_at(k) }
+            }
         }
         // What is left: a default, or the parameters and the body of a method.
         while c.at < end && !c.is(0, ";") && c.kind() != .Line { c.step() }
@@ -478,7 +511,10 @@ fn zod_call(mut c: Cur, mut app: App, owner: str, name: str) -> str {
         _ => if c.is(0, "(") { "" } else { "unknown" }
     }
     if !simple.is_empty() {
+        let list = c.solid(c.at + 1)
+        let said: Vec<str> = if name == "enum" && c.at_is(list, "[") { c.texts_after(list, c.group_end(list), "") } else if name == "literal" && c.is_text(list) { [c.text_at(list)] } else { Vec.new() }
         if c.is(0, "(") { c.step() }
+        if !said.is_empty() { return std.text.join(said.map { t => quoted(t) }, " | ") }
         return simple
     }
     if name is "object" | "strictObject" | "looseObject" { return zod_object(mut c, mut app, owner) }
@@ -688,6 +724,7 @@ fn ts_const(mut c: Cur, mut app: App, name: str, at: u64) {
         // `typeof STATUS_OK` is a type with one value.
         if name == std.text.upper(name) {
             decl.choice = true
+            decl.choices = [c.text_at(c.at)]
             app.add(move decl)
         }
     } else if shape || looks_like_schema(c) {
@@ -700,6 +737,7 @@ fn ts_const(mut c: Cur, mut app: App, name: str, at: u64) {
         let end = c.group_end(c.at)
         if c.at_is(end, "as") && c.at_is(end + 1, "const") {
             decl.choice = true
+            decl.choices = c.texts_after(c.at, end, if c.is(0, "[") { "" } else { ":" })
             app.add(move decl)
         }
     } else if c.is(0, "(") || c.is(0, "<") {
@@ -714,12 +752,41 @@ fn ts_const(mut c: Cur, mut app: App, name: str, at: u64) {
     }
 }
 
+/// What a field `@field < Made .. >` was made by.
+fn maker_of(ty: str) -> Option<str> {
+    let ts = ty.split_whitespace()
+    for i in 0..ts.len() { if ts[i] is "@field" | "@maybe" && i + 2 < ts.len() { return .Some(ts[i + 2].clone()) } }
+    .None
+}
+
+/// Whether the fields that `name` makes are only shown, and whether they may be left out, going by it and what it derives from.
+fn App.manner(app: App, name: str, near: str, deep: u64) -> (bool, bool) {
+    let .Some(k) = app.find(name, near) else { return (false, false) }
+    let d = app.decls[k]
+    let out = (d.is_shown, d.is_eased)
+    if deep > 10 { return out }
+    let more: Vec<str> = [maker_of(d.alias) ?? ""]
+    for b in d.from_types { if b.split_whitespace().len() == 1 && b != name { more.push(b.clone()) } }
+    for m in more {
+        if m.is_empty() { continue }
+        let up = app.manner(m, d.file, deep + 1)
+        out = (out.0 || up.0, out.1 || up.1)
+    }
+    out
+}
+
 /// Decides what could not be told before every file was read: what in-house field classes hold, and which constants to keep:
 /// those made by a schema function, or by an unknown one that wraps a schema.
 pub fn App.settle(mut app: App) {
     let known: Map<str, str> = Map.new()
     for i in 0..app.decls.len() {
         for j in 0..app.decls[i].fields.len() {
+            // An in-house field class, or a function that returns a field, may say it for every field it makes.
+            if maker_of(app.decls[i].fields[j].ty) is .Some(made) {
+                let how = app.manner(made, app.decls[i].file, 0)
+                if how.0 { app.decls[i].fields[j].shown = true }
+                if how.1 { app.decls[i].fields[j].optional = true }
+            }
             if app.decls[i].fields[j].ty.contains("@") { app.decls[i].fields[j].ty = app.made_type(app.decls[i].fields[j].ty, app.decls[i].file, mut known) }
         }
         app.decls[i].fields.retain { f => !f.ty.is_empty() }
@@ -834,8 +901,9 @@ pub fn read_ts(mut app: App, src: str, file: str) {
             if w == "class" { c.at = open + 1 }
         } else if w == "enum" && !name.is_empty() && c.is(2, "{") {
             c.at += 2
+            let choices = c.texts_after(c.at, c.group_end(c.at), "=")
             c.step()
-            app.add(Decl { name, file: file.clone(), line, choice: true, doc: c.doc("", at, at) })
+            app.add(Decl { name, file: file.clone(), line, choice: true, choices, doc: c.doc("", at, at) })
         } else if w == "type" && !name.is_empty() && (c.is(2, "=") || c.is(2, "<")) {
             c.at += 2
             let params = ts_params(mut c)
@@ -957,7 +1025,7 @@ pub fn read_prisma(mut app: App, src: str, file: str) {
             c.step()
             continue
         }
-        let d = Decl { name: c.word(1), file: file.clone(), line: c.line(), choice: w == "enum" }
+        let d = Decl { name: c.word(1), file: file.clone(), line: c.line(), choice: w == "enum", keyed: w is "model" | "view" }
         let end = c.group_end(c.at + 2) - 1
         c.at += 3
         while c.at < end && w != "enum" {
@@ -1115,6 +1183,14 @@ fn App.made_type(app: App, ty: str, near: str, mut known: Map<str, str>) -> str 
     }
     if (out is "str" | "dict") && ts[end - 1] == "'choice" { out = "'choice" }
     std.text.join([std.text.join(ts.view_of()[0..at].to_vec(), " "), out, std.text.join(ts.view_of()[end + 1..ts.len()].to_vec(), " ")], " ").trim().clone()
+}
+
+/// Whether the field that a Django-style call describes is only shown.
+fn only_shown(c: Cur, at: u64, to: u64) -> bool {
+    let made = c.word_at(c.dotted(at))
+    if made is "SerializerMethodField" | "ReadOnlyField" | "StringRelatedField" | "HyperlinkedIdentityField" { return true }
+    if made.ends_with("AutoField") && c.given(at, to, "primary_key", "True") { return true }
+    c.given(at, to, "read_only", "True") || c.given(at, to, "editable", "False") || c.given(at, to, "auto_now", "True") || c.given(at, to, "auto_now_add", "True")
 }
 
 /// The field a Django-style call describes: `serializers.CharField(..)` or `Address(many=True)`. No type when it isn't one.
@@ -1337,6 +1413,18 @@ fn py_meta(c: Cur, mut d: Decl, end: u64, extends: bool) {
             }
         }
     }
+    if c.named(c.at, end, "read_only_fields") is .Some(k) {
+        for i in k..c.group_end(k) { if c.is_text(i) { d.locked.push(c.toks[i].text.clone()) } }
+    }
+    if c.named(c.at, end, "extra_kwargs") is .Some(k) {
+        // `{"total": {"read_only": True}}`
+        for i in k..c.group_end(k) {
+            if !c.is_text(i) || !c.at_is(i + 1, ":") || !c.at_is(i + 2, "{") { continue }
+            let to = c.group_end(i + 2)
+            if c.given(i + 2, to, "read_only", "True") { d.locked.push(c.toks[i].text.clone()) }
+            if c.given(i + 2, to, "required", "False") { d.eased.push(c.toks[i].text.clone()) }
+        }
+    }
     d.from_types.append_move(move bases)
 }
 
@@ -1388,11 +1476,15 @@ pub fn read_py(mut app: App, src: str, file: str) {
     let prefix = ""
     let indent: u64 = 0
     let open: Vec<Open> = []
+    // What `@extend_schema_field(..)` says that the next `get_total` returns.
+    let shown_as = ""
     // Set between a decorator and the `def` it is about.
     let route = false
     let computed = false
     // The function being read, outside every class.
     let maker = ""
+    // The class whose `__init__` is being read, and its indent.
+    let ways_in: Option<(u64, u64)> = .None
     // The field on the previous logical line, as its class and position.
     let above: Option<(u64, u64)> = .None
     while c.more() {
@@ -1404,6 +1496,21 @@ pub fn read_py(mut app: App, src: str, file: str) {
         // Here a logical line starts.
         let line = c.line()
         let name = c.word(0)
+        if ways_in is .Some(w) {
+            if indent <= w.1 {
+                ways_in = .None
+            } else if name == "super" || name == "kwargs" && c.is(1, ".") {
+                // `super().__init__(read_only=True)`, `kwargs.setdefault("read_only", True)`.
+                let end = c.at
+                while end < c.toks.len() && c.toks[end].kind != .Line { end = c.group_end(end) }
+                let sets = c.word(2) is "setdefault" && c.is(5, ",")
+                if name == "super" && c.given(c.at, end, "read_only", "True") || sets && c.is_text(c.at + 4) && c.toks[c.at + 4].text == "read_only" && c.is(6, "True") { app.decls[w.0].is_shown = true }
+                if name == "super" && c.given(c.at, end, "required", "False") || sets && c.is_text(c.at + 4) && c.toks[c.at + 4].text == "required" && c.is(6, "False") { app.decls[w.0].is_eased = true }
+            } else if name == "kwargs" && c.is(1, "[") && c.is_text(c.at + 2) && c.is(4, "=") {
+                if c.toks[c.at + 2].text == "read_only" && c.is(5, "True") { app.decls[w.0].is_shown = true }
+                if c.toks[c.at + 2].text == "required" && c.is(5, "False") { app.decls[w.0].is_eased = true }
+            }
+        }
         while !open.is_empty() && indent <= open[open.len() - 1].indent { open.truncate(open.len() - 1) }
         let top = open.len()
         let owner: u64 = 0
@@ -1441,13 +1548,14 @@ pub fn read_py(mut app: App, src: str, file: str) {
                 field = .Some(Field { name, ty: said.ty.clone(), file: file.clone(), line, doc, optional })
             }
         } else if in_body && c.is(1, "=") && !name.is_empty() {
+            if app.decls[owner].choice && c.is_text(c.at + 2) { app.decls[owner].choices.push(c.text_at(c.at + 2)) }
             let said = called_type(c, c.at + 2, false)
             if !said.ty.is_empty() {
                 let at = c.at
                 while c.more() && c.kind() != .Line { c.step() }
                 // `ForeignKey("self")` points to the class it is in.
                 let ty = said.ty.replace("< self >", "< ${app.decls[owner].name} >")
-                field = .Some(Field { name, optional: may_be_null(ty), ty, file: file.clone(), line, doc: c.doc(said.doc, at, c.at) })
+                field = .Some(Field { name, optional: may_be_null(ty) || c.given(at, c.at, "required", "False"), ty, file: file.clone(), line, doc: c.doc(said.doc, at, c.at), shown: only_shown(c, at + 2, c.at) })
             }
         } else if in_body && c.kind() == .Text {
             // A string on its own below a field is its docstring.
@@ -1456,6 +1564,13 @@ pub fn read_py(mut app: App, src: str, file: str) {
             let k = c.dotted(c.at + 1)
             let verb = c.word_at(k)
             if verb == "computed_field" { computed = true }
+            if in_body && verb == "extend_schema_field" && c.at_is(k + 1, "(") {
+                let at = c.at
+                c.at = c.solid(k + 2)
+                shown_as = called_type(c, c.at, false).ty
+                if !shown_as.starts_with("@field") { shown_as = if c.is_text(c.at) || c.is(0, "{") { "" } else { py_type(mut c, false).ty } }
+                c.at = at
+            }
             let path = c.solid(k + 2)
             if top == 0 && k > c.at + 1 && c.at_is(k + 1, "(") && c.is_text(path) && (verb is "get" | "post" | "put" | "patch" | "delete") {
                 app.routes.push(Route { verb, path: "$prefix${c.toks[path].text}", file: file.clone(), line })
@@ -1473,22 +1588,32 @@ pub fn read_py(mut app: App, src: str, file: str) {
                 while c.more() && !c.is(0, "(") { c.at += 1 }
                 let called = c.word_at(c.at - 1)
                 c.step()
+                let ty = ""
                 if c.is(0, "-") && c.is(1, ">") {
                     c.at += 2
-                    let ty = py_type(mut c, false).ty
-                    if !computed {
-                        // `total = SerializerMethodField()` holds what `get_total` returns.
-                        let of = std.text.strip_prefix(called, "get_") ?? ""
-                        for f in mut app.decls[owner].fields { if f.name == of && f.ty.contains(" SerializerMethodField ") { f.ty = ty.clone() } }
-                    } else { field = .Some(Field { name: called, optional: may_be_null(ty), ty, file: file.clone(), line }) }
+                    ty = py_type(mut c, false).ty
                 }
+                if !computed {
+                    // `total = SerializerMethodField()` holds what `get_total` returns. When nothing says it, it's an `object`: the
+                    // model's own `total` is something else.
+                    let of = std.text.strip_prefix(called, "get_") ?? ""
+                    ty = if !shown_as.is_empty() { shown_as.clone() } else if ty.is_empty() { "object" } else { ty }
+                    for f in mut app.decls[owner].fields { if f.name == of && f.ty.contains(" SerializerMethodField ") { f.ty = ty.clone() } }
+                } else if !ty.is_empty() { field = .Some(Field { name: called, optional: may_be_null(ty), ty, file: file.clone(), line, shown: true }) }
             }
+            // `kwargs["required"] = False` in `__init__` goes for every field of this kind.
+            if in_body && c.word(1) == "__init__" {
+                ways_in = .Some((owner, indent))
+                while c.more() && !c.is(0, "(") { c.at += 1 }
+                c.step()
+            }
+            shown_as = ""
             route = false
             computed = false
             maker = if top == 0 && name == "def" { c.word(1) } else { "" }
         } else if name == "return" && !maker.is_empty() {
             let said = called_type(c, c.at + 1, false)
-            if said.ty.starts_with("@field") { app.add(Decl { name: maker.clone(), file: file.clone(), line, alias: said.ty.clone(), makes: true }) }
+            if said.ty.starts_with("@field") { app.add(Decl { name: maker.clone(), file: file.clone(), line, alias: said.ty.clone(), makes: true, is_shown: only_shown(c, c.at + 1, c.group_end(c.dotted(c.at + 1) + 1)), is_eased: c.given(c.at + 1, c.group_end(c.dotted(c.at + 1) + 1), "required", "False") }) }
         } else if top == 0 && name == "from" {
             c.at += 1
             py_import(mut c, mut app)
@@ -1524,6 +1649,7 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
     let app = App.new()
     let todo: Vec<str> = [""]
     let left = most
+    let modules: Vec<(str, str)> = []
     while !todo.is_empty() && left > 0 {
         let dir = todo.pop() ?? ""
         // A folder or file below the root that can't be read says nothing. Links are neither `.Dir` nor `.File`.
@@ -1545,11 +1671,55 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
                     // A file that isn't UTF-8 has no declarations we can read.
                     let size = if (try std.sys.Fs.stat("$root/$rel")) is .Ok(x) { x.len } else { 0 }
                     let src = if size > MAX_SOURCE { "" } else { std.bytes.to_str(std.sys.Fs.read("$root/$rel") ?? []) ?? "" }
-                    if ts { read_ts(mut app, src, rel) } else if py { read_py(mut app, src, rel) } else { read_prisma(mut app, src, rel) }
+                    app.files.push(rel.clone())
+                    if ts { read_ts(mut app, src, rel) } else if py {
+                        read_py(mut app, src, rel)
+                        for m in modules_in(src) { modules.push((rel.clone(), m.clone())) }
+                    } else { read_prisma(mut app, src, rel) }
                 }
             }
         }
     }
     app.settle()
+    app.find_roots(modules)
     (move app, left == 0)
+}
+
+/// The modules that a Python file imports by their full names.
+fn modules_in(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in src.lines() {
+        let t = std.text.trim_start(l)
+        let rest = std.text.strip_prefix(t, "from ") ?? std.text.strip_prefix(t, "import ") ?? continue
+        let name = rest.split(" ")[0].trim().split(",")[0].clone()
+        if !name.is_empty() && !name.starts_with(".") && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// The folders that `modules` start from, going by which of the app's files they are.
+fn App.find_roots(mut app: App, modules: Vec<(str, str)>) {
+    let there = Set.new<str>()
+    for f in app.files {
+        if !f.ends_with(".py") { continue }
+        there.insert(f[0..f.len() - 3].clone())
+        let dir = f.clone()
+        while (try std.text.rfind(dir, "/")) is .Ok(i) {
+            dir = dir[0..i].clone()
+            if !there.insert(dir.clone()) { break }
+        }
+    }
+    for m in modules {
+        let path = m.1.replace(".", "/")
+        // `import logging` may well be Python's own, whatever stands beside the file.
+        let weight: u64 = if path.contains("/") { 1000 } else { 1 }
+        for base in folders_of(m.0) { if there.contains("$base$path") { app.roots.insert(base.clone(), (app.roots.get(base) ?? 0) + weight) } }
+    }
+}
+
+/// The folders around a file, from the root on, each with a `/` at its end; the root is empty.
+fn folders_of(file: str) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for i in 0..file.len() { if file.byte(i) == '/' { out.push(file[0..i + 1].clone()) } }
+    out
 }

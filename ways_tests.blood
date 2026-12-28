@@ -1,0 +1,61 @@
+namespace bloodline
+
+fn first_way(root: str, spec: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ways = likely_ways(read_app(root)?, root, spec)
+    std.text.join([("${w.method} ${w.path}") for w in ways], ", ")
+}
+
+test "a NestJS endpoint is put together from its pieces" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/n/src/parts")?
+        std.sys.write_text("/n/src/main.ts", "async function go() {\n  const app = await NestFactory.create(AppModule);\n  app.setGlobalPrefix(`\u{24}{BASE}/api`);\n  app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });\n}\n")?
+        std.sys.write_text("/n/src/parts/part.dto.ts", "export class CreatePartDto {\n  name: string;\n  size: number;\n}\nexport class MovePartDto {\n  to: string;\n  at: string;\n}\n")?
+        let ctl = "@Controller({ path: '/parts', version: '2' })\nexport class PartsController {\n  @Get()\n  list() {}\n  @Post()\n  @Api({ a: '(' })\n  create(@Body() dto: CreatePartDto) {}\n  @Post(':id/moves')\n  move(@Body() dto: MovePartDto) {}\n  @Put(':id')\n  edit(@Body() dto: CreatePartDto) {}\n}\n"
+        std.sys.write_text("/n/src/parts/parts.controller.ts", ctl)?
+        assert first_way("/n", "CreatePartDto")? == "POST /api/v2/parts"
+        assert first_way("/n", "MovePartDto")? == "POST /api/v2/parts/{id}/moves"
+        std.sys.write_text("/n/src/parts/parts.controller.ts", ctl.replace("{ path: '/parts', version: '2' }", "'parts'"))?
+        assert first_way("/n", "CreatePartDto")? == "POST /api/v1/parts"
+        std.sys.write_text("/n/src/main.ts", "const app = await NestFactory.create(AppModule);\n")?
+        assert first_way("/n", "CreatePartDto")? == "POST /parts"
+    }
+}
+
+test "a Django endpoint is followed through the files that include it" {
+    provide { std.sys.MemFs } {
+        for d in ["/d/site", "/d/parts", "/d/crates"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/d/site/urls.py", "urlpatterns = [\n    path(\"api/\", include(\"site.api_urls\")),\n]\n")?
+        std.sys.write_text("/d/site/api_urls.py", "urlpatterns = [\n    path(\n        \"parts/\",\n        include(\"parts.urls\", namespace=\"parts\"),\n    ),\n    re_path(r'^v1/', include(('crates.urls', 'crates'))),\n]\n")?
+        std.sys.write_text("/d/parts/urls.py", "urlpatterns = [\n    path(\"<uuid:pk>/\", views.PartDetailView.as_view()),\n    path(\"\", views.PartListView.as_view()),\n]\n")?
+        std.sys.write_text("/d/parts/views.py", "class PartListView(APIView):\n    def post(self, request):\n        s = PartSerializer(data=request.data)\n\nclass PartDetailView(APIView):\n    def put(self, request, pk):\n        s = PartSerializer(data=request.data)\n")?
+        std.sys.write_text("/d/parts/serializers.py", "class PartSerializer(serializers.Serializer):\n    name = serializers.CharField()\n    size = serializers.IntegerField()\n")?
+        std.sys.write_text("/d/crates/urls.py", "org_router = DefaultRouter()\norg_router.register(r'crates', views.CrateViewSet)\nurlpatterns = [\n    re_path(r'^orgs/(?P<org>[^/]+)/', include(org_router.urls)),\n]\n")?
+        std.sys.write_text("/d/crates/views.py", "class CrateViewSet(ModelViewSet):\n    serializer_class = CrateSerializer\n")?
+        std.sys.write_text("/d/crates/serializers.py", "class CrateSerializer(serializers.Serializer):\n    name = serializers.CharField()\n    size = serializers.IntegerField()\n")?
+        assert first_way("/d", "PartSerializer")? == "POST /api/parts/"
+        assert first_way("/d", "CrateSerializer")? == "POST /api/v1/orgs/{org}/crates/"
+        // Files that include each other must end too.
+        std.sys.write_text("/d/site/urls.py", "urlpatterns = [path(\"api/\", include(\"site.api_urls\")), path(\"x/\", include(\"parts.urls\"))]\n")?
+        std.sys.write_text("/d/parts/urls.py", "urlpatterns = [path(\"\", views.PartListView.as_view()), path(\"y/\", include(\"site.urls\"))]\n")?
+        assert !first_way("/d", "PartSerializer")?.is_empty()
+    }
+}
+
+test "a Django endpoint is followed through named lists of patterns and inherited views" {
+    provide { std.sys.MemFs } {
+        for d in ["/d/site", "/d/parts"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/d/site/urls.py", "import parts.api\nfrom parts.api import crate_urls\napi = [\n    path('part/', include(parts.api.part_urls)),\n    path('crate/', include(crate_urls)),\n]\nurlpatterns = [path('api/', include(api))]\nurlpatterns += [path('x/', other)]\n")?
+        std.sys.write_text("/d/parts/api.py", "class PartMixin:\n    serializer_class = PartSerializer\n\nclass PartList(PartMixin, ListCreateAPI):\n    pass\n\nclass PartDetail(PartMixin, RetrieveAPI):\n    pass\n\nclass CrateList(ListCreateAPI):\n    serializer_class = CrateSerializer\n\npart_urls = [\n    path('<int:pk>/', include([path('', PartDetail.as_view())])),\n    path('all/', include([\n        path('', PartList.as_view()),\n    ])),\n]\n\ncrate_urls: list = [path('', CrateList.as_view())]\n")?
+        std.sys.write_text("/d/parts/serializers.py", "class PartSerializer(serializers.Serializer):\n    name = serializers.CharField()\n    size = serializers.IntegerField()\nclass CrateSerializer(serializers.Serializer):\n    name = serializers.CharField()\n    size = serializers.IntegerField()\n")?
+        assert first_way("/d", "PartSerializer")? == "POST /api/part/all/"
+        assert first_way("/d", "CrateSerializer")? == "POST /api/crate/"
+    }
+}
+
+test "texts that end too soon are no paths" {
+    for bad in ["", "x", "'x", "f('x')", "'x\n'"] { assert literal_at(bad, 0) is .None }
+    assert literal_at("  r\"a\"", 0) == .Some("a")
+    assert django_path("^a/(?P<b>[^/]+(x|y))/<int:c>/é$") == "a/{b}/{c}/é"
+    assert django_path("<int:c") == "{c}" && django_path("(?P<b") == "{b}"
+    assert tidy("a//b/") == "/a/b/" && tidy("") == "/" && tidy("/a") == "/a"
+}

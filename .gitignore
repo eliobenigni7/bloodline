@@ -5,7 +5,10 @@
 *.db-*
 running.lock
 contract.lock
+/demo/*/key
 bloodline-unsent/
 __pycache__/
 /bloodline
 /bloodline-city
+/city-check
+bloodline-keys/

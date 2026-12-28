@@ -179,6 +179,7 @@ order invoice pay transaction checkout
 invoice bill
 bill customer payer
 location address warehouse store city
+sku code barcode
 address street
 event appointment session
 ticket task issue case
@@ -262,6 +263,12 @@ createdate=create at
 birthdate=birth
 streetaddress=street
 ship from=sender
+sell price=price
+selling price=price
+default price=price
+sell description=description
+purchase price=cost
+cost price=cost
 item item=item
 job title=jobtitle
 house number=street number
@@ -429,7 +436,7 @@ fn words_of(lex: Lexicon, name: str) -> Words {
         if w == "address" && next is "line" | "street" { continue }
         // A bare `line1` may be a production line.
         let of_address = i > 0 && raw[i - 1] is "address" | "street"
-        if (w is "address" | "street" || w == "line" && (of_address || !lex.strict)) && next is "1" | "2" { w = "street" }
+        if (w is "address" | "street" || w == "line" && (of_address || !lex.strict)) && next is "1" | "2" || w == "line" && of_address { w = "street" }
         if w == "no" && next.is_empty() { w = "number" }
         let u = unit_of(w)
         if !u.is_empty() && raw.len() > 1 && raw[0] != "is" {
@@ -501,6 +508,7 @@ fn unexplained(lex: Lexicon, these: Vec<str>, have: Vec<str>) -> Vec<str> {
 
 /// A leaf as the matcher sees it. `parents` leaves out mere wrappers; `full` is parents (or the root, when there are none) and leaf together.
 /// `name` is parents and leaf without the root; `mean` is what the leaf says by itself: a bare `url` under `images` is the url of an image.
+/// `whole` holds next to the whole name of someone.
 struct Seen {
     path: str
     sort: Sort
@@ -514,6 +522,7 @@ struct Seen {
     human: bool
     doc: Vec<str>
     avoid: bool
+    whole: bool
 }
 
 fn without(words: Vec<str>, drop: Vec<str>) -> Vec<str> {
@@ -525,10 +534,10 @@ fn without(words: Vec<str>, drop: Vec<str>) -> Vec<str> {
 fn holder(path: str) -> str { if (try std.text.rfind(path, ".")) is .Ok(i) { path[0..i].clone() } else { "" } }
 
 /// What sits next to a value tells what an ambiguous word means there.
-struct Around { places: Set<str>, contacts: Set<str>, people: Set<str> }
+struct Around { places: Set<str>, contacts: Set<str>, people: Set<str>, named: Set<str> }
 
 fn around(lex: Lexicon, all: Vec<Leaf>) -> Around {
-    let out = Around { places: Set.new(), contacts: Set.new(), people: Set.new() }
+    let out = Around { places: Set.new(), contacts: Set.new(), people: Set.new(), named: Set.new() }
     for l in all {
         let w = words_of(lex, last_name(l.path)).words
         let at = holder(l.path)
@@ -536,6 +545,7 @@ fn around(lex: Lexicon, all: Vec<Leaf>) -> Around {
             let _ = out.places.insert("$at ${std.text.join(without(w, ["city", "postcode", "street", "1", "2"]), " ")}")
         }
         if w.contains("email") || w.contains("phone") { let _ = out.contacts.insert(at.clone()) }
+        if w.contains("name") && without(w, ["name", "full", "display"]).is_empty() { let _ = out.named.insert(at.clone()) }
         if w.contains("first") && w.contains("name") { let _ = out.people.insert(at) }
     }
     out
@@ -592,7 +602,7 @@ fn seen(lex: Lexicon, near: Around, l: Leaf, root: str) -> Seen {
     let low = std.text.lower(l.doc)
     let avoid = low.contains("deprecated") || low.contains("internal use") || low.contains("read-only") || low.contains("readonly")
     let doc = words_of(lex, l.doc).words
-    Seen { path: l.path.clone(), sort, leaf, root: top, parents, mean, name, full, depth, human, doc, avoid }
+    Seen { path: l.path.clone(), sort, leaf, root: top, parents, mean, name, full, depth, human, doc, avoid, whole: near.named.contains(at) }
 }
 
 fn sorts_fit(a: Sort, b: Sort) -> f64 {
@@ -809,6 +819,16 @@ fn clash(lex: Lexicon, these: Vec<str>, have: Vec<str>) -> bool {
     false
 }
 
+/// Whether `have` is a bare part of an address, such as `postcode`, and `want` the same part of a billing or shipping address.
+fn is_whole_address(have: Vec<str>, want: Vec<str>) -> bool {
+    let part = without(have, ["address", "1"])
+    if part.len() > 1 || part.len() == 1 && !(part[0] is "city" | "postcode" | "region" | "country" | "street") { return false }
+    let place = if part.is_empty() { "street" } else { part[0].clone() }
+    // A second line isn't the whole street.
+    if !want.contains(place) || !want.contains("bill") && !want.contains("ship") { return false }
+    without(want, [place, "bill", "ship", "address", "street", "1"]).is_empty()
+}
+
 /// What a unit measures; a percentage never turns into money.
 fn measures(unit: str) -> str {
     match unit {
@@ -831,7 +851,8 @@ fn judge(lex: Lexicon, d: Seen, s: Seen) -> Fit {
     let sw = s.leaf.words.clone()
     // A full name is joined from, or split into, first and last names.
     let part: Vec<str> = ["first", "last", "full", "display", "person"]
-    let halves = d.human && s.human && dw.contains("name") && sw.contains("name")
+    // Those of a list are other people's: an account isn't called what its contacts are.
+    let halves = d.human && s.human && s.depth <= d.depth && dw.contains("name") && sw.contains("name")
         && (dw.contains("first") || dw.contains("last")) != (sw.contains("first") || sw.contains("last"))
     if halves {
         dw = without(dw, part)
@@ -859,15 +880,42 @@ fn judge(lex: Lexicon, d: Seen, s: Seen) -> Fit {
     v *= sorts_fit(d.sort, s.sort) * if d.sort == .Flag { 1.0 } else { facets_fit(dw, sw) }
     // What a root type's name alone explains doesn't count: `returned_at` of a shipment isn't `shipped_at`.
     if clash(lex, dm, if s.parents.is_empty() { sm } else { sf }) && clash(lex, sm, if d.parents.is_empty() { dm } else { df }) { v *= 0.7 }
+    // The only address of a record is its billing address too, and each part of it goes the same way.
+    if s.parents.is_empty() && is_whole_address(s.leaf.words, dw) { v = std.num.max(v, 0.5) }
+    // A text called `category` is what the source's category is called.
+    let called = d.sort == .Text && s.sort == .Text && s.leaf.words == ["name"] && !s.parents.is_empty() && !dw.is_empty() && same_words(s.parents[s.parents.len() - 1], dw) && s.depth <= d.depth
+    if called { v = std.num.max(v, 0.75) }
     if last_name(d.path) == last_name(s.path) { v *= 1.06 }
     if s.avoid { v *= 0.9 }
     if halves { v *= if s.leaf.words.contains("last") { 0.89 } else { 0.9 } }
-    let why = if halves { if sw.len() < s.leaf.words.len() { "join first and last name" } else { "split the full name" } } else { explain(lex, d, s) }
+    // Someone whose whole name is there too needs no putting together.
+    if halves && s.whole && (s.leaf.words.contains("first") || s.leaf.words.contains("last")) { v *= 0.7 }
+    let why = if halves { if sw.len() < s.leaf.words.len() { "join first and last name" } else { "split the full name" } } else if called { "its name" } else { explain(lex, d, s) }
     if said > 0 {
         v += 0.05
-        why.push("; comment mentions it")
+        // `code`, described as "The item code/SKU", for a `sku`.
+        if s.parents.is_empty() && !without(dw, sw).is_empty() && mentions(s.doc, d.leaf.words) > 0 && best(lex, dw[0], sw) > 0.0 && dw.len() == 1 && sw.len() == 1 {
+            v = std.num.max(v, 0.6)
+            why = "described as ${std.text.join(d.leaf.raw, " ")}"
+        } else { why.push("; comment mentions it") }
     }
     Fit { score: v, sure: true, why }
+}
+
+/// Whether the record has the value itself, under the same name: `name` for `name`, where `owner.name` is someone else's.
+/// Ids go by rules of their own.
+fn is_own(d: Seen, s: Seen) -> bool {
+    !s.avoid && d.parents.is_empty() && s.parents.is_empty() && d.depth == s.depth && s.leaf.words == d.leaf.words && s.leaf.words != ["id"] && outside_id(d.leaf.words) is .None
+}
+
+/// Whether `s` hangs from the very thing that the destination is: `account.name` of a project, for an account. Or from someone, when
+/// a person is wanted and the record isn't one: `user.email` of a token, for a lead. Both sides are read with the strict lexicon.
+fn is_of_it(d: Seen, s: Seen) -> bool {
+    if s.parents.is_empty() || s.depth > d.depth { return false }
+    if !d.root.is_empty() && same_words(nearest(s), d.root) { return true }
+    // English puts the thing last: a `LeadPipeline` is no lead.
+    let someone = !d.root.is_empty() && is_party(d.root[d.root.len() - 1]) && nearest(s).any({ w => is_party(w) }) && !s.root.any({ w => is_party(w) })
+    someone && d.leaf.words.any({ w => w is "name" | "email" | "phone" })
 }
 
 const MARGIN: f64 = 0.05
@@ -956,13 +1004,26 @@ pub fn propose(from: Vec<Leaf>, from_type: str, to: Vec<Leaf>, to_type: str) -> 
             if f.sure { sure.push(from[i].path.clone()) }
             guesses.push(Guess { from: from[i].path.clone(), score, why: f.why.clone(), file: from[i].file.clone(), line: from[i].line })
         }
+        // The record's own value goes first, but it isn't sure when another one looked likelier.
+        let own = 0.0
+        let passed = false
+        for i in 0..from.len() { if is_own(to_exact[k], from_exact[i]) { for g in guesses { if g.from == from[i].path { own = std.num.max(own, g.score) } } } }
+        if own > 0.0 {
+            for i in 0..from.len() {
+                if is_own(to_exact[k], from_exact[i]) || is_of_it(to_exact[k], from_exact[i]) { continue }
+                for j in 0..guesses.len() { if guesses[j].from == from[i].path && guesses[j].score >= own {
+                    guesses[j].score = own - MARGIN - 0.01
+                    passed = true
+                } }
+            }
+        }
         guesses.sort_by { a, b => if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else if a.from.len() != b.from.len() { a.from.len().cmp(b.from.len()) } else { a.from.cmp(b.from) } }
         guesses.truncate(5)
         let verdict = Verdict.Missing
         let change = ""
         if !guesses.is_empty() {
             for l in from { if l.path == guesses[0].from && l.optional && !to[k].optional { guesses[0].why.push("; may be empty, but the destination requires it") } }
-            verdict = if sure.contains(guesses[0].from) { .Sure } else { .Ask }
+            verdict = if sure.contains(guesses[0].from) && !passed { .Sure } else { .Ask }
             if guesses.len() > 1 && guesses[0].score - guesses[1].score < MARGIN && !guesses[0].why.starts_with("join") {
                 verdict = .Ask
                 guesses[0].why.push("; as likely: ${guesses[1].from}")

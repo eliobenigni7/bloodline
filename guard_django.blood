@@ -1,0 +1,409 @@
+/// The guard against repeats for a Django app: the middleware, and the line that puts it in the settings.
+namespace bloodline
+
+/// It uses the app's own database, which all its processes share wherever they run, and which outlives a container. The row that says a
+/// request has started is saved for good before the app is reached, and not together with the app's work: an outer transaction would break
+/// code that asks for a durable one. So a stop in between leaves a row without an answer: nothing is done twice, and a person looks.
+const ONCE_DJANGO: str = r#"# Carries out each delivery from Bloodline once, even when it is repeated. Made by `bloodline connect`; it needs nothing but Django 4.2 or later.
+#
+#     MIDDLEWARE = ["yourproject.once_per_key.OncePerKey", ...]
+#
+# It comes first, so that an answer is kept once everything the app does for a request is done.
+# A request with an Idempotency-Key that already succeeded gets the same answer again, without reaching the app.
+# What succeeded is in a table of its own in the app's database, bloodline_done, made when the first such request comes. If the app
+# may not make tables, make it by hand: create table bloodline_done (id varchar(70) not null primary key, answer text null)
+# Such a request takes a second connection to the database for as long as it runs; with SQLite, a lock file beside it instead.
+import base64
+import hashlib
+import json
+import logging
+import os
+import tempfile
+import threading
+
+from asgiref.sync import iscoroutinefunction, markcoroutinefunction, sync_to_async
+from django.db import Error, IntegrityError, connections, models
+from django.http import HttpResponse
+
+DATABASE = "default"
+TABLE = "bloodline_done"
+# A header with one of these in its name may say who is asking, and nobody gets the answer to somebody else.
+WHO = ("auth", "cookie", "key", "secret", "session", "token", "user")
+
+
+class OncePerKey:
+    sync_capable = True
+    async_capable = True
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+        self.is_async = iscoroutinefunction(get_response)
+        if self.is_async:
+            markcoroutinefunction(self)
+
+    def __call__(self, request):
+        key = request.headers.get("Idempotency-Key") if request.method in ("POST", "PUT", "PATCH") else None
+        if not key:
+            return self.get_response(request)
+        turn = Turn(request, key)
+        return self.guard_async(request, turn) if self.is_async else self.guard(request, turn)
+
+    def guard(self, request, turn):
+        try:
+            answer = turn.start()
+            if answer is None:
+                turn.ended = None
+                answer = self.get_response(request)
+                body = None
+                if answer.streaming and is_success(answer):
+                    body = b"".join(answer)
+                    answer.streaming_content = [body]
+                turn.end(answer, body)
+            return answer
+        finally:
+            # Also when the server stops this worker: `ended` is None then. An error of the app has become an answer by now.
+            turn.leave()
+
+    async def guard_async(self, request, turn):
+        try:
+            answer = await sync_to_async(turn.start)()
+            if answer is None:
+                turn.ended = None
+                answer = await self.get_response(request)
+                body = None
+                if answer.streaming and is_success(answer):
+                    body = b"".join([part async for part in answer])
+                    answer.streaming_content = in_one(body)
+                turn.end(answer, body)
+            return answer
+        finally:
+            await sync_to_async(turn.leave)()
+
+
+class Turn:
+    """One request with a key. Its row is there before the app is reached, without an answer until there is one."""
+
+    def __init__(self, request, key):
+        asks = sorted((n.lower(), v) for n, v in request.headers.items() if any(w in n.lower() for w in WHO) and n.lower() != "user-agent")
+        said = [request.method, request.META.get("HTTP_HOST"), request.get_full_path(), key, request.META.get("REMOTE_USER"), asks]
+        self.id = hashlib.sha256(json.dumps(said).encode()).hexdigest()
+        self.lock = None
+        self.running = False
+        # The answer to keep; "" when the request may be tried again, and None when only the app knows whether the record was made.
+        self.ended = ""
+
+    def start(self):
+        """The answer to give at once, or None when the app has to make it."""
+        db = connections[DATABASE]
+        make_table(db)
+        row = find(db, self.id)
+        if row and row[0]:
+            return again(row[0])
+        # Whoever stops halfway, even by a power cut, loses the lock: that tells it from one that is still at work.
+        lock = RowLock(db, self.id) if db.features.has_select_for_update_skip_locked and not db.in_atomic_block else FileLock(db, self.id)
+        if not lock.take():
+            return HttpResponse("still working on this key", status=425, content_type="text/plain")
+        self.lock = lock
+        row = find(lock.db, self.id)
+        if row:
+            return again(row[0]) if row[0] else self.halfway()
+        change(db, f"insert into {TABLE} (id) values (%s)", self.id)
+        self.running = True
+        return None
+
+    def halfway(self):
+        text = f"stopped halfway through this key: check whether the record exists, and if it doesn't, delete from {TABLE} where id = '{self.id}' and send it again"
+        return HttpResponse(text, status=409, content_type="text/plain")
+
+    def end(self, answer, body):
+        if not is_success(answer):
+            self.ended = ""
+            return
+        body = answer.content if body is None else body
+        # Without its cookies, which may be as good as a password.
+        self.ended = json.dumps({"status": answer.status_code, "headers": list(answer.items()), "body": base64.b64encode(body).decode()})
+
+    def leave(self):
+        if self.lock is None:
+            return
+        try:
+            self.write()
+        except Error:
+            try:
+                # The connection may have been ended while the app was working.
+                self.lock.renew()
+                self.write()
+            except Error:
+                logging.exception("Bloodline's guard could not write down how a request ended: if it is repeated, the answer will be 409")
+        finally:
+            self.lock.drop()
+
+    def write(self):
+        if self.running and self.ended:
+            change(self.lock.db, f"update {TABLE} set answer = %s where id = %s", self.ended, self.id)
+        elif self.running and self.ended is not None:
+            change(self.lock.db, f"delete from {TABLE} where id = %s", self.id)
+        self.lock.settle()
+
+
+class RowLock:
+    """A row that a connection of its own holds for as long as the app works: the database lets it go if this process dies, wherever it runs."""
+
+    def __init__(self, db, id):
+        self.of = db
+        self.id = f"{id} lock"
+        self.db = self.connect()
+
+    def connect(self):
+        db = self.of.copy()
+        # It must neither wait for a place in the app's pool nor read less than what is there.
+        for name in ("pool", "isolation_level"):
+            db.settings_dict["OPTIONS"].pop(name, None)
+        db.inc_thread_sharing()
+        return db
+
+    def take(self):
+        try:
+            if not find(self.db, self.id):
+                try:
+                    change(self.db, f"insert into {TABLE} (id) values (%s)", self.id)
+                except IntegrityError:
+                    pass  # Another request was first.
+            self.db.set_autocommit(False)
+            with self.db.cursor() as sql:
+                sql.execute(f"select id from {TABLE} where id = %s for update skip locked", [self.id])
+                mine = sql.fetchone() is not None
+        except BaseException:
+            self.db.close()
+            raise
+        if not mine:
+            self.db.close()
+        return mine
+
+    def settle(self):
+        change(self.db, f"delete from {TABLE} where id = %s", self.id)
+        if not self.db.get_autocommit():
+            self.db.commit()
+
+    def renew(self):
+        self.db.close()
+        self.db = self.connect()
+
+    def drop(self):
+        self.db.close()
+
+
+class FileLock:
+    """A byte of a file beside the database, for SQLite and others that can't lock a row: it holds for the processes of one machine."""
+
+    held = set()
+    files = {}
+    one = threading.Lock()
+
+    def __init__(self, db, id):
+        self.db = db
+        name = str(db.settings_dict["NAME"])
+        if db.vendor != "sqlite":
+            name = os.path.join(tempfile.gettempdir(), hashlib.sha256(name.encode()).hexdigest()[:16])
+        # Nobody else has a database that is only in memory.
+        self.file = None if db.vendor == "sqlite" and db.is_in_memory_db() else f"{name}-bloodline"
+        # Two keys that share a byte only wait for each other.
+        self.byte = int(id[:7], 16)
+
+    def take(self):
+        with self.one:
+            if (self.file, self.byte) in self.held:
+                return False
+            if self.file:
+                # It stays open: closing it would let go of the other locks of this process.
+                if self.file not in self.files:
+                    self.files[self.file] = os.open(self.file, os.O_RDWR | os.O_CREAT, 0o600)
+                if not lock_byte(self.files[self.file], self.byte):
+                    return False
+            self.held.add((self.file, self.byte))
+            return True
+
+    def settle(self):
+        pass
+
+    def renew(self):
+        pass
+
+    def drop(self):
+        with self.one:
+            if self.file:
+                free_byte(self.files[self.file], self.byte)
+            self.held.discard((self.file, self.byte))
+
+
+try:
+    import fcntl
+
+    def lock_byte(file, at):
+        try:
+            fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, at)
+            return True
+        except (BlockingIOError, PermissionError):
+            return False
+
+    def free_byte(file, at):
+        fcntl.lockf(file, fcntl.LOCK_UN, 1, at)
+
+except ImportError:
+    import msvcrt
+
+    def lock_byte(file, at):
+        try:
+            os.lseek(file, at, os.SEEK_SET)
+            msvcrt.locking(file, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+    def free_byte(file, at):
+        os.lseek(file, at, os.SEEK_SET)
+        msvcrt.locking(file, msvcrt.LK_UNLCK, 1)
+
+
+async def in_one(body):
+    yield body
+
+
+def is_success(answer):
+    return 200 <= answer.status_code < 300
+
+
+def find(db, id):
+    with db.cursor() as sql:
+        sql.execute(f"select answer from {TABLE} where id = %s", [id])
+        return sql.fetchone()
+
+
+def change(db, text, *values):
+    with db.cursor() as sql:
+        sql.execute(text, values)
+
+
+def again(kept):
+    kept = json.loads(kept)
+    answer = HttpResponse(base64.b64decode(kept["body"]), status=kept["status"])
+    del answer["Content-Type"]
+    for name, value in kept["headers"]:
+        answer[name] = value
+    return answer
+
+
+made = False
+
+
+def make_table(db):
+    global made
+    if made:
+        return
+    if TABLE not in db.introspection.table_names():
+        kinds = models.CharField(max_length=70).db_type(db), models.TextField().db_type(db)
+        try:
+            change(db, f"create table {TABLE} (id {kinds[0]} not null primary key, answer {kinds[1]} null)")
+        except Error:
+            if TABLE not in db.introspection.table_names():
+                raise  # Not because another process has just made it.
+    # The tests of an app undo what they make.
+    made = not db.in_atomic_block
+"#
+
+/// Whether a part of a path is about settings: `settings`, `base_settings`.
+fn says_settings(step: str) -> bool { split_name(step).any({ w => std.text.lower(w) == "settings" }) }
+
+/// The packages that `manage.py` names the settings by, or none unless there's exactly one `manage.py`.
+fn settings_tops(root: str, app: App) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let found = false
+    for file in app.files {
+        if (std.path.file_name(file) ?? "") != "manage.py" || is_for_trying(file) { continue }
+        if found { return [] }
+        found = true
+        let k = Code.new(std.bytes.to_str(std.sys.Fs.read("$root/$file") ?? []) ?? "", file)
+        for r in k.rows() {
+            let texts = [t.text.clone() for t in k.c.toks.slice(r.at, r.end) if t.kind == .Text]
+            if !texts.contains("DJANGO_SETTINGS_MODULE") { continue }
+            for t in texts { if t != "DJANGO_SETTINGS_MODULE" { out.push(t.split(".")[0].clone()) } }
+        }
+    }
+    out
+}
+
+/// Where a settings file writes its list of middleware out in full: the token of its `[`, or `None` when it doesn't. `false` when it makes
+/// the list some other way, or more than once.
+fn middleware_list(k: Code) -> (Option<u64>, bool) {
+    let found: Option<u64> = .None
+    for r in k.rows() {
+        if k.text(r.at) != "MIDDLEWARE" { continue }
+        // `+=` and `.insert` only add to a list, and so does what is made from the list itself.
+        let is = r.at + 1
+        if k.c.at_is(is, ":") { while is < r.end && !(k.up[is] == 0 && k.c.at_is(is, "=")) { is += 1 } }
+        if is >= r.end || !k.c.at_is(is, "=") || k.c.at_is(is + 1, "=") { continue }
+        let own = true
+        let made = false
+        for i in is + 1..r.end {
+            if k.text(i) == "MIDDLEWARE" { own = false }
+            if k.up[i] == is + 2 && k.text(i) == "for" { made = true }
+        }
+        if !own { continue }
+        if found is .Some(_) || made || r.indent > 0 || !k.leads(r.at) || !k.c.at_is(is + 1, "[") || k.c.group_end(is + 1) != r.end { return (.None, false) }
+        found = .Some(is + 1)
+    }
+    (found, true)
+}
+
+/// The change that puts `module` first in the list that opens at token `open`.
+fn first_middleware(path: (str, str), text: str, k: Code, open: u64, module: str) -> Option<Change> {
+    let lines = text.lines()
+    let toks = k.c.toks
+    let at = toks[open].line
+    let line = lines[at - 1]
+    if open + 1 >= toks.len() || !line.starts_with("MIDDLEWARE") { return .None }
+    if toks[open + 1].kind == .Line {
+        let next = k.c.solid(open + 1)
+        if next >= toks.len() { return .None }
+        let near = lines[toks[next].line - 1]
+        let mark = if near.trim().starts_with("'") { "'" } else { "\"" }
+        let edge = if k.c.at_is(next, "]") { "${indent_of(near)}    " } else { indent_of(near) }
+        return .Some(with_lines(path, text, [(at, "$edge$mark$module$mark,")], []))
+    }
+    let is = line.find("=") ?? return .None
+    let rest = std.text.trim_start(line[is + 1..line.len()]).clone()
+    if !rest.starts_with("[") { return .None }
+    let after = rest[1..rest.len()].clone()
+    let mark = if after.trim().starts_with("'") { "'" } else { "\"" }
+    .Some(with_lines(path, text, [], [(at - 1, "${line[0..is + 1]} [$mark$module$mark${if k.c.at_is(open + 1, "]") { "" } else { ", " }}$after")]))
+}
+
+/// What the guard against repeats changes in a Django app: every settings file that writes the middleware out in full gets it, since each may
+/// be the one in use. `None` when the app isn't Django's, or when it can't be told that all its settings would have the guard.
+fn django_guard(root: str, app: App) -> Option<Vec<Change>> needs { std.sys.Fs } {
+    let tops = settings_tops(root, app)
+    let out: Vec<Change> = []
+    let found = false
+    for file in app.files {
+        if !file.ends_with(".py") || is_for_trying(file) { continue }
+        let steps = file[0..file.len() - 3].clone().split("/")
+        if !steps.any({ s => says_settings(s) }) { continue }
+        let text = std.bytes.to_str(std.sys.Fs.read("$root/$file") ?? []) ?? ""
+        if !text.contains("MIDDLEWARE") { continue }
+        let k = Code.new(text, file)
+        let (list, clear) = middleware_list(k)
+        if !clear { return .None }
+        let .Some(open) = list else { continue }
+        found = true
+        if k.c.toks.any({ t => t.kind == .Text && t.text.ends_with("once_per_key.OncePerKey") }) { continue }
+        // A file among the settings might be taken for settings, so ours goes beside their folder.
+        let home = steps.slice(0, steps.len() - 1)
+        if !home.is_empty() && says_settings(home[home.len() - 1]) { home.truncate(home.len() - 1) }
+        let top = steps.find_index({ s => tops.contains(s) }) ?? return .None
+        let module = std.text.join([s.clone() for s in home.slice(std.num.min(top, home.len()), home.len())], ".")
+        let own = ours_beside(root, "${std.text.join([("$s/") for s in home], "")}settings.py", ("once_per_key.py", ONCE_DJANGO)) ?? return .None
+        for c in own { if !out.any({ o => o.path == c.path }) { out.push(c.clone()) } }
+        out.push(first_middleware((root.clone(), file.clone()), text, k, open, "$module${if module.is_empty() { "" } else { "." }}once_per_key.OncePerKey") ?? return .None)
+    }
+    if found { .Some(out) } else { .None }
+}

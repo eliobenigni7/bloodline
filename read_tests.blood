@@ -297,11 +297,25 @@ test "Django: in-house wrappers, field classes and functions that return a field
     assert show(app, "Box") == "zip Text; to[].zip Text?; by[].zip Text; cost Number; total Number; kind Choice; tags Text?; size Number?"
 }
 
+test "Django: a value made by a method is what the method says, not the model's column of that name" {
+    let src = "class Tag(models.Model):\n    id = models.IntegerField()\nclass Shop(models.Model):\n    tags = models.ManyToManyField(Tag)\n    boss = models.ForeignKey(Tag)\n    size = models.IntegerField()\n    note = models.CharField()\nclass TagOut(serializers.Serializer):\n    name = serializers.CharField()\nclass Out(serializers.ModelSerializer):\n    tags = serializers.SerializerMethodField()\n    boss = serializers.SerializerMethodField()\n    size = serializers.SerializerMethodField()\n    note = serializers.SerializerMethodField()\n    class Meta:\n        model = Shop\n        fields = ['tags', 'boss', 'size', 'note']\n    @extend_schema_field(TagOut(many=True))\n    def get_tags(self, obj):\n        return 1\n    @extend_schema_field(TagOut(allow_null=True))\n    def get_boss(self, obj):\n        return 1\n    @extend_schema_field(str)\n    def get_size(self, obj):\n        return 1\n    def get_note(self, obj):\n        return 1\n"
+    assert show(app_of([("a.py", src)]), "Out") == "tags[].name Text; boss.name Text?; size Text; note Unknown"
+}
+
 test "Django: the fields a serializer lists are all it has" {
     let src = "class User(models.Model):\n    id = models.UUIDField()\n    name = models.CharField()\n    age = models.IntegerField()\nclass Base(serializers.ModelSerializer):\n    id = serializers.PrimaryKeyRelatedField(read_only=True)\n    age = serializers.CharField()\n    seen = serializers.BooleanField()\nclass Brief(Base):\n    class Meta:\n        model = User\n        fields = ['id', 'age', 'extra']\nclass More(Brief):\n    class Meta(Brief.Meta):\n        fields = Brief.Meta.fields + [\n            'name',\n        ]\n"
     let app = app_of([("a.py", src)])
     assert show(app, "Brief") == "id Text; age Text; extra Unknown"
     assert show(app, "More") == "name Unknown; id Text; age Text; extra Unknown"
+}
+
+test "Django: what a serializer only shows isn't taken in" {
+    let src = "class Audit(models.Model):\n    made = models.DateTimeField(auto_now_add=True)\n    class Meta:\n        abstract = True\nclass Firm(Audit):\n    code = models.AutoField(primary_key=True)\n    name = models.CharField()\n    state = models.CharField()\n    site = models.CharField()\n    slug = models.CharField(editable=False)\n    active = models.BooleanField(default=True)\n    @property\n    def label(self):\n        return 1\nclass Person(lib.AbstractUser):\n    age = models.IntegerField()\nclass Copy(serializers.Serializer):\n    def __init__(self, *args, **kwargs):\n        kwargs['required'] = False\n        super().__init__(*args, **kwargs)\nclass Thumb(serializers.CharField):\n    def __init__(\n        self,\n        **kwargs,\n    ):\n        kwargs.setdefault('read_only', True)\n        super().__init__(**kwargs)\nclass Small(Thumb):\n    pass\nclass Mark(serializers.CharField):\n    def __init__(self, **kwargs):\n        super().__init__(read_only=True, **kwargs)\ndef owner(on=True):\n    return Wrap(serializer_class=PersonOut, kwargs={'read_only': True})\nclass PersonOut(serializers.ModelSerializer):\n    class Meta:\n        model = Person\n        fields = ['pk', 'age', 'email']\nclass FirmIn(serializers.ModelSerializer):\n    count = serializers.IntegerField(read_only=True)\n    boss = PersonOut(read_only=True)\n    chief = PersonOut()\n    copy = Copy()\n    thumb = Small()\n    mark = Mark()\n    owner = owner()\n    size = serializers.SerializerMethodField()\n    class Meta:\n        model = Firm\n        fields = ['pk', 'code', 'made', 'name', 'state', 'site', 'slug', 'label', 'active', 'count', 'boss', 'chief', 'copy', 'thumb', 'mark', 'owner', 'size']\n        read_only_fields = ('state',)\n        extra_kwargs = {'site': {'required': False}, 'name': {'help_text': 'x'}}\n"
+    let web = "export class BooleanField { type: string; label: string }\nexport class Firm { name: string; type: string }\n"
+    let app = app_of([("a.py", src), ("web/fields.ts", web)])
+    let got = std.text.join(["${l.path}${if l.optional { "?" } else { "" }}" for l in taken(app, "FirmIn")], " ")
+    assert got == "name site? active? chief.age chief.email copy?"
+    assert leaves(app, "FirmIn").len() > 15
 }
 
 test "Python: an enum made by a call, and text that looks like a type" {
@@ -348,4 +362,19 @@ test "what can't be read is left out, and links aren't followed" {
         assert (try read_app("none")).is_err()
         assert !read_part("app", 100)?.1 && read_part("app", 2)?.1
     }
+}
+
+fn choices_of(app: App, ty: str, path: str) -> str {
+    for l in leaves(app, ty) { if l.path == path { return std.text.join(l.choices, "|") } }
+    "?"
+}
+
+test "the values of a choice are kept where the code lists them" {
+    let app = App.new()
+    read_ts(mut app, "type A = 'x' | 'in transit' | null;\nenum B { One = 'one', Two = 'two' }\nenum N { One, Two = 2 }\nconst C = ['p', 'q'] as const;\ntype Cs = (typeof C)[number];\nconst Z = z.object({ z: z.enum(['a', 'b']), l: z.literal('only') });\ninterface T { a: A; b: B; n: N; c: Cs; open: 'k' | string }\n", "t.ts")
+    read_py(mut app, "class S(str, Enum):\n    ON = \"on\"\n    OFF = \"off\"\n\nclass P(BaseModel):\n    s: S\n    l: Literal[\"u\", \"v\"]\n    o: Optional[S]\n", "p.py")
+    app.settle()
+    assert choices_of(app, "T", "a") == "x|in transit" && choices_of(app, "T", "b") == "one|two" && choices_of(app, "T", "n") == "" && choices_of(app, "T", "c") == "p|q" && choices_of(app, "T", "open") == ""
+    assert choices_of(app, "Z", "z") == "a|b" && choices_of(app, "Z", "l") == "only"
+    assert choices_of(app, "P", "s") == "on|off" && choices_of(app, "P", "l") == "u|v" && choices_of(app, "P", "o") == "on|off"
 }

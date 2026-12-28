@@ -22,9 +22,14 @@ pub struct Step { op: str, arg: str = "", cases: Vec<Case> = [] }
 @derive(std.Json, Eq)
 pub struct Rule { to: str, status: str, required: bool, kind: str, from: Vec<str> = [], steps: Vec<Step> = [], why: str = "", seen: Vec<str> = [] }
 
+/// `auth` is the header that lets the requests in, such as `Authorization: Bearer {key}`. The key itself is never in the contract, which
+/// goes into version control: it's in a file of its own, `key`, beside it.
 @derive(std.Json, Eq)
-pub struct End { app: str, type: str, method: str = "", url: str = "" }
+pub struct End { app: str, type: str, method: str = "", url: str = "", auth: str = "" }
 
-/// `port` is where the process listens, on this computer only.
+/// `port` is where the process listens, on this computer only. `at_once` is how many events may be on their way together, and
+/// `keep_days` how long the body of a delivered event is kept: 0 for ever.
+/// `to.url` may name destination values, as in `http://host/shipments/{client_reference}`: with `PUT` or `PATCH`, that is how a record
+/// that changes reaches the one it became.
 @derive(std.Json, Eq)
-pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, fields: Vec<Rule> }
+pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, fields: Vec<Rule> }

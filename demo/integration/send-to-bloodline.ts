@@ -1,21 +1,184 @@
+/* eslint-disable */
 // Hands a record to Bloodline, which delivers it. Made by `bloodline make`; it needs Node 18 or later and nothing else.
 // The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 // after a restart. Two processes of the same app can share the folder.
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+// Call it again with the same key whenever the record changes.
+// Bloodline integration: storefront-warehouse
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+
+// The values that its rules use. Nothing else of a record leaves the app, or is written down: after a rule starts to use another
+// value, `bloodline sender` brings this up to date.
+const used = {"orderNumber":true,"deliveryMethod":true,"paidAt":true,"deliveryAddress":{"lastName":true,"firstName":true,"company":true,"street":true,"houseNumber":true,"addressLine2":true,"postalCode":true,"city":true,"province":true,"country":true},"customer":{"phone":true,"email":true},"lines":[{"sku":true,"title":true,"quantity":true,"unitWeightGrams":true}],"subtotalCents":true,"discountCents":true,"currency":true,"deliveryNote":true};
 
 const folder = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
 let sending = false;
 let again = false;
+let last = 0;
+const held = new Set<string>();
+const ends = new WeakMap<object, Promise<boolean>>();
 
-export async function sendToBloodline(record: unknown, key: string): Promise<void> {
-  await mkdir(folder, { recursive: true });
-  const file = join(folder, createHash("sha256").update(key).digest("hex"));
-  const part = `${file}.${randomUUID()}.part`;
-  await writeFile(part, JSON.stringify({ key, record }), { flush: true });
-  await rename(part, `${file}.json`);
-  void sendWaiting();
+/** `trx` is the transaction of Knex or Prisma that saves the record, if there is one: the record goes when that is over, and only if it stays. */
+export async function sendToBloodline(record: unknown, key: string, trx?: unknown): Promise<void> {
+  if (!key || key === "undefined" || key === "null") {
+    console.error("Not sent to Bloodline: the record has no id to tell it from the others");
+    return;
+  }
+  const version = (last = Math.max(Date.now() * 1000, last + 1));
+  const kept = stays(trx);
+  try {
+    const all = JSON.stringify(await record, plain());
+    const text = JSON.stringify({ key, version, used, record: only(all === undefined ? null : JSON.parse(all), used) });
+    // People's data doesn't belong in version control.
+    if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
+    const file = join(folder, `${version}-${randomUUID()}`);
+    const part = `${file}.part`;
+    const out = await open(part, "w");
+    try {
+      await out.writeFile(text);
+      await out.sync();
+    } finally {
+      await out.close();
+    }
+    if (kept) {
+      held.add(`${basename(file)}.held`);
+      await rename(part, `${file}.held`);
+      void kept.then((yes) => settle(file, yes));
+      return;
+    }
+    await rename(part, `${file}.event`);
+    void sendWaiting();
+  } catch (error) {
+    // The record is saved already, so the app goes on: its own work must not fail for this.
+    console.error(`Bloodline couldn't keep ${key}, so it was NOT sent`, error);
+  }
+}
+
+// The part of a value that `form` names. What isn't what the rules take it for stays wrong, so that Bloodline says so.
+function only(value: any, form: any): unknown {
+  if (form === true || value === null) return value;
+  if (Array.isArray(form)) return Array.isArray(value) ? value.map((item) => only(item, form[0])) : {};
+  if (typeof value !== "object" || Array.isArray(value)) return null;
+  return Object.fromEntries(Object.keys(form).filter((name) => Object.prototype.hasOwnProperty.call(value, name)).map((name) => [name, only(value[name], form[name])]));
+}
+
+// What JSON can't hold as it is: the large and the exact numbers of a database become a number, or text where a number would lose
+// digits, and a record that points back to one it is in, as an order's lines do to their order, isn't repeated there.
+function plain(): (this: any, name: string, value: unknown) => unknown {
+  const around: unknown[] = [];
+  return function (name, value) {
+    const from = this[name];
+    if (typeof from === "bigint" || /Decimal/.test(Object.prototype.toString.call(from))) return String(Number(from)) === String(from) ? Number(from) : String(from);
+    if (typeof value !== "object" || value === null) return value;
+    while (around.length > 0 && around[around.length - 1] !== this) around.pop();
+    if (around.includes(value)) return undefined;
+    around.push(value);
+    return value;
+  };
+}
+
+// Whether what a transaction saves stays, once it and those around it are over. Nothing when it's no transaction.
+function stays(trx: any): Promise<boolean> | undefined {
+  return trx ? (staysPrisma(trx) ?? staysKnex(trx)) : undefined;
+}
+
+type Waiting = { level: number; done: (kept: boolean) => void };
+type Ending = { waiting: Waiting[]; stack: unknown[]; undone?: { scope: unknown; level: number } };
+const engines = new WeakMap<object, Map<string, Ending>>();
+let told = false;
+
+// Prisma doesn't say when a transaction ends, but every end goes through its engine: that is where this listens.
+function staysPrisma(tx: any): Promise<boolean> | undefined {
+  // Only the client of a transaction can't connect.
+  if (typeof tx.$queryRaw !== "function" || typeof tx.$connect === "function") return undefined;
+  // From version 7 on transactions can stand in each other: `stack` has those that are open.
+  const scope = tx[Symbol.for("prisma.client.transaction.scope_context")];
+  const id = scope?.txId ?? tx[Symbol.for("prisma.client.transaction.id")];
+  const engine = tx._engine;
+  if (typeof id !== "string" || typeof engine?.transaction !== "function") {
+    if (!told) console.error("Bloodline can't tell when a transaction of this version of Prisma ends: its records are sent at once, also when it's undone");
+    told = true;
+    return undefined;
+  }
+  let open = engines.get(engine);
+  if (!open) {
+    open = new Map();
+    engines.set(engine, open);
+    listen(engine, open);
+  }
+  const stack: unknown[] = scope?.scopeState?.stack ?? [];
+  const ending = open.get(id) ?? { waiting: [], stack };
+  open.set(id, ending);
+  const level = Math.max(1, stack.indexOf(scope?.scopeId) + 1);
+  return new Promise((done) => ending.waiting.push({ level, done }));
+}
+
+function listen(engine: any, open: Map<string, Ending>): void {
+  const transaction = engine.transaction;
+  engine.transaction = async function (this: unknown, action: string, headers: unknown, info: any) {
+    const ending = action === "start" ? undefined : open.get(info?.id);
+    if (!ending) return transaction.call(this, action, headers, info);
+    // Which of the transactions in each other ends: the last one that is open. When one that wasn't closed is undone with
+    // those around it, Prisma says so once for each.
+    const scope = ending.stack.at(-1);
+    let level = Math.max(1, ending.stack.length);
+    let answer: unknown;
+    if (action === "rollback") {
+      if (ending.undone && ending.undone.scope === scope) level = Math.max(1, ending.undone.level - 1);
+      ending.undone = { scope, level };
+    } else {
+      // When this fails, Prisma undoes the transaction and says so.
+      answer = await transaction.call(this, action, headers, info);
+    }
+    const inside = ending.waiting.filter((w) => w.level >= level);
+    if (action === "rollback" || level === 1) {
+      ending.waiting = ending.waiting.filter((w) => w.level < level);
+      if (!ending.waiting.length && level === 1) open.delete(info.id);
+      for (const w of inside) w.done(action !== "rollback");
+    } else for (const w of inside) w.level = level - 1;
+    return action === "rollback" ? transaction.call(this, action, headers, info) : answer;
+  };
+}
+
+function staysKnex(trx: any): Promise<boolean> | undefined {
+  if (!trx.executionPromise || typeof trx.rollback !== "function") return undefined;
+  const known = ends.get(trx);
+  if (known) return known;
+  // Undone without an error, as after a preview, it ends like one that is kept.
+  let undone = false;
+  const rollback = trx.rollback;
+  trx.rollback = (...why: unknown[]) => {
+    undone = true;
+    return rollback.apply(trx, why);
+  };
+  const around = stays(trx.parentTransaction) ?? true;
+  const end: Promise<boolean> = trx.executionPromise.then(() => !undone && around, () => false);
+  ends.set(trx, end);
+  return end;
+}
+
+async function settle(file: string, yes: boolean): Promise<void> {
+  try {
+    if (yes) await rename(`${file}.held`, `${file}.event`);
+    else await rm(`${file}.held`, { force: true });
+  } catch (error) {
+    console.error(`Bloodline couldn't go on with ${file}.held`, error);
+  }
+  if (yes) void sendWaiting();
+}
+
+// Records whose transaction was open when the app stopped: nothing here tells whether they were kept.
+async function tellHeld(): Promise<void> {
+  const left: string[] = [];
+  for (const name of await readdir(folder).catch(() => [] as string[])) {
+    if (!name.endsWith(".held") || held.has(name)) continue;
+    const from = await stat(join(folder, name)).catch(() => undefined);
+    if (!from || Date.now() - from.mtimeMs < 600_000) continue;
+    held.add(name);
+    left.push(name);
+  }
+  if (left.length) console.error(`${left.length} records in ${folder} were NOT sent to Bloodline: the app stopped while it was saving them. Where the record is there after all, rename the file to end in .event; delete the others: ${left.slice(0, 5).join(", ")}${left.length > 5 ? " and the rest that end in .held" : ""}`);
 }
 
 async function sendWaiting(): Promise<void> {
@@ -25,13 +188,14 @@ async function sendWaiting(): Promise<void> {
   try {
     while (again) {
       again = false;
-      for (const name of await readdir(folder).catch(() => [])) {
-        if (!name.endsWith(".json")) continue;
+      for (const name of (await readdir(folder).catch(() => [])).sort()) {
+        if (!/\.(event|json)$/.test(name)) continue;
         const file = join(folder, name);
-        const { key, record } = JSON.parse(await readFile(file, "utf8"));
+        const { key, version = 0, used, record } = JSON.parse(await readFile(file, "utf8"));
+        const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:8787/events", {
           method: "POST",
-          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key) },
+          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
           body: JSON.stringify(record),
           signal: AbortSignal.timeout(5000),
         });
@@ -51,4 +215,6 @@ async function sendWaiting(): Promise<void> {
 }
 
 setInterval(sendWaiting, 5000).unref();
+setInterval(tellHeld, 60_000).unref();
 void sendWaiting();
+void tellHeld();
