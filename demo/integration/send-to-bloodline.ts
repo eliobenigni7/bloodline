@@ -12,7 +12,12 @@ import { basename, join } from "node:path";
 // value, `bloodline sender` brings this up to date.
 const used = {"orderNumber":true,"deliveryMethod":true,"paidAt":true,"deliveryAddress":{"lastName":true,"firstName":true,"company":true,"street":true,"houseNumber":true,"addressLine2":true,"postalCode":true,"city":true,"province":true,"country":true},"customer":{"phone":true,"email":true},"lines":[{"sku":true,"title":true,"quantity":true,"unitWeightGrams":true}],"subtotalCents":true,"discountCents":true,"currency":true,"deliveryNote":true};
 
-const folder = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
+// A folder of its own, since the app may feed other integrations too. Before that one, whatever a sender of an older version, which
+// this one took the place of, left in the folder that all of them shared.
+const older = false;
+const base = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
+const folder = join(base, "storefront-warehouse");
+const folders = older ? [base, folder] : [folder];
 let sending = false;
 let again = false;
 let last = 0;
@@ -171,14 +176,21 @@ async function settle(file: string, yes: boolean): Promise<void> {
 // Records whose transaction was open when the app stopped: nothing here tells whether they were kept.
 async function tellHeld(): Promise<void> {
   const left: string[] = [];
-  for (const name of await readdir(folder).catch(() => [] as string[])) {
-    if (!name.endsWith(".held") || held.has(name)) continue;
-    const from = await stat(join(folder, name)).catch(() => undefined);
-    if (!from || Date.now() - from.mtimeMs < 600_000) continue;
-    held.add(name);
-    left.push(name);
+  for (const where of folders) {
+    for (const name of await readdir(where).catch(() => [] as string[])) {
+      if (!name.endsWith(".held") || held.has(name)) continue;
+      const from = await stat(join(where, name)).catch(() => undefined);
+      if (!from || Date.now() - from.mtimeMs < 600_000) continue;
+      held.add(name);
+      left.push(name);
+    }
   }
-  if (left.length) console.error(`${left.length} records in ${folder} were NOT sent to Bloodline: the app stopped while it was saving them. Where the record is there after all, rename the file to end in .event; delete the others: ${left.slice(0, 5).join(", ")}${left.length > 5 ? " and the rest that end in .held" : ""}`);
+  if (left.length) console.error(`${left.length} records in ${folders.join(" and ")} were NOT sent to Bloodline: the app stopped while it was saving them. Where the record is there after all, rename the file to end in .event; delete the others: ${left.slice(0, 5).join(", ")}${left.length > 5 ? " and the rest that end in .held" : ""}`);
+}
+
+async function waiting(): Promise<string[]> {
+  const all = await Promise.all(folders.map(async (where) => (await readdir(where).catch(() => [] as string[])).filter((name) => /\.(event|json)$/.test(name)).sort().map((name) => join(where, name))));
+  return all.flat();
 }
 
 async function sendWaiting(): Promise<void> {
@@ -188,9 +200,7 @@ async function sendWaiting(): Promise<void> {
   try {
     while (again) {
       again = false;
-      for (const name of (await readdir(folder).catch(() => [])).sort()) {
-        if (!/\.(event|json)$/.test(name)) continue;
-        const file = join(folder, name);
+      for (const file of await waiting()) {
         const { key, version = 0, used, record } = JSON.parse(await readFile(file, "utf8"));
         const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:8787/events", {

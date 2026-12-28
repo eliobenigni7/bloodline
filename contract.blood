@@ -29,7 +29,8 @@ pub struct End { app: str, type: str, method: str = "", url: str = "", auth: str
 
 /// `port` is where the process listens, on this computer only. `at_once` is how many events may be on their way together, and
 /// `keep_days` how long the body of a delivered event is kept: 0 for ever.
+/// `scope` goes before each record's key on its way to the destination, which may get records with the same key from another integration.
 /// `to.url` may name destination values, as in `http://host/shipments/{client_reference}`: with `PUT` or `PATCH`, that is how a record
 /// that changes reaches the one it became.
 @derive(std.Json, Eq)
-pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, fields: Vec<Rule> }
+pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", fields: Vec<Rule> }

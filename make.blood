@@ -237,7 +237,12 @@ import { basename, join } from "node:path";
 // value, `bloodline sender` brings this up to date.
 const used = %USED%;
 
-const folder = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
+// A folder of its own, since the app may feed other integrations too. Before that one, whatever a sender of an older version, which
+// this one took the place of, left in the folder that all of them shared.
+const older = %OLDER%;
+const base = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
+const folder = join(base, "%FOLDER%");
+const folders = older ? [base, folder] : [folder];
 let sending = false;
 let again = false;
 let last = 0;
@@ -396,14 +401,21 @@ async function settle(file: string, yes: boolean): Promise<void> {
 // Records whose transaction was open when the app stopped: nothing here tells whether they were kept.
 async function tellHeld(): Promise<void> {
   const left: string[] = [];
-  for (const name of await readdir(folder).catch(() => [] as string[])) {
-    if (!name.endsWith(".held") || held.has(name)) continue;
-    const from = await stat(join(folder, name)).catch(() => undefined);
-    if (!from || Date.now() - from.mtimeMs < 600_000) continue;
-    held.add(name);
-    left.push(name);
+  for (const where of folders) {
+    for (const name of await readdir(where).catch(() => [] as string[])) {
+      if (!name.endsWith(".held") || held.has(name)) continue;
+      const from = await stat(join(where, name)).catch(() => undefined);
+      if (!from || Date.now() - from.mtimeMs < 600_000) continue;
+      held.add(name);
+      left.push(name);
+    }
   }
-  if (left.length) console.error(`${left.length} records in ${folder} were NOT sent to Bloodline: the app stopped while it was saving them. Where the record is there after all, rename the file to end in .event; delete the others: ${left.slice(0, 5).join(", ")}${left.length > 5 ? " and the rest that end in .held" : ""}`);
+  if (left.length) console.error(`${left.length} records in ${folders.join(" and ")} were NOT sent to Bloodline: the app stopped while it was saving them. Where the record is there after all, rename the file to end in .event; delete the others: ${left.slice(0, 5).join(", ")}${left.length > 5 ? " and the rest that end in .held" : ""}`);
+}
+
+async function waiting(): Promise<string[]> {
+  const all = await Promise.all(folders.map(async (where) => (await readdir(where).catch(() => [] as string[])).filter((name) => /\.(event|json)$/.test(name)).sort().map((name) => join(where, name))));
+  return all.flat();
 }
 
 async function sendWaiting(): Promise<void> {
@@ -413,9 +425,7 @@ async function sendWaiting(): Promise<void> {
   try {
     while (again) {
       again = false;
-      for (const name of (await readdir(folder).catch(() => [])).sort()) {
-        if (!/\.(event|json)$/.test(name)) continue;
-        const file = join(folder, name);
+      for (const file of await waiting()) {
         const { key, version = 0, used, record } = JSON.parse(await readFile(file, "utf8"));
         const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:%PORT%/events", {
@@ -464,7 +474,11 @@ import uuid
 # value, `bloodline sender` brings this up to date.
 _used = json.loads(r'%USED%')
 
-FOLDER = os.environ.get("BLOODLINE_UNSENT", "bloodline-unsent")
+# A folder of its own, since the app may feed other integrations too. Before that one, whatever a sender of an older version, which
+# this one took the place of, left in the folder that all of them shared.
+_older = %OLDER%
+_BASE = os.environ.get("BLOODLINE_UNSENT", "bloodline-unsent")
+FOLDER = os.path.join(_BASE, "%FOLDER%")
 _wake = threading.Event()
 _lock = threading.Lock()
 _last = 0
@@ -536,11 +550,15 @@ def _keep(record, key):
     _wake.set()
 
 
+def _waiting():
+    for folder in [_BASE, FOLDER] if _older else [FOLDER]:
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            if name.endswith((".event", ".json")):
+                yield os.path.join(folder, name)
+
+
 def _send_waiting():
-    for name in sorted(os.listdir(FOLDER)) if os.path.isdir(FOLDER) else []:
-        if not name.endswith((".event", ".json")):
-            continue
-        file = os.path.join(FOLDER, name)
+    for file in _waiting():
         with open(file, encoding="utf-8") as text:
             event = json.load(text)
         sent = json.dumps(event.get("used") or None, separators=(",", ":"))
@@ -660,13 +678,14 @@ fn guide(d: Draft, from: Side, to: Side, django: bool) -> str {
         out.push("   No rule can make these, and the destination requires them: ${std.text.join(lost, ", ")}. `why` says what is missing. Compute them in the source app, add them to the record you send, and name them there in `from`, with status `ok`.\n")
     }
     out.push("2. See what a real record becomes, without sending it: `bloodline try DIR record.json`.\n")
-    out.push("3. Copy `${if py { "send_to_bloodline.py" } else { "send-to-bloodline.ts" }}` into the source app and call it where the record is complete. It writes the values that the rules use to the folder `bloodline-unsent` and returns; what waits there is sent even after a restart")
+    out.push("3. Copy `${if py { "send_to_bloodline.py" } else { "send-to-bloodline.ts" }}` into the source app and call it where the record is complete. It writes the values that the rules use to a folder of its own in `bloodline-unsent` and returns; what waits there is sent even after a restart")
     if d.spot is .Some(s) {
         let line = if !s.call.is_empty() { "       ${s.call}\n" } else { "       ${if py { "" } else { "await " }}$call(${s.record}, ${if py { "str(${s.key})" } else { "String(${s.key})" }})${if py { "" } else { ";" }}\n" }
         let there = "       ${clean(s.quote, 300)}\n"
         // Nothing runs after a `return`.
         out.push(". The place looks like ${s.file}:${s.line}. Check that the record is already saved there:\n\n${if s.quote.trim().starts_with("return") { "$line$there" } else { "$there$line" }}\n")
     } else { out.push(". Give it the id of the record as the key.\n") }
+    out.push("   Where another integration's sender has that name already, give this file another one, and import its function under another name.\n")
     out.push("   When a rule in `contract.json` starts to use another value of the record, run `bloodline sender DIR`: it brings this file up to date, here and in the source app.\n")
     out.push("   If the record can change later, call it again there with the same key. `POST` only creates: for changes, `to` in `contract.json` needs the method `PUT` or `PATCH` and the record's own address, such as `http://host/orders/{reference}`, where `reference` is a value that the rules fill. Until then a change of a delivered record stops, and the window says so.\n")
     if django {
@@ -720,6 +739,21 @@ fn show_rules(c: Contract) needs { std.sys.Stdio } fails { std.sys.IoError } {
     say("$ok ready (=), $wait to confirm (?), ${c.fields.len() - ok - wait} left out, $lost of them required (!)")?
 }
 
+/// What a new integration listens on: the first port that no other has. `busy` are those that something listens on now, or that one of
+/// the two apps wants.
+fn free_port(dir: str, root: str, files: Vec<str>, busy: Vec<u16>) -> u16 needs { std.sys.Fs } {
+    let taken = busy.clone()
+    for f in files { if is_sender_name(f) { if port_in(std.bytes.to_str(std.sys.Fs.read("$root/$f") ?? []) ?? "") is .Some(p) { taken.push(p) } } }
+    let beside = folder(std.text.strip_suffix(dir, "/") ?? dir)
+    for e in std.sys.Fs.list(if beside.is_empty() { "." } else { beside }) ?? [] { 
+        let c: Option<Contract> = try load("$beside${e.name}")
+        if c is .Some(x) { taken.push(x.port) }
+    }
+    let port: u16 = 8787
+    while taken.contains(port) && port < 9787 { port += 1 }
+    port
+}
+
 /// The contract as the rules propose it, or the agent when there is a `model`.
 fn drafted(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> Draft needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let links = propose(from.leaves, from.spec, to.leaves, to.spec)
@@ -728,7 +762,7 @@ fn drafted(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> D
     for i in 0..links.len() { rules.push(draft_rule(links[i], to.leaves[i], from.leaves)) }
     let name = std.path.file_name(dir) ?? "integration"
     let c = Contract {
-        name: name.clone(), from: End { app: from.root.clone(), type: from.spec.clone() }, fields: move rules
+        name: name.clone(), scope: slug(name), from: End { app: from.root.clone(), type: from.spec.clone() }, fields: move rules
         to: End { app: to.root.clone(), type: to.spec.clone(), method: way.method.clone(), url: if way.path.is_empty() { "" } else { "$base${way.path}" } }
     }
     if model.is_empty() { Draft { contract: move c } } else { plan(c, from, to, base, model) }
@@ -748,13 +782,14 @@ fn write_folder(dir: str, d: Draft, from: Side, to: Side) needs { std.sys.Fs } f
     std.sys.write_text("$dir/README.md", guide(d, from, to, django))?
 }
 
-fn make(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+fn make(from: Side, to: Side, files: Vec<str>, way: Way, dir: str, base: str, model: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
     // An approved contract is someone's work.
     if std.sys.Fs.exists("$dir/contract.json")? {
         std.sys.Stdio.eprintln("$dir already holds a contract: choose another folder")
         return 1
     }
     let d = drafted(from, to, way, dir, base, model)
+    d.contract.port = free_port(dir, from.root, files, [])
     write_folder(dir, d, from, to)?
     show_rules(d.contract)?
     say(if d.contract.to.url.is_empty() { "no endpoint found for ${to.spec}: write its method and url in contract.json" } else { "${d.contract.to.method} ${d.contract.to.url}" })?

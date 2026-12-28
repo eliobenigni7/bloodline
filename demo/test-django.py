@@ -180,4 +180,4 @@ with tempfile.TemporaryDirectory() as dir:
 
     lost = web.post("/checkout/", {"code": "A3", "total": "9.99", "fail": True}, content_type="application/json")
     time.sleep(0.5)
-    check("one that is undone is never sent", lost.status_code == 500 and len(came) == 2 and not list((root / "bloodline-unsent").glob("*.event")))
+    check("one that is undone is never sent", lost.status_code == 500 and len(came) == 2 and not list((root / "bloodline-unsent/link").glob("*.event")))

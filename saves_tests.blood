@@ -358,6 +358,6 @@ test "relations of an Objection model are read along with the record" {
         for m in more { if m.path.ends_with("orders.service.ts") { std.sys.write_text("/r/src/orders.service.ts", m.new)? } }
         assert std.sys.Fs.read("/r/src/orders.service.ts")?.to_str()?.split("sendToBloodline(").len() == 2
         let k = Code.new(std.sys.Fs.read("/r/src/orders.service.ts")?.to_str()?, "src/orders.service.ts")
-        assert k.sends(5, "order")
+        assert k.sends(5, "order", "sendToBloodline")
     }
 }

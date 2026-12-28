@@ -1407,7 +1407,7 @@ fn Code.is_found(k: Code, at: u64, who: str) -> bool {
 }
 
 /// Whether the function already sends the record that the statement on line `at` saves.
-fn Code.sends(k: Code, at: u64, record: str) -> bool {
+fn Code.sends(k: Code, at: u64, record: str, send: str) -> bool {
     let c = k.c
     let first = c.toks.find_index({ t => t.line == at && t.kind != .Line }) ?? return false
     let from: u64 = 0
@@ -1440,7 +1440,7 @@ fn Code.sends(k: Code, at: u64, record: str) -> bool {
     let words = [t.text.clone() for t in want.c.toks if t.kind != .Line]
     for j in (if whole { from } else { after })..to {
         if !whole && c.at_is(j, who) && c.at_is(j + 1, "=") && !c.at_is(j + 2, "=") && !c.at_is(j - 1, ".") { return false }
-        if !(c.word_at(j) is "send_to_bloodline" | "sendToBloodline") || !c.at_is(j + 1, "(") { continue }
+        if c.word_at(j) != send || !c.at_is(j + 1, "(") { continue }
         let p = c.solid(j + 2)
         let n: u64 = 0
         while n < words.len() && c.at_is(p + n, words[n]) { n += 1 }

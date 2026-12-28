@@ -147,6 +147,8 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 
 With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Prisma, Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along, with Prisma only the values that the rules use. Prisma doesn't say when a transaction ends, so the file listens inside it: that works with versions 4 to 7, and a version where it no longer does is in the app's log. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
 
+**More than one destination.** Run `connect` again, from the same app to another one: each integration gets a free port, a waiting folder and a sender of its own, and its line goes beside the first, as `sendToBloodlineShopToCrm(..)` where the name is taken. Records of one never reach the other, and one destination that is down doesn't hold up the rest. `./bloodline run shop-to-warehouse shop-to-crm` runs both in one process.
+
 **What leaves the app.** Only the values that the rules use, those that wait for your yes included. The sender drops the rest before it writes anything, so a password's hash that was loaded with a customer stays where it is. The list is the line `const used = ..` of the file. When you let a rule in `contract.json` use another value, run `./bloodline sender my-integration`: it shows what changes in the app's copy and writes it after your yes. Until then an event that lacks the value stops and says which one, instead of arriving without it.
 
 ### In a script, or by hand
@@ -199,7 +201,7 @@ To send changes too, give the destination's own address for the record in `contr
 
 `{client_reference}` is a value that the rules fill. Values may stand only after the host, so a record never decides where it's sent. Senders made by the first versions don't number their changes: `./bloodline sender my-integration` replaces them.
 
-Two more settings go beside `port`, the one that Bloodline listens on (8787; after changing it, run `./bloodline sender my-integration`): `at_once` is how many events may be on their way together (8, at most 16), and `keep_days` how long delivered bodies are kept (30, or 0 for ever). With `at_once` at 1 they go one by one. One that has to be tried again still lets the others pass.
+Three more settings go beside `port`, the one that Bloodline listens on (`connect` takes the first free one from 8787 on; after changing it, run `./bloodline sender my-integration`): `at_once` is how many events may be on their way together (8, at most 16), and `keep_days` how long delivered bodies are kept (30, or 0 for ever). With `at_once` at 1 they go one by one. One that has to be tried again still lets the others pass. `scope` goes before each record's key in `Idempotency-Key`, so that a destination fed by two integrations doesn't take one's record 1 for the other's. Contracts made before it have none and go on as they were; add one, such as the folder's name, only when nothing waits to be delivered.
 
 ## What it promises
 
@@ -256,12 +258,13 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 ## Limits
 
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST, not in GraphQL.
-- One app can feed one destination for now. The senders of two integrations in the same app share the folder `bloodline-unsent`, so records meant for one also reach the other. Every new integration also listens on port 8787, so two of them can't run side by side until you change `port` in one `contract.json` and run `./bloodline sender` on it.
+- Senders made before each integration had a folder of its own share `bloodline-unsent`, so with two of them in one app records meant for one may reach the other. `check` says so, and `./bloodline sender my-integration`, once for each, puts that right. What waited in the shared folder until then goes to whichever looks first.
+- Integrations are told apart by the name in `contract.json`, which `connect` takes from the folder. Two with the same name in one app count as one.
 - It sends a record when it's created. A later state, such as an order that is placed or paid, needs the line put there by hand.
 - It sends JSON over HTTP in one direction, one event at a time. It can send a fixed key in a header, but not sign in or renew a token. An address can only use values that the record has, not an id that the destination gave out.
 - It finds single records that are saved, not lists (`bulk_create`, `insertMany`, `insert(rows)`), those made inside `Promise.all([..])`, or triggers. What it adds has to be read before you say yes: a place that it finds may be one of several, or save the record before it's finished.
 - With TypeORM, Mongoose, Sequelize and Drizzle it doesn't wait for a transaction to end: `connect` says when a save is inside one, and the record has gone even if that is undone.
-- The values that the rules use wait in the folder `bloodline-unsent` of the source app until Bloodline has them, readable by whoever can read that folder. Senders made before this version write and send the whole record: `./bloodline sender my-integration` replaces them. What such a sender has already put in the queue stays whole, until 30 days after its delivery or, for an event that stopped, until you decide about it.
+- The values that the rules use wait in a folder of the integration's own, inside `bloodline-unsent` of the source app, until Bloodline has them, readable by whoever can read that folder. Senders made before this version write and send the whole record: `./bloodline sender my-integration` replaces them. What such a sender has already put in the queue stays whole, until 30 days after its delivery or, for an event that stopped, until you decide about it.
 - A rule that uses a whole object, such as `customer`, sends all that is in it.
 - `check` compares names, kinds and what may be missing. It doesn't see a new choice, such as a status that no `map` names, nor a value that keeps its name and changes meaning.
 - It listens on `127.0.0.1` only, and has no users or permissions.
@@ -282,7 +285,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `try DIR RECORD.json` | Shows what a record becomes, waiting rules included |
 | `check DIR [--from APP] [--to APP] [--accept]` | Says which rules no longer fit the apps' code |
 | `sender DIR [--from APP]` | Brings the sender in the source app up to date with the rules |
-| `run DIR` | Receives and delivers events until you stop it |
+| `run DIR...` | Receives and delivers events until you stop it, for one integration or several |
 | `status DIR`, `retry DIR` | Counts events, and sends the stopped ones again |
 
 `bloodline-city [--reduced-motion] (DIR... | --showcase)` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation.
@@ -297,7 +300,7 @@ blood lint
 
 CI runs these and all the demos below. `python demo/test-django.py` connects a small Django app and checks what it sends (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs` gets Prisma 6 and 7 from npm and checks that only what a transaction keeps is sent; it needs Node 22.18 or later, and takes other versions as arguments.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 

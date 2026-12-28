@@ -59,8 +59,8 @@ test "the sender follows the rules, here and in the app, and nobody else's is to
         assert own.contains(r#"const used = {"id":true,"it\u0027s":true};"#) && sender(true, c).1.contains(r#"json.loads(r'{"id":true,"it\u0027s":true}')"#)
         for d in ["/link", "/a/src"] { std.sys.write_text("$d/send-to-bloodline.ts", own)? }
         // One of an older version, one of another integration, and one that has only the name.
-        std.sys.write_text("/a/old/send-to-bloodline.ts", "// Hands a record to Bloodline, which delivers it. Made by `bloodline make`; x\nfetch(\"http://127.0.0.1:8787/events\")\n")?
-        let foreign = sender(false, Contract { name: "a-to-c", ..c.clone() }).1
+        std.sys.write_text("/a/old/send-to-bloodline.ts", "// Hands a record to Bloodline, which delivers it. Made by `bloodline make`; x\nconst folder = \"bloodline-unsent\";\nfetch(\"http://127.0.0.1:8787/events\")\n")?
+        let foreign = sender(false, Contract { name: "a-to-c", port: 8788, ..c.clone() }).1
         std.sys.write_text("/a/other/send-to-bloodline.ts", foreign)?
         std.sys.write_text("/a/py/send_to_bloodline.py", "mine")?
         let files = read_app("/a")?.files
@@ -74,11 +74,85 @@ test "the sender follows the rules, here and in the app, and nobody else's is to
         assert std.sys.Fs.read("/link/send-to-bloodline.ts")?.to_str()? == sender(false, c).1 && std.sys.Fs.read("/a/src/send-to-bloodline.ts")?.to_str()? == own
         std.sys.Stdio.Capture.feed_text("y\n")
         assert renew_senders("/link", "")? == 0
-        for d in ["src", "old"] { assert std.sys.Fs.read("/a/$d/send-to-bloodline.ts")?.to_str()? == sender(false, c).1 }
+        // The one from before each had a folder of its own also empties the one that they shared, and goes on doing so.
+        assert std.sys.Fs.read("/a/src/send-to-bloodline.ts")?.to_str()? == sender(false, c).1 && std.sys.Fs.read("/a/old/send-to-bloodline.ts")?.to_str()? == sender(false, c, true).1
         assert std.sys.Fs.read("/a/other/send-to-bloodline.ts")?.to_str()? == foreign && std.sys.Fs.read("/a/py/send_to_bloodline.py")?.to_str()? == "mine"
         assert std.sys.Stdio.Capture.stdout_text()?.contains(r#" + const used = {"id":true,"mail":true};"#)
         assert check_senders("/a", files, c, "/link").breaks.is_empty() && renew_senders("/link", "/a")? == 0
         c.fields[1].status = "empty"
         assert check_senders("/a", ["src/send-to-bloodline.ts"], c, "/link").unsure == ["/a/src/send-to-bloodline.ts sends values that no rule uses any more: `bloodline sender /link` puts that right"]
+    }
+}
+
+/// Whether connecting changed anything.
+priv fn joined_up(c: Contract, name: str = "Order") -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let app = read_app("/a")?
+    let from = side_of(app, "/a", name)
+    let news = sending(app, "/a", places(app, from), c) ?? return false
+    !news.is_empty() && carry_out(news)?
+}
+
+test "a second integration of the same app gets a name, a folder and a port of its own" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        for d in ["/a/src", "/links/one", "/links/two"] { std.sys.Fs.make_dir_all(d)? }
+        let src = "import { Repository } from 'typeorm';\n\nexport interface Order {\n  id: string;\n  total: number;\n}\n\nexport class Orders {\n  constructor(private readonly repository: Repository<Order>) {}\n\n  async create(dto: Order): Promise<Order> {\n    const order = await this.repository.save(dto);\n    return order;\n  }\n}\n"
+        std.sys.write_text("/a/src/orders.ts", src)?
+        let one = Contract { name: "a-to-b", scope: "a-to-b", from: End { app: "/a", type: "Order" }, to: End { app: "/b", type: "B" }, fields: [Rule { to: "x", status: "ok", required: false, kind: "text", from: ["id"] }] }
+        let two = Contract { name: "A to c.d", scope: slug("A to c.d"), to: End { app: "/c", type: "C" }, ..one.clone() }
+        assert slug("A to c.d") == "a-to-c-d" && slug("..") == "integration" && slug("-x-") == "x"
+        assert Named.beside("/a", "src/orders.ts", one).module == "send-to-bloodline"
+        assert joined_up(one)?
+        write_contract("/links/one", one)?
+        assert free_port("/links/two", "/a", ["src/send-to-bloodline.ts"], []) == 8788 && free_port("/else/two", "/a", ["src/send-to-bloodline.ts"], [8788]) == 8789 && free_port("/links/two/", "/b", [], []) == 8788 && free_port("/else/two", "/b", [], []) == 8787
+        // On the same port the check says so.
+        assert check_senders("/a", ["src/send-to-bloodline.ts"], two, "/links/two").breaks == ["/a/src/send-to-bloodline.ts, of another integration, sends to port 8787 too: give this one a `port` of its own in /links/two/contract.json, then `bloodline sender /links/two`"]
+        two.port = 8788
+        assert joined_up(two)?
+        let now = std.sys.Fs.read("/a/src/orders.ts")?.to_str()?
+        assert now.contains("import { sendToBloodline } from './send-to-bloodline';") && now.contains("import { sendToBloodline as sendToBloodlineAToCD } from './send-to-bloodline-a-to-c-d';")
+        assert now.contains("    await sendToBloodline(order, String(order.id));\n") && now.contains("    await sendToBloodlineAToCD(order, String(order.id));\n")
+        let theirs = std.sys.Fs.read("/a/src/send-to-bloodline-a-to-c-d.ts")?.to_str()?
+        for py in [false, true] { assert !is_older(sender(py, two).1) && is_older(sender(py, two, true).1) && !is_shared(sender(py, two, true).1) }
+        assert is_shared("FOLDER = os.environ.get()\\n    folder = 1") && is_shared("const folder = 1;")
+        assert theirs == sender(false, two).1 && theirs.contains("join(base, \"a-to-c-d\")") && theirs.contains("http://127.0.0.1:8788/events") && theirs.contains("const older = false;")
+        // Neither adds anything a second time, and each check finds its own.
+        assert !joined_up(one)? && !joined_up(two)? && std.sys.Fs.read("/a/src/orders.ts")?.to_str()? == now
+        let files = read_app("/a")?.files
+        for c in [one.clone(), two.clone()] { assert senders_in("/a", files, c).len() == 1 && check_senders("/a", files, c, "/links").breaks.is_empty() && check_senders("/a", files, c, "/links").unsure.is_empty() }
+        // One of an older version, of another integration, may empty the folder that they shared.
+        std.sys.write_text("/a/src/send-to-bloodline.ts", "// Hands a record to Bloodline, which delivers it. Made by `bloodline make`; x\nconst folder = \"bloodline-unsent\";\nfetch(\"http://127.0.0.1:8787/events\")\n")?
+        assert check_senders("/a", files, two, "/links/two").unsure.len() == 1
+    }
+}
+
+test "each way to save takes the line of a second integration, once" {
+    let view = "from rest_framework import viewsets\nfrom shop.serializers import OrderCreateSerializer, OrderSerializer\n\n"
+    let service = "import { PrismaService } from './prisma.service';\n\nexport interface Order {\n  id: string;\n  total: number;\n}\n\nexport class Orders {\n  constructor(private readonly prisma: PrismaService) {}\n\n"
+    for t in [
+        ("shop/views.py", "${view}class OrderViewSet(viewsets.ModelViewSet):\n    serializer_class = OrderSerializer\n\nclass Next:\n    a = 1\n", "OrderSerializer"),
+        ("shop/views.py", "${view}class Orders(APIView):\n    def post(self, request):\n        s = OrderCreateSerializer(data=request.data)\n        if s.is_valid():\n            order = s.save()\n            return Response({})\n        return Response(s.errors)\n", "OrderSerializer"),
+        ("shop/services.py", "from shop.models import Order\n\ndef place(cart):\n    order = Order(total=1)\n    order.save()\n    return order\n", "OrderSerializer"),
+        ("src/orders.ts", "$service  async create(dto: Order): Promise<Order> {\n    return await this.prisma.order.create({ data: dto });\n  }\n}\n", "Order")
+        ("src/orders.ts", "$service  async create(dto: Order): Promise<Order> {\n    return this.prisma.$$transaction(async (tx) => {\n      const order = await tx.order.create({ data: dto });\n      await tx.log.create({ data: {} });\n      return order;\n    });\n  }\n}\n", "Order")
+    ] {
+        provide { std.sys.MemFs } {
+            let py = t.0.ends_with(".py")
+            for f in DJANGO {
+                if !py { break }
+                std.sys.Fs.make_dir_all("/a/${folder(f.0)}")?
+                std.sys.write_text("/a/${f.0}", f.1)?
+            }
+            std.sys.Fs.make_dir_all("/a/${folder(t.0)}")?
+            std.sys.write_text("/a/${t.0}", t.1)?
+            let one = Contract { name: "a-to-b", ..port_only() }
+            let two = Contract { name: "a-to-c", port: 8788, ..port_only() }
+            assert joined_up(one, t.2)?
+            let first = std.sys.Fs.read("/a/${t.0}")?.to_str()?.clone()
+            assert joined_up(two, t.2)?
+            let both = std.sys.Fs.read("/a/${t.0}")?.to_str()?.clone()
+            let (a, b) = if py { ("send_to_bloodline(", "send_to_bloodline_a_to_c(") } else { ("sendToBloodline(", "sendToBloodlineAToC(") }
+            assert first.split(a).len() == 2 && both.split(a).len() == 2 && both.split(b).len() == 2
+            assert !joined_up(one, t.2)? && !joined_up(two, t.2)? && std.sys.Fs.read("/a/${t.0}")?.to_str()? == both
+        }
     }
 }

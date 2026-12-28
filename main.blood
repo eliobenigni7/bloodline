@@ -7,7 +7,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio
 const DEFAULT_BASE: str = "http://127.0.0.1:8000"
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [MODEL]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [MODEL]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [MODEL]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR RECORD.json\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP]\n       bloodline run DIR | status DIR | retry DIR\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets your own Claude Code read both apps (it costs money; MODEL is $DEFAULT_MODEL unless you name one)")
+    std.sys.Stdio.eprintln("usage: bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [MODEL]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [MODEL]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [MODEL]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR RECORD.json\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP]\n       bloodline run DIR... | status DIR | retry DIR\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets your own Claude Code read both apps (it costs money; MODEL is $DEFAULT_MODEL unless you name one)")
     2
 }
 
@@ -40,7 +40,7 @@ fn side_of(app: App, root: str, spec: str) -> Side {
 }
 
 /// What the options say: where the destination answers, and the model of the agent, each empty if not given.
-struct Options { base: str = "", model: str = "" }
+struct Options { base: str = "", model: str = "", busy: Vec<u16> = [] }
 
 /// How many arguments come after the command and before the first option.
 fn named_args(a: Vec<str>) -> u64 {
@@ -70,14 +70,15 @@ fn options(a: Vec<str>, at: u64, with_url: bool) -> Option<Options> {
 
 fn make_command(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
     let o = options(a, 6, true) ?? return usage()
-    let from = side(a[2], a[3])?
+    let source = read_app(a[2])?
+    let from = side_of(source, a[2], a[3])
     let app = read_app(a[4])?
     let to = goal_of(app, a[4], a[5])
     if from.leaves.is_empty() || to.leaves.is_empty() {
         std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { a[3] } else { a[5] }}")
         return 1
     }
-    make(from, to, route_for(app, a[5]), a[1], if o.base.is_empty() { DEFAULT_BASE } else { o.base }, o.model)?
+    make(from, to, source.files, route_for(app, a[5]), a[1], if o.base.is_empty() { DEFAULT_BASE } else { o.base }, o.model)?
 }
 
 fn connect(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
@@ -144,6 +145,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
             0
         } else if a.len() >= 3 && a[0] == "connect" && named_args(a) <= 3 {
             let o = options(a, 1 + named_args(a), true) ?? return usage()
+            o.busy = busy_ports()
             let dir = guided((a[1].clone(), a[2].clone()), if named_args(a) == 3 { a[3] } else { "" }, o)?
             if dir.is_empty() { 0 } else { provide { std.tasks.PoolTasks } { serve(dir) } }
         } else if a.len() >= 5 && a[0] == "connect" {
@@ -158,8 +160,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
             check_command(a)?
         } else if a.len() >= 2 && a[0] == "sender" {
             sender_command(a)?
-        } else if a.len() == 2 && a[0] == "run" {
-            provide { std.tasks.PoolTasks } { serve(a[1]) }
+        } else if a.len() >= 2 && a[0] == "run" {
+            provide { std.tasks.PoolTasks } { serve_all(a.slice(1, a.len())) }
         } else if a.len() == 2 && a[0] == "status" {
             status(a[1])
         } else if a.len() == 2 && a[0] == "retry" {

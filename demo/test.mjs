@@ -67,11 +67,11 @@ try {
   await stop(b);                                      // killed with an event in the queue
   const blind = await order(2);                       // nobody listens: the shop answers all the same
   assert(blind.ms < 1000);
-  await until('on the shop\'s disk', async () => readdirSync(join(work, 'storefront/bloodline-unsent')).filter((n) => n.endsWith('.event')).length === 1);
+  await until('on the shop\'s disk', async () => readdirSync(join(work, 'storefront/bloodline-unsent/integration')).filter((n) => n.endsWith('.event')).length === 1);
   await stop(s);                                      // the shop is killed too
   b = bloodline(); s = shop(); w = warehouse();
   for (const o of [late, blind]) await until('delivery after the restart', async () => (await shipments(o)).length === 1, 25000);
-  await until('empty folder', async () => readdirSync(join(work, 'storefront/bloodline-unsent')).filter((n) => n.endsWith('.event')).length === 0);
+  await until('empty folder', async () => readdirSync(join(work, 'storefront/bloodline-unsent/integration')).filter((n) => n.endsWith('.event')).length === 0);
   said(`warehouse off, Bloodline and shop killed: no order lost; with Bloodline off the checkout answers in ${Math.round(blind.ms)} ms`);
 
   const { ms, ...again } = late;
@@ -80,7 +80,7 @@ try {
   const part = (v, f) => f === true || v === null ? v : Array.isArray(f) ? v.map((x) => part(x, f[0])) : Object.fromEntries(Object.keys(f).filter((k) => k in v).map((k) => [k, part(v[k], f[k])]));
   assert.equal((await call(BL + '/events', part(again, used), { 'idempotency-key': late.id })).status, 200);
   const body = want(load('shipment-1'), late);      // as Bloodline would do after stopping halfway through a delivery
-  assert.equal((await call(WH + '/shipments', body, { 'idempotency-key': late.id })).status, 201);
+  assert.equal((await call(WH + '/shipments', body, { 'idempotency-key': `integration:${late.id}` })).status, 201);
   assert.equal((await shipments(late)).length, 1);
   said('the same order repeated twice stays a single shipment');
 
@@ -103,11 +103,11 @@ try {
   // What no rule uses never leaves the app: not in the queue, and not on the shop's disk while Bloodline is off.
   await stop(b);
   await noted('seen on disk');
-  const [file0] = readdirSync(join(work, 'changes')).filter((f) => f.endsWith('.event')), kept0 = readFileSync(join(work, 'changes', file0), 'utf8');
+  const [file0] = readdirSync(join(work, 'changes/integration')).filter((f) => f.endsWith('.event')), kept0 = readFileSync(join(work, 'changes/integration', file0), 'utf8');
   assert(kept0.includes('seen on disk') && !kept0.includes(SECRET) && !kept0.includes('passwordHash'));
   for (const f of readdirSync(join(work, 'integration')).filter((f) => f.startsWith('events.db'))) assert(!readFileSync(join(work, 'integration', f)).includes(SECRET), f);
   b = bloodline();
-  await until('the shop\'s folder is empty again', async () => !readdirSync(join(work, 'changes')).some((f) => f.endsWith('.event')));
+  await until('the shop\'s folder is empty again', async () => !readdirSync(join(work, 'changes/integration')).some((f) => f.endsWith('.event')));
   await until('the change after that one stops too', async () => (await event()).counts.failed === was + 2);
   said('a password\'s hash that comes along with a record is neither sent nor written down');
   writeFileSync(join(work, 'integration/key'), 's3cret\n');
@@ -153,14 +153,14 @@ try {
   const outer = open(), inner = await inside('inner', open(outer)), around = open(), within = await inside('within', open(around));
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(puts.length, 0);
-  assert.equal(readdirSync(join(work, 'changes')).filter((f) => f.endsWith('.held')).length, 5);
+  assert.equal(readdirSync(join(work, 'changes/integration')).filter((f) => f.endsWith('.held')).length, 5);
   kept.commit(), undone.rollback(), failed.rollback(new Error('no')), inner.commit(), within.commit(), outer.rollback();
   await until('what a transaction kept', async () => puts.length === 1);
   around.commit();
   await until('what the transaction around it kept', async () => puts.length === 2);
   store.close();
   assert.deepEqual(puts.map((p) => p.split(' ').pop()), ['kept', 'within']);
-  assert.deepEqual(readdirSync(join(work, 'changes')).filter((f) => f !== '.gitignore'), []);
+  assert.deepEqual(readdirSync(join(work, 'changes/integration')).filter((f) => f !== '.gitignore'), []);
   said('a record saved in a transaction goes when that and those around it are kept, and never when one is undone, as a preview is');
 
   // A later version of each app, checked before it runs.

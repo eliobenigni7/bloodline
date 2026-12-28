@@ -264,20 +264,20 @@ fn depth_of(lines: Vec<str>) -> u64 {
     0
 }
 
-/// The lines to add, with a call that is longer than any line of the file broken as Prettier would.
-fn folded(news: Vec<(u64, str)>, lines: Vec<str>) -> Vec<(u64, str)> {
+/// The lines to add, with a call of `send` that is longer than any line of the file broken as Prettier would.
+fn folded(news: Vec<(u64, str)>, lines: Vec<str>, send: str) -> Vec<(u64, str)> {
     let most: u64 = 80
     for l in lines { most = std.num.max(most, l.len()) }
     let out: Vec<(u64, str)> = []
     for n in news {
         let pad = indent_of(n.1)
-        let inner = std.text.strip_prefix(n.1.trim(), "await sendToBloodline(") ?? ""
+        let inner = std.text.strip_prefix(n.1.trim(), "await $send(") ?? ""
         let parts = (std.text.strip_suffix(inner, ");") ?? "").split(", ")
         if n.1.len() <= most || !(parts.len() is 2 | 3) || parts.any({ p => !is_even(p) }) {
             out.push(n.clone())
             continue
         }
-        out.push((n.0, "${pad}await sendToBloodline("))
+        out.push((n.0, "${pad}await $send("))
         for p in parts { out.push((n.0, "$pad  $p,")) }
         out.push((n.0, "$pad);"))
     }
@@ -296,6 +296,7 @@ fn sending(app: App, root: str, sites: Vec<Site>, c: Contract) -> Option<Vec<Cha
         let text = std.bytes.to_str(std.sys.Fs.read("$root/$file") ?? []) ?? ""
         let k = Code.new(text, file)
         let lines = text.lines()
+        let own = Named.beside(root, file, c)
         let news: Vec<(u64, str)> = []
         let blocks: Vec<(u64, Vec<str>)> = []
         let swaps: Vec<(u64, str)> = []
@@ -303,16 +304,16 @@ fn sending(app: App, root: str, sites: Vec<Site>, c: Contract) -> Option<Vec<Cha
             if s.emit.file != file { continue }
             let e = s.emit
             if !s.lines.is_empty() {
-                if s.swap is .None && !e.quote.starts_with("class ") && k.sends(e.line, e.record) { continue }
+                if s.swap is .None && !e.quote.starts_with("class ") && k.sends(e.line, e.record, own.call) { continue }
                 if s.before == 0 || s.before > lines.len() + 1 { return .None }
-                blocks.push((s.before - 1, s.lines.clone()))
+                blocks.push((s.before - 1, [own.called(l) for l in s.lines]))
                 if s.swap is .Some(w) { swaps.push((w.0 - 1, w.1.clone())) }
                 continue
             }
             if e.line == 0 || e.line > lines.len() { return .None }
             let at = beside_line(k, e.line) ?? return .None
             let call = if !e.call.is_empty() { e.call.clone() } else if py { "send_to_bloodline(${e.record}, str(${e.key}))" } else if is_async(lines, at.1 - 1) { "await sendToBloodline(${e.record}, String(${e.key}));" } else { "sendToBloodline(${e.record}, String(${e.key})).catch(console.error);" }
-            if !k.sends(e.line, e.record) { news.push((at.0 - 1, "${indent_of(lines[at.1 - 1])}$call")) }
+            if !k.sends(e.line, e.record, own.call) { news.push((at.0 - 1, "${indent_of(lines[at.1 - 1])}${own.called(call)}")) }
         }
         // Two blocks may end at the same line: what belongs to the inner one goes first.
         while !blocks.is_empty() {
@@ -321,15 +322,14 @@ fn sending(app: App, root: str, sites: Vec<Site>, c: Contract) -> Option<Vec<Cha
             let .Ok(b) = (try blocks.remove(next)) else { break }
             for l in b.1 { news.push((b.0, l.clone())) }
         }
-        let own = sender_beside(root, file, c) ?? return .None
-        for x in own { if !out.any({ o => o.path == x.path }) { out.push(x.clone()) } }
+        for x in sender_beside(root, file, c) ?? return .None { if !out.any({ o => o.path == x.path }) { out.push(x.clone()) } }
         if news.is_empty() { continue }
         let top = first_import(k) ?? return .None
-        if !text.contains("send_to_bloodline import") && !text.contains("{ sendToBloodline }") {
+        if !own.is_imported(text) {
             let mark = if lines[top].contains("\"") { "\"" } else { "'" }
-            news.push((top, if py { "from ${py_module(root, app, file, "send_to_bloodline") ?? return .None} import send_to_bloodline" } else { "import { sendToBloodline } from $mark./send-to-bloodline${ts_ending(lines)}$mark;" }))
+            news.push((top, if py { "from ${py_module(root, app, file, own.module) ?? return .None} import ${own.what()}" } else { "import { ${own.what()} } from $mark./${own.module}${ts_ending(lines)}$mark;" }))
         }
-        if !py { news = folded(news, lines) }
+        if !py { news = folded(news, lines, own.call) }
         // Code without `;` stays without.
         if k.bare { news = [(n.0, std.text.strip_suffix(n.1, ";") ?? n.1) for n in news] }
         out.push(with_lines((root.clone(), file.clone()), text, news, swaps))

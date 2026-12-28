@@ -26,7 +26,7 @@ async function run(folder, version) {
   });
   await new Promise((r) => bloodline.listen(0, '127.0.0.1', r));
   const sender = join(folder, 'send-to-bloodline.ts'), code = readFileSync(sender, 'utf8');
-  writeFileSync(sender, code.replace('%PORT%', String(bloodline.address().port)).replace('%USED%', '{"id":true,"name":true,"total":true,"stock":true}'));
+  writeFileSync(sender, code.replace('%PORT%', String(bloodline.address().port)).replace('%USED%', '{"id":true,"name":true,"total":true,"stock":true}').replace('%OLDER%', 'false').replace('%FOLDER%', 'demo'));
   process.env.BLOODLINE_UNSENT = join(folder, 'unsent');
   const { sendToBloodline } = await import(pathToFileURL(sender).href);
 
@@ -70,7 +70,7 @@ async function run(folder, version) {
   assert.deepEqual(got.map((g) => g.name).sort(), saved);
   assert.deepEqual(saved, ['no transaction', 'kept', 'kept too', 'extended', ...(version > 6 ? ['outer', 'inner', 'innermost', 'around one undone'] : [])].sort());
   assert.deepEqual({ ...got[0], id: 1 }, { id: 1, name: 'no transaction', total: 19.9, stock: 12345678901 });
-  assert.deepEqual(readdirSync(process.env.BLOODLINE_UNSENT).filter((f) => f !== '.gitignore'), []);
+  assert.deepEqual(readdirSync(join(process.env.BLOODLINE_UNSENT, 'demo')).filter((f) => f !== '.gitignore'), []);
   await db.$disconnect();
   bloodline.close();
 }
