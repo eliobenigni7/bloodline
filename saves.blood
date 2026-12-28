@@ -7,10 +7,14 @@ namespace bloodline
 /// `note` is what a person should know about it, `bad` why it wouldn't work.
 /// `trx` is the Objection transaction that it saves in.
 /// `clear` is false when something else than the app's own database may be meant; `typed` is the type that the code gives the record.
-struct Site { emit: Emit, saved: str = "", before: u64 = 0, lines: Vec<str> = [], swap: Option<(u64, str)> = .None, note: str = "", bad: str = "", clear: bool = true, typed: str = "", trx: str = "" }
+/// `by` is the type and the method that save, as `OrderRepository.create`, when what they give back had no name before.
+struct Site { emit: Emit, saved: str = "", before: u64 = 0, lines: Vec<str> = [], swap: Option<(u64, str)> = .None, note: str = "", bad: str = "", clear: bool = true, typed: str = "", trx: str = "", by: str = "" }
 
 /// Functions named so change or remove a record that is already there.
 const CHANGERS: str = "update edit change patch put modify delete remove destroy cancel archive restore set mark sync merge seed replace toggle rename move partial get find load"
+
+/// Functions named so bring over a record that is already somewhere else, or put a new one in its place.
+const COPIERS: str = "sync merge seed restore move promote copy clone duplicate update edit change patch modify delete remove"
 
 /// The calls that save, and give back or complete what they saved.
 const SAVERS: str = "create save insert insertOne insertAndFetch insertGraph insertGraphAndFetch upsertGraph upsertGraphAndFetch createOne saveOne"
@@ -21,14 +25,18 @@ const PARTS: str = "dto response entity model schema interface type document doc
 /// What a type or value is about: `sale invoice` for `SaleInvoiceResponseDto` and `this.saleInvoiceModel`. Empty when it only says a part.
 fn stem(name: str) -> str {
     let ws = [singular(w) for w in split_name(name) if !is_one(std.text.lower(w), PARTS)]
+    // A `DocumentModel` is about a document all the same.
+    if ws.is_empty() && split_name(name).len() == 2 && is_one(std.text.lower(split_name(name)[1]), "model entity") { return std.text.lower(split_name(name)[0]) }
     std.text.lower(std.text.join(ws, " "))
 }
 
 /// A file as tokens. `up` says for each which bracket it stands in, as its position plus one; 0 is outside all of them.
-struct Code { c: Cur, up: Vec<u64>, py: bool }
+/// `bare` is TypeScript written without `;`: its statements get one here, so that they read like any other.
+struct Code { c: Cur, up: Vec<u64>, py: bool, bare: bool = false }
 
 fn Code.new(src: str, file: str) -> Code {
     let c = Cur.new(src, file.ends_with(".py"), file)
+    if !file.ends_with(".py") && is_bare(src) { return with_ends(c) }
     let up: Vec<u64> = []
     let open: Vec<u64> = []
     for i in 0..c.toks.len() {
@@ -38,6 +46,64 @@ fn Code.new(src: str, file: str) -> Code {
         if t > 0 { open.push(i + 1) }
     }
     Code { py: file.ends_with(".py"), c: move c, up }
+}
+
+/// Whether a TypeScript file does without `;`, as its imports show.
+fn is_bare(src: str) -> bool {
+    let with: u64 = 0
+    let without: u64 = 0
+    for l in src.lines() {
+        let t = l.trim()
+        if !(t.starts_with("import ") || t.starts_with("} from ")) { continue }
+        if t.ends_with(";") { with += 1 } else if t.ends_with("'") || t.ends_with("\"") { without += 1 }
+    }
+    without > with
+}
+
+/// The tokens of a file without `;`, with one where a statement ends at the end of its line.
+fn with_ends(move c: Cur) -> Code {
+    let old = [t.clone() for t in c.toks]
+    c.toks = []
+    let k = Code { c: move c, up: [], py: false, bare: true }
+    // The brackets open here, and whether statements stand in each.
+    let open: Vec<(u64, bool)> = []
+    for i in 0..old.len() {
+        let t = old[i]
+        if t.kind == .Line && k.c.toks.len() > 0 && k.c.toks[k.c.toks.len() - 1].kind != .Line && (open.is_empty() || open[open.len() - 1].1) && k.ends_before(old, i) {
+            k.up.push(if open.is_empty() { 0 } else { open[open.len() - 1].0 })
+            k.c.toks.push(Tok { kind: .Mark, text: ";", line: k.c.toks[k.c.toks.len() - 1].line, indent: 0 })
+        }
+        let at = k.c.toks.len()
+        k.c.toks.push(t.clone())
+        let turn = k.c.turn(at)
+        if turn < 0 && !open.is_empty() { open.truncate(open.len() - 1) }
+        k.up.push(if open.is_empty() { 0 } else { open[open.len() - 1].0 })
+        if turn > 0 { open.push((at + 1, t.text == "{" && !(k.block(at) is .Object))) }
+    }
+    k
+}
+
+/// Whether a statement ends before the line break at `i` of `old`: what comes after it can't go on with what `k` has so far.
+fn Code.ends_before(k: Code, old: Vec<Tok>, i: u64) -> bool {
+    let n = k.c.toks.len() - 1
+    let last = k.c.toks[n]
+    if last.kind == .Word && is_one(last.text, "else do in of instanceof extends implements new typeof await as satisfies case throw export async public private protected static readonly abstract") { return false }
+    if last.kind == .Mark {
+        let twice = n > 0 && k.c.at_is(n - 1, last.text)
+        // `i++`, `order!`, `Promise<Order>`, but not `=>`.
+        let whole = last.text is ")" | "]" | "}" || last.text is "+" | "-" && twice || last.text == "!" || last.text == ">" && !(n > 0 && k.c.at_is(n - 1, "="))
+        if !whole { return false }
+        // `if (..)` with what it does on the next line.
+        if last.text == ")" && k.back(k.opener(n)) is .Some(h) { if k.text(h) is "if" | "for" | "while" || k.text(h) == "await" && n > 1 { return false } }
+    }
+    let j = i
+    while j < old.len() && old[j].kind == .Line { j += 1 }
+    if j >= old.len() || old[j].kind == .Text { return true }
+    let next = old[j].text
+    if old[j].kind == .Word { return !(next is "as" | "satisfies" | "instanceof" | "in" | "extends" | "implements" | "else" | "catch" | "finally") }
+    let after = if j + 1 < old.len() { old[j + 1].text.clone() } else { "" }
+    if next is "+" | "-" && after == next || next == "!" && after != "=" { return true }
+    next is "}" | "@" | "#" | "~" | ";"
 }
 
 fn Code.text(k: Code, i: u64) -> str { if i < k.c.toks.len() && k.c.toks[i].kind != .Text { k.c.toks[i].text.clone() } else { "" } }
@@ -96,14 +162,14 @@ fn saves(app: App, from: Side) -> Vec<Site> needs { std.sys.Fs } {
     let rest: Vec<Site> = []
     let maybe: Vec<Site> = []
     let model = if is_py(from.place) { model_of(app, name, near, 8) } else { "" }
-    let kin = Kin { about: stem(name), name, key: if key.is_empty() { "id" } else { key.clone() } }
+    let kin = Kin { about: stem(name), name: name.clone(), key: if key.is_empty() { "id" } else { key.clone() } }
     if !is_py(from.place) {
         // `GetTenantResponseDto` is about a tenant. A code or a number that people give isn't unique enough to tell records apart.
         let ws = kin.about.split(" ")
         if ws.len() > 1 && ws[0] is "create" | "get" | "update" { kin.about = std.text.join(ws.slice(1, ws.len()), " ") }
         if !std.text.lower(kin.key).ends_with("id") { kin.key = "id" }
         // `{ data: Order[], next: string }` is a page of records and not one.
-        if key.is_empty() && from.leaves.any({ l => l.path.contains("[].") && l.path.split(".").len() == 2 }) { return out }
+        if key.is_empty() && from.leaves.any({ l => is_page(l.path, kin.about) }) { return out }
     }
     if kin.about.is_empty() && model.is_empty() { return out }
     for file in app.files {
@@ -115,8 +181,8 @@ fn saves(app: App, from: Side) -> Vec<Site> needs { std.sys.Fs } {
                 if raw.contains(".save(") || raw.contains("create(") || raw.contains("ViewSet") || raw.contains("APIView") || raw.contains("CreateView") { found = django_saves(app, from, model, file, raw) }
             } else if raw.contains(".refresh(") { found = alchemy_saves(kin, file, raw) }
         } else if raw.contains("await ") || raw.contains("return ") {
-            if !SAVERS.split(" ").any({ s => raw.contains("$s(") || raw.contains("$s<") }) { continue }
-            found = ts_saves(kin, file, raw)
+            if !SAVERS.split(" ").any({ s => raw.contains("$s(") || raw.contains("$s<") }) && !raw.contains("Repository.") { continue }
+            for s in ts_saves(kin, file, raw) { if !gives_nothing(app, from.root, s) { found.push(with_id(app, name, s)) } }
         }
         // Where one is only made if it isn't there yet comes after where one is made for sure.
         for f in found { if !f.clear { rest.push(f.clone()) } else if f.saved.contains("get_or_create(") { maybe.push(f.clone()) } else { out.push(f.clone()) } }
@@ -124,6 +190,64 @@ fn saves(app: App, from: Side) -> Vec<Site> needs { std.sys.Fs } {
     for f in maybe { out.push(f.clone()) }
     // A payment service has customers of its own: they count only when nothing else does.
     if out.is_empty() { rest } else { out }
+}
+
+/// Whether the method that saves is declared to give nothing back: then there is no record to send.
+fn gives_nothing(app: App, root: str, s: Site) -> bool needs { std.sys.Fs } {
+    let by = s.by.split(".")
+    if by.len() != 2 || by[0].is_empty() { return false }
+    let end = "/${kebab(by[0])}.ts"
+    for file in app.files {
+        if !file.ends_with(end) { continue }
+        let k = Code.new(std.bytes.to_str(std.sys.Fs.read("$root/$file") ?? []) ?? "", file)
+        for i in 1..k.c.toks.len() {
+            if !k.c.at_is(i, by[1]) || !k.c.at_is(i + 1, "(") || !(k.text(i - 1) is "async" | "public") { continue }
+            let p = k.c.group_end(i + 1)
+            if k.c.at_is(p, ":") && k.c.at_is(p + 1, "Promise") && k.c.at_is(p + 3, "void") { return true }
+        }
+    }
+    false
+}
+
+/// `request-log.repository` for `RequestLogRepository`.
+fn kebab(name: str) -> str {
+    let ws = [std.text.lower(w) for w in split_name(name)]
+    if ws.len() < 2 { return std.text.join(ws, "") }
+    "${std.text.join(ws.slice(0, ws.len() - 1), "-")}.${ws[ws.len() - 1]}"
+}
+
+/// The names of the values that the type a place saves has, going by its declaration. Empty when it isn't found.
+fn values_of(app: App, name: str, s: Site) -> Vec<str> {
+    let want = camel(stem(name))
+    if want.is_empty() { return [] }
+    let plain = "${std.text.upper(want[0..1])}${want[1..want.len()]}"
+    for t in [s.typed.clone(), "${plain}Entity", "${plain}Model", plain.clone()] {
+        if t.is_empty() { continue }
+        if app.find(t, s.emit.file) is .Some(at) {
+            let has = [l.path.replace("[]", "").split(".")[0].clone() for l in leaves(app, "${app.decls[at].file}:$t")]
+            if !has.is_empty() { return has }
+        }
+    }
+    []
+}
+
+/// The place with the id that the type it saves is declared to have: `_id` with Mongoose, whatever else the file reads.
+fn with_id(app: App, name: str, s: Site) -> Site {
+    let has = values_of(app, name, s)
+    if !has.contains("_id") || !s.emit.key.ends_with(".id") { return s.clone() }
+    let key = "${s.emit.key[0..s.emit.key.len() - 2]}_id"
+    let out = s.clone()
+    out.lines = [l.replace("String(${s.emit.key})", "String($key)") for l in s.lines]
+    out.emit = Emit { key, ..s.emit.clone() }
+    out
+}
+
+/// Whether a value stands in the list of a page: `data[].total`, or `orders[].total` in a page of orders. An order's `lines[].total` doesn't.
+fn is_page(path: str, about: str) -> bool {
+    let ws = path.split(".")
+    if ws.len() != 2 || !ws[0].ends_with("[]") { return false }
+    let list = ws[0].replace("[]", "")
+    is_one(std.text.lower(list), "data items results result records rows list edges nodes hits content values docs") || about.split(" ").contains(stem(list))
 }
 
 /// The Django model behind a serializer, as its `Meta` or that of a base says it; empty when it isn't one.
@@ -836,7 +960,7 @@ fn Code.ts_gap(k: Code, end: u64, who: str) -> u64 {
         if !(k.text(j) is "return" | "continue" | "break" | "throw") || k.c.at_is(j + 1, ":") || k.c.at_is(j - 1, ".") { continue }
         if k.up[j] == own {
             let p = k.back(j) ?? 0
-            return if (k.text(p) is ";" | "}") && k.leads(j) { c.toks[j].line } else { right_after }
+            return if (k.text(p) is ";" | "}") && k.leads(j) { k.above_notes(c.toks[j].line, c.toks[p].line) } else { right_after }
         }
         // Inside a function of its own it leaves only that.
         let o = k.up[j]
@@ -850,6 +974,17 @@ fn Code.ts_gap(k: Code, end: u64, who: str) -> u64 {
     0
 }
 
+/// The first line of the comments right above `line`, or `line` itself; never up to `after`.
+fn Code.above_notes(k: Code, line: u64, after: u64) -> u64 {
+    let at = line
+    while at > after + 1 {
+        let n = k.c.notes.get(at - 1) ?? return at
+        if !n.own { return at }
+        at -= 1 + std.text.count(k.c.src[n.from..n.to], "\n")
+    }
+    std.num.max(at, after + 1)
+}
+
 /// The places in a TypeScript file that save a new record about `about`.
 fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
     let Kin { about, name, key } = kin.clone()
@@ -859,7 +994,10 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
     let out: Vec<Site> = []
     for i in 2..c.toks.len() {
         let saver = c.word_at(i)
-        if saver.is_empty() || !c.at_is(i - 1, ".") || !is_one(saver, SAVERS) { continue }
+        if saver.is_empty() || !c.at_is(i - 1, ".") { continue }
+        // `topicRepository.createTopic(..)` is a method of the repository's own.
+        let by_name = verb_of(saver) is "create" | "insert" | "save" && stem(saver[verb_of(saver).len()..saver.len()]) == about && k.is_kept_by(i - 2, i - 1)
+        if !by_name && !is_one(saver, SAVERS) { continue }
         let args = i + 1
         if c.at_is(args, "<") { while args < c.toks.len() && !c.at_is(args, "(") && !c.at_is(args, ";") { args += 1 } }
         if !c.at_is(args, "(") { continue }
@@ -891,24 +1029,38 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
         }
         let gives = c.at_is(at, "return")
         if gives { at += 1 }
-        let waits = c.at_is(c.solid(at), "await")
+        let way = c.solid(at)
+        for j in at..i { if k.up[j] == k.up[i] && c.at_is(j, "?") && !c.at_is(j + 1, ".") && !c.at_is(j + 1, "?") && !c.at_is(j - 1, "?") { way = j } }
+        let waits = way > c.solid(at) || c.at_is(way, "await")
         if !waits && !gives { continue }
         // The call has to be the statement's own, not one inside its arguments.
         if k.up[i] != k.up[from] { continue }
-        if !k.is_all(c.solid(at), i, args, end) { continue }
+        // `const agent = managed ? await make(..) : await agents.create(..)` makes one either way.
+        if way > c.solid(at) {
+            let other = way
+            while other < i && !(k.up[other] == k.up[i] && c.at_is(other, ":")) { other += 1 }
+            if other == i { continue }
+            let makes = false
+            for j in way..other { if c.at_is(j + 1, "(") && is_one(verb_of(c.word_at(j)), "create insert") { makes = true } }
+            way = c.solid(other + 1)
+            if !makes || !c.at_is(way, "await") || into.is_empty() { continue }
+        }
+        if !k.is_all(way, i, args, end) { continue }
         // Who saves: every name on the way there.
         let first = c.word_at(args + 1)
         let alone = !first.is_empty() && c.at_is(args + 2, ")")
-        let owner = false
+        let owner = by_name
         let chain = false
-        for j in at..i - 1 { if k.up[j] == k.up[i] && !c.word_at(j).is_empty() && !(c.word_at(j) is "await" | "this") && stem(c.word_at(j)) == about { owner = true } }
+        for j in at..i - 1 { if k.up[j] == k.up[i] && !c.word_at(j).is_empty() && !(c.word_at(j) is "await" | "this") && k.is_about(c.word_at(j), about) { owner = true } }
         for j in i..end { if k.up[j] == k.up[i] && c.at_is(j, "returning") { chain = true } }
         // `Account.query().insert(..)` gives back the record.
         let asked = false
         for j in from..i { if k.up[j] == k.up[i] && c.at_is(j, "query") { asked = true } }
+        if !chain && k.is_list(args, about) { continue }
         // One record at a time: no `save(orders)`, no `const rows = await db.insert(..).returning()`.
-        if alone && saver != "insert" && singular(first) != first && std.text.lower(first) != about || !into.is_empty() && singular(into) != into || chain && !asked && !first_one { continue }
+        if alone && saver != "insert" && singular(first) != first && std.text.lower(first) != about || !into.is_empty() && singular(into) != into && !ends_alike(into, name) || chain && !asked && !first_one { continue }
         let record = ""
+        let naming = false
         if saver == "save" && alone && (owner || stem(first) == about) {
             // `save(order)` completes what it's given.
             record = if into.is_empty() { first.clone() } else { into.clone() }
@@ -917,12 +1069,15 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
             let who = c.word_at(i - 2)
             if !into.is_empty() || !k.is_new(from, who, about) { continue }
             record = who
+        } else if into.is_empty() && !gives && owner {
+            // `await orders.create(..)` on its own: what it gives back needs a name.
+            naming = true
         } else if owner || !typed.is_empty() && (typed == name || stem(typed) == about) {
             record = into.clone()
         } else if chain && stem(first) == about || !into.is_empty() && stem(into) == about && k.is_kept_by(at, i) { record = into.clone() }
         // The query builder of a table gives back a list or a number, unless told otherwise.
         if saver == "insert" && !chain && !asked { continue }
-        if record.is_empty() && !(gives && (owner || saver == "save" && alone && stem(first) == about)) { continue }
+        if record.is_empty() && !naming && !(gives && (owner || saver == "save" && alone && stem(first) == about)) { continue }
         // The function around it, and what it's handed to.
         let o = k.up[from]
         let around = ""
@@ -938,7 +1093,11 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
             }
             o = k.up[o - 1]
         }
-        if !known || is_one(verb_of(around), CHANGERS) || is_pretend(around) || is_hook(around) { continue }
+        // What is created is new, whatever the function is called, unless it's a copy.
+        // Only an `async` function can wait.
+        if waits && known { is_async = true }
+        let certain = verb_of(saver) is "create" | "insert"
+        if !known || is_one(verb_of(around), if certain { COPIERS } else { CHANGERS }) && !(certain && is_elsewhere(around, about)) || is_pretend(around) || is_hook(around) { continue }
         // `execute` says nothing: the class around it does.
         if around is "execute" | "handle" | "run" && verb_of(k.class_around(from)) is "promote" | "copy" | "clone" { continue }
         for j in i..end { if c.word_at(j) is "session" | "trx" | "tx" | "queryRunner" { trade = true } }
@@ -959,14 +1118,17 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
             if !is_async { continue }
             let as_ = camel(about)
             if k.uses(as_) || is_reserved(as_) { as_ = "saved${std.text.upper(as_[0..1])}${as_[1..as_.len()]}" }
-            if k.uses(as_) || !c.at_is(from, "return") { continue }
+            if k.uses(as_) || !c.at_is(from, "return") && !naming { continue }
             let old = line_of(lines, line)
-            let rest = std.text.trim_start((std.text.strip_prefix(old.trim(), "return") ?? continue))
+            let rest = if naming { old.trim().clone() } else { std.text.trim_start((std.text.strip_prefix(old.trim(), "return") ?? continue)).clone() }
             if rest.is_empty() { continue }
             s.swap = .Some((line, "${pad}const $as_ = ${if waits { "" } else { "await " }}$rest"))
             s.emit = Emit { record: as_.clone(), key: "$as_.${k.id_of("", key)}", ..e.clone() }
-            s.before = c.toks[end + 1].line
-            s.lines = ["${pad}await sendToBloodline($as_, String(${s.emit.key})${also(trx)});", "${pad}return $as_;"]
+            if naming { s.by = "${k.declared(c.word_at(i - 2))}.$saver" }
+            s.before = if naming { k.ts_gap(end, "") } else { c.toks[end + 1].line }
+            if s.before == 0 { continue }
+            s.lines = ["${pad}await sendToBloodline($as_, String(${s.emit.key})${also(trx)});"]
+            if !naming { s.lines.push("${pad}return $as_;") }
         } else {
             s.before = k.ts_gap(end, e.record)
             if s.before == 0 { continue }
@@ -982,6 +1144,45 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
     out
 }
 
+/// Whether the first argument of the call whose `(` is at `args` is a list: `[..]`, `orders`, `sale.entries`, `rows.map(..)`, `x as Order[]`.
+fn Code.is_list(k: Code, args: u64, about: str) -> bool {
+    let c = k.c
+    let first = c.solid(args + 1)
+    if c.at_is(first, "[") { return true }
+    if c.word_at(first).is_empty() { return false }
+    let last = c.dotted(first)
+    let w = c.word_at(last)
+    if (c.at_is(last + 1, ")") || c.at_is(last + 1, ",") || c.at_is(last + 1, "as")) && singular(w) != w && std.text.lower(w) != about && !(std.text.lower(w) is "data" | "attributes" | "values" | "params" | "args" | "props" | "options" | "fields" | "details" | "settings") { return true }
+    for j in first..c.group_end(args) {
+        if k.up[j] != args + 1 { continue }
+        if c.at_is(j, ",") { return false }
+        if c.at_is(j, ".") && c.word_at(j + 1) is "map" | "filter" | "flatMap" { return true }
+        if c.at_is(j, "[") && c.at_is(j + 1, "]") { return true }
+    }
+    false
+}
+
+/// The type that the file declares for the value called `name`; empty when it doesn't.
+fn Code.declared(k: Code, name: str) -> str {
+    for i in 1..k.c.toks.len() { if k.c.at_is(i, name) && !k.c.at_is(i - 1, ".") && k.c.at_is(i + 1, ":") && !k.c.word_at(i + 2).is_empty() { return k.c.word_at(i + 2) } }
+    ""
+}
+
+/// Whether the value called `name` is about `about`, going by its name or by the type the file declares for it.
+fn Code.is_about(k: Code, name: str, about: str) -> bool {
+    let c = k.c
+    for i in 1..c.toks.len() {
+        if !c.at_is(i, name) || c.at_is(i - 1, ".") || !c.at_is(i + 1, ":") { continue }
+        // `private readonly rows: TenantModelProxy<typeof Order>`: that says it for sure.
+        for j in i + 2..std.num.min(i + 12, c.toks.len()) {
+            if k.up[j] != k.up[i] || c.at_is(j, ",") || c.at_is(j, ";") || c.at_is(j, "=") { break }
+            if c.at_is(j, "typeof") { return stem(c.word_at(j + 1)) == about }
+        }
+        if stem(c.word_at(i + 2)) == about { return true }
+    }
+    stem(name) == about
+}
+
 /// Whether the names between `at` and `i` say that a database is behind them.
 fn Code.is_kept_by(k: Code, at: u64, i: u64) -> bool {
     for j in at..i {
@@ -989,6 +1190,19 @@ fn Code.is_kept_by(k: Code, at: u64, i: u64) -> bool {
         if k.up[j] == k.up[i] && (w is "tx" | "trx" || ["model", "repo", "prisma", "db", "manager", "store", "dao", "collection"].any({ x => w.contains(x) })) { return true }
     }
     false
+}
+
+/// Whether a function such as `updateProfile` changes something else than what `about` says: the log entry that it creates is new.
+fn is_elsewhere(around: str, about: str) -> bool {
+    let ws = [singular(std.text.lower(w)) for w in split_name(around)]
+    ws.len() > 1 && !ws.any({ w => about.split(" ").contains(w) })
+}
+
+/// Whether two names end in the same word: one `teamSettings` is of type `TeamGlobalSettings`.
+fn ends_alike(a: str, b: str) -> bool {
+    let x = split_name(a)
+    let y = split_name(b)
+    !x.is_empty() && !y.is_empty() && std.text.lower(x[x.len() - 1]) == std.text.lower(y[y.len() - 1])
 }
 
 /// A function of a page and not of a server, such as `useCreateOrder`.
@@ -1150,14 +1364,8 @@ fn not_saved(app: App, from: Side, c: Contract, s: Site) -> Vec<str> {
     let out: Vec<str> = []
     let name = type_name(from.spec)
     if s.emit.file.ends_with(".py") || s.lines.is_empty() { return out }
-    let want = camel(stem(name))
-    let plain = "${std.text.upper(want[0..1])}${want[1..want.len()]}"
-    let has: Vec<str> = []
-    for t in [s.typed.clone(), "${plain}Entity", "${plain}Model", plain.clone()] {
-        if t.is_empty() || !has.is_empty() { continue }
-        if t == name { return out }
-        if app.find(t, s.emit.file) is .Some(at) { has = [l.path.replace("[]", "").split(".")[0].clone() for l in leaves(app, "${app.decls[at].file}:$t")] }
-    }
+    if s.typed == name { return out }
+    let has = values_of(app, name, s)
     if has.is_empty() { return out }
     // A base class or the library brings these.
     for w in ["id", "_id", "createdAt", "updatedAt"] { has.push(w.clone()) }

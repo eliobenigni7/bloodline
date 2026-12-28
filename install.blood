@@ -52,7 +52,9 @@ fn places(app: App, from: Side) -> Vec<Site> needs { std.sys.Fs } {
     let more = saves(app, from)
     let out: Vec<Site> = []
     // Where both say the same place, `saves` knows more about it.
-    for e in givers(app, from) { if !more.any({ s => s.emit.file == e.file && (s.before == e.line || s.emit.line == e.line) }) { out.push(Site { saved: e.quote.clone(), before: e.line, emit: e.clone() }) } }
+    // In TypeScript a type may be used far from the database: where the app saves is known, what else gives one back is a client or a copy.
+    let known = !is_py(from.place) && more.any({ s => s.clear })
+    for e in if known { [] } else { givers(app, from) } { if !more.any({ s => s.emit.file == e.file && (s.before == e.line || s.emit.line == e.line) }) { out.push(Site { saved: e.quote.clone(), before: e.line, emit: e.clone() }) } }
     for s in more { out.push(s.clone()) }
     out
 }
@@ -249,6 +251,26 @@ fn depth_of(lines: Vec<str>) -> u64 {
     0
 }
 
+/// The lines to add, with a call that is longer than any line of the file broken as Prettier would.
+fn folded(news: Vec<(u64, str)>, lines: Vec<str>) -> Vec<(u64, str)> {
+    let most: u64 = 80
+    for l in lines { most = std.num.max(most, l.len()) }
+    let out: Vec<(u64, str)> = []
+    for n in news {
+        let pad = indent_of(n.1)
+        let inner = std.text.strip_prefix(n.1.trim(), "await sendToBloodline(") ?? ""
+        let parts = (std.text.strip_suffix(inner, ");") ?? "").split(", ")
+        if n.1.len() <= most || !(parts.len() is 2 | 3) || parts.any({ p => !is_even(p) }) {
+            out.push(n.clone())
+            continue
+        }
+        out.push((n.0, "${pad}await sendToBloodline("))
+        for p in parts { out.push((n.0, "$pad  $p,")) }
+        out.push((n.0, "$pad);"))
+    }
+    out
+}
+
 /// What sending from these places changes in the source app, or `None` when the code at one of them can't be changed safely.
 fn sending(app: App, root: str, sites: Vec<Site>, port: u16) -> Option<Vec<Change>> needs { std.sys.Fs } {
     let out: Vec<Change> = []
@@ -294,6 +316,9 @@ fn sending(app: App, root: str, sites: Vec<Site>, port: u16) -> Option<Vec<Chang
             let mark = if lines[top].contains("\"") { "\"" } else { "'" }
             news.push((top, if py { "from ${py_module(root, app, file, "send_to_bloodline") ?? return .None} import send_to_bloodline" } else { "import { sendToBloodline } from $mark./send-to-bloodline${ts_ending(lines)}$mark;" }))
         }
+        if !py { news = folded(news, lines) }
+        // Code without `;` stays without.
+        if k.bare { news = [(n.0, std.text.strip_suffix(n.1, ";") ?? n.1) for n in news] }
         out.push(with_lines((root.clone(), file.clone()), text, news, swaps))
     }
     .Some(out)

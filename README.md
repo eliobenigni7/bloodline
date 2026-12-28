@@ -141,7 +141,7 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 |---|---|
 | Django | `save()` of a serializer, a form or a model, `objects.create`, `order.payments.create`, `get_or_create`, and viewsets and create views that leave saving to the framework |
 | SQLAlchemy | `add`, `commit` and `refresh` in one function |
-| TypeScript | `create`, `save` and `insert` of Prisma, TypeORM, Mongoose, Sequelize, Objection, Drizzle and repositories of your own, if statements end in `;` |
+| TypeScript | `create`, `save` and `insert` of Prisma, TypeORM, Mongoose, Sequelize, Objection, Drizzle and repositories of your own, with or without `;`. What is saved without a name, as in `await orders.create(..)`, gets one |
 | All | A function such as `createOrder` that says in its signature that it gives back an `Order` |
 
 With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
@@ -244,7 +244,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST.
 - It sends JSON over HTTP in one direction, one event at a time. It can send a fixed key in a header, but not sign in or renew a token. An address can only use values that the record has, not an id that the destination gave out.
-- It finds single records that are saved, not `bulk_create`, `insertMany` or triggers. What it adds has to be read before you say yes: a place that it finds may be one of several, or save the record before it's finished.
+- It finds single records that are saved, not lists (`bulk_create`, `insertMany`, `insert(rows)`), those made inside `Promise.all([..])`, or triggers. What it adds has to be read before you say yes: a place that it finds may be one of several, or save the record before it's finished.
 - The whole record is written to the folder `bloodline-unsent` of the source app until Bloodline has it, also the values that no rule uses.
 - `check` compares names, kinds and what may be missing. It doesn't see a new choice, such as a status that no `map` names, nor a value that keeps its name and changes meaning.
 - It listens on `127.0.0.1` only, and has no users or permissions.

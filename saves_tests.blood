@@ -22,6 +22,8 @@ fn ts_with(body: str) -> Vec<(str, str)> {
     [("src/order.entity.ts", "export class Order {\n  id: string;\n  total: number;\n  email: string;\n}\n"), ("src/orders.service.ts", "import { Order } from './order.entity';\n\n$body")]
 }
 
+fn ts_bare(body: str) -> Vec<(str, str)> { [("src/order.entity.ts", "export class Order {\n  id: string\n  total: number\n  email: string\n}\n"), ("src/orders.service.ts", "import { Order } from './order.entity'\n\n$body")] }
+
 test "the ways to save in TypeScript" {
     provide { std.sys.MemFs } {
         // Prisma, given back at once: the record gets a name.
@@ -60,6 +62,14 @@ test "what isn't a new record in TypeScript" {
             // Lists
             "async function add(orders) {\n  await this.orderRepository.save(orders);\n}\n",
             "async function add(dto) {\n  const rows = await db.insert(orders).values(dto).returning();\n  log(rows);\n}\n",
+            "async function add(sale) {\n  await this.orderModel().query(trx).insertGraph(sale.entries);\n}\n",
+            "async function add(xs) {\n  await this.orderModel().query(trx).insert(\n    xs.map((x) => ({ x })),\n  );\n}\n",
+            "async function add(all) {\n  await this.orderModel().query(trx).upsertGraph(all as Order[]);\n}\n",
+            // The model says that these are something else.
+            "class A {\n  constructor(private orderModel: Proxy<typeof BankOrder>) {}\n  async add(dto) {\n    await this.orderModel().query().insert(dto);\n  }\n}\n",
+            // One that is found, and one that comes in the place of another
+            "async function add(dto) {\n  const order = known ? await this.find(dto) : await this.orderRepository.create(dto);\n  log(order);\n}\n",
+            "async function editOrder(dto) {\n  const order = await this.orderRepository.create(dto);\n  log(order);\n}\n",
             // An old one
             "async function add(id) {\n  const order = await this.orderModel.findById(id);\n  return order.save();\n}\n",
             // `create` of TypeORM saves nothing.
@@ -196,6 +206,55 @@ test "the lines that are added can run where they stand" {
         assert added(ts_with("async function add(order: Order) {\n  return await this.orderRepository.save(order);\n}\n"), "Order")? == ["-4  return await this.orderRepository.save(order);", "5  const savedOrder = await this.orderRepository.save(order);", "6  await sendToBloodline(savedOrder, String(savedOrder.id));", "7  return savedOrder;"]
         assert added([("src/case.ts", "export class Case {\n  id: string;\n  title: string;\n}\n"), ("src/cases.service.ts", "import { Case } from './case';\n\nasync function add(dto) {\n  return this.prisma.case.create({ data: dto });\n}\n")], "Case")? ==
             ["-4  return this.prisma.case.create({ data: dto });", "5  const savedCase = await this.prisma.case.create({ data: dto });", "6  await sendToBloodline(savedCase, String(savedCase.id));", "7  return savedCase;"]
+    }
+}
+
+test "what is saved without a name, and what only its type names" {
+    provide { std.sys.MemFs } {
+        // What the call gives back gets a name, unless the method says that it's nothing.
+        let on_its_own = "export class A {\n  constructor(private orderRepository: OrderRepository) {}\n  async add(dto) {\n    if (dto.x) {\n      await this.orderRepository.create({\n        x: 1,\n      });\n    }\n    // Then the rest\n    return this.rest(dto);\n  }\n}\n"
+        assert added(ts_with(on_its_own), "Order")? == ["-7      await this.orderRepository.create({", "8      const order = await this.orderRepository.create({", "11      await sendToBloodline(order, String(order.id));"]
+        let repo = "export class OrderRepository {\n  async create(dto: Dto): Promise<void> {}\n}\n"
+        let quiet = ts_with(on_its_own)
+        quiet.push(("src/order.repository.ts", repo))
+        assert added(quiet, "Order")? == []
+        std.sys.Fs.remove("/s/src/order.repository.ts")?
+        // `rows` is of orders, as its type says. The call goes before the comment on the `return`.
+        assert added(ts_with("export class A {\n  constructor(private rows: Proxy<typeof Order>) {}\n  async add(dto) {\n    const made = await this.rows().query(trx).insertAndFetch(dto);\n\n    // What the page\n    // shows\n    return show(made);\n  }\n}\n"), "Order")? == ["9    await sendToBloodline(made, String(made.id), trx);"]
+        // A method of the repository's own, and one of two ways to make one
+        assert added(ts_with("async function add(dto) {\n  const o = await this.orderRepository.createOrder(dto);\n  return o;\n}\n"), "Order")? == ["6  await sendToBloodline(o, String(o.id));"]
+        assert added(ts_with("async function add(dto) {\n  const o = dto.big\n    ? await this.createBig(dto)\n    : await this.orderRepository.create(dto);\n  return o;\n}\n"), "Order")? == ["8  await sendToBloodline(o, String(o.id));"]
+        // What an update writes down about itself is new.
+        assert added(ts_with("async function updateProfile(dto) {\n  await tx.order.create({ data: dto });\n}\n"), "Order")? == ["-4  await tx.order.create({ data: dto });", "5  const order = await tx.order.create({ data: dto });", "6  await sendToBloodline(order, String(order.id));"]
+        // The declared id counts, whatever else the file reads.
+        assert added([("src/case.entity.ts", "export class CaseEntity {\n  _id: string;\n  title: string;\n}\n"), ("src/cases.service.ts", "import { CaseEntity } from './case.entity';\n\nasync function add(dto) {\n  const file = await this.caseRepository.create({ owner: dto.owner.id });\n  return file;\n}\n")], "CaseEntity")? == ["6  await sendToBloodline(file, String(file._id));"]
+    }
+}
+
+test "TypeScript without semicolons" {
+    provide { std.sys.MemFs } {
+        let bare = ts_bare("export class A {\n  private last?: Map<string, Order>\n  @Post()\n  async create(@Body() data: X): Promise<Order> {\n    if (data.x)\n      log(data)\n    return this.prisma.order.create({\n      data,\n    })\n  }\n}\n")
+        assert added(bare, "Order")? == ["-9    return this.prisma.order.create({", "10    const order = await this.prisma.order.create({", "13    await sendToBloodline(order, String(order.id))", "14    return order"]
+        let long = "async function add(dto) {\n  const n = dto.a +\n    dto.b\n  let i = 0\n  i++\n  const order =\n    await this.orderModel()\n      .query(trx)\n      .insertAndFetch(dto)\n  ;[1, 2].forEach(log)\n  const t = `a\n    $${n}`\n  return order as Order\n}\n"
+        assert added(ts_bare(long), "Order")? == ["16  await sendToBloodline(order, String(order.id), trx)"]
+        assert added(ts_bare("async function add(dto) {\n  await this.orderRepository.create(dto)\n}\n"), "Order")? == ["-4  await this.orderRepository.create(dto)", "5  const order = await this.orderRepository.create(dto)", "6  await sendToBloodline(order, String(order.id))"]
+        // Still only a part of what the statement does
+        for body in [
+            "async function add(dto) {\n  if (dto)\n    await this.orderRepository.save(dto)\n}\n",
+            "async function add(dto) {\n  const o = await this.orderRepository.create(dto)\n    .then((x) => x.id)\n  log(o)\n}\n",
+            "async function add(dto) {\n  const all = {\n    order: await this.orderRepository.save(dto)\n  }\n}\n",
+        ] { assert added(ts_bare(body), "Order")? == [] }
+    }
+}
+
+test "where a statement ends without a semicolon" {
+    let cases: Vec<(str, u64)> = [("a = 1\nb = 2", 2), ("a = 1 +\n  2", 1), ("a\n  .b()\n  ?.c()", 1), ("a = b\n  ? c\n  : d", 1), ("i++\nj", 2), ("a\n++b", 2), ("a!\nb", 2), ("a\n!b", 2), ("a\n  != b", 1), ("type A =\n  | 'a'\n  | 'b'\nlet x", 2),
+        ("f(\n  a,\n  b\n)", 1), ("const f = () =>\n  g()", 1), ("let m: Map<\n  A,\n  B\n>\nlet n", 2), ("x = a as\n  B", 1), ("class A\n  extends B {\n}\nlet y", 2), ("if (a)\n  b()", 1), ("a = {\n  b: 1\n}\nc", 2), ("a\n(b)", 1), ("a\n;(b)", 2), ("a // no\n\n/* b */\nc", 2)]
+    for x in cases {
+        let k = Code.new("import a from 'a'\n${x.0}\n", "a.ts")
+        let ends: u64 = 0
+        for i in 0..k.c.toks.len() { if k.c.at_is(i, ";") && k.up[i] == 0 && !(i > 0 && k.c.at_is(k.back(i) ?? 0, ";")) { ends += 1 } }
+        assert ends == x.1 + 1
     }
 }
 

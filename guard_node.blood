@@ -273,7 +273,7 @@ fn Code.goes_to(k: Code, at: u64) -> Option<(u64, bool)> {
     let c = k.c
     let i = at
     while i < c.toks.len() {
-        if c.at_is(i, ";") { return if i + 1 < c.toks.len() && c.toks[i + 1].kind == .Line { .Some((c.toks[i + 1].line, true)) } else { .None } }
+        if c.at_is(i, ";") { return if i + 1 < c.toks.len() && c.toks[i + 1].kind == .Line { .Some((c.toks[i + 1].line, !k.bare)) } else { .None } }
         if c.toks[i].kind == .Line {
             let next = c.solid(i)
             if next >= c.toks.len() || c.at_is(next, "}") || !c.word_at(next).is_empty() && !(c.word_at(next) is "as" | "satisfies") { return .Some((c.toks[i].line, false)) }

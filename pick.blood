@@ -83,8 +83,10 @@ fn role(spec: str, name: str, out: bool, word: str) -> f64 {
     let score: f64 = 0.0
     // What a screen or a test holds isn't the record.
     if spec.contains(".tsx:") || spec.contains(".test.") || spec.contains(".spec.") || spec.contains("/test") { score -= 0.6 }
-    // The word itself, not one that means about the same.
-    if !split_name(word).any({ w => ws.contains(w) || ws.contains(singular(w)) }) && !word.is_empty() { score -= 0.3 }
+    // Each word itself, not one that means about the same.
+    let gone: u64 = 0
+    for w in split_name(word) { if !ws.contains(w) && !ws.contains(singular(w)) { gone += 1 } }
+    score -= 0.3 * gone.to_f64()
     if out {
         if any_of(ws, "create edit update patch delete input request params query filter list bulk") { score -= 0.3 }
         if any_of(ws, "response read out detail serializer") { score += 0.25 }
@@ -96,7 +98,7 @@ fn role(spec: str, name: str, out: bool, word: str) -> f64 {
     if !asked.is_empty() {
         let more = [w.clone() for w in words_of(Lexicon.new(), name).words if !is_role(w) && !asked.contains(w)]
         score -= 0.12 * more.len().to_f64()
-        if out && more.is_empty() { score += 0.3 }
+        if out && more.is_empty() && gone == 0 { score += 0.3 }
     }
     score
 }
