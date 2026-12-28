@@ -2,7 +2,7 @@
 // Hands a record to Bloodline, which delivers it. Made by `bloodline make`; it needs Node 18 or later and nothing else.
 // The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 // after a restart. Two processes of the same app can share the folder.
-// Call it again with the same key whenever the record changes.
+// When a record changes, `sendToBloodline.change` sends it again: one that never went as a new record is left alone.
 // Bloodline integration: storefront-warehouse
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -20,12 +20,20 @@ const folder = join(base, "storefront-warehouse");
 const folders = older ? [base, folder] : [folder];
 let sending = false;
 let again = false;
+let astray = false;
 let last = 0;
 const held = new Set<string>();
 const ends = new WeakMap<object, Promise<boolean>>();
 
 /** `trx` is the transaction of Knex, Prisma or TypeORM that saves the record, or a repository inside it, if there is one: the record goes when that is over, and only if it stays. */
 export async function sendToBloodline(record: unknown, key: string, trx?: unknown): Promise<void> {
+  await keep(record, key, trx, false);
+}
+
+/** The same for a record that was there before and has changed. */
+sendToBloodline.change = (record: unknown, key: string, trx?: unknown): Promise<void> => keep(record, key, trx, true);
+
+async function keep(record: unknown, key: string, trx: unknown, change: boolean): Promise<void> {
   if (!key || key === "undefined" || key === "null") {
     console.error("Not sent to Bloodline: the record has no id to tell it from the others");
     return;
@@ -34,7 +42,7 @@ export async function sendToBloodline(record: unknown, key: string, trx?: unknow
   const kept = stays(trx);
   try {
     const all = JSON.stringify(await record, plain());
-    const text = JSON.stringify({ key, version, used, record: only(all === undefined ? null : JSON.parse(all), used) });
+    const text = JSON.stringify({ key, version, change, used, record: only(all === undefined ? null : JSON.parse(all), used) });
     // People's data doesn't belong in version control.
     if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
     const file = join(folder, `${version}-${randomUUID()}`);
@@ -264,16 +272,22 @@ async function sendWaiting(): Promise<void> {
     while (again) {
       again = false;
       for (const file of await waiting()) {
-        const { key, version = 0, used, record } = JSON.parse(await readFile(file, "utf8"));
+        const { key, version = 0, change, used, record } = JSON.parse(await readFile(file, "utf8"));
         const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:8787/events", {
           method: "POST",
-          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
+          headers: { "content-type": "application/json", "bloodline-for": "storefront-warehouse", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(change ? { "bloodline-change": "1" } : {}), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
           body: JSON.stringify(record),
           signal: AbortSignal.timeout(5000),
         });
         if (answer.ok) {
+          astray = false;
           await rm(file, { force: true });
+        } else if (answer.status === 421) {
+          // Another integration has the port: what is meant for this one waits here.
+          if (!astray) console.error(`Not sent to Bloodline yet: ${await answer.text()}`);
+          astray = true;
+          return;
         } else if (answer.status < 500) {
           console.error(`Bloodline refused ${key}: ${answer.status} ${await answer.text()}`);
           await rename(file, `${file}.refused`);
