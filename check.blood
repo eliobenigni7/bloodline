@@ -239,7 +239,7 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.
         now_from = s.leaves.clone()
     }
     if both || !to.is_empty() {
-        let s = side(if to.is_empty() { c.to.app } else { to }, c.to.type)?
+        let s = goal(if to.is_empty() { c.to.app } else { to }, c.to.type)?
         if s.leaves.is_empty() { return not_found(s) }
         f.add(check_to(c, was_to, s.leaves))
         now_to = s.leaves.clone()

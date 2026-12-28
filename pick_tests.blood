@@ -1,0 +1,14 @@
+namespace bloodline
+
+test "the record that a person names comes first, as the app itself declares it" {
+    let row = "  id: string;\n  code: string;\n  total: number;\n  state: string;\n"
+    let from = app_of([
+        ("src/generated-types.ts", "export type Order = {\n$row};\nexport type OrderChange = {\n$row  note: string;\n};\n"),
+        ("e2e/order.ts", "export class Order {\n$row}\n"),
+        ("src/change/change.entity.ts", "export class OrderChange {\n$row  note: string;\n}\n"),
+        ("src/order/order.entity.ts", "export class Order {\n$row}\n"),
+    ])
+    let to = app_of([("a.py", "class ChangeIn(BaseModel):\n    note: str\n    code: str\n    total: float\n    state: str\nclass SaleIn(BaseModel):\n    code: str\n    total: float\n")])
+    assert records(from, to, "order")[0].spec == "src/order/order.entity.ts:Order"
+    assert records(from, to, "order change")[0].spec == "src/change/change.entity.ts:OrderChange"
+}

@@ -309,6 +309,15 @@ test "Django: the fields a serializer lists are all it has" {
     assert show(app, "More") == "name Unknown; id Text; age Text; extra Unknown"
 }
 
+test "Django: what a serializer only shows isn't taken in" {
+    let src = "class Audit(models.Model):\n    made = models.DateTimeField(auto_now_add=True)\n    class Meta:\n        abstract = True\nclass Firm(Audit):\n    code = models.AutoField(primary_key=True)\n    name = models.CharField()\n    state = models.CharField()\n    site = models.CharField()\n    slug = models.CharField(editable=False)\n    active = models.BooleanField(default=True)\n    @property\n    def label(self):\n        return 1\nclass Person(lib.AbstractUser):\n    age = models.IntegerField()\nclass Copy(serializers.Serializer):\n    def __init__(self, *args, **kwargs):\n        kwargs['required'] = False\n        super().__init__(*args, **kwargs)\nclass Thumb(serializers.CharField):\n    def __init__(\n        self,\n        **kwargs,\n    ):\n        kwargs.setdefault('read_only', True)\n        super().__init__(**kwargs)\nclass Small(Thumb):\n    pass\nclass Mark(serializers.CharField):\n    def __init__(self, **kwargs):\n        super().__init__(read_only=True, **kwargs)\ndef owner(on=True):\n    return Wrap(serializer_class=PersonOut, kwargs={'read_only': True})\nclass PersonOut(serializers.ModelSerializer):\n    class Meta:\n        model = Person\n        fields = ['pk', 'age', 'email']\nclass FirmIn(serializers.ModelSerializer):\n    count = serializers.IntegerField(read_only=True)\n    boss = PersonOut(read_only=True)\n    chief = PersonOut()\n    copy = Copy()\n    thumb = Small()\n    mark = Mark()\n    owner = owner()\n    size = serializers.SerializerMethodField()\n    class Meta:\n        model = Firm\n        fields = ['pk', 'code', 'made', 'name', 'state', 'site', 'slug', 'label', 'active', 'count', 'boss', 'chief', 'copy', 'thumb', 'mark', 'owner', 'size']\n        read_only_fields = ('state',)\n        extra_kwargs = {'site': {'required': False}, 'name': {'help_text': 'x'}}\n"
+    let web = "export class BooleanField { type: string; label: string }\nexport class Firm { name: string; type: string }\n"
+    let app = app_of([("a.py", src), ("web/fields.ts", web)])
+    let got = std.text.join(["${l.path}${if l.optional { "?" } else { "" }}" for l in taken(app, "FirmIn")], " ")
+    assert got == "name site? active? chief.age chief.email copy?"
+    assert leaves(app, "FirmIn").len() > 15
+}
+
 test "Python: an enum made by a call, and text that looks like a type" {
     assert py("Unit: typing.Any = strawberry.enum(lib.Enum('Unit', UNITS))\nclass A:\n    u: utils.Unit\n", "A") == "u Choice"
     assert py("class A(Model):\n    a = ForeignKey('@field')\n    b = ForeignKey('#9999:0')\n    c: \"'#9999:0'\"\n    d = Column('@maybe <')\n", "A").contains("a Unknown")

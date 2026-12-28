@@ -41,6 +41,17 @@ test "a Django endpoint is followed through the files that include it" {
     }
 }
 
+test "a Django endpoint is followed through named lists of patterns and inherited views" {
+    provide { std.sys.MemFs } {
+        for d in ["/d/site", "/d/parts"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/d/site/urls.py", "import parts.api\nfrom parts.api import crate_urls\napi = [\n    path('part/', include(parts.api.part_urls)),\n    path('crate/', include(crate_urls)),\n]\nurlpatterns = [path('api/', include(api))]\nurlpatterns += [path('x/', other)]\n")?
+        std.sys.write_text("/d/parts/api.py", "class PartMixin:\n    serializer_class = PartSerializer\n\nclass PartList(PartMixin, ListCreateAPI):\n    pass\n\nclass PartDetail(PartMixin, RetrieveAPI):\n    pass\n\nclass CrateList(ListCreateAPI):\n    serializer_class = CrateSerializer\n\npart_urls = [\n    path('<int:pk>/', include([path('', PartDetail.as_view())])),\n    path('all/', include([\n        path('', PartList.as_view()),\n    ])),\n]\n\ncrate_urls: list = [path('', CrateList.as_view())]\n")?
+        std.sys.write_text("/d/parts/serializers.py", "class PartSerializer(serializers.Serializer):\n    name = serializers.CharField()\n    size = serializers.IntegerField()\nclass CrateSerializer(serializers.Serializer):\n    name = serializers.CharField()\n    size = serializers.IntegerField()\n")?
+        assert first_way("/d", "PartSerializer")? == "POST /api/part/all/"
+        assert first_way("/d", "CrateSerializer")? == "POST /api/crate/"
+    }
+}
+
 test "texts that end too soon are no paths" {
     for bad in ["", "x", "'x", "f('x')", "'x\n'"] { assert literal_at(bad, 0) is .None }
     assert literal_at("  r\"a\"", 0) == .Some("a")

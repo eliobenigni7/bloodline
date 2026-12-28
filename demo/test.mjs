@@ -90,7 +90,9 @@ try {
   await new Promise((r) => store.listen(0, '127.0.0.1', r));
   process.env.BLOODLINE_UNSENT = join(work, 'changes');
   const { sendToBloodline } = await import(pathToFileURL(join(work, 'integration/send-to-bloodline.ts')).href);
-  const noted = (n) => sendToBloodline({ ...again, deliveryNote: n }, again.id), was = (await event()).counts.failed;
+  // As an ORM has them: the lines point back to their order.
+  const whole = (n) => { const o = { ...again, deliveryNote: n }; o.buyer = { orders: [o], self: null }; o.buyer.self = o.buyer; return o; };
+  const noted = (n) => sendToBloodline(whole(n), again.id), was = (await event()).counts.failed;
   await noted('first change');
   await until('a change that POST can\'t deliver', async () => (await event()).counts.failed === was + 1);
   assert.equal((await shipments(late)).length, 1);

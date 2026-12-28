@@ -607,13 +607,13 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
             c = load(dir)?
             say("Going on with $dir: ${type_name(c.from.type)} to ${type_name(c.to.type)}")?
             from = side_of(from_app, from_root, c.from.type)
-            to = side_of(to_app, to_root, c.to.type)
+            to = goal_of(to_app, to_root, c.to.type)
         } else {
             let a = t.pick("What should $source send to $target?", records(from_app, to_app, ""), { w => records(from_app, to_app, w) })?
             from = side_of(from_app, from_root, a)
             let ways = targets(from_app, a, to_app, "")
             let b = if ways.len() == 1 { ways[0].spec.clone() } else { t.pick("What does ${type_name(a)} become in $target?", ways, { w => targets(from_app, a, to_app, w) })? }
-            to = side_of(to_app, to_root, b)
+            to = goal_of(to_app, to_root, b)
             say("")?
             say("${type_name(a)} of $source becomes ${type_name(b)} of $target.")?
         }

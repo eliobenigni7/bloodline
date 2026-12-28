@@ -3,11 +3,14 @@ namespace bloodline
 
 /// `ty` is the declared type as space-separated tokens, such as `Address [ ]` or `string | null`.
 /// `doc` is what the code says about the field: its comment, `help_text`, `description` or `.describe()`. `example` is a text that the code gives as one.
-pub struct Field { name: str, ty: str, file: str, line: u64, doc: str = "", optional: bool = false, example: str = "" }
+/// `shown` is one that the app gives back but never takes in, such as `read_only=True`.
+pub struct Field { name: str, ty: str, file: str, line: u64, doc: str = "", optional: bool = false, example: str = "", shown: bool = false }
 
 /// `from_types` are the declarations this one extends; `alias` is what a `type X = ..` stands for.
 /// `only` lists the inherited fields it keeps, as `'a 'b`, when not all.
 /// `keyed` is a model of Prisma: a record of its own, where a `type` is a part of another.
+/// `locked` and `eased` name the inherited fields that it only shows, or that may be left out; `is_shown` and `is_eased` say so of every
+/// field that holds this type.
 /// `params` are its type parameters, or those of the function that `makes` a schema.
 pub struct Decl {
     name: str
@@ -23,6 +26,10 @@ pub struct Decl {
     params: Vec<str> = []
     doc: str = ""
     makes: bool = false
+    locked: Vec<str> = []
+    eased: Vec<str> = []
+    is_shown: bool = false
+    is_eased: bool = false
 }
 
 pub struct Route { verb: str, path: str, file: str, line: u64 }
@@ -745,12 +752,41 @@ fn ts_const(mut c: Cur, mut app: App, name: str, at: u64) {
     }
 }
 
+/// What a field `@field < Made .. >` was made by.
+fn maker_of(ty: str) -> Option<str> {
+    let ts = ty.split_whitespace()
+    for i in 0..ts.len() { if ts[i] is "@field" | "@maybe" && i + 2 < ts.len() { return .Some(ts[i + 2].clone()) } }
+    .None
+}
+
+/// Whether the fields that `name` makes are only shown, and whether they may be left out, going by it and what it derives from.
+fn App.manner(app: App, name: str, near: str, deep: u64) -> (bool, bool) {
+    let .Some(k) = app.find(name, near) else { return (false, false) }
+    let d = app.decls[k]
+    let out = (d.is_shown, d.is_eased)
+    if deep > 10 { return out }
+    let more: Vec<str> = [maker_of(d.alias) ?? ""]
+    for b in d.from_types { if b.split_whitespace().len() == 1 && b != name { more.push(b.clone()) } }
+    for m in more {
+        if m.is_empty() { continue }
+        let up = app.manner(m, d.file, deep + 1)
+        out = (out.0 || up.0, out.1 || up.1)
+    }
+    out
+}
+
 /// Decides what could not be told before every file was read: what in-house field classes hold, and which constants to keep:
 /// those made by a schema function, or by an unknown one that wraps a schema.
 pub fn App.settle(mut app: App) {
     let known: Map<str, str> = Map.new()
     for i in 0..app.decls.len() {
         for j in 0..app.decls[i].fields.len() {
+            // An in-house field class, or a function that returns a field, may say it for every field it makes.
+            if maker_of(app.decls[i].fields[j].ty) is .Some(made) {
+                let how = app.manner(made, app.decls[i].file, 0)
+                if how.0 { app.decls[i].fields[j].shown = true }
+                if how.1 { app.decls[i].fields[j].optional = true }
+            }
             if app.decls[i].fields[j].ty.contains("@") { app.decls[i].fields[j].ty = app.made_type(app.decls[i].fields[j].ty, app.decls[i].file, mut known) }
         }
         app.decls[i].fields.retain { f => !f.ty.is_empty() }
@@ -1149,6 +1185,14 @@ fn App.made_type(app: App, ty: str, near: str, mut known: Map<str, str>) -> str 
     std.text.join([std.text.join(ts.view_of()[0..at].to_vec(), " "), out, std.text.join(ts.view_of()[end + 1..ts.len()].to_vec(), " ")], " ").trim().clone()
 }
 
+/// Whether the field that a Django-style call describes is only shown.
+fn only_shown(c: Cur, at: u64, to: u64) -> bool {
+    let made = c.word_at(c.dotted(at))
+    if made is "SerializerMethodField" | "ReadOnlyField" | "StringRelatedField" | "HyperlinkedIdentityField" { return true }
+    if made.ends_with("AutoField") && c.given(at, to, "primary_key", "True") { return true }
+    c.given(at, to, "read_only", "True") || c.given(at, to, "editable", "False") || c.given(at, to, "auto_now", "True") || c.given(at, to, "auto_now_add", "True")
+}
+
 /// The field a Django-style call describes: `serializers.CharField(..)` or `Address(many=True)`. No type when it isn't one.
 /// Which class an in-house name stands for shows later: see `made_type`. `child` is set for what a list holds, which is a field whatever its name.
 fn called_type(c: Cur, at: u64, child: bool) -> Said {
@@ -1369,6 +1413,18 @@ fn py_meta(c: Cur, mut d: Decl, end: u64, extends: bool) {
             }
         }
     }
+    if c.named(c.at, end, "read_only_fields") is .Some(k) {
+        for i in k..c.group_end(k) { if c.is_text(i) { d.locked.push(c.toks[i].text.clone()) } }
+    }
+    if c.named(c.at, end, "extra_kwargs") is .Some(k) {
+        // `{"total": {"read_only": True}}`
+        for i in k..c.group_end(k) {
+            if !c.is_text(i) || !c.at_is(i + 1, ":") || !c.at_is(i + 2, "{") { continue }
+            let to = c.group_end(i + 2)
+            if c.given(i + 2, to, "read_only", "True") { d.locked.push(c.toks[i].text.clone()) }
+            if c.given(i + 2, to, "required", "False") { d.eased.push(c.toks[i].text.clone()) }
+        }
+    }
     d.from_types.append_move(move bases)
 }
 
@@ -1427,6 +1483,8 @@ pub fn read_py(mut app: App, src: str, file: str) {
     let computed = false
     // The function being read, outside every class.
     let maker = ""
+    // The class whose `__init__` is being read, and its indent.
+    let ways_in: Option<(u64, u64)> = .None
     // The field on the previous logical line, as its class and position.
     let above: Option<(u64, u64)> = .None
     while c.more() {
@@ -1438,6 +1496,21 @@ pub fn read_py(mut app: App, src: str, file: str) {
         // Here a logical line starts.
         let line = c.line()
         let name = c.word(0)
+        if ways_in is .Some(w) {
+            if indent <= w.1 {
+                ways_in = .None
+            } else if name == "super" || name == "kwargs" && c.is(1, ".") {
+                // `super().__init__(read_only=True)`, `kwargs.setdefault("read_only", True)`.
+                let end = c.at
+                while end < c.toks.len() && c.toks[end].kind != .Line { end = c.group_end(end) }
+                let sets = c.word(2) is "setdefault" && c.is(5, ",")
+                if name == "super" && c.given(c.at, end, "read_only", "True") || sets && c.is_text(c.at + 4) && c.toks[c.at + 4].text == "read_only" && c.is(6, "True") { app.decls[w.0].is_shown = true }
+                if name == "super" && c.given(c.at, end, "required", "False") || sets && c.is_text(c.at + 4) && c.toks[c.at + 4].text == "required" && c.is(6, "False") { app.decls[w.0].is_eased = true }
+            } else if name == "kwargs" && c.is(1, "[") && c.is_text(c.at + 2) && c.is(4, "=") {
+                if c.toks[c.at + 2].text == "read_only" && c.is(5, "True") { app.decls[w.0].is_shown = true }
+                if c.toks[c.at + 2].text == "required" && c.is(5, "False") { app.decls[w.0].is_eased = true }
+            }
+        }
         while !open.is_empty() && indent <= open[open.len() - 1].indent { open.truncate(open.len() - 1) }
         let top = open.len()
         let owner: u64 = 0
@@ -1482,7 +1555,7 @@ pub fn read_py(mut app: App, src: str, file: str) {
                 while c.more() && c.kind() != .Line { c.step() }
                 // `ForeignKey("self")` points to the class it is in.
                 let ty = said.ty.replace("< self >", "< ${app.decls[owner].name} >")
-                field = .Some(Field { name, optional: may_be_null(ty), ty, file: file.clone(), line, doc: c.doc(said.doc, at, c.at) })
+                field = .Some(Field { name, optional: may_be_null(ty) || c.given(at, c.at, "required", "False"), ty, file: file.clone(), line, doc: c.doc(said.doc, at, c.at), shown: only_shown(c, at + 2, c.at) })
             }
         } else if in_body && c.kind() == .Text {
             // A string on its own below a field is its docstring.
@@ -1526,7 +1599,13 @@ pub fn read_py(mut app: App, src: str, file: str) {
                     let of = std.text.strip_prefix(called, "get_") ?? ""
                     ty = if !shown_as.is_empty() { shown_as.clone() } else if ty.is_empty() { "object" } else { ty }
                     for f in mut app.decls[owner].fields { if f.name == of && f.ty.contains(" SerializerMethodField ") { f.ty = ty.clone() } }
-                } else if !ty.is_empty() { field = .Some(Field { name: called, optional: may_be_null(ty), ty, file: file.clone(), line }) }
+                } else if !ty.is_empty() { field = .Some(Field { name: called, optional: may_be_null(ty), ty, file: file.clone(), line, shown: true }) }
+            }
+            // `kwargs["required"] = False` in `__init__` goes for every field of this kind.
+            if in_body && c.word(1) == "__init__" {
+                ways_in = .Some((owner, indent))
+                while c.more() && !c.is(0, "(") { c.at += 1 }
+                c.step()
             }
             shown_as = ""
             route = false
@@ -1534,7 +1613,7 @@ pub fn read_py(mut app: App, src: str, file: str) {
             maker = if top == 0 && name == "def" { c.word(1) } else { "" }
         } else if name == "return" && !maker.is_empty() {
             let said = called_type(c, c.at + 1, false)
-            if said.ty.starts_with("@field") { app.add(Decl { name: maker.clone(), file: file.clone(), line, alias: said.ty.clone(), makes: true }) }
+            if said.ty.starts_with("@field") { app.add(Decl { name: maker.clone(), file: file.clone(), line, alias: said.ty.clone(), makes: true, is_shown: only_shown(c, c.at + 1, c.group_end(c.dotted(c.at + 1) + 1)), is_eased: c.given(c.at + 1, c.group_end(c.dotted(c.at + 1) + 1), "required", "False") }) }
         } else if top == 0 && name == "from" {
             c.at += 1
             py_import(mut c, mut app)

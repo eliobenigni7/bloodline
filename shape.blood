@@ -6,7 +6,8 @@ pub enum Sort { Text, Number, Flag, Moment, Choice, Unknown }
 
 /// One value a type carries, such as `items[].unit_price`.
 /// `optional` holds when the value, or anything above it, may be left out. `choices` are all that a choice may be, or none if they can't be told.
-pub struct Leaf { path: str, sort: Sort, file: str, line: u64, doc: str = "", optional: bool = false, choices: Vec<str> = [], example: str = "" }
+/// `shown` is one that the app gives back but never takes in.
+pub struct Leaf { path: str, sort: Sort, file: str, line: u64, doc: str = "", optional: bool = false, choices: Vec<str> = [], example: str = "", shown: bool = false }
 
 /// What a type expression comes down to once names, lists and wrappers are followed.
 /// `names` are the declarations it went through; `own` the ones it stands for: not what they are put together from, nor wrappers such as `Maybe<T>`.
@@ -50,8 +51,11 @@ fn App.find_but(a: App, name: str, near: str, seen: Vec<u64>) -> Option<u64> {
     let best_score: u64 = 0
     let best_place: u64 = 0
     let itself = false
+    let python = near.ends_with(".py")
     for k in at {
         let d = a.decls[k]
+        // Django's `BooleanField` isn't the component of that name in the web app next to it.
+        if !near.is_empty() && !d.file.is_empty() && d.file.ends_with(".py") != python { continue }
         let own = d.file == near
         if seen.contains(k) {
             itself = itself || own && !"${d.alias} ${std.text.join(d.from_types, " ")}".contains(". $name")
@@ -354,7 +358,10 @@ fn applied(app: App, head: str, args: [str], near: str, mut seen: Trail) -> Shap
             let names = names_in(app, args[std.num.min(parts[0].1 + 1, args.len())..args.len()], near, mut seen)
             if head.starts_with("Pick") {
                 // A name the base doesn't show, for instance from a library type, is a field all the same.
-                for name in names { if !s.fields.any({ f => f.name == name }) { s.fields.push(Field { name: name.clone(), ty: "unknown", file: "", line: 0 }) } }
+                // Unless it's a serializer's, whose model is all here: then it's something that the model works out.
+                let known = if args[0] == "@keys" && args.len() > 2 { app.find(args[2], near) } else { Option.None<u64> }
+                let worked_out = if known is .Some(k) { app.is_all_here(k, 0) } else { false }
+                for name in names { if !s.fields.any({ f => f.name == name }) { s.fields.push(Field { name: name.clone(), ty: "unknown", file: "", line: 0, shown: worked_out || args[0] == "@keys" && name is "id" | "pk" }) } }
                 s.fields.retain { f => names.contains(f.name) }
             } else if head.starts_with("Omit") {
                 s.fields.retain { f => !names.contains(f.name) }
@@ -439,6 +446,10 @@ fn declared(app: App, k: u64, args: [str], near: str, mut seen: Trail) -> Shape 
     let depth = seen.open.len()
     let out = Shape { names: [k], own: [k], doc: d.doc.clone() }
     for b in d.from_types { out.join(shape_of(app, fill(b, d.params, given).split_whitespace(), d.file, mut seen)) }
+    for f in mut out.fields {
+        if d.locked.contains(f.name) { f.shown = true }
+        if d.eased.contains(f.name) { f.optional = true }
+    }
     if !d.only.is_empty() {
         let kept = d.only.split_whitespace()
         out.fields.retain { f => kept.contains("'${f.name}") }
@@ -464,22 +475,35 @@ fn declared(app: App, k: u64, args: [str], near: str, mut seen: Trail) -> Shape 
     out
 }
 
-fn walk(app: App, fields: Vec<Field>, path: str, depth: u64, optional: bool, mut open: Vec<u64>, mut trail: Trail, mut out: Vec<Leaf>) {
+/// Whether everything that the Django model `k` is made of was read, so that it has no field we don't know.
+fn App.is_all_here(app: App, k: u64, deep: u64) -> bool {
+    if deep > 20 { return false }
+    for b in app.decls[k].from_types {
+        let ts = b.split_whitespace()
+        let name = if ts.is_empty() { "" } else { ts[ts.len() - 1].clone() }
+        if name is "Model" | "MPTTModel" | "object" { continue }
+        if app.find_but(name, app.decls[k].file, [k]) is .Some(up) { if !app.is_all_here(up, deep + 1) { return false } } else { return false }
+    }
+    true
+}
+
+priv fn walk(app: App, fields: Vec<Field>, path: str, depth: u64, optional: bool, shown: bool, mut open: Vec<u64>, mut trail: Trail, mut out: Vec<Leaf>) {
     for f in fields {
         let s = shape_of(app, f.ty.split_whitespace(), f.file, mut trail)
         let at = "${if path.is_empty() { "" } else { "$path." }}${f.name}${if s.list { "[]" } else { "" }}"
         let may_miss = optional || f.optional || s.optional
+        let only_shown = shown || f.shown
         // A type inside itself (order -> customer -> orders) adds nothing new.
         let again = s.own.any({ n => open.contains(n) })
         let inside = !s.fields.is_empty() && depth < 4 && !again
         // `string | Address` can be filled either way, so both are values.
         if !inside || s.sort != .Unknown {
-            out.push(Leaf { path: at.clone(), sort: s.sort, file: f.file.clone(), line: f.line, doc: if f.doc.is_empty() { s.doc.clone() } else { f.doc.clone() }, optional: may_miss, choices: s.choices.clone(), example: f.example.clone() })
+            out.push(Leaf { path: at.clone(), sort: s.sort, file: f.file.clone(), line: f.line, doc: if f.doc.is_empty() { s.doc.clone() } else { f.doc.clone() }, optional: may_miss, choices: s.choices.clone(), example: f.example.clone(), shown: only_shown })
         }
         if inside {
             let before = open.len()
             for n in s.names { open.push(n) }
-            walk(app, s.fields, at, depth + 1, may_miss, mut open, mut trail, mut out)
+            walk(app, s.fields, at, depth + 1, may_miss, only_shown, mut open, mut trail, mut out)
             open.truncate(before)
         }
     }
@@ -497,9 +521,12 @@ pub fn leaves(app: App, spec: str) -> Vec<Leaf> {
     let s = named(app, name, [], near, mut trail)
     let out: Vec<Leaf> = []
     let open = s.names.clone()
-    walk(app, s.fields, "", 0, false, mut open, mut trail, mut out)
+    walk(app, s.fields, "", 0, false, false, mut open, mut trail, mut out)
     out
 }
+
+/// The values that the app takes in with a type: all but those it only shows.
+pub fn taken(app: App, spec: str) -> Vec<Leaf> { [l.clone() for l in leaves(app, spec) if !l.shown] }
 
 /// A type that enters or leaves the app through an endpoint, and where it is declared.
 pub struct Endpoint { out: bool, name: str, file: str, line: u64, used: str }

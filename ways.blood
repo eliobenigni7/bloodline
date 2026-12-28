@@ -158,32 +158,64 @@ fn char_end(p: str, i: u64) -> u64 {
     end
 }
 
-/// The pattern of the `path(..)` that the byte `at` is in.
+/// The patterns of every `path(..)` that the byte `at` is in, from the outermost on, as one address: `path("a/", include([path("b/", ..)]))`.
 fn path_around(text: str, at: u64) -> Option<str> {
-    let best: Option<u64> = .None
-    for word in ["path(", "url("] { for i in starts(text, word) {
-        let open = i + word.len() - 1
-        if open < at && closing(text, open) > at && (best is .None || (best ?? 0) < open) { best = .Some(open) }
+    let around: Vec<u64> = []
+    let from = list_start(text, at)
+    for word in ["path(", "url("] { for i in starts(text[from..text.len()], word) {
+        let open = from + i + word.len() - 1
+        if open < at && closing(text, open) > at { around.push(open) }
     } }
-    let .Some(open) = best else { return .None }
-    literal_at(text, open + 1)
+    if around.is_empty() { return .None }
+    around.sort_by { a, b => a.cmp(b) }
+    let out = ""
+    for open in around { out.push(django_path(literal_at(text, open + 1) ?? "")) }
+    .Some(out)
 }
 
-/// What stands before the patterns of `file`, going by the files that include it.
-fn django_front(mut s: Shelf, file: str, deep: u64) -> str needs { std.sys.Fs } {
+/// Where the statement that the byte `at` is in starts: the last line before it that isn't indented and starts with a word.
+fn list_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 {
+        if is_word_byte(text.byte(i)) && text.byte(i - 1) == '\n' { return i }
+        i -= 1
+    }
+    0
+}
+
+/// The name of the list of patterns that the byte `at` is in, as in `order_urls = [..]`.
+fn list_around(text: str, at: u64) -> str {
+    let i = list_start(text, at)
+    let end = i
+    while end < text.len() && is_word_byte(text.byte(end)) { end += 1 }
+    let next = end
+    while next < text.len() && text.byte(next) == ' ' { next += 1 }
+    if next < text.len() && text.byte(next) is '=' | ':' | '+' { text[i..end].clone() } else { "" }
+}
+
+/// What stands before the patterns in the list `list` of `file`, going by what includes it: the file as a whole, or the list by its name.
+fn django_front(mut s: Shelf, file: str, list: str, deep: u64) -> str needs { std.sys.Fs } {
     if deep == 0 { return "" }
     let module = (std.text.strip_suffix(file, ".py") ?? file).replace("/", ".")
     if module.ends_with(".__init__") { module = module[0..module.len() - 9].clone() }
     let files = s.files.clone()
     for f in files {
-        if f == file || !f.contains("urls") { continue }
+        if !f.ends_with(".py") { continue }
         let text = s.text(f)
-        for q in ["include(\"", "include('", "include((\"", "include(('"] {
-            for at in starts(text, q) {
-                let said = literal_at(text, at + q.len() - 1) ?? ""
-                if said.is_empty() || !(module == said || module.ends_with(".$said")) { continue }
-                return "${django_front(mut s, f, deep - 1)}${django_path(path_around(text, at) ?? "")}"
+        for at in starts(text, "include(") {
+            let i = at + 8
+            while i < text.len() && (text.byte(i) is '(' | ' ' | '\n') { i += 1 }
+            let it = false
+            if literal_at(text, i) is .Some(said) {
+                it = f != file && (list.is_empty() || list == "urlpatterns") && !said.is_empty() && (module == said || module.ends_with(".$said"))
+            } else if !list.is_empty() {
+                let end = i
+                while end < text.len() && (is_word_byte(text.byte(end)) || text.byte(end) == '.') { end += 1 }
+                let said = text[i..end].clone()
+                // `include(order_urls)` next to the list or where it is imported, and `include(order.api.order_urls)`.
+                if said == list { it = f == file || text.contains("import") && text.contains(last_name(module)) } else if (try std.text.strip_suffix(said, ".$list")) is .Ok(of) { it = module == of || module.ends_with(".$of") }
             }
+            if it { return "${django_front(mut s, f, list_around(text, at), deep - 1)}${path_around(text, at) ?? ""}" }
         }
     }
     ""
@@ -194,12 +226,12 @@ fn django_ways(mut s: Shelf, view: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let files = s.files.clone()
     for f in files {
-        if !f.ends_with(".py") || !f.contains("urls") && !f.contains("router") { continue }
+        if !f.ends_with(".py") { continue }
         let text = s.text(f)
         for at in starts(text, view) {
             if at > 0 && is_word_byte(text.byte(at - 1)) || at + view.len() < text.len() && is_word_byte(text.byte(at + view.len())) { continue }
             if same_at(text, at + view.len(), ".as_view(") {
-                if path_around(text, at) is .Some(p) { out.push(tidy("${django_front(mut s, f, 6)}${django_path(p)}")) }
+                if path_around(text, at) is .Some(p) { out.push(tidy("${django_front(mut s, f, list_around(text, at), 6)}$p")) }
                 continue
             }
             // `orders_router.register(r"orders", OrderViewSet)`, and further on `include(orders_router.urls)`.
@@ -211,8 +243,8 @@ fn django_ways(mut s: Shelf, view: str) -> Vec<str> needs { std.sys.Fs } {
             let router = line[name..from].clone()
             let own = django_path(literal_at(text, from + 10) ?? "")
             let mount = ""
-            for i in starts(text, "include($router.urls") { mount = django_path(path_around(text, i) ?? "") }
-            out.push(tidy("${django_front(mut s, f, 6)}$mount$own/"))
+            for i in starts(text, "include($router.urls") { mount = path_around(text, i) ?? "" }
+            out.push(tidy("${django_front(mut s, f, "urlpatterns", 6)}$mount$own/"))
         }
     }
     out
@@ -229,6 +261,17 @@ fn class_around(text: str, at: u64) -> str {
         name = text[i + 6..end].clone()
     }
     name
+}
+
+/// The Python class `name` and those that derive from it: a view may get its serializer from a mixin.
+fn heirs(app: App, name: str) -> Vec<str> {
+    let out: Vec<str> = [name.clone()]
+    let i: u64 = 0
+    while i < out.len() && out.len() < 30 {
+        for d in app.decls { if d.file.ends_with(".py") && !out.contains(d.name) && d.from_types.any({ b => b == out[i] }) { out.push(d.name.clone()) } }
+        i += 1
+    }
+    out
 }
 
 /// The endpoints that take in the type `spec`, the likeliest first: a short path that names nothing in it makes a new record.
@@ -249,9 +292,12 @@ fn likely_ways(app: App, root: str, spec: str) -> Vec<Way> needs { std.sys.Fs } 
             if at > 0 && is_word_byte(text.byte(at - 1)) || at + name.len() < text.len() && is_word_byte(text.byte(at + name.len())) { continue }
             if py {
                 let view = class_around(text, at)
-                if view.is_empty() || !seen_views.insert(view.clone()) { continue }
-                let paths = django_ways(mut s, view)
-                for p in paths { out.push(Way { method: "POST", path: p.clone() }) }
+                if view.is_empty() { continue }
+                for v in heirs(app, view) {
+                    if !seen_views.insert(v.clone()) { continue }
+                    let paths = django_ways(mut s, v)
+                    for p in paths { out.push(Way { method: "POST", path: p.clone() }) }
+                }
             } else if text[0..at].ends_with(": ") && nest_way(mut s, f, at) is .Some(w) { out.push(w) }
         }
     }

@@ -23,7 +23,7 @@ export async function sendToBloodline(record: unknown, key: string, trx?: unknow
   const version = (last = Math.max(Date.now() * 1000, last + 1));
   const kept = stays(trx);
   try {
-    const text = JSON.stringify({ key, version, record: await record }, plain);
+    const text = JSON.stringify({ key, version, record: await record }, plain());
     // People's data doesn't belong in version control.
     if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
     const file = join(folder, `${version}-${randomUUID()}`);
@@ -49,11 +49,19 @@ export async function sendToBloodline(record: unknown, key: string, trx?: unknow
   }
 }
 
-// The large and the exact numbers of a database as JSON has them: a number, or text where a number would lose digits.
-function plain(this: any, name: string, value: unknown): unknown {
-  const from = this[name];
-  if (typeof from !== "bigint" && !/Decimal/.test(Object.prototype.toString.call(from))) return value;
-  return String(Number(from)) === String(from) ? Number(from) : String(from);
+// What JSON can't hold as it is: the large and the exact numbers of a database become a number, or text where a number would lose
+// digits, and a record that points back to one it is in, as an order's lines do to their order, isn't repeated there.
+function plain(): (this: any, name: string, value: unknown) => unknown {
+  const around: unknown[] = [];
+  return function (name, value) {
+    const from = this[name];
+    if (typeof from === "bigint" || /Decimal/.test(Object.prototype.toString.call(from))) return String(Number(from)) === String(from) ? Number(from) : String(from);
+    if (typeof value !== "object" || value === null) return value;
+    while (around.length > 0 && around[around.length - 1] !== this) around.pop();
+    if (around.includes(value)) return undefined;
+    around.push(value);
+    return value;
+  };
 }
 
 // Whether what a transaction saves stays, once it and those around it are over. Nothing when it's no transaction.

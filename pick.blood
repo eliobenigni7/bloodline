@@ -28,7 +28,7 @@ fn candidates(app: App, out: bool, word: str) -> Vec<Candidate> {
         let about = words_of(lex, s.1).words
         let plain = split_name(s.1)
         if !asked.is_empty() && !(asked.any({ w => about.contains(w) }) || split_name(word).any({ w => plain.contains(w) || plain.contains(singular(w)) })) { continue }
-        let ls = leaves(app, spec)
+        let ls = if out { leaves(app, spec) } else { taken(app, spec) }
         if ls.len() < FEWEST { continue }
         let words: Map<str, f64> = Map.new()
         let near = around(lex, ls)
@@ -83,6 +83,9 @@ fn role(spec: str, name: str, out: bool, word: str) -> f64 {
     let score: f64 = 0.0
     // What a screen or a test holds isn't the record.
     if spec.contains(".tsx:") || spec.contains(".test.") || spec.contains(".spec.") || spec.contains("/test") { score -= 0.6 }
+    // Nor what a tool wrote after it, nor what is there to try the app out.
+    if spec.contains("generated") || spec.contains("e2e") || spec.contains("/mock") || spec.contains("/fixture") || spec.contains("/example") { score -= 0.6 }
+    if spec.contains(".entity.") || spec.contains("/entity/") || spec.contains("/entities/") { score += 0.2 }
     // Each word itself, not one that means about the same.
     let gone: u64 = 0
     for w in split_name(word) { if !ws.contains(w) && !ws.contains(singular(w)) { gone += 1 } }
@@ -92,6 +95,8 @@ fn role(spec: str, name: str, out: bool, word: str) -> f64 {
         if any_of(ws, "response read out detail serializer") { score += 0.25 }
     } else {
         if any_of(ws, "create new in input request") { score += 0.15 }
+        // What a page is filled in with.
+        if any_of(ws, "form") { score -= 0.3 }
         if any_of(ws, "edit update patch delete response read out filter query params list bulk") { score -= 0.3 }
     }
     // Words beyond the one asked for make it something more particular.
@@ -99,6 +104,8 @@ fn role(spec: str, name: str, out: bool, word: str) -> f64 {
         let more = [w.clone() for w in words_of(Lexicon.new(), name).words if !is_role(w) && !asked.contains(w)]
         score -= 0.12 * more.len().to_f64()
         if out && more.is_empty() && gone == 0 { score += 0.3 }
+        // Its very name, said by a person, leaves little doubt.
+        if out && std.text.join([w.clone() for w in ws if !is_role(w)], " ") == std.text.join(split_name(word), " ") { score += 1.0 }
     }
     score
 }

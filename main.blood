@@ -25,6 +25,11 @@ fn types(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError 
 
 fn side(root: str, spec: str) -> Side needs { std.sys.Fs } fails { std.sys.IoError } { side_of(read_app(root)?, root, spec) }
 
+/// The end that takes the record in: without the values that it only shows.
+fn goal(root: str, spec: str) -> Side needs { std.sys.Fs } fails { std.sys.IoError } { goal_of(read_app(root)?, root, spec) }
+
+fn goal_of(app: App, root: str, spec: str) -> Side { Side { leaves: taken(app, spec), ..side_of(app, root, spec) } }
+
 fn side_of(app: App, root: str, spec: str) -> Side {
     let cut = (try std.text.rfind(spec, ":")).ok()
     let place = match cut {
@@ -67,7 +72,7 @@ fn make_command(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     let o = options(a, 6, true) ?? return usage()
     let from = side(a[2], a[3])?
     let app = read_app(a[4])?
-    let to = side_of(app, a[4], a[5])
+    let to = goal_of(app, a[4], a[5])
     if from.leaves.is_empty() || to.leaves.is_empty() {
         std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { a[3] } else { a[5] }}")
         return 1
@@ -93,7 +98,7 @@ fn connect(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
         i += 1
     }
     let from = side(a[1], a[2])?
-    let to = side(a[3], a[4])?
+    let to = goal(a[3], a[4])?
     if from.leaves.is_empty() || to.leaves.is_empty() {
         std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { a[2] } else { a[4] }}")
         return 1
