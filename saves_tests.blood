@@ -66,6 +66,36 @@ test "the transaction of Prisma" {
     }
 }
 
+test "the transaction of TypeORM" {
+    provide { std.sys.MemFs } {
+        let em = "async function add(dto) {\n  return this.dataSource.transaction(async (manager) => {\n    BODY\n    return order;\n  });\n}\n"
+        for t in [
+            // The manager goes along, whatever it saves with
+            (em.replace("BODY", "const order = manager.create(Order, dto);\n    await manager.save(order);"), "8    await sendToBloodline(order, String(order.id), manager);"),
+            (em.replace("BODY", "const order = await manager.save(Order, dto);"), "7    await sendToBloodline(order, String(order.id), manager);"),
+            (em.replace("BODY", "const order = await manager.getRepository(Order).save(dto);"), "7    await sendToBloodline(order, String(order.id), manager);"),
+            (em.replace("BODY", "const orders = manager.withRepository(this.orders);\n    const order = await orders.save(dto);"), "8    await sendToBloodline(order, String(order.id), orders);"),
+            // However it got there
+            ("async function add(dto, manager?: EntityManager) {\n  const order = await (manager ?? this.orders).save(Order, dto);\n  return order;\n}\n", "6  await sendToBloodline(order, String(order.id), manager);"),
+            ("async function add(dto, orders: Repository<Order>) {\n  const order = await orders.save(dto);\n  return order;\n}\n", "6  await sendToBloodline(order, String(order.id), orders);"),
+            ("async function add(dto) {\n  const runner = this.dataSource.createQueryRunner();\n  await runner.startTransaction();\n  const order = await runner.manager.save(Order, dto);\n  await runner.commitTransaction();\n  return order;\n}\n", "9  await sendToBloodline(order, String(order.id), runner.manager);"),
+            ("async function add(ctx, dto) {\n  const order = await this.connection\n    .getRepository(ctx, Order)\n    .save(dto);\n  return order;\n}\n", "8  await sendToBloodline(|9    order,|10    String(order.id),|11    this.connection.getRepository(ctx, Order),|12  );"),
+            ("async function add(dto) {\n  const order = await this.host.tx.getRepository(Order).save(dto);\n  return order;\n}\n", "6  await sendToBloodline(order, String(order.id), this.host.tx);"),
+            // The decorator opens it where the code doesn't show it.
+            ("class A {\n  @Transactional()\n  async add(dto) {\n    const order = await this.orderRepository.save(dto);\n    return order;\n  }\n}\n", "8    await sendToBloodline(order, String(order.id), this.orderRepository);"),
+            // The app's own saves at once.
+            ("async function add(dto) {\n  const order = await this.orderRepository.save(dto);\n  return order;\n}\n", "6  await sendToBloodline(order, String(order.id));"),
+            ("async function add(dto) {\n  const order = await this.dataSource.getRepository(Order).save(dto);\n  return order;\n}\n", "6  await sendToBloodline(order, String(order.id));")
+        ] { assert std.text.join(added(ts_with(t.0), "Order")?, "|") == t.1 }
+        // Handed to a method of the app's own, in a file that knows TypeORM
+        assert added(ts_with("import { EntityManager } from 'typeorm';\n\nasync function add(dto, manager: EntityManager) {\n  const order = await this.orderRepository.create(dto, manager);\n  return order;\n}\n"), "Order")? == ["8  await sendToBloodline(order, String(order.id), manager);"]
+        // One that is there already, several at once, and another type
+        for body in ["await this.connection.getRepository(ctx, Order).save(updatedOrder)", "await manager.save(Order, orders)", "await manager.save(Order, [dto])", "await manager.save(OrderLine, dto)"] {
+            assert added(ts_with("async function add(ctx, dto, manager) {\n  $body;\n}\n"), "Order")? == []
+        }
+    }
+}
+
 test "what isn't a new record in TypeScript" {
     provide { std.sys.MemFs } {
         for body in [

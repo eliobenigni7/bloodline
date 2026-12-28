@@ -272,7 +272,11 @@ fn folded(news: Vec<(u64, str)>, lines: Vec<str>, send: str) -> Vec<(u64, str)> 
     for n in news {
         let pad = indent_of(n.1)
         let inner = std.text.strip_prefix(n.1.trim(), "await $send(") ?? ""
-        let parts = (std.text.strip_suffix(inner, ");") ?? "").split(", ")
+        // `getRepository(ctx, Order)` is one of them.
+        let parts: Vec<str> = []
+        for p in (std.text.strip_suffix(inner, ");") ?? "").split(", ") {
+            if !parts.is_empty() && !is_even(parts[parts.len() - 1]) { parts[parts.len() - 1] = "${parts[parts.len() - 1]}, $p" } else { parts.push(p.clone()) }
+        }
         if n.1.len() <= most || !(parts.len() is 2 | 3) || parts.any({ p => !is_even(p) }) {
             out.push(n.clone())
             continue

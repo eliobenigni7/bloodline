@@ -1,9 +1,11 @@
 // node demo/test-prisma.mjs [VERSION...] : tests that the file which `bloodline make` puts into an app, as it stands in make.blood, sends
 // what a transaction of the real Prisma keeps, and never what it undoes. Prisma doesn't say when a transaction ends, so the file
 // listens inside it: this is what tells when a version of Prisma no longer works that way. It needs Node 22.18 or later, gets
-// Prisma from npm, and deletes what it makes.
+// Prisma from npm, and deletes what it makes. It uses SQLite, and also the PostgreSQL database that POSTGRES_URL names, if there is
+// one: in that it works in a new schema, which it deletes at the end, and touches nothing else.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -14,11 +16,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const VERSIONS = ['6.19.3', '7.10.1'];
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+let cleanUp = async () => {};
+
 /** What runs inside the app's folder, against the database that `prisma db push` made there. */
-async function run(folder, version) {
+async function run(folder, version, postgres, schema) {
   const need = createRequire(join(folder, 'package.json'));
   const { PrismaClient } = need('@prisma/client');
-  const adapter = version > 6 ? new (need('@prisma/adapter-better-sqlite3').PrismaBetterSqlite3)({ url: `file:${join(folder, 'app.db')}` }) : undefined;
+  const adapter = version > 6 && postgres ? new (need('@prisma/adapter-pg').PrismaPg)({ connectionString: postgres }, { schema }) : version > 6 ? new (need('@prisma/adapter-better-sqlite3').PrismaBetterSqlite3)({ url: `file:${join(folder, 'app.db')}` }) : undefined;
   const got = [];
   const bloodline = createServer((q, r) => {
     let body = '';
@@ -31,6 +35,7 @@ async function run(folder, version) {
   const { sendToBloodline } = await import(pathToFileURL(sender).href);
 
   const db = new PrismaClient(adapter ? { adapter } : {});
+  cleanUp = async () => { if (postgres) await db.$executeRawUnsafe(`drop schema ${schema} cascade`); await db.$disconnect(); };
   const add = async (tx, name) => {
     const order = await tx.order.create({ data: { name, total: '19.90', stock: 12345678901n } });
     await sendToBloodline(order, String(order.id), tx);
@@ -64,6 +69,11 @@ async function run(folder, version) {
     assert.equal(await ends(db.$transaction(async (tx) => { await tx.$transaction((a) => add(a, 'kept in one undone')); no(); })), 'undone');
   }
 
+  if (postgres) {
+    // After an error that the app swallows, PostgreSQL undoes the transaction and says that it's committed.
+    assert.equal(await ends(db.$transaction(async (tx) => { await add(tx, 'lost without a word'); await tx.$queryRawUnsafe('select * from nowhere').catch(() => {}); })), 'kept');
+  }
+
   const saved = (await db.order.findMany()).map((o) => o.name).sort();
   for (let i = 0; i < 100 && got.length < saved.length; i++) await wait(100);
   await wait(300);
@@ -71,12 +81,11 @@ async function run(folder, version) {
   assert.deepEqual(saved, ['no transaction', 'kept', 'kept too', 'extended', ...(version > 6 ? ['outer', 'inner', 'innermost', 'around one undone'] : [])].sort());
   assert.deepEqual({ ...got[0], id: 1 }, { id: 1, name: 'no transaction', total: 19.9, stock: 12345678901 });
   assert.deepEqual(readdirSync(join(process.env.BLOODLINE_UNSENT, 'demo')).filter((f) => f !== '.gitignore'), []);
-  await db.$disconnect();
   bloodline.close();
 }
 
 if (process.argv[2] === 'run') {
-  await run(process.argv[3], Number(process.argv[4]));
+  try { await run(process.argv[3], Number(process.argv[4]), process.argv[5], process.argv[6]); } finally { await cleanUp(); }
   process.exit(0);
 }
 
@@ -94,16 +103,20 @@ for (const version of process.argv.length > 2 ? process.argv.slice(2) : VERSIONS
   };
   try {
     writeFileSync(join(folder, 'package.json'), '{ "name": "app", "private": true }');
-    sh('npm', 'install', '--no-audit', '--no-fund', `prisma@${version}`, `@prisma/client@${version}`, ...(major > 6 ? [`@prisma/adapter-better-sqlite3@${version}`] : []));
+    sh('npm', 'install', '--no-audit', '--no-fund', `prisma@${version}`, `@prisma/client@${version}`, ...(major > 6 ? [`@prisma/adapter-better-sqlite3@${version}`, `@prisma/adapter-pg@${version}`] : []));
     mkdirSync(join(folder, 'prisma'));
-    const url = `file:${join(folder, 'app.db')}`;
-    writeFileSync(join(folder, 'prisma/schema.prisma'), `generator client {\n  provider = "prisma-client-js"\n}\n\ndatasource db {\n  provider = "sqlite"\n${major > 6 ? '' : `  url      = "${url}"\n`}}\n\nmodel Order {\n  id    Int     @id @default(autoincrement())\n  name  String\n  total Decimal\n  stock BigInt\n}\n`);
-    if (major > 6) writeFileSync(join(folder, 'prisma.config.ts'), `export default { schema: 'prisma/schema.prisma', datasource: { url: '${url}' } };\n`);
-    sh(join(folder, 'node_modules/.bin/prisma'), 'db', 'push');
-    sh(join(folder, 'node_modules/.bin/prisma'), 'generate');
-    writeFileSync(join(folder, 'send-to-bloodline.ts'), sender);
-    sh(process.execPath, '--experimental-strip-types', fileURLToPath(import.meta.url), 'run', folder, String(major));
-    console.log(`ok: Prisma ${version}: what a transaction keeps is sent once it's over, and nothing that is undone`);
+    const schema = `bloodline_test_${randomUUID().slice(0, 8)}`;
+    for (const postgres of ['', ...(process.env.POSTGRES_URL ? [process.env.POSTGRES_URL] : [])]) {
+      const url = postgres ? `${postgres}${postgres.includes('?') ? '&' : '?'}schema=${schema}` : `file:${join(folder, 'app.db')}`;
+      writeFileSync(join(folder, 'prisma/schema.prisma'), `generator client {\n  provider = "prisma-client-js"\n}\n\ndatasource db {\n  provider = "${postgres ? 'postgresql' : 'sqlite'}"\n${major > 6 ? '' : `  url      = "${url}"\n`}}\n\nmodel Order {\n  id    Int     @id @default(autoincrement())\n  name  String\n  total Decimal\n  stock BigInt\n}\n`);
+      if (major > 6) writeFileSync(join(folder, 'prisma.config.ts'), `export default { schema: 'prisma/schema.prisma', datasource: { url: '${url}' } };\n`);
+      sh(join(folder, 'node_modules/.bin/prisma'), 'db', 'push');
+      sh(join(folder, 'node_modules/.bin/prisma'), 'generate');
+      writeFileSync(join(folder, 'send-to-bloodline.ts'), sender);
+      rmSync(join(folder, 'unsent'), { recursive: true, force: true });
+      sh(process.execPath, '--experimental-strip-types', fileURLToPath(import.meta.url), 'run', folder, String(major), postgres, schema);
+      console.log(`ok: Prisma ${version} with ${postgres ? 'PostgreSQL' : 'SQLite'}: what a transaction keeps is sent once it's over, and nothing that is undone`);
+    }
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }

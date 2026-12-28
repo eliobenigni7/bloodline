@@ -41,5 +41,12 @@ jobs:
       - run: node demo/test-city.mjs
       - run: node demo/test-two.mjs
       - run: node demo/test-node-guard.mjs
+      - name: A database for the transactions
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "create role demo login superuser password 'demo'"
+          echo "POSTGRES_URL=postgres://demo:demo@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
       - run: node demo/test-prisma.mjs
+      - run: node demo/test-typeorm.mjs
+      - run: node demo/test-knex.mjs
       - run: python -m pip install django==6.1.4 djangorestframework==3.18.3 gunicorn==27.0.1 && python demo/test-django.py && python demo/test-django-guard.py
