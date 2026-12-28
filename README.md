@@ -147,6 +147,8 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 
 With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Prisma, TypeORM, Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along, with Prisma only the values that the rules use. Prisma doesn't say when a transaction ends, so the file listens inside it: that works with versions 4 to 7, and a version where it no longer does is in the app's log. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
 
+**GraphQL.** When the destination has a schema, in `.graphql` files or in its TypeScript, its mutations are offered like any other type: a `Buyer` becomes `createCustomer`, and the values fill `input.firstName` and the rest. `connect` asks at which path GraphQL is answered, since no schema says it, and proposes what it finds in the code. A GraphQL server also says no with status 200. So the request asks for the type of the answer and for `errors`, `userErrors` or `success` where the schema has them, and only the answer that is the record counts as delivered. `EmailInUse` stops the event, and the window says why. An app that keeps its schema only in code, as NestJS, type-graphql, Strawberry and Graphene can, has to write it to a file first: `connect` says how.
+
 **More than one destination.** Run `connect` again, from the same app to another one: each integration gets a free port, a waiting folder and a sender of its own, and its line goes beside the first, as `sendToBloodlineShopToCrm(..)` where the name is taken. Records of one never reach the other, and one destination that is down doesn't hold up the rest. `./bloodline run shop-to-warehouse shop-to-crm` runs both in one process.
 
 **What leaves the app.** Only the values that the rules use, those that wait for your yes included. The sender drops the rest before it writes anything, so a password's hash that was loaded with a customer stays where it is. The list is the line `const used = ..` of the file. When you let a rule in `contract.json` use another value, run `./bloodline sender my-integration`: it shows what changes in the app's copy and writes it after your yes. Until then an event that lacks the value stops and says which one, instead of arriving without it.
@@ -174,6 +176,13 @@ Approve the rules in the window, or with `./bloodline approve my-integration --a
 The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`, `upper`, `join`, `first_word`, `rest_words`, `date`, `iso_to_unix`, `unix_to_iso`, `scale`, `round`, `fixed`, `add`, `subtract`, `multiply`, `first`, `count` and `sum`. Check the result on a real record with `./bloodline try my-integration record.json`, follow the folder's `README.md`, then `./bloodline run my-integration`.
 
 If the destination wants a key, `to` in `contract.json` says in which header, as in `"auth": "Authorization: Bearer {key}"`. The key stays in the file `key`, never in the contract. It goes only to the address in `to.url`: redirects aren't followed.
+
+For a GraphQL destination `to` also has `mutation`, the whole request, whose variables the rules fill. The result has to be called `bloodline` in it, and `made` has to be there only when the record was made:
+
+```json
+"to": {"app": "path/to/clinic", "type": "schema.graphql:registerPatient", "method": "POST", "url": "http://127.0.0.1:4001/graphql",
+  "mutation": "mutation ($input: RegisterPatientInput!) { bloodline: registerPatient(input: $input) { __typename ... on Patient { made: __typename } ... on EmailInUse { message } } }"}
+```
 
 ### When the apps change
 
@@ -239,10 +248,10 @@ The second is the way back: new items of BigCapital become products of Django-CR
 |---|---|---|
 | The app's own record is offered first, given its name | 2 of 4 | 4 of 4 |
 | Values wrongly called required | 16 | 0 |
-| Endpoint proposed | 0 of 4 | 3 of 4 |
+| Endpoint proposed | 0 of 4 | 4 of 4 |
 | Customers that arrived, run for real | 0 of 5 | 5 of 5, with 15 answers |
 
-The right column isn't blind any more. What is still wrong: Vendure takes customers in by GraphQL, which Bloodline doesn't speak. An order is proposed when the cart is opened, not when it's placed, and its code isn't recognised as the customer's reference. For a variant the first place to send from is one of its tools, not the service that saves it. A customer whose TypeORM transaction was undone was sent all the same.
+The right column isn't blind any more. Vendure takes customers in by GraphQL, which Bloodline has learned since: a customer sent to a running Vendure was created, one with an address already in use was stopped with Vendure's own reason, and one sent while Vendure was off arrived when it was back. The requests made for all 211 mutations of Vendure and all 285 of GitHub's public schema are valid against those schemas. What is still wrong: an order is proposed when the cart is opened, not when it's placed, and its code isn't recognised as the customer's reference. For a variant the first place to send from is one of its tools, not the service that saves it.
 
 `check` was replayed over the last year of the same four apps, with contracts that use every value of 15 types. In 56 comparisons, three or six months apart, it reported 9 breaks among 3,072 values. We looked each of them up in the code: all were real changes, 3 of them renames whose new name it suggested. One change it couldn't follow came out as `?`. This tells how rarely it's wrong when it speaks, not how much it misses.
 
@@ -257,7 +266,8 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 
 ## Limits
 
-- It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST, not in GraphQL.
+- It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST, and mutations in GraphQL schemas.
+- With GraphQL one record becomes one mutation. It can't look a record up first, and a change of a delivered record stops, since the mutation would make a second one. Mutations grouped under another field aren't found. Errors that say `INTERNAL_SERVER_ERROR` or that there were too many requests are tried again; all others, also those without a code, stop the event.
 - Senders made before each integration had a folder of its own share `bloodline-unsent`, so with two of them in one app records meant for one may reach the other. `check` says so, and `./bloodline sender my-integration`, once for each, puts that right. What waited in the shared folder until then goes to whichever looks first.
 - Integrations are told apart by the name in `contract.json`, which `connect` takes from the folder. Two with the same name in one app count as one.
 - It sends a record when it's created. A later state, such as an order that is placed or paid, needs the line put there by hand.
@@ -300,7 +310,7 @@ blood lint
 
 CI runs these and all the demos below. `python demo/test-django.py` connects a small Django app and checks what it sends (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 

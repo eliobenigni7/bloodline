@@ -32,7 +32,7 @@ const PLAN_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"requi
 struct Planned { to: str, from: Vec<str>, steps: Vec<Step>, why: str }
 
 @derive(std.Json)
-struct Way { method: str, path: str }
+struct Way { method: str, path: str, mutation: str = "" }
 
 @derive(std.Json)
 struct Emit { file: str, line: u64, quote: str, record: str, key: str, call: str = "" }
@@ -103,6 +103,9 @@ fn draft_rule(l: Link, d: Leaf, from: Vec<Leaf>) -> Rule {
 
 /// The endpoint that takes in the type, as the code declares it. A path with a variable in it can't be called as it is.
 fn route_for(app: App, spec: str) -> Way {
+    let request = mutation_text(app, spec, [])
+    // Which mutation, the schema says; where it's answered, it doesn't.
+    if !request.is_empty() { return Way { method: "POST", path: "", mutation: request } }
     let name = type_name(spec)
     let found = Way { method: "", path: "" }
     let near: u64 = 0
@@ -192,7 +195,7 @@ fn plan(c: Contract, from: Side, to: Side, base: str, model: str) -> Draft needs
         let d = settle_plan(c, a, p)
         // The reader may miss a prefix added in another file, and only that: any other difference, and the reader's path stays.
         let known = std.text.strip_prefix(c.to.url, base) ?? ""
-        let verb = std.text.upper(p.route.method)
+        let verb = if c.to.mutation.is_empty() { std.text.upper(p.route.method) } else { "POST" }
         if p.route.path.starts_with("/") && is_route(p.route.path) && (verb is "POST" | "PUT" | "PATCH") && (known.is_empty() || p.route.path.ends_with(known)) {
             d.contract.to = End { method: verb, url: "$base${p.route.path}", ..c.to.clone() }
         }
@@ -708,7 +711,8 @@ class OncePerKey:
             await self.app(scope, receive, keep)
             start = parts[0]
             body = b"".join(m.get("body", b"") for m in parts[1:])
-            if 200 <= start["status"] < 300:
+            accept = dict(scope["headers"]).get(b"accept", b"").decode("latin-1")
+            if 200 <= start["status"] < 300 and not is_refused(accept, body):
                 headers = json.dumps([(n.decode("latin-1"), v.decode("latin-1")) for n, v in start.get("headers", [])])
                 self.db.execute("update done set status = ?, headers = ?, body = ? where key = ?", (start["status"], headers, body, key))
             else:
@@ -722,6 +726,25 @@ class OncePerKey:
             self.running.discard(key)
         for message in parts:
             await send(message)
+
+
+def is_refused(accept, body):
+    # A GraphQL server also says no with 200. Bloodline asks for `made`, which is only there when the record is, and for what went wrong.
+    if "graphql" not in accept:
+        return False
+    try:
+        said = json.loads(body)
+    except ValueError:
+        return True
+    data = said.get("data") if isinstance(said, dict) else None
+    if not isinstance(data, dict) or said.get("errors") or "bloodline" not in data:
+        return True
+    made = data["bloodline"]
+    each = made if isinstance(made, list) else [made]
+    return not each or any(
+        x is None or x is False or isinstance(x, dict) and (not x.get("made") or x.get("ok") is False or x.get("refused"))
+        for x in each
+    )
 
 
 async def answer(send, status, text):
@@ -750,7 +773,7 @@ fn guide(d: Draft, from: Side, to: Side, django: bool) -> str {
     } else { out.push(". Give it the id of the record as the key.\n") }
     out.push("   Where another integration's sender has that name already, give this file another one, and import its function under another name.\n")
     out.push("   When a rule in `contract.json` starts to use another value of the record, run `bloodline sender DIR`: it brings this file up to date, here and in the source app.\n")
-    out.push("   If the record can change later, call it again there with the same key. `POST` only creates: for changes, `to` in `contract.json` needs the method `PUT` or `PATCH` and the record's own address, such as `http://host/orders/{reference}`, where `reference` is a value that the rules fill. Until then a change of a delivered record stops, and the window says so.\n")
+    if !c.to.mutation.is_empty() { out.push("   Each record becomes one GraphQL mutation: `mutation` inside `to` has the request, and the rules fill its variables. Only an answer with `made` counts as done; `errors`, `refused` or another type stop the event with what they say. A change of a delivered record stops too, since the mutation would make a second one.\n") } else { out.push("   If the record can change later, call it again there with the same key. `POST` only creates: for changes, `to` in `contract.json` needs the method `PUT` or `PATCH` and the record's own address, such as `http://host/orders/{reference}`, where `reference` is a value that the rules fill. Until then a change of a delivered record stops, and the window says so.\n") }
     if django {
         out.push("4. Copy `once_per_key.py` next to the destination app's settings and put `\"yourproject.once_per_key.OncePerKey\"` first in `MIDDLEWARE`, unless the app recognises repeated requests by itself. It makes a table `bloodline_done` in the app's database.\n")
     } else if is_py(to.place) {
@@ -826,7 +849,7 @@ fn drafted(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> D
     let name = std.path.file_name(dir) ?? "integration"
     let c = Contract {
         name: name.clone(), scope: slug(name), from: End { app: from.root.clone(), type: from.spec.clone() }, fields: move rules
-        to: End { app: to.root.clone(), type: to.spec.clone(), method: way.method.clone(), url: if way.path.is_empty() { "" } else { "$base${way.path}" } }
+        to: End { app: to.root.clone(), type: to.spec.clone(), method: way.method.clone(), url: if way.path.is_empty() { "" } else { "$base${way.path}" }, mutation: way.mutation.clone() }
     }
     if model.is_empty() { Draft { contract: move c } } else { plan(c, from, to, base, model) }
 }

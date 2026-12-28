@@ -436,10 +436,12 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
     let name = short_name(c.to.app)
     let way = Way { method: c.to.method.clone(), path: c.to.url.clone() }
     say("")?
+    let graph = !c.to.mutation.is_empty()
     let ways: Vec<Way> = if way.path.is_empty() { likely_ways(app, c.to.app, c.to.type) } else { [] }
     if ways.len() > 1 { for i in 0..std.num.min(ways.len(), SCREEN) { say("  ${i + 1}  ${ways[i].method} ${ways[i].path}")? } }
     while way.path.is_empty() {
-        let answer = t.ask("Which endpoint of $name takes in a new ${type_name(c.to.type)}? ${if ways.is_empty() { "Such as POST /orders" } else { "Enter for ${ways[0].method} ${ways[0].path}, ${if ways.len() > 1 { "a number, " } else { "" }}or another one" }} >")?
+        let answer = t.ask(if graph { "At which path does $name answer GraphQL? Enter for ${ways[0].path}, ${if ways.len() > 1 { "a number, " } else { "" }}or another one >" } else { "Which endpoint of $name takes in a new ${type_name(c.to.type)}? ${if ways.is_empty() { "Such as POST /orders" } else { "Enter for ${ways[0].method} ${ways[0].path}, ${if ways.len() > 1 { "a number, " } else { "" }}or another one" }} >" })?
+        if graph && answer.starts_with("/") { answer = "POST $answer" }
         let said = answer.split_whitespace()
         let k = if said.is_empty() { 1 } else { std.num.parse_u64(answer) ?? 0 }
         if k > 0 && k <= std.num.min(ways.len(), SCREEN) {
@@ -453,8 +455,19 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
                     break
                 }
             }
-        } else if said.len() == 2 && is_route(said[1]) && said[1].starts_with("/") && std.text.upper(said[0]) is "POST" | "PUT" | "PATCH" { way = Way { method: std.text.upper(said[0]), path: said[1].clone() } }
+        } else if said.len() == 2 && is_route(said[1]) && said[1].starts_with("/") && (std.text.upper(said[0]) == "POST" || !graph && std.text.upper(said[0]) is "PUT" | "PATCH") { way = Way { method: std.text.upper(said[0]), path: said[1].clone() } }
     }
+    // More than one answer sounds like a yes: which of them is one, only a person knows.
+    let yes = if app.mutation(c.to.type) is .Some(m) { app.likely_made(m.0.ty, m.1) } else { [] }
+    while yes.len() > 1 {
+        let said = t.ask("${type_name(c.to.type)} answers ${std.text.join(yes, " or ")}. Which means that the record was made? Enter for ${yes[0]}, or one or more names >")?
+        let chosen: Vec<str> = if said.is_empty() { [yes[0].clone()] } else { said.replace(",", " ").split_whitespace() }
+        if !chosen.all({ x => yes.contains(x) }) { continue }
+        c.to.mutation = mutation_text(app, c.to.type, chosen)
+        break
+    }
+    let (good, bad) = outcomes(c.to.mutation)
+    if !bad.is_empty() { say("  Only the answer ${std.text.join(good, " or ")} counts as made. ${std.text.join(bad, ", ")} ${if bad.len() == 1 { "stops" } else { "stop" }} the record until you look at it.")? }
     let at = base.clone()
     while at.is_empty() {
         let likely = base_of(c.to.app, app)
@@ -546,6 +559,8 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
     if django { guard = django_guard(c.to.app, to_app) }
     django = django && guard is .Some(_)
     if guard is .None { guard = node_guard_near(c.to.app, to_app, side_of(to_app, c.to.app, c.to.type).place) }
+    // A guard put there by an earlier version keeps an answer of GraphQL that says no.
+    if guard is .Some(gs) && gs.is_empty() && !c.to.mutation.is_empty() { guard = .Some(newer_guards(c.to.app, to_app)) }
     let all: Vec<Change> = []
     say("")?
     if send is .Some(xs) { for x in xs { all.push(Change { name: "$source/${x.name}", ..x.clone() }) } }
@@ -601,6 +616,8 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
         } else {
             let a = t.pick("What should $source send to $target?", records(from_app, to_app, ""), { w => records(from_app, to_app, w) })?
             from = side_of(from_app, from_root, a)
+            let how = missing_schema(to_app, to_root)
+            if !how.is_empty() { say("? $target answers GraphQL, but keeps its schema only in its code, so its mutations aren't here. To get them, let it write the schema into a file: $how. Then run the command again.")? }
             let ways = targets(from_app, a, to_app, "")
             let b = if ways.len() == 1 { ways[0].spec.clone() } else { t.pick("What does ${type_name(a)} become in $target?", ways, { w => targets(from_app, a, to_app, w) })? }
             to = goal_of(to_app, to_root, b)

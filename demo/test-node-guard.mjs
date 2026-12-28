@@ -28,6 +28,7 @@ const app = (q, r, made) => {
       '/long': () => { r.writeHead(200, { 'content-type': 'text/csv' }); for (let i = 0; i < 48; i++) r.write(Buffer.alloc(LONG / 48, 'x')); r.end(); },
       '/events': () => { r.writeHead(200, { 'content-type': 'text/event-stream' }).flushHeaders(); r.write('data: 1\n\n'); setTimeout(() => r.end('data: 2\n\n'), 600); },
       '/twice': () => { r.end('one'); if (!r.writableEnded) r.end('never'); r.end('two'); assert.throws(() => r.setHeader('x', 'y')); },
+      '/graphql': () => r.end(sent),
       '/never': () => {},
       '/dies': () => process.exit(1),
     };
@@ -100,6 +101,17 @@ if (process.argv[2] === 'serve') {
     assert.deepEqual([again.status, times('/fails'), keys().length], [201, 2, before + 1]);
     same(again, await send(one, '/fails', 'f1'));
     said('a failure may be tried again, and then its success is kept');
+
+    const ask = { accept: 'application/graphql-response+json, application/json' };
+    for (const [i, { made: yes, answer }] of JSON.parse(readFileSync(join(demo, 'graphql-answers.json'), 'utf8')).entries()) {
+      const was = times('/graphql'), body = JSON.stringify(answer);
+      for (const to of [one, two]) assert.equal((await send(to, '/graphql', `g${i}`, { headers: ask, body })).text, body);
+      assert.equal(times('/graphql') - was, yes ? 1 : 2, body);
+    }
+    const was = times('/graphql');
+    for (const to of [one, two]) await send(to, '/graphql', 'not asked', { body: '{"data":null}' });
+    assert.equal(times('/graphql') - was, 1);
+    said("a GraphQL answer that says no with status 200 may be tried again, one that says yes isn't");
 
     for (const path of ['/gzip', '/pieces', '/empty', '/twice']) { const a = await send(one, path, 'p1'); same(a, await send(two, path, 'p1')); assert.equal(times(path), 1); if (path === '/gzip') assert.match(gunzipSync(a.body).toString(), /^n\d+$/); if (path === '/pieces') assert.equal(a.text, 'abcd'); if (path === '/twice') assert.equal(a.text, 'one'); }
     assert.equal(times('ended'), 1);

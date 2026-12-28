@@ -79,6 +79,18 @@ def check(what, true):
         sys.exit(1)
 
 
+# The rule for GraphQL's answers, which the guard for FastAPI and Starlette has too.
+starlette = {}
+exec((ROOT / "make.blood").read_text().split('ONCE_PY: str = r#"')[1].split('"#')[0], starlette)
+django_guard = {}
+exec("import json\ndef is_refused" + SHOP["shop/once_per_key.py"].split("def is_refused")[1].split("\n\n\ndef find")[0], django_guard)
+for one in json.loads((ROOT / "demo/graphql-answers.json").read_text()):
+    for guard in starlette, django_guard:
+        assert guard["is_refused"]("application/graphql-response+json", json.dumps(one["answer"]).encode()) != one["made"], one
+        assert not guard["is_refused"]("application/json", b"{}")
+check("a GraphQL answer that says no with status 200 isn't kept", True)
+
+
 def post(code, key=None, who=None, **more):
     headers = {"content-type": "application/json", **({"idempotency-key": key} if key else {}), **({"authorization": who} if who else {})}
     request = urllib.request.Request(url, json.dumps({"code": code, **more}).encode(), headers, method="POST")

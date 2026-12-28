@@ -80,7 +80,7 @@ export function oncePerKey(folder: string = process.env["BLOODLINE_KEYS"] || "bl
         if (left) return void unlink(file).catch(() => undefined);
         running.set(file, run);
         if (!timer) timer = setInterval(beat, BEAT).unref();
-        hold(res, (answer) => settle(file, answer));
+        hold(res, (answer) => settle(file, answer, String(req.headers.accept)));
         next();
       },
       (error) => {
@@ -151,14 +151,24 @@ async function put(file: string, text: string, how: "w" | "wx"): Promise<void> {
   }
 }
 
-async function settle(file: string, answer: Answer): Promise<void> {
+async function settle(file: string, answer: Answer, accept: string): Promise<void> {
   try {
-    if (answer.status >= 200 && answer.status < 300) await put(file, `${claim}${JSON.stringify(answer)}\n`, "w");
+    if (answer.status >= 200 && answer.status < 300 && !isRefused(accept, answer)) await put(file, `${claim}${JSON.stringify(answer)}\n`, "w");
     else await unlink(file);
   } catch (error) {
     console.error(`Bloodline: can't note in ${file} that the answer was ${answer.status}:`, error);
   }
   running.delete(file);
+}
+
+// A GraphQL server also says no with 200. Bloodline asks for `made`, which is only there when the record is, and for what went wrong.
+function isRefused(accept: string, answer: Answer): boolean {
+  if (!/graphql/.test(accept)) return false;
+  const said = parsed(Buffer.from(answer.body, "base64").toString());
+  const data = said && said.data;
+  if (!data || (said.errors && said.errors.length > 0) || !("bloodline" in data)) return true;
+  const made: any[] = Array.isArray(data.bloodline) ? data.bloodline : [data.bloodline];
+  return made.length === 0 || made.some((x) => x === null || x === false || (typeof x === "object" && (!x.made || x.ok === false || (x.refused && x.refused.length !== 0))));
 }
 
 function beat(): void {

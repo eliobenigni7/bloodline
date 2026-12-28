@@ -278,6 +278,7 @@ fn heirs(app: App, name: str) -> Vec<str> {
 fn likely_ways(app: App, root: str, spec: str) -> Vec<Way> needs { std.sys.Fs } {
     let sure = route_for(app, spec)
     if !sure.path.is_empty() { return [sure] }
+    if !sure.mutation.is_empty() { return graph_ways(app, root, spec) }
     let name = type_name(spec)
     let s = Shelf { root: root.clone(), files: [f.clone() for f in app.files if !"/$f".contains("/test") && !f.contains("e2e")], read: Map.new() }
     let out: Vec<Way> = []

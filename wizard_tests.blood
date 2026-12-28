@@ -262,3 +262,21 @@ test "a person can point at the line that sends" {
 
 /// A contract without rules, for what only needs to know where Bloodline listens.
 fn port_only() -> Contract { Contract { name: "x", from: End { app: "", type: "" }, to: End { app: "", type: "" }, fields: [] } }
+
+test "a mutation is made with the values, and its path is asked for" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/shop/src")?
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.write_text("/shop/src/sales.ts", SHOP_TS)?
+        std.sys.write_text("/desk/schema.graphql", "type Mutation { addSale(input: SaleInput!): Out! }\ninput SaleInput { code: String!, email: String! }\nunion Out = Filed | Queued | Refusal\ntype Filed { id: ID! }\ntype Queued { id: ID! }\ntype Refusal { message: String! }\n")?
+        typed(["", "", "/api", "Nope", "Queued", "", "", "", "n"])
+        assert guided(("/shop", "/desk"), "/link", Options { })? == ""
+        let c = load("/link")?
+        assert c.to.type == "schema.graphql:addSale" && c.to.method == "POST" && c.to.url.ends_with("/api")
+        assert outcomes(c.to.mutation).0 == ["Queued"]
+        assert words_for("input.code")? == "ok code" && words_for("input.email")? == "ok email"
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("At which path does desk answer GraphQL? Enter for /graphql, or another one")
+        assert out.contains("Filed or Queued. Which means that the record was made?") && out.contains("Only the answer Queued counts as made. Filed, Refusal stop the record")
+    }
+}

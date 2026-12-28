@@ -1,0 +1,144 @@
+namespace bloodline
+
+const SHOP_GRAPHQL: str = """
+"What a clerk may do."
+type Mutation {
+  "Takes in a customer."
+  createCustomer(input: CreateCustomerInput!, "Leave it out for an invitation." password: String): CreateCustomerResult!
+  openTab(input: OpenTabInput!): OpenTabPayload
+  addNote(text: String!, stars: Int = 3 @deprecated(reason: "no")): Boolean!
+  place(lines: [LineInput!]!): Placed!
+  # nothing to send
+  logout: Boolean!
+}
+extend type Mutation { ship(id: ID!): Placed! }
+
+input CreateCustomerInput {
+  title: String
+  "As on the letter."
+  firstName: String!
+  born: DateTime
+  group: Group!
+  address: AddressInput
+}
+input AddressInput { street: String!, floor: Int }
+input LineInput { sku: ID!  qty: Int! }
+input OpenTabInput { name: String!, clientMutationId: String }
+extend input AddressInput { zip: String! }
+enum Group { RETAIL TRADE @deprecated }
+
+interface ErrorResult { message: String! }
+type EmailInUse implements ErrorResult { message: String! }
+type Taken { message: String! at: DateTime }
+type Customer implements Node & Dated @key(fields: "id") { id: ID!, name(short: Boolean = true): String! }
+union CreateCustomerResult = | Customer | EmailInUse | Taken
+
+type OpenTabPayload { tab: Customer, userErrors: [UserError!]!, success: Boolean! }
+type UserError { field: [String!], message: String!, more: Customer }
+
+interface Placed { id: ID! }
+type Paid implements Placed { id: ID! }
+type Waiting implements Placed { id: ID! }
+"""
+
+fn graph_app(files: Vec<(str, str)>) -> App {
+    let app = App.new()
+    for f in files { if f.0.ends_with(".ts") { read_ts(mut app, f.1, f.0) } else { read_graph(mut app, f.1, f.0, 1) } }
+    app.settle()
+    app.settle_graph()
+    app
+}
+
+fn takes_in(app: App, spec: str) -> str { std.text.join([("${l.path} ${l.sort}${if l.optional { "?" } else { "" }}").replace("Sort.", "") for l in leaves(app, spec)], "; ") }
+
+test "a mutation is a type whose fields are its arguments" {
+    let app = graph_app([("shop.graphql", SHOP_GRAPHQL)])
+    assert takes_in(app, "shop.graphql:createCustomer") == "input.title Text?; input.firstName Text; input.born Moment?; input.group Choice; input.address.street Text?; input.address.floor Number?; input.address.zip Text?; password Text?"
+    assert takes_in(app, "shop.graphql:openTab") == "input.name Text"
+    assert takes_in(app, "shop.graphql:addNote") == "text Text; stars Number?"
+    assert takes_in(app, "shop.graphql:place") == "lines[].sku Text; lines[].qty Number"
+    assert takes_in(app, "shop.graphql:ship") == "id Text"
+    assert app.mutation("shop.graphql:logout") is .None && app.mutation("shop.graphql:createCustomer") is .Some(_)
+}
+
+test "the request asks for what tells whether the record was made" {
+    let app = graph_app([("shop.graphql", SHOP_GRAPHQL)])
+    let made = mutation_text(app, "shop.graphql:createCustomer", [])
+    assert made == "mutation (\u{24}input: CreateCustomerInput!, \u{24}password: String) { bloodline: createCustomer(input: \u{24}input, password: \u{24}password) { __typename ... on Customer { made: __typename } ... on EmailInUse { message } ... on Taken { message } } }"
+    assert outcomes(made).0 == ["Customer"] && outcomes(made).1 == ["EmailInUse", "Taken"]
+    assert mutation_text(app, "shop.graphql:openTab", []) == "mutation (\u{24}input: OpenTabInput!) { bloodline: openTab(input: \u{24}input) { made: __typename refused: userErrors { field message } ok: success } }"
+    assert mutation_text(app, "shop.graphql:addNote", []) == "mutation (\u{24}text: String!, \u{24}stars: Int) { bloodline: addNote(text: \u{24}text, stars: \u{24}stars) }"
+    assert mutation_text(app, "shop.graphql:Customer", []).is_empty()
+}
+
+test "where two answers sound like a yes, only those chosen count" {
+    let app = graph_app([("shop.graphql", SHOP_GRAPHQL)])
+    let spec = "shop.graphql:place"
+    assert app.likely_made("Placed!", "shop.graphql") == ["Paid", "Waiting"]
+    assert outcomes(mutation_text(app, spec, [])).0 == ["Paid"] && outcomes(mutation_text(app, spec, [])).1 == ["Waiting"]
+    assert outcomes(mutation_text(app, spec, ["Paid", "Waiting"])).0 == ["Paid", "Waiting"]
+}
+
+test "a schema inside TypeScript, and a type of the code with the same name" {
+    let code = "export class CustomerInput { nick: string }\nexport const typeDefs = gql`\n  input CustomerInput { name: String! }\n  \u{24}{more}\n  type Mutation { addCustomer(input: CustomerInput!): ID }\n`;\nconst ask = gql`mutation Go(\u{24}a: ID!) { addCustomer(input: \u{24}a) { id } }`;\n"
+    let app = graph_app([("schema.ts", code)])
+    assert takes_in(app, "schema.ts:addCustomer") == "input.name Text"
+    assert app.mutation("schema.ts:addCustomer") is .Some(m) && m.0.line == 5
+    assert app.graph.len() == 2
+}
+
+test "unfinished schemas do no harm" {
+    for i in 0..SHOP_GRAPHQL.len() {
+        let app = graph_app([("shop.graphql", SHOP_GRAPHQL[0..i].clone())])
+        assert app.graph.len() < 30
+    }
+}
+
+test "where GraphQL is answered is only suggested" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g/schema/admin-api")?
+        std.sys.write_text("/g/schema/admin-api/a.graphql", "type Mutation { add(a: ID!): ID }")?
+        std.sys.write_text("/g/config.ts", "export const config = { adminApiPath: 'admin-api', other: '/v1/graphql' };\n")?
+        assert first_way("/g", "schema/admin-api/a.graphql:add")? == "POST /admin-api, POST /v1/graphql, POST /graphql"
+        assert missing_schema(read_app("/g")?, "/g").is_empty()
+        std.sys.Fs.make_dir_all("/n")?
+        std.sys.write_text("/n/a.resolver.ts", "import { Mutation } from '@nestjs/graphql';\nclass R { @Mutation(() => ID) add() {} }\n")?
+        assert missing_schema(read_app("/n")?, "/n").contains("autoSchemaFile")
+    }
+}
+
+test "what counts as made is the same here as in the guards" {
+    // The guards against repeats go through the same list, in demo/test-node-guard.mjs and demo/test-django-guard.py.
+    provide { std.sys.SystemFs } {
+        let all = std.json.Value.parse(std.sys.Fs.read_text("demo/graphql-answers.json")?)?
+        assert all.len() > 20
+        for i in 0..all.len() {
+            let .Some(one) = all.at_view(i) else { continue }
+            let .Some(answer) = one.get_view("answer") else { continue }
+            let made = one.get_view("made") is .Some(m) && m.as_bool() == .Some(true)
+            assert is_refused(answer.to_owned()) == !made
+            let r = answered_graph(200, std.bytes.of_str(answer.encode()))
+            assert (r.counts == 0) == made
+            if one.get_view("says") is .Some(s) { assert r.why.starts_with("the destination refused it: ${s.as_str() ?? ""}") }
+        }
+    }
+}
+
+fn counted(code: str) -> u16 { answered_graph(200, std.bytes.of_str("{\"errors\":[{\"message\":\"x\",\"extensions\":{\"code\":\"$code\"}}]}")).counts }
+
+test "what isn't the record's fault is tried again" {
+    assert counted("INTERNAL_SERVER_ERROR") == 500 && counted("THROTTLED") == 429 && counted("BAD_USER_INPUT") == 422 && counted("") == 422
+    assert answered_graph(400, std.bytes.of_str("{\"errors\":[{\"message\":\"x\"}]}")).counts == 0
+}
+
+test "problems of a contract with a mutation" {
+    let c = deal([rule("input.name", "a", []), rule("inputs", "b", [])])
+    c.to.method = "POST"
+    c.to.mutation = "mutation (\u{24}input: In!, \u{24}inputs: ID) { bloodline: add(input: \u{24}input, inputs: \u{24}inputs) }"
+    assert problems(c).is_empty()
+    c.to.mutation = c.to.mutation.replace("\u{24}input:", "\u{24}in:").replace("\u{24}input,", "\u{24}in,")
+    assert problems(c) == ["to.mutation has no variable \u{24}input, which a rule fills"]
+    c.to.method = "PUT"
+    c.to.mutation = "{ a(b: \u{24}input, c: \u{24}inputs) }"
+    assert problems(c).len() == 2
+}

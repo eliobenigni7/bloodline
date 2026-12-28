@@ -12,6 +12,7 @@ pub struct Field { name: str, ty: str, file: str, line: u64, doc: str = "", opti
 /// `locked` and `eased` name the inherited fields that it only shows, or that may be left out; `is_shown` and `is_eased` say so of every
 /// field that holds this type.
 /// `params` are its type parameters, or those of the function that `makes` a schema.
+/// `graph` is one of a GraphQL schema, and `mutation` stands for the arguments of one.
 pub struct Decl {
     name: str
     file: str
@@ -30,6 +31,8 @@ pub struct Decl {
     eased: Vec<str> = []
     is_shown: bool = false
     is_eased: bool = false
+    graph: bool = false
+    mutation: bool = false
 }
 
 pub struct Route { verb: str, path: str, file: str, line: u64 }
@@ -49,6 +52,8 @@ pub struct App {
     files: Vec<str> = []
     calls: Vec<Decl> = []
     roots: Map<str, u64>
+    graph: Vec<GraphType> = []
+    graph_roots: Vec<str> = []
 }
 
 pub fn App.new() -> App { App { decls: [], routes: [], by_name: Map.new(), imports: Map.new(), roots: Map.new() } }
@@ -947,6 +952,7 @@ pub fn read_ts(mut app: App, src: str, file: str) {
     let route = app.routes.len() > routes || file.contains("/api/")
     for part in ["route", "controller", "middleware"] { if std.text.lower(file).contains(part) { route = true } }
     if route { ts_uses(mut c, mut app) }
+    ts_graphs(c, mut app)
 }
 
 /// Finds which types a route file takes in and gives back.
@@ -1667,7 +1673,8 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
             } else if e.kind == .File {
                 let ts = e.name.ends_with(".ts") || e.name.ends_with(".tsx") || e.name.ends_with(".mts")
                 let py = e.name.ends_with(".py")
-                if ts || py || e.name.ends_with(".prisma") {
+                let graph = e.name.ends_with(".graphql") || e.name.ends_with(".graphqls") || e.name.ends_with(".gql")
+                if ts || py || graph || e.name.ends_with(".prisma") {
                     // A file that isn't UTF-8 has no declarations we can read.
                     let size = if (try std.sys.Fs.stat("$root/$rel")) is .Ok(x) { x.len } else { 0 }
                     let src = if size > MAX_SOURCE { "" } else { std.bytes.to_str(std.sys.Fs.read("$root/$rel") ?? []) ?? "" }
@@ -1675,12 +1682,13 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
                     if ts { read_ts(mut app, src, rel) } else if py {
                         read_py(mut app, src, rel)
                         for m in modules_in(src) { modules.push((rel.clone(), m.clone())) }
-                    } else { read_prisma(mut app, src, rel) }
+                    } else if graph { read_graph(mut app, src, rel, 1) } else { read_prisma(mut app, src, rel) }
                 }
             }
         }
     }
     app.settle()
+    app.settle_graph()
     app.find_roots(modules)
     (move app, left == 0)
 }

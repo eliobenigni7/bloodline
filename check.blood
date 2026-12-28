@@ -245,6 +245,10 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.
         let s = goal(if to.is_empty() { c.to.app } else { to }, c.to.type)?
         if s.leaves.is_empty() { return not_found(s) }
         f.add(check_to(c, was_to, s.leaves))
+        if !c.to.mutation.is_empty() {
+            let now = mutation_text(read_app(if to.is_empty() { c.to.app } else { to })?, c.to.type, outcomes(c.to.mutation).0)
+            if !now.is_empty() && now != c.to.mutation { f.unsure.push("to.mutation isn't what the schema asks for any more, which would be: $now") }
+        }
         now_to = s.leaves.clone()
     }
     for b in f.breaks { say("! $b")? }
