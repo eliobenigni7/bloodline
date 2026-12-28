@@ -7,7 +7,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio
 const DEFAULT_BASE: str = "http://127.0.0.1:8000"
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [MODEL]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [MODEL]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [MODEL]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR RECORD.json\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline run DIR | status DIR | retry DIR\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets your own Claude Code read both apps (it costs money; MODEL is $DEFAULT_MODEL unless you name one)")
+    std.sys.Stdio.eprintln("usage: bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [MODEL]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [MODEL]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [MODEL]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR RECORD.json\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP]\n       bloodline run DIR | status DIR | retry DIR\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets your own Claude Code read both apps (it costs money; MODEL is $DEFAULT_MODEL unless you name one)")
     2
 }
 
@@ -156,6 +156,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
             try_out(a[1], a[2])?
         } else if a.len() >= 2 && a[0] == "check" {
             check_command(a)?
+        } else if a.len() >= 2 && a[0] == "sender" {
+            sender_command(a)?
         } else if a.len() == 2 && a[0] == "run" {
             provide { std.tasks.PoolTasks } { serve(a[1]) }
         } else if a.len() == 2 && a[0] == "status" {

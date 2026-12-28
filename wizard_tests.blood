@@ -83,7 +83,9 @@ test "two folders and a few answers make an integration that can run" {
         assert shop.split("sendToBloodline(").len() == 2
         let depot = std.sys.Fs.read("/depot/main.py")?.to_str()?
         assert depot.contains("from once_per_key import OncePerKey\nfrom typing") && depot.contains("app = FastAPI()\napp.add_middleware(OncePerKey)\n")
-        assert std.sys.Fs.exists("/shop/src/send-to-bloodline.ts")? && std.sys.Fs.exists("/depot/once_per_key.py")?
+        // The answers decide what goes out: not the id, which no rule uses.
+        assert std.sys.Fs.read("/shop/src/send-to-bloodline.ts")?.to_str()?.contains(r#"const used = {"code":true,"speed":true,"totalCents":true,"paidAt":true,"email":true};"#)
+        assert std.sys.Fs.read("/link/send-to-bloodline.ts")? == std.sys.Fs.read("/shop/src/send-to-bloodline.ts")? && std.sys.Fs.exists("/depot/once_per_key.py")?
         // A second time there's nothing left to ask or to write.
         typed(["n"])
         assert guided(("/shop", "/depot"), "/link", Options { })? == ""
@@ -135,18 +137,18 @@ test "code whose form isn't clear is left alone" {
         let tries: Vec<(str, u64)> = [("import a from 'a';\nif (x)\n  save(o);\n", 3), ("import a from 'a';\nif (x) {\n  y();\n}\n", 4), ("import a from 'a';\nconst x = [\n  1,\n  f(() => {\n  })];g();\n", 3), ("save(o);\n", 1), ("import a from 'a';\nsave(o)\n", 2), ("import a from 'a';\n", 9)]
         for t in tries {
             std.sys.write_text("/a/x.ts", t.0)?
-            assert sending(read_app("/a")?, "/a", emit_at(t.1), 8787) is .None
+            assert sending(read_app("/a")?, "/a", emit_at(t.1), port_only()) is .None
         }
         // Outside an async function there's nothing to wait with, and a failure must not take the app down.
         std.sys.write_text("/a/x.ts", "import a from \"./a\";\r\nfunction f() {\r\n  if (y) {\r\n    save(o);\r\n  }\r\n}\r\n")?
-        let done = sending(read_app("/a")?, "/a", emit_at(4), 8787) ?? []
+        let done = sending(read_app("/a")?, "/a", emit_at(4), port_only()) ?? []
         assert done.len() == 2 && done[1].new == "import { sendToBloodline } from \"./send-to-bloodline\";\r\nimport a from \"./a\";\r\nfunction f() {\r\n  if (y) {\r\n    save(o);\r\n    sendToBloodline(o, String(o.id)).catch(console.error);\r\n  }\r\n}\r\n"
         // Someone else's file with our name stays, and so does all the rest.
         std.sys.write_text("/a/send-to-bloodline.ts", "mine")?
-        assert sending(read_app("/a")?, "/a", emit_at(4), 8787) is .None
+        assert sending(read_app("/a")?, "/a", emit_at(4), port_only()) is .None
         // In a package the import is written as the others are.
         std.sys.write_text("/a/pkg/api/x.py", "\"\"\"Orders.\nimport nothing here\n\"\"\"\nfrom __future__ import annotations\nfrom pkg.models import Order\n\ndef add(o):\n    save(o)\n    return o\n")?
-        let py = sending(read_app("/a")?, "/a", [Site { emit: Emit { file: "pkg/api/x.py", line: 9, quote: "return o", record: "o", key: "o.id" } }], 8787) ?? []
+        let py = sending(read_app("/a")?, "/a", [Site { emit: Emit { file: "pkg/api/x.py", line: 9, quote: "return o", record: "o", key: "o.id" } }], port_only()) ?? []
         assert py.len() == 2 && py[1].added == [(5, "from pkg.api.send_to_bloodline import send_to_bloodline"), (10, "    send_to_bloodline(o, str(o.id))")]
         assert py[1].new.contains("    save(o)\n    send_to_bloodline(o, str(o.id))\n    return o\n")
     }
@@ -257,3 +259,6 @@ test "a person can point at the line that sends" {
         assert std.sys.Fs.read("/shop/src/sales.ts")?.to_str()?.contains("  await save(sale);\n  await sendToBloodline(sale, String(sale.id));\n")
     }
 }
+
+/// A contract without rules, for what only needs to know where Bloodline listens.
+fn port_only() -> Contract { Contract { name: "x", from: End { app: "", type: "" }, to: End { app: "", type: "" }, fields: [] } }

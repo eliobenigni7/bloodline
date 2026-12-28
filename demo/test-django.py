@@ -139,7 +139,10 @@ with tempfile.TemporaryDirectory() as dir:
             file = root / line.split("  (new file)")[0].strip()
             if "(new file)" in line:
                 sender = (root / "link/send_to_bloodline.py").read_text()
-                file.write_text(sender.replace("127.0.0.1:8787", f"127.0.0.1:{listener.server_port}"))
+                # As if the rules used the tags and the total too: what a transaction adds later shows in them.
+                used = {**json.loads(sender.split("json.loads(r'")[1].split("')")[0]), "total": True, "tags": True}
+                before, after = sender.split("json.loads(r'")[0], sender.split("json.loads(r'")[1].split("')", 1)[1]
+                file.write_text(f"{before}json.loads(r'{json.dumps(used)}'){after}".replace("127.0.0.1:8787", f"127.0.0.1:{listener.server_port}"))
         elif line.startswith("  ") and not line.startswith("    "):
             file = None
         elif file and " + " in f"{line} ":
@@ -166,7 +169,9 @@ with tempfile.TemporaryDirectory() as dir:
 
     made = web.post("/api/orders/", {"code": "A1", "total": "12.50"}, content_type="application/json")
     wait_for(1)
-    check("an order that the framework saves by itself is sent as its serializer gives it", made.status_code == 201 and came == {made.json()["id"]: [made.json()]})
+    # The rules decide which of its values go: the id is only the key here.
+    whole = made.json()
+    check("an order that the framework saves by itself is sent as its serializer gives it", made.status_code == 201 and "id" not in used and came == {whole["id"]: [{k: v for k, v in whole.items() if k in used}]})
 
     done = web.post("/checkout/", {"code": "A2", "total": "3.10"}, content_type="application/json")
     wait_for(2)

@@ -519,7 +519,7 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
             let k = std.text.rfind(two[0], ":") ?? 0
             if two.len() == 2 && k > 0 && is_expr(two[1]) && from_app.files.contains(two[0][0..k]) {
                 if pointed(from_app, from, (two[0][0..k].clone(), std.num.parse_u64(two[0][k + 1..two[0].len()]) ?? 0), two[1]) is .Some(s) {
-                    if sending(from_app, c.from.app, [s.clone()], c.port) is .Some(_) {
+                    if sending(from_app, c.from.app, [s.clone()], c) is .Some(_) {
                         at = [s.clone()]
                         break
                     }
@@ -536,7 +536,7 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         at[i] = with_related(from_app, with_relations(from_app, from, at[i], gone), c, gone)
         for w in gone { if !at[i].lines.any({ l => (l.contains("fetchGraph(") || l.contains(" include: { ")) && l.contains(w) }) && !lost.contains(w) { lost.push(w.clone()) } }
     }
-    if !at.is_empty() { send = sending(from_app, c.from.app, at, c.port) }
+    if !at.is_empty() { send = sending(from_app, c.from.app, at, c) }
     if send is .Some(_) {
         for s in at { if !s.note.is_empty() || !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line}: ${if s.bad.is_empty() { s.note } else { s.bad }}")? } }
         if !lost.is_empty() { say("? What is saved there may lack ${std.text.join(lost, ", ")}, which $name has and the rules use: check, or add it to the record.")? }
@@ -552,17 +552,7 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
     if guard is .Some(xs) { for x in xs { all.push(Change { name: "$target/${x.name}", ..x.clone() }) } }
     if !all.is_empty() {
         say("To connect them, these lines go into your apps, and nothing else:")?
-        for x in all {
-            say("  ${x.name}${if x.old is .None { "  (new file)" } else { "" }}")?
-            let shown: u64 = 0
-            for l in x.added {
-                while shown < x.gone.len() && x.gone[shown].0 <= l.0 {
-                    say("    ${x.gone[shown].0} - ${x.gone[shown].1}")?
-                    shown += 1
-                }
-                say("    ${l.0} + ${l.1}")?
-            }
-        }
+        for x in all { x.show()? }
         if django && all.any({ x => x.name.ends_with("once_per_key.py") }) { say("The guard against repeats makes a table bloodline_done in the database of $target, at the first request from Bloodline.")? }
         if !t.yes("Write them?", true)? {
             say("Left as they are. The README.md of the integration says what goes where.")?
@@ -641,6 +631,9 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
         }
         if c.fields.any({ r => r.status == "confirm" || r.required && r.status != "ok" }) { t.rules(dir, mut c, p, !by.is_empty())? }
         if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? }
+        // The answers decide what the source app sends.
+        let own = sender(is_py(p.from.place), c)
+        std.sys.write_text("$dir/${own.0}", own.1)?
         let ready = t.install(c, from_app, to_app, p.from, spot)?
         say("")?
         let wrong = problems(c)

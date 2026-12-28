@@ -11,7 +11,7 @@ fn added(files: Vec<(str, str)>, spec: str) -> Vec<str> needs { std.sys.Fs } fai
     let out: Vec<str> = []
     let sites = places(app, from)
     for s in sites { if !s.bad.is_empty() { out.push("BAD ${s.bad}") } }
-    for c in sending(app, "/s", [s.clone() for s in sites if s.bad.is_empty()], 8787) ?? [] {
+    for c in sending(app, "/s", [s.clone() for s in sites if s.bad.is_empty()], port_only()) ?? [] {
         for l in c.gone { out.push("-${l.0}${l.1}") }
         for l in c.added { if !l.1.contains("import") || l.1.starts_with(" ") { out.push("${l.0}${l.1}") } }
     }
@@ -354,7 +354,7 @@ test "relations of an Objection model are read along with the record" {
         let read = with_relations(app, from, site, lost)
         assert read.lines == ["  await sendToBloodline(", "    order.$$clone().$$fetchGraph('buyer', { transaction: trx }),", "    String(order.id),", "    trx,", "  );"]
         // Written once, it's found again.
-        let more = sending(app, "/r", [read.clone()], 8787) ?? []
+        let more = sending(app, "/r", [read.clone()], port_only()) ?? []
         for m in more { if m.path.ends_with("orders.service.ts") { std.sys.write_text("/r/src/orders.service.ts", m.new)? } }
         assert std.sys.Fs.read("/r/src/orders.service.ts")?.to_str()?.split("sendToBloodline(").len() == 2
         let k = Code.new(std.sys.Fs.read("/r/src/orders.service.ts")?.to_str()?, "src/orders.service.ts")

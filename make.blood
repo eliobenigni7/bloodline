@@ -228,9 +228,14 @@ const SEND_TS: str = r#"/* eslint-disable */
 // The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 // after a restart. Two processes of the same app can share the folder.
 // Call it again with the same key whenever the record changes.
+// Bloodline integration: %NAME%
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+
+// The values that its rules use. Nothing else of a record leaves the app, or is written down: after a rule starts to use another
+// value, `bloodline sender` brings this up to date.
+const used = %USED%;
 
 const folder = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
 let sending = false;
@@ -248,7 +253,8 @@ export async function sendToBloodline(record: unknown, key: string, trx?: unknow
   const version = (last = Math.max(Date.now() * 1000, last + 1));
   const kept = stays(trx);
   try {
-    const text = JSON.stringify({ key, version, record: await record }, plain());
+    const all = JSON.stringify(await record, plain());
+    const text = JSON.stringify({ key, version, used, record: only(all === undefined ? null : JSON.parse(all), used) });
     // People's data doesn't belong in version control.
     if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
     const file = join(folder, `${version}-${randomUUID()}`);
@@ -272,6 +278,14 @@ export async function sendToBloodline(record: unknown, key: string, trx?: unknow
     // The record is saved already, so the app goes on: its own work must not fail for this.
     console.error(`Bloodline couldn't keep ${key}, so it was NOT sent`, error);
   }
+}
+
+// The part of a value that `form` names. What isn't what the rules take it for stays wrong, so that Bloodline says so.
+function only(value: any, form: any): unknown {
+  if (form === true || value === null) return value;
+  if (Array.isArray(form)) return Array.isArray(value) ? value.map((item) => only(item, form[0])) : {};
+  if (typeof value !== "object" || Array.isArray(value)) return null;
+  return Object.fromEntries(Object.keys(form).filter((name) => Object.prototype.hasOwnProperty.call(value, name)).map((name) => [name, only(value[name], form[name])]));
 }
 
 // What JSON can't hold as it is: the large and the exact numbers of a database become a number, or text where a number would lose
@@ -402,10 +416,11 @@ async function sendWaiting(): Promise<void> {
       for (const name of (await readdir(folder).catch(() => [])).sort()) {
         if (!/\.(event|json)$/.test(name)) continue;
         const file = join(folder, name);
-        const { key, version = 0, record } = JSON.parse(await readFile(file, "utf8"));
+        const { key, version = 0, used, record } = JSON.parse(await readFile(file, "utf8"));
+        const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:%PORT%/events", {
           method: "POST",
-          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version) },
+          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
           body: JSON.stringify(record),
           signal: AbortSignal.timeout(5000),
         });
@@ -434,6 +449,7 @@ const SEND_PY: str = r#"# Hands a record to Bloodline, which delivers it. Made b
 # The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 # after a restart. Two processes of the same app can share the folder.
 # Call it again with the same key whenever the record changes.
+# Bloodline integration: %NAME%
 import json
 import logging
 import os
@@ -443,6 +459,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+# The values that its rules use. Nothing else of a record leaves the app, or is written down: after a rule starts to use another
+# value, `bloodline sender` brings this up to date.
+_used = json.loads(r'%USED%')
 
 FOLDER = os.environ.get("BLOODLINE_UNSENT", "bloodline-unsent")
 _wake = threading.Event()
@@ -487,6 +507,15 @@ def _keep_later(record, key, serializer, context):
     transaction.on_commit(read, using=record._state.db)
 
 
+def _only(value, form):
+    # The part of a value that `form` names. What isn't what the rules take it for stays wrong, so that Bloodline says so.
+    if form is True or value is None:
+        return value
+    if isinstance(form, list):
+        return [_only(item, form[0]) for item in value] if isinstance(value, (list, tuple)) else {}
+    return {name: _only(value[name], form[name]) for name in form if name in value} if isinstance(value, dict) else None
+
+
 def _keep(record, key):
     global _last
     with _lock:
@@ -500,7 +529,7 @@ def _keep(record, key):
     file = os.path.join(FOLDER, f"{version}-{uuid.uuid4()}")
     part = f"{file}.part"
     with open(part, "w", encoding="utf-8") as out:
-        json.dump({"key": str(key), "version": version, "record": record}, out)
+        json.dump({"key": str(key), "version": version, "used": _used, "record": _only(record, _used)}, out)
         out.flush()
         os.fsync(out.fileno())
     os.replace(part, f"{file}.event")
@@ -514,6 +543,7 @@ def _send_waiting():
         file = os.path.join(FOLDER, name)
         with open(file, encoding="utf-8") as text:
             event = json.load(text)
+        sent = json.dumps(event.get("used") or None, separators=(",", ":"))
         request = urllib.request.Request(
             "http://127.0.0.1:%PORT%/events",
             data=json.dumps(event["record"]).encode(),
@@ -521,6 +551,7 @@ def _send_waiting():
                 "content-type": "application/json",
                 "idempotency-key": urllib.parse.quote(event["key"], safe=""),
                 "bloodline-version": str(event.get("version", 0)),
+                **({"bloodline-used": sent} if event.get("used") and len(sent) < 6000 else {}),
             },
             method="POST",
         )
@@ -629,13 +660,14 @@ fn guide(d: Draft, from: Side, to: Side, django: bool) -> str {
         out.push("   No rule can make these, and the destination requires them: ${std.text.join(lost, ", ")}. `why` says what is missing. Compute them in the source app, add them to the record you send, and name them there in `from`, with status `ok`.\n")
     }
     out.push("2. See what a real record becomes, without sending it: `bloodline try DIR record.json`.\n")
-    out.push("3. Copy `${if py { "send_to_bloodline.py" } else { "send-to-bloodline.ts" }}` into the source app and call it where the record is complete. It writes the record to the folder `bloodline-unsent` and returns; what waits there is sent even after a restart")
+    out.push("3. Copy `${if py { "send_to_bloodline.py" } else { "send-to-bloodline.ts" }}` into the source app and call it where the record is complete. It writes the values that the rules use to the folder `bloodline-unsent` and returns; what waits there is sent even after a restart")
     if d.spot is .Some(s) {
         let line = if !s.call.is_empty() { "       ${s.call}\n" } else { "       ${if py { "" } else { "await " }}$call(${s.record}, ${if py { "str(${s.key})" } else { "String(${s.key})" }})${if py { "" } else { ";" }}\n" }
         let there = "       ${clean(s.quote, 300)}\n"
         // Nothing runs after a `return`.
         out.push(". The place looks like ${s.file}:${s.line}. Check that the record is already saved there:\n\n${if s.quote.trim().starts_with("return") { "$line$there" } else { "$there$line" }}\n")
     } else { out.push(". Give it the id of the record as the key.\n") }
+    out.push("   When a rule in `contract.json` starts to use another value of the record, run `bloodline sender DIR`: it brings this file up to date, here and in the source app.\n")
     out.push("   If the record can change later, call it again there with the same key. `POST` only creates: for changes, `to` in `contract.json` needs the method `PUT` or `PATCH` and the record's own address, such as `http://host/orders/{reference}`, where `reference` is a value that the rules fill. Until then a change of a delivered record stops, and the window says so.\n")
     if django {
         out.push("4. Copy `once_per_key.py` next to the destination app's settings and put `\"yourproject.once_per_key.OncePerKey\"` first in `MIDDLEWARE`, unless the app recognises repeated requests by itself. It makes a table `bloodline_done` in the app's database.\n")
@@ -702,17 +734,12 @@ fn drafted(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> D
     if model.is_empty() { Draft { contract: move c } } else { plan(c, from, to, base, model) }
 }
 
-/// What the source app sends with: the name of the file, and what is in it.
-fn sender(py: bool, port: u16) -> (str, str) {
-    if py { ("send_to_bloodline.py", SEND_PY.replace("%PORT%", "$port")) } else { ("send-to-bloodline.ts", SEND_TS.replace("%PORT%", "$port")) }
-}
-
 /// Everything that the folder of an integration holds.
 fn write_folder(dir: str, d: Draft, from: Side, to: Side) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     std.sys.Fs.make_dir_all(dir)?
     write_contract(dir, d.contract)?
     write_shapes(dir, from.leaves, to.leaves)?
-    let send = sender(is_py(from.place), d.contract.port)
+    let send = sender(is_py(from.place), d.contract)
     std.sys.write_text("$dir/${send.0}", send.1)?
     // The key to the destination and people's data don't belong in version control.
     std.sys.write_text("$dir/.gitignore", "key\nevents.db*\n*.lock\n")?

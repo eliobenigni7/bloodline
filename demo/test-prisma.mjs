@@ -26,7 +26,7 @@ async function run(folder, version) {
   });
   await new Promise((r) => bloodline.listen(0, '127.0.0.1', r));
   const sender = join(folder, 'send-to-bloodline.ts'), code = readFileSync(sender, 'utf8');
-  writeFileSync(sender, code.replace('%PORT%', String(bloodline.address().port)));
+  writeFileSync(sender, code.replace('%PORT%', String(bloodline.address().port)).replace('%USED%', '{"id":true,"name":true,"total":true,"stock":true}'));
   process.env.BLOODLINE_UNSENT = join(folder, 'unsent');
   const { sendToBloodline } = await import(pathToFileURL(sender).href);
 

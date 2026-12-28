@@ -130,7 +130,7 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 | File | What it's for |
 |---|---|
 | `contract.json` | The rules, one for each value of the destination |
-| `send-to-bloodline.ts` or `send_to_bloodline.py` | The sender for the source app |
+| `send-to-bloodline.ts` or `send_to_bloodline.py` | The sender for the source app, with the list of the values that it lets out |
 | `once_per_key.py` or `once-per-key.ts` | A guard against duplicates for the destination |
 | `README.md` | Where each piece goes, for when you'd rather do it by hand |
 | `key` | The destination's key, if it wants one. You write it, and git leaves it out |
@@ -145,6 +145,8 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 | All | A function such as `createOrder` that says in its signature that it gives back an `Order` |
 
 With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Prisma, Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along, with Prisma only the values that the rules use. Prisma doesn't say when a transaction ends, so the file listens inside it: that works with versions 4 to 7, and a version where it no longer does is in the app's log. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
+
+**What leaves the app.** Only the values that the rules use, those that wait for your yes included. The sender drops the rest before it writes anything, so a password's hash that was loaded with a customer stays where it is. The list is the line `const used = ..` of the file. When you let a rule in `contract.json` use another value, run `./bloodline sender my-integration`: it shows what changes in the app's copy and writes it after your yes. Until then an event that lacks the value stops and says which one, instead of arriving without it.
 
 ### In a script, or by hand
 
@@ -184,7 +186,7 @@ $ ./bloodline check my-integration
 
 It ends with 1 when something breaks, so it can stop a pull request. In the repository of one app, name that app and only its end is checked: `./bloodline check my-integration --from .`
 
-`?` is what Bloodline can't tell by reading. It never stops anything. `shapes.txt`, written by `make`, holds what the apps looked like when you agreed. After a change that's fine, `--accept` writes it again. Integrations made before this version have none: run `check my-integration --accept` once.
+It also reads the sender in the source app, and says so when it leaves out a value that a rule uses. `?` is what Bloodline can't tell by reading. It never stops anything. `shapes.txt`, written by `make`, holds what the apps looked like when you agreed. After a change that's fine, `--accept` writes it again. Integrations made before this version have none: run `check my-integration --accept` once.
 
 ### Records that change
 
@@ -194,7 +196,7 @@ To send changes too, give the destination's own address for the record in `contr
 "to": {"app": "path/to/warehouse", "type": "models.py:ShipmentIn", "method": "PUT", "url": "http://127.0.0.1:8001/shipments/{client_reference}"}
 ```
 
-`{client_reference}` is a value that the rules fill. Values may stand only after the host, so a record never decides where it's sent. Senders made before this version don't number their changes: copy the new one into your app.
+`{client_reference}` is a value that the rules fill. Values may stand only after the host, so a record never decides where it's sent. Senders made by the first versions don't number their changes: `./bloodline sender my-integration` replaces them.
 
 Two more settings go beside `port`: `at_once` is how many events may be on their way together (8, at most 16), and `keep_days` how long delivered bodies are kept (30, or 0 for ever). With `at_once` at 1 they go one by one. One that has to be tried again still lets the others pass.
 
@@ -207,7 +209,7 @@ Two more settings go beside `port`: `at_once` is how many events may be on their
 - **At least one delivery.** After a crash an event may go out twice, always with the same `Idempotency-Key`. The destination has to recognise it, and the guard that `connect` adds does that for FastAPI, Starlette, Django, NestJS, Express and Fastify: a repeat gets the first answer again, one that is still running gets 425, and one that stopped halfway gets 409 for a person to look at. With Django it keeps a table `bloodline_done` in the app's database, with Node.js a folder `bloodline-keys`, which has to outlive a restart.
 - **Errors you can act on.** When the destination is down, Bloodline tries again for about a day. When it refuses an event, the event stops, and the window says which value was wrong and lets you send it again.
 
-- **Personal data doesn't pile up.** The body of a delivered event is erased from `events.db` after 30 days, at the daily clean-up of a running process. Its key and a digest stay, to recognise a repeat. Events that need a decision keep theirs.
+- **Personal data doesn't pile up.** Only what the rules use leaves the source app. The body of a delivered event is erased from `events.db` after 30 days, at the daily clean-up of a running process. Its key and a digest stay, to recognise a repeat. Events that need a decision keep theirs.
 
 A contract holds no code: rules can only use the operations above, and their arithmetic is exact. The running process picks up a changed `contract.json` by itself. If the file breaks or disappears, it goes on with the last rules it could use, so stop the process to stop deliveries.
 
@@ -257,7 +259,8 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - It sends JSON over HTTP in one direction, one event at a time. It can send a fixed key in a header, but not sign in or renew a token. An address can only use values that the record has, not an id that the destination gave out.
 - It finds single records that are saved, not lists (`bulk_create`, `insertMany`, `insert(rows)`), those made inside `Promise.all([..])`, or triggers. What it adds has to be read before you say yes: a place that it finds may be one of several, or save the record before it's finished.
 - With TypeORM, Mongoose, Sequelize and Drizzle it doesn't wait for a transaction to end: `connect` says when a save is inside one, and the record has gone even if that is undone.
-- The whole record is written to the folder `bloodline-unsent` of the source app until Bloodline has it, and from there to `events.db`, also the values that no rule uses. That includes what was loaded with it: in Vendure, the password hash of the customer's login.
+- The values that the rules use wait in the folder `bloodline-unsent` of the source app until Bloodline has them, readable by whoever can read that folder. Senders made before this version write and send the whole record: `./bloodline sender my-integration` replaces them.
+- A rule that uses a whole object, such as `customer`, sends all that is in it.
 - `check` compares names, kinds and what may be missing. It doesn't see a new choice, such as a status that no `map` names, nor a value that keeps its name and changes meaning.
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
@@ -276,6 +279,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `approve DIR (--all \| VALUE...)` | Approves rules |
 | `try DIR RECORD.json` | Shows what a record becomes, waiting rules included |
 | `check DIR [--from APP] [--to APP] [--accept]` | Says which rules no longer fit the apps' code |
+| `sender DIR [--from APP]` | Brings the sender in the source app up to date with the rules |
 | `run DIR` | Receives and delivers events until you stop it |
 | `status DIR`, `retry DIR` | Counts events, and sends the stopped ones again |
 

@@ -6,6 +6,19 @@ namespace bloodline
 /// take the place of, with the number each has now.
 struct Change { path: str, name: str, old: Option<str>, new: str, added: Vec<(u64, str)>, gone: Vec<(u64, str)> = [] }
 
+/// The lines that go and come.
+fn Change.show(x: Change) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("  ${x.name}${if x.old is .None { "  (new file)" } else { "" }}")?
+    let shown: u64 = 0
+    for l in x.added {
+        while shown < x.gone.len() && x.gone[shown].0 <= l.0 {
+            say("    ${x.gone[shown].0} - ${x.gone[shown].1}")?
+            shown += 1
+        }
+        say("    ${l.0} + ${l.1}")?
+    }
+}
+
 /// Functions named so make the record they give back; others may only look it up.
 const MAKERS: str = "create add place save submit register make open new insert store record file book issue confirm complete pay checkout finish close import sign"
 
@@ -272,7 +285,7 @@ fn folded(news: Vec<(u64, str)>, lines: Vec<str>) -> Vec<(u64, str)> {
 }
 
 /// What sending from these places changes in the source app, or `None` when the code at one of them can't be changed safely.
-fn sending(app: App, root: str, sites: Vec<Site>, port: u16) -> Option<Vec<Change>> needs { std.sys.Fs } {
+fn sending(app: App, root: str, sites: Vec<Site>, c: Contract) -> Option<Vec<Change>> needs { std.sys.Fs } {
     let out: Vec<Change> = []
     let done: Vec<str> = []
     for first in sites {
@@ -308,8 +321,8 @@ fn sending(app: App, root: str, sites: Vec<Site>, port: u16) -> Option<Vec<Chang
             let .Ok(b) = (try blocks.remove(next)) else { break }
             for l in b.1 { news.push((b.0, l.clone())) }
         }
-        let own = ours_beside(root, file, sender(py, port)) ?? return .None
-        for c in own { if !out.any({ o => o.path == c.path }) { out.push(c.clone()) } }
+        let own = sender_beside(root, file, c) ?? return .None
+        for x in own { if !out.any({ o => o.path == x.path }) { out.push(x.clone()) } }
         if news.is_empty() { continue }
         let top = first_import(k) ?? return .None
         if !text.contains("send_to_bloodline import") && !text.contains("{ sendToBloodline }") {

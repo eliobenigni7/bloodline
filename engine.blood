@@ -58,7 +58,7 @@ const ASK_EVERY_MS: i64 = 2000
 /// bodies that were forgotten.
 const TABLES: str = """
 begin immediate;
-create table if not exists events(id integer primary key, key text not null unique, body text not null, state text not null default 'pending', tries integer not null default 0, due integer not null, error text not null default '', answer integer, received integer not null, sent integer, record text not null default '', version integer not null default 0, digest text not null default '');
+create table if not exists events(id integer primary key, key text not null unique, body text not null, state text not null default 'pending', tries integer not null default 0, due integer not null, error text not null default '', answer integer, received integer not null, sent integer, record text not null default '', version integer not null default 0, digest text not null default '', used text not null default '');
 create index if not exists events_record on events(record);
 create index if not exists events_kept on events(due) where state = 'sent' and body <> '';
 create table if not exists origin(id integer not null, loose integer not null default 0);
@@ -746,6 +746,8 @@ fn make_tables(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Er
     defer bsqlite.Database.close(move db)
     if !db.query("select 1 from sqlite_schema where type = 'table' and name = 'events'")?.is_empty() && !has_column(mut db, "record")? { let _ = db.exec(NEW_COLUMNS)? }
     let _ = db.exec(TABLES)?
+    // Made before senders said which values they send.
+    if !has_column(mut db, "used")? { let _ = db.exec("alter table events add column used text not null default ''")? }
     if db.query("select id from origin limit 1")?.is_empty() { let _ = db.exec_params("insert into origin(id) values (?)", [bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns)])? }
 }
 
@@ -766,19 +768,27 @@ enum Stored { New, Same, Other, Old }
 fn digest(body: str) -> str { hex(std.crypto.sha256(std.bytes.of_str(body))) }
 
 /// Keeps an event. When this returns `New` it's on the disk. With a `version`, another body under the same key is the record as it is
-/// now, and waits behind the one before it; without one (0) nothing tells a change from a mistake.
-fn store(path: str, key: str, body: str, version: i64) -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+/// now, and waits behind the one before it; without one (0) nothing tells a change from a mistake. `used` says which part of the record
+/// the body holds, in the form of `Contract.used`, and is empty for all of it.
+fn store(path: str, key: str, body: str, version: i64, used: str = "") -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     // Nobody may write between the look and the insert. Closing without a commit takes everything back.
     let _ = db.exec("begin immediate")?
     let sum = digest(body)
     let name = key.clone()
-    let old = db.query_params("select body, digest, version from events where record = ? order by version desc, id desc limit 1", [bsqlite.OwnedVal.text(key)])?
+    let old = db.query_params("select body, digest, version, key, used, state from events where record = ? order by version desc, id desc limit 1", [bsqlite.OwnedVal.text(key)])?
     // An event of an older Bloodline that ran on this queue in the meantime.
-    if old.is_empty() { old = db.query_params("select body, digest, version from events where key = ?", [bsqlite.OwnedVal.text(key)])? }
+    if old.is_empty() { old = db.query_params("select body, digest, version, key, used, state from events where key = ?", [bsqlite.OwnedVal.text(key)])? }
     if !old.is_empty() {
-        if if text_at(old, 0, 1).is_empty() { text_at(old, 0, 0) == body } else { text_at(old, 0, 1) == sum } { return .Same }
+        if if text_at(old, 0, 1).is_empty() { text_at(old, 0, 0) == body } else { text_at(old, 0, 1) == sum } {
+            // The same values from a sender that now sends others too, which the record hasn't: that may be all a rule waited for.
+            if text_at(old, 0, 4) != used && text_at(old, 0, 5) != "sent" {
+                let _ = db.exec_params("update events set state = 'pending', tries = 0, due = ?, used = ? where key = ?", [bsqlite.OwnedVal.Int(now_ms()), bsqlite.OwnedVal.text(used), bsqlite.OwnedVal.text(text_at(old, 0, 3))])?
+                let _ = db.exec("commit")?
+            }
+            return .Same
+        }
         if version == 0 { return .Other }
         if version <= number_at(old, 0, 2) { return .Old }
         let n: u64 = 2
@@ -786,8 +796,8 @@ fn store(path: str, key: str, body: str, version: i64) -> Stored needs { std.sys
         name = "$key#$n"
     }
     let now = bsqlite.OwnedVal.Int(now_ms())
-    let _ = db.exec_params("insert into events(key, body, due, received, record, version, digest) values (?, ?, ?, ?, ?, ?, ?)", [
-        bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(body), now.clone(), now, bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.Int(version), bsqlite.OwnedVal.text(sum)])?
+    let _ = db.exec_params("insert into events(key, body, due, received, record, version, digest, used) values (?, ?, ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(body), now.clone(), now, bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.Int(version), bsqlite.OwnedVal.text(sum), bsqlite.OwnedVal.text(used)])?
     let _ = db.exec("commit")?
     .New
 }
@@ -868,7 +878,9 @@ fn receive(path: str, req: http.Request) -> http.Response needs { std.sys.Clock,
     if version < 0 { return http.Response.text(400, "Bloodline-Version must be a whole number that grows with every change of the record") }
     let body = std.bytes.to_str(req.body_bytes()) catch { std.Malformed { .. } => return http.Response.text(400, "the body isn't UTF-8") }
     if (try std.json.Value.parse(body)) is .Err { return http.Response.text(400, "the body isn't valid JSON") }
-    match store(path, key, body, version)? {
+    let used = req.header("Bloodline-Used") ?? ""
+    if !used.is_empty() && (try std.json.Value.parse(used)) is .Err { return http.Response.text(400, "Bloodline-Used must be JSON") }
+    match store(path, key, body, version, used)? {
         .New => http.Response.text(202, "accepted")
         .Same => http.Response.text(200, "already accepted")
         .Old => http.Response.text(200, "a later version is already here")
@@ -969,7 +981,7 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reach
 }
 
 /// An event on its way out. `again` holds when an earlier version of the same record may already have made something there.
-struct Errand { contract: Contract, key: str, record: str, body: str, tries: i64, again: bool }
+struct Errand { contract: Contract, key: str, record: str, body: str, used: str, tries: i64, again: bool }
 
 /// What the tasks that deliver share: the contract in force, the records that one of them has in hand, until when there was nothing to
 /// do and when the bodies of old events were last looked at.
@@ -1006,6 +1018,7 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>) needs { http.Cl
     let log = ""
     try {
         let to = j.contract.to
+        unsent(j.contract, j.used, std.text.strip_suffix(path, "/events.db") ?? path)?
         let body = transform(j.contract, std.json.Value.parse(j.body)?)?
         if j.again && to.method == "POST" {
             got.why = "this record changed after it was delivered, and POST would make a second one: let contract.json send it with PUT or PATCH to the record's own address"
@@ -1062,7 +1075,8 @@ fn next_due(path: str, c: Contract, busy: Vec<str>) -> Option<Errand> needs { st
             if !db.query_params("select 1 from events where record = ? and state = 'pending' and id < $id limit 1", [mine.clone()])?.is_empty() { continue }
             // One given up after a day without a clear answer may have arrived.
             let again = !db.query_params("select 1 from events where record = ? and id < $id and (state = 'sent' or tries >= $MAX_TRIES) limit 1", [mine])?.is_empty()
-            return .Some(Errand { contract: c.clone(), key, record, body: text_at(db.query("select body from events where id = $id")?, 0, 0), tries: number_at(rows, i, 3), again })
+            let held = db.query("select body, used from events where id = $id")?
+            return .Some(Errand { contract: c.clone(), key, record, body: text_at(held, 0, 0), used: text_at(held, 0, 1), tries: number_at(rows, i, 3), again })
         }
         if rows.len().to_i64() < DUE_PAGE { break }
     }

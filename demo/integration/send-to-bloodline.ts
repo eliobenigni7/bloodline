@@ -3,9 +3,14 @@
 // The record is written to a folder first, and leaves it when Bloodline has it: if Bloodline is down, it's sent later, also
 // after a restart. Two processes of the same app can share the folder.
 // Call it again with the same key whenever the record changes.
+// Bloodline integration: storefront-warehouse
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+
+// The values that its rules use. Nothing else of a record leaves the app, or is written down: after a rule starts to use another
+// value, `bloodline sender` brings this up to date.
+const used = {"orderNumber":true,"deliveryMethod":true,"paidAt":true,"deliveryAddress":{"lastName":true,"firstName":true,"company":true,"street":true,"houseNumber":true,"addressLine2":true,"postalCode":true,"city":true,"province":true,"country":true},"customer":{"phone":true,"email":true},"lines":[{"sku":true,"title":true,"quantity":true,"unitWeightGrams":true}],"subtotalCents":true,"discountCents":true,"currency":true,"deliveryNote":true};
 
 const folder = process.env.BLOODLINE_UNSENT ?? "bloodline-unsent";
 let sending = false;
@@ -23,7 +28,8 @@ export async function sendToBloodline(record: unknown, key: string, trx?: unknow
   const version = (last = Math.max(Date.now() * 1000, last + 1));
   const kept = stays(trx);
   try {
-    const text = JSON.stringify({ key, version, record: await record }, plain());
+    const all = JSON.stringify(await record, plain());
+    const text = JSON.stringify({ key, version, used, record: only(all === undefined ? null : JSON.parse(all), used) });
     // People's data doesn't belong in version control.
     if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
     const file = join(folder, `${version}-${randomUUID()}`);
@@ -47,6 +53,14 @@ export async function sendToBloodline(record: unknown, key: string, trx?: unknow
     // The record is saved already, so the app goes on: its own work must not fail for this.
     console.error(`Bloodline couldn't keep ${key}, so it was NOT sent`, error);
   }
+}
+
+// The part of a value that `form` names. What isn't what the rules take it for stays wrong, so that Bloodline says so.
+function only(value: any, form: any): unknown {
+  if (form === true || value === null) return value;
+  if (Array.isArray(form)) return Array.isArray(value) ? value.map((item) => only(item, form[0])) : {};
+  if (typeof value !== "object" || Array.isArray(value)) return null;
+  return Object.fromEntries(Object.keys(form).filter((name) => Object.prototype.hasOwnProperty.call(value, name)).map((name) => [name, only(value[name], form[name])]));
 }
 
 // What JSON can't hold as it is: the large and the exact numbers of a database become a number, or text where a number would lose
@@ -177,10 +191,11 @@ async function sendWaiting(): Promise<void> {
       for (const name of (await readdir(folder).catch(() => [])).sort()) {
         if (!/\.(event|json)$/.test(name)) continue;
         const file = join(folder, name);
-        const { key, version = 0, record } = JSON.parse(await readFile(file, "utf8"));
+        const { key, version = 0, used, record } = JSON.parse(await readFile(file, "utf8"));
+        const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:8787/events", {
           method: "POST",
-          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version) },
+          headers: { "content-type": "application/json", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
           body: JSON.stringify(record),
           signal: AbortSignal.timeout(5000),
         });

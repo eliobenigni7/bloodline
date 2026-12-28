@@ -75,7 +75,10 @@ try {
   said(`warehouse off, Bloodline and shop killed: no order lost; with Bloodline off the checkout answers in ${Math.round(blind.ms)} ms`);
 
   const { ms, ...again } = late;
-  assert.equal((await call(BL + '/events', again, { 'idempotency-key': late.id })).status, 200);
+  // What the sender makes of it, and says that it did.
+  const used = JSON.parse(/const used = (\{.*\});/.exec(readFileSync(join(work, 'integration/send-to-bloodline.ts'), 'utf8'))[1]);
+  const part = (v, f) => f === true || v === null ? v : Array.isArray(f) ? v.map((x) => part(x, f[0])) : Object.fromEntries(Object.keys(f).filter((k) => k in v).map((k) => [k, part(v[k], f[k])]));
+  assert.equal((await call(BL + '/events', part(again, used), { 'idempotency-key': late.id })).status, 200);
   const body = want(load('shipment-1'), late);      // as Bloodline would do after stopping halfway through a delivery
   assert.equal((await call(WH + '/shipments', body, { 'idempotency-key': late.id })).status, 201);
   assert.equal((await shipments(late)).length, 1);
@@ -86,16 +89,27 @@ try {
   said('40 orders at once: 40 shipments, one per order');
 
   // The warehouse can only create, so for changes something that also takes PUT stands in for it.
-  const puts = [], store = createServer((q, r) => { let t = ''; q.on('data', (d) => { t += d; }).on('end', () => { puts.push(`${q.headers.authorization} ${q.method} ${q.url} ${JSON.parse(t).driver_notes}`); setTimeout(() => r.writeHead(200).end(), 30); }); });
+  const SECRET = 'scrypt-of-a-password', puts = [], store = createServer((q, r) => { let t = ''; q.on('data', (d) => { t += d; }).on('end', () => { puts.push(`${q.headers.authorization} ${q.method} ${q.url} ${JSON.parse(t).driver_notes}`); setTimeout(() => r.writeHead(200).end(), 30); }); });
   await new Promise((r) => store.listen(0, '127.0.0.1', r));
   process.env.BLOODLINE_UNSENT = join(work, 'changes');
   const { sendToBloodline } = await import(pathToFileURL(join(work, 'integration/send-to-bloodline.ts')).href);
   // As an ORM has them: the lines point back to their order.
-  const whole = (n) => { const o = { ...again, deliveryNote: n }; o.buyer = { orders: [o], self: null }; o.buyer.self = o.buyer; return o; };
+  // And they bring along what is nobody's business.
+  const whole = (n) => { const o = { ...again, deliveryNote: n, customer: { ...again.customer, passwordHash: SECRET } }; o.buyer = { orders: [o], self: null }; o.buyer.self = o.buyer; return o; };
   const noted = (n) => sendToBloodline(whole(n), again.id), was = (await event()).counts.failed;
   await noted('first change');
   await until('a change that POST can\'t deliver', async () => (await event()).counts.failed === was + 1);
   assert.equal((await shipments(late)).length, 1);
+  // What no rule uses never leaves the app: not in the queue, and not on the shop's disk while Bloodline is off.
+  await stop(b);
+  await noted('seen on disk');
+  const [file0] = readdirSync(join(work, 'changes')).filter((f) => f.endsWith('.event')), kept0 = readFileSync(join(work, 'changes', file0), 'utf8');
+  assert(kept0.includes('seen on disk') && !kept0.includes(SECRET) && !kept0.includes('passwordHash'));
+  for (const f of readdirSync(join(work, 'integration')).filter((f) => f.startsWith('events.db'))) assert(!readFileSync(join(work, 'integration', f)).includes(SECRET), f);
+  b = bloodline();
+  await until('the shop\'s folder is empty again', async () => !readdirSync(join(work, 'changes')).some((f) => f.endsWith('.event')));
+  await until('the change after that one stops too', async () => (await event()).counts.failed === was + 2);
+  said('a password\'s hash that comes along with a record is neither sent nor written down');
   writeFileSync(join(work, 'integration/key'), 's3cret\n');
   const file = join(work, 'integration/contract.json'), c = JSON.parse(readFileSync(file, 'utf8'));
   writeFileSync(file, JSON.stringify({ ...c, to: { ...c.to, method: 'PUT', url: `http://127.0.0.1:${store.address().port}/shipments/{client_reference}`, auth: 'Authorization: Bearer {key}' } }));
@@ -105,6 +119,27 @@ try {
   assert.deepEqual(puts, Array.from({ length: 10 }, (_, i) => `Bearer s3cret PUT /shipments/${again.orderNumber} change ${i + 1}`));
   assert.equal((await event()).counts.failed, was);
   said('a changed order: never a second shipment by POST; by PUT ten changes arrive in order, with the key that this address wants, and the one that had stopped is gone');
+
+  // A rule starts to use a value that the shop doesn't send yet: nothing goes without it.
+  const ruled = readFileSync(file, 'utf8'), changed = JSON.parse(ruled), renew = () => spawnSync(exe, ['sender', 'integration'], { cwd: work, encoding: 'utf8', input: '\n' });
+  Object.assign(changed.fields.find((f) => f.to === 'driver_notes'), { from: ['id'] });
+  writeFileSync(file, JSON.stringify(changed));
+  await new Promise((r) => setTimeout(r, 1000));
+  puts.length = 0;
+  await noted('without its id');
+  await until('an event without what a rule needs', async () => (await event()).counts.failed === was + 1);
+  assert.match(JSON.stringify(await event()), /driver_notes: it's made from id, which storefront didn't send: run `bloodline sender integration`/);
+  const gaps = spawnSync(exe, ['check', 'integration', '--from', 'storefront'], { cwd: work, encoding: 'utf8' });
+  assert(gaps.status === 1 && gaps.stdout.includes("! storefront/src/send-to-bloodline.ts doesn't send id, and driver_notes is made from it"), gaps.stdout);
+  assert.equal(renew().status, 0);
+  assert.equal(readFileSync(join(work, 'storefront/src/send-to-bloodline.ts'), 'utf8'), readFileSync(join(work, 'integration/send-to-bloodline.ts'), 'utf8'));
+  await (await import(pathToFileURL(join(work, 'integration/send-to-bloodline.ts')).href + '?again')).sendToBloodline(whole('with its id'), again.id);
+  await until('the record with its id', async () => puts.length === 1 && (await event()).counts.failed === was);
+  assert.equal(puts[0], `Bearer s3cret PUT /shipments/${again.orderNumber} ${again.id}`);
+  writeFileSync(file, ruled);
+  assert.equal(renew().status, 0);
+  await new Promise((r) => setTimeout(r, 1000));
+  said('a rule that starts to use another value: the event stops and says so, and one command brings the shop up to date');
 
   // What Knex hands to the code inside a transaction. Undone without an error, it ends like one that is kept.
   const open = (parentTransaction) => {
