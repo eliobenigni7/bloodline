@@ -46,6 +46,26 @@ test "the ways to save in TypeScript" {
     }
 }
 
+test "the transaction of Prisma" {
+    provide { std.sys.MemFs } {
+        // The client of the transaction goes along, whatever it's called and however it got there.
+        assert added(ts_with("async function add(dto) {\n  return await prisma.$$transaction(async (tx) => {\n    const order = await tx.order.create({ data: dto });\n    await tx.log.create({ data: { id: order.id } });\n    return order;\n  });\n}\n"), "Order")? == ["8    await sendToBloodline(order, String(order.id), tx);"]
+        assert added(ts_with("async function add(dto) {\n  await prisma.$$transaction(async (prisma) => {\n    await prisma.order.create({ data: dto });\n  });\n}\n"), "Order")? == ["-5    await prisma.order.create({ data: dto });", "6    const order = await prisma.order.create({ data: dto });", "7    await sendToBloodline(order, String(order.id), prisma);"]
+        assert added(ts_with("async function add(dto, client: Prisma.TransactionClient) {\n  const order = await client.order.create({ data: dto });\n  return order;\n}\n"), "Order")? == ["6  await sendToBloodline(order, String(order.id), client);"]
+        assert added(ts_with("async function add({ dto, tx }: Options) {\n  const order = await (tx ?? prisma).order.create({ data: dto });\n  return order;\n}\n"), "Order")? == ["6  await sendToBloodline(order, String(order.id), tx);"]
+        assert added(ts_with("async function add(dto, tx) {\n  const client = tx ?? prisma;\n  const order = await client.order.create({ data: dto });\n  return order;\n}\n"), "Order")? == ["7  await sendToBloodline(order, String(order.id), client);"]
+        assert added(ts_with("async function add(dto) {\n  const order = await this.host.tx.order.create({ data: dto });\n  return order;\n}\n"), "Order")? == ["6  await sendToBloodline(order, String(order.id), this.host.tx);"]
+        assert added(ts_with("async function add(dto) {\n  await prisma.$$transaction(async (tx) => {\n    const order = await this.orderRepository.create(dto, tx);\n    log(order);\n  });\n}\n"), "Order")? == ["8    await sendToBloodline(order, String(order.id), tx);"]
+        // An error that is told in other words is still one; one that is swallowed leaves no record to send.
+        assert added(ts_with("async function add(dto) {\n  return prisma.$$transaction(async (tx) => {\n    const order = await tx.order\n      .create({\n        data: dto,\n      })\n      .catch((e) => {\n        if (e.code) {\n          throw new Taken();\n        }\n\n        throw e;\n      });\n    return order;\n  });\n}\n"), "Order")? == ["17    await sendToBloodline(order, String(order.id), tx);"]
+        assert added(ts_with("async function add(dto) {\n  return prisma.$$transaction(async (tx) => {\n    const order = await tx.order\n      .create({\n        data: dto,\n      })\n      .catch((e) => {\n        if (e.code) {\n          return null;\n        }\n\n        throw e;\n      });\n    return order;\n  });\n}\n"), "Order")? == []
+        // The app's own client saves at once, also inside somebody else's transaction.
+        assert added(ts_with("async function add(dto) {\n  const order = await prisma.order.create({ data: dto });\n  log(prisma, order);\n}\n"), "Order")? == ["7  await sendToBloodline(order, String(order.id));"]
+        assert added(ts_with("async function add(dto) {\n  await prisma.$$transaction(async (tx) => {\n    const order = await prisma.order.create({ data: dto });\n    await tx.log.create({ data: order });\n  });\n}\n"), "Order")? == ["8    await sendToBloodline(order, String(order.id));"]
+        assert added(ts_with("async function other(client) {\n  log(client);\n}\n\nasync function add(dto) {\n  const order = await client.order.create({ data: dto });\n  return order;\n}\n"), "Order")? == ["10  await sendToBloodline(order, String(order.id));"]
+    }
+}
+
 test "what isn't a new record in TypeScript" {
     provide { std.sys.MemFs } {
         for body in [
@@ -225,7 +245,7 @@ test "what is saved without a name, and what only its type names" {
         assert added(ts_with("async function add(dto) {\n  const o = await this.orderRepository.createOrder(dto);\n  return o;\n}\n"), "Order")? == ["6  await sendToBloodline(o, String(o.id));"]
         assert added(ts_with("async function add(dto) {\n  const o = dto.big\n    ? await this.createBig(dto)\n    : await this.orderRepository.create(dto);\n  return o;\n}\n"), "Order")? == ["8  await sendToBloodline(o, String(o.id));"]
         // What an update writes down about itself is new.
-        assert added(ts_with("async function updateProfile(dto) {\n  await tx.order.create({ data: dto });\n}\n"), "Order")? == ["-4  await tx.order.create({ data: dto });", "5  const order = await tx.order.create({ data: dto });", "6  await sendToBloodline(order, String(order.id));"]
+        assert added(ts_with("async function updateProfile(dto) {\n  await tx.order.create({ data: dto });\n}\n"), "Order")? == ["-4  await tx.order.create({ data: dto });", "5  const order = await tx.order.create({ data: dto });", "6  await sendToBloodline(order, String(order.id), tx);"]
         // The declared id counts, whatever else the file reads.
         assert added([("src/case.entity.ts", "export class CaseEntity {\n  _id: string;\n  title: string;\n}\n"), ("src/cases.service.ts", "import { CaseEntity } from './case.entity';\n\nasync function add(dto) {\n  const file = await this.caseRepository.create({ owner: dto.owner.id });\n  return file;\n}\n")], "CaseEntity")? == ["6  await sendToBloodline(file, String(file._id));"]
     }
@@ -283,6 +303,38 @@ test "half a file ends too" {
         let rows = p.rows()
         for r in 0..rows.len() { let _ = p.py_gap(rows, r, ["order"]) }
         assert alchemy_saves(kin, "a.py", src).is_empty()
+    }
+}
+
+test "relations of a Prisma model are read along with the record" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/src")?
+        std.sys.write_text("/r/schema.prisma", "model Order {\n  id Int @id\n  total Decimal\n  place Place\n  buyerId Int\n  buyer Buyer @relation(fields: [buyerId], references: [id])\n  lines Line[]\n}\n\nmodel Buyer {\n  id Int @id\n  name String\n  password String\n  orders Order[]\n}\n\nmodel Line {\n  id Int @id\n  item Item @relation(fields: [itemId], references: [id])\n  itemId Int\n}\n\nmodel Item {\n  id Int @id\n  code String\n}\n\ntype Place {\n  city String\n}\n")?
+        let rule = Rule { to: "a", status: "ok", required: false, kind: "text", from: ["buyer.name", "total"] }
+        let more: Vec<str> = ["buyer.id", "place.city", "lines[].item.code"]
+        for t in [
+            ("  return prisma.$$transaction(async (tx) => {\n    const order = await tx.order.create({ data: dto });\n    return order.id;\n  });\n", "tx", "    ", "      tx,|"),
+            ("  const order = await prisma.order.create({\n    data: dto,\n    include: { shop: true },\n  });\n  return order.id;\n", "prisma", "  ", ""),
+            ("  const order = await (tx ?? prisma).order.create({ data: dto });\n  return order.id;\n", "(tx ?? prisma)", "  ", "    tx,|"),
+        ] {
+            std.sys.write_text("/r/src/orders.service.ts", "import { prisma } from './db';\n\nexport async function add(dto, tx) {\n${t.0}}\n")?
+            let app = read_app("/r")?
+            let from = side_of(app, "/r", "Order")
+            let site = places(app, from)[0].clone()
+            let c = Contract { name: "x", from: End { app: "/r", type: from.spec.clone() }, to: End { app: "", type: "" }, fields: [rule.clone(), Rule { from: more.clone(), ..rule.clone() }] }
+            let lost = not_saved(app, from, c, site)
+            assert lost == ["buyer", "lines"]
+            let p = t.2
+            let read = with_related(app, with_relations(app, from, site, lost), c, lost)
+            assert std.text.join(read.lines, "|") == "${p}await sendToBloodline(|$p  ${t.1}.order.findUnique({|$p    where: { id: order.id },|$p    include: { buyer: { select: { name: true, id: true } }, lines: { select: { item: { select: { code: true } } } } },|$p  }),|$p  String(order.id),|${t.3}$p);"
+            // The rules that need none of them leave the line as it is.
+            assert not_saved(app, from, Contract { fields: [Rule { from: ["total", "place.city"], ..rule.clone() }], ..c.clone() }, site).is_empty()
+        }
+        std.sys.write_text("/r/src/orders.service.ts", "async function add(dto) {\n  const order = await prisma.order.create({ data: dto, include: { buyer: true } });\n  return order.id;\n}\n")?
+        let app = read_app("/r")?
+        let from = side_of(app, "/r", "Order")
+        let c = Contract { name: "x", from: End { app: "/r", type: from.spec.clone() }, to: End { app: "", type: "" }, fields: [rule.clone()] }
+        assert not_saved(app, from, c, places(app, from)[0]).is_empty()
     }
 }
 

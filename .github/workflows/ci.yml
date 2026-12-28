@@ -40,4 +40,5 @@ jobs:
       - run: node demo/test.mjs
       - run: node demo/test-city.mjs
       - run: node demo/test-node-guard.mjs
+      - run: node demo/test-prisma.mjs
       - run: python -m pip install django==6.1.4 djangorestframework==3.18.3 gunicorn==27.0.1 && python demo/test-django.py && python demo/test-django-guard.py

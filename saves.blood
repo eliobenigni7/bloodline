@@ -5,10 +5,11 @@ namespace bloodline
 /// A place to send from. `saved` is the statement that saves, as a person would look for it.
 /// `lines` go before line `before`; without them the call goes next to `emit.line`. `swap` is what the line above them becomes.
 /// `note` is what a person should know about it, `bad` why it wouldn't work.
-/// `trx` is the Objection transaction that it saves in.
+/// `trx` is the transaction of Objection, Knex or Prisma that it saves in: the sender waits for that to end.
 /// `clear` is false when something else than the app's own database may be meant; `typed` is the type that the code gives the record.
 /// `by` is the type and the method that save, as `OrderRepository.create`, when what they give back had no name before.
-struct Site { emit: Emit, saved: str = "", before: u64 = 0, lines: Vec<str> = [], swap: Option<(u64, str)> = .None, note: str = "", bad: str = "", clear: bool = true, typed: str = "", trx: str = "", by: str = "" }
+/// `row` is where Prisma has the record, as `tx.order`, and `brings` the relations that it gives back along with it.
+struct Site { emit: Emit, saved: str = "", before: u64 = 0, lines: Vec<str> = [], swap: Option<(u64, str)> = .None, note: str = "", bad: str = "", clear: bool = true, typed: str = "", trx: str = "", by: str = "", row: str = "", brings: Vec<str> = [] }
 
 /// Functions named so change or remove a record that is already there.
 const CHANGERS: str = "update edit change patch put modify delete remove destroy cancel archive restore set mark sync merge seed replace toggle rename move partial get find load"
@@ -1102,13 +1103,28 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
         if around is "execute" | "handle" | "run" && verb_of(k.class_around(from)) is "promote" | "copy" | "clone" { continue }
         for j in i..end { if c.word_at(j) is "session" | "trx" | "tx" | "queryRunner" { trade = true } }
         if saver == "save" && !record.is_empty() && k.is_found(from, if first.is_empty() { record } else { first }) { continue }
-        // `.query(trx)` of Objection: the sender waits for that transaction to end.
+        // `.query(trx)` of Objection, `tx.order.create({ data })` of Prisma, or handed to a method of the app's own.
         let trx = ""
         for j in from..i { if k.up[j] == k.up[i] && c.at_is(j, "query") && c.at_is(j + 1, "(") && !c.word_at(j + 2).is_empty() && c.at_is(j + 3, ")") { trx = c.word_at(j + 2).clone() } }
+        // What Prisma saves without the transaction's client is saved for good at once, wherever it stands.
+        let dot = k.back(k.back(i - 1) ?? 0) ?? 0
+        let data = c.solid(args + 1)
+        let prisma = c.at_is(dot, ".") && c.at_is(data, "{") && k.has_key(data, "data")
+        let row = ""
+        if prisma {
+            let who = if c.at_is(way, "await") { c.solid(way + 1) } else { way }
+            trx = k.client(who, dot, from)
+            let path = k.path(who, dot)
+            if !path.is_empty() { row = "$path.${c.word_at(k.back(i - 1) ?? 0)}" }
+        }
+        let low = std.text.lower(src)
+        if trx.is_empty() && !prisma && ["prisma", "knex", "objection"].any({ w => low.contains(w) }) {
+            for j in args + 1..end { if (k.up[j] == args + 1 || k.up[j] > 0 && c.at_is(k.up[j] - 1, "{") && k.up[k.up[j] - 1] == args + 1) && (c.word_at(j) is "tx" | "trx") && (k.text(j + 1) is "," | "}" | ")") && !c.at_is(j - 1, ".") { trx = c.word_at(j).clone() } }
+        }
         let line = c.toks[from].line
         let pad = indent_of(line_of(lines, line))
         let e = Emit { file: file.clone(), line, quote: line_of(lines, line).trim(), record: record.clone(), key: "$record.${k.id_of(record, key)}" }
-        let s = Site { saved: e.quote.clone(), emit: e.clone(), typed: typed.clone(), trx: trx.clone(), note: if trade && trx.is_empty() { "it's inside a transaction: if that is undone at its very end, the record has gone all the same" } else { "" } }
+        let s = Site { saved: e.quote.clone(), emit: e.clone(), typed: typed.clone(), trx: trx.clone(), row: row.clone(), brings: if prisma { k.brings(data) } else { [] }, note: if trade && trx.is_empty() && !prisma { "it's inside a transaction: if that is undone at its very end, the record has gone all the same" } else { "" } }
         for j in args..end {
             // `select: { id: true }`, `returning({ id })`
             if c.at_is(j, "select") && k.up[j] > 0 && k.up[k.up[j] - 1] == args + 1 && !c.at_is(j - 1, ".") || c.at_is(j, "returning") && c.at_is(j + 1, "(") && !c.at_is(j + 2, ")") && !c.is_text(j + 2) { s.note = "it gives back only some of the values: check that those the rules use are among them" }
@@ -1137,7 +1153,7 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
         // What a payment service or the like calls by the same name comes after the app's own.
         let own = [std.text.lower(c.word_at(j)) for j in at..i if k.up[j] == k.up[i]]
         let class = c.word_at(at + if waits { 1 } else { 0 })
-        s.clear = k.is_kept_by(at, i) || saver == "save" || !class.is_empty() && std.text.upper(class[0..1]) == class[0..1]
+        s.clear = k.is_kept_by(at, i) || saver == "save" || prisma && low.contains("prisma") || !class.is_empty() && std.text.upper(class[0..1]) == class[0..1]
         if !s.clear { s.note = "${std.text.join([w.clone() for w in own if !w.is_empty() && w != "await" && w != "this"], ".")} may belong to another service and not to this app: check that first" }
         out.push(s)
     }
@@ -1249,11 +1265,26 @@ fn Code.is_all(k: Code, at: u64, i: u64, args: u64, end: u64) -> bool {
     for j in c.group_end(args)..end {
         if k.up[j] != own || c.toks[j].kind == .Line || c.at_is(j, ".") || c.turn(j) != 0 { continue }
         if c.at_is(j, "as") { return true }
+        if c.at_is(j, "catch") && c.at_is(j + 1, "(") && k.rethrows(j + 1) { continue }
         if !(c.word_at(j) is "values" | "returning" | "returningAll" | "executeTakeFirstOrThrow" | "onConflictDoNothing" | "onConflictDoUpdate" | "withGraphFetched" | "withGraphJoined" | "query") { return false }
     }
     // A missing `;` makes two statements look like one.
     for j in at..end { if k.up[j] == own && j > at && k.leads(j) && k.text(j) is "const" | "let" | "var" | "return" | "throw" | "if" | "for" { return false } }
     true
+}
+
+/// Whether what `.catch(` at `o` is given always ends in a `throw`: what comes after it runs only when the record is there.
+fn Code.rethrows(k: Code, o: u64) -> bool {
+    let c = k.c
+    let end = c.group_end(o) - 1
+    let body = o + 1
+    while body < end && !(k.up[body] == o + 1 && c.at_is(body, "{") && c.at_is(body - 1, ">")) { body += 1 }
+    if body >= end { return false }
+    let close = c.group_end(body) - 1
+    for j in body..close { if c.at_is(j, "return") && !c.at_is(j - 1, ".") { return false } }
+    let last = k.back(close) ?? return false
+    if c.at_is(last, ";") { last = k.back(last) ?? return false }
+    last > body && c.at_is(k.start(last), "throw")
 }
 
 /// `SalesChannel` for `sales_channel`.
@@ -1268,6 +1299,83 @@ fn camel(about: str) -> str {
 /// Whether the file has something of its own by that name: `a.order` is not.
 fn Code.uses(k: Code, word: str) -> bool {
     for i in 0..k.c.toks.len() { if k.c.at_is(i, word) && !(i > 0 && k.c.at_is(i - 1, ".")) { return true } }
+    false
+}
+
+/// Whether the object that opens at `o` has a value called `name`.
+fn Code.has_key(k: Code, o: u64, name: str) -> bool {
+    for j in o + 1..k.c.group_end(o) { if k.up[j] == o + 1 && k.c.at_is(j, name) && (k.text(j + 1) is ":" | "," | "}") && !k.c.at_is(j - 1, ".") { return true } }
+    false
+}
+
+/// What stands from `at` to the `.` at `dot`: names with dots between them, or `(tx ?? prisma)`. Empty for anything else.
+fn Code.path(k: Code, at: u64, dot: u64) -> str {
+    let c = k.c
+    if c.at_is(at, "(") && c.group_end(at) == dot && dot > at + 4 && (k.text(at + 2) is "?" | "|") && !c.word_at(at + 1).is_empty() && !c.word_at(dot - 2).is_empty() && dot <= at + 6 {
+        return "(${c.word_at(at + 1)} ?? ${c.word_at(dot - 2)})"
+    }
+    let path = ""
+    for j in at..dot {
+        if c.toks[j].kind == .Line { continue }
+        if c.word_at(j).is_empty() && !c.at_is(j, ".") { return "" }
+        path.push(k.text(j))
+    }
+    path
+}
+
+/// The relations that `{ data, include: { buyer: true } }` at `o` asks for whole.
+fn Code.brings(k: Code, o: u64) -> Vec<str> {
+    let c = k.c
+    let out: Vec<str> = []
+    for j in o + 1..c.group_end(o) {
+        if k.up[j] == 0 || !c.at_is(k.up[j] - 1, "{") || k.up[k.up[j] - 1] != o + 1 || !c.at_is(k.back(k.back(k.up[j] - 1) ?? 0) ?? 0, "include") { continue }
+        if !c.word_at(j).is_empty() && c.at_is(j + 1, ":") && c.at_is(j + 2, "true") { out.push(c.word_at(j).clone()) }
+    }
+    out
+}
+
+/// The Prisma client between `at` and the `.` at `dot`, when it may be the one of a transaction: a client that the function around
+/// the statement at `from` is given or has made, or one called `tx`. Empty for the app's own.
+fn Code.client(k: Code, at: u64, dot: u64, from: u64) -> str {
+    let c = k.c
+    // `(tx ?? prisma)`
+    if c.at_is(at, "(") && c.group_end(at) == dot { return if dot == at + 3 || (k.text(at + 2) is "?" | "|") { c.word_at(at + 1).clone() } else { "" } }
+    let path = k.path(at, dot)
+    let last = k.back(dot) ?? 0
+    if path.is_empty() { return "" }
+    if (c.word_at(last) is "tx" | "trx" | "transaction") || last == at && k.is_given(c.word_at(at), from) { path } else { "" }
+}
+
+/// Whether a function around the statement at `from` is given `name`, or makes it before that.
+fn Code.is_given(k: Code, name: str, from: u64) -> bool {
+    let c = k.c
+    for j in 1..from {
+        if !c.at_is(j, name) || c.at_is(j - 1, ".") { continue }
+        // `const client = tx ?? prisma`, `const { tx } = options`
+        let s = k.start(j)
+        if (c.word_at(s) is "const" | "let" | "var") && k.up[s] > 0 && k.is_around(k.up[s], from) {
+            let made = true
+            for q in s..j { if k.up[q] == k.up[s] && c.at_is(q, "=") { made = false } }
+            if made { return true }
+        }
+        // `async (tx) => {`, `add({ tx }: Options) {`
+        let o = k.up[j]
+        while o > 0 && !c.at_is(o - 1, "(") && !(k.block(o - 1) is .Function { .. }) { o = k.up[o - 1] }
+        if o == 0 || !c.at_is(o - 1, "(") || !(k.text(j + 1) is ")" | "," | ":" | "?" | "}" | "=") { continue }
+        let q = c.group_end(o - 1)
+        while q < from && !c.at_is(q, "{") && !c.at_is(q, ";") && k.up[q] == k.up[o - 1] { q += 1 }
+        if c.at_is(q, "{") && k.is_around(q + 1, from) { return true }
+    }
+    false
+}
+
+/// Whether the bracket at `o - 1` is around the token at `i`.
+fn Code.is_around(k: Code, o: u64, i: u64) -> bool {
+    let up = k.up[i]
+    while up > 0 {
+        if up == o { return true }
+        up = k.up[up - 1]
+    }
     false
 }
 
@@ -1364,6 +1472,16 @@ fn not_saved(app: App, from: Side, c: Contract, s: Site) -> Vec<str> {
     let out: Vec<str> = []
     let name = type_name(from.spec)
     if s.emit.file.ends_with(".py") || s.lines.is_empty() { return out }
+    if row_of(app, s) is .Some(m) {
+        // Of its relations Prisma gives back only what the call asks for.
+        for r in c.fields {
+            for f in r.from {
+                let top = f.replace("[]", "").split(".")[0].clone()
+                if r.status != "empty" && !s.brings.contains(top) && !out.contains(top) && relation(app, app.decls[m], top) is .Some(_) { out.push(top) }
+            }
+        }
+        if !out.is_empty() { return out }
+    }
     if s.typed == name { return out }
     let has = values_of(app, name, s)
     if has.is_empty() { return out }
@@ -1379,13 +1497,80 @@ fn not_saved(app: App, from: Side, c: Contract, s: Site) -> Vec<str> {
     out
 }
 
+/// The model in `schema.prisma` that a place saves.
+fn row_of(app: App, s: Site) -> Option<u64> {
+    let name = pascal(s.row.split(".")[s.row.split(".").len() - 1])
+    if name.is_empty() { return .None }
+    for i in 0..app.decls.len() { if app.decls[i].file.ends_with(".prisma") && !app.decls[i].choice && pascal(app.decls[i].name) == name { return .Some(i) } }
+    .None
+}
+
+/// The model that the value `name` of a Prisma model leads to, when it's another record and not a value of its own.
+fn relation(app: App, m: Decl, name: str) -> Option<u64> {
+    for f in m.fields {
+        if f.name != name { continue }
+        let ty = f.ty.split(" ")[0].clone()
+        for i in 0..app.decls.len() {
+            let d = app.decls[i]
+            if d.file == m.file && d.name == ty && d.keyed { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// What Prisma has to be asked for to get the values at `paths` of the model `m`: `buyer: { select: { name: true } }`.
+fn asked_of(app: App, m: Decl, paths: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let done: Vec<str> = []
+    for p in paths {
+        let top = p.split(".")[0].clone()
+        if done.contains(top) { continue }
+        done.push(top.clone())
+        let more = [q[top.len() + 1..q.len()].clone() for q in paths if q.starts_with("$top.")]
+        let what = "true"
+        if relation(app, m, top) is .Some(i) { if !more.is_empty() && !paths.contains(top) { what = "{ select: { ${asked_of(app, app.decls[i], more)} } }" } }
+        out.push("$top: $what")
+    }
+    std.text.join(out, ", ")
+}
+
+/// The place `s` with the record read again where the rules of `c` need relations: `tx.order.findUnique(..)`, only the values that they use.
+fn with_related(app: App, s: Site, c: Contract, lost: Vec<str>) -> Site {
+    let out = s.clone()
+    let .Some(m) = row_of(app, s) else { return out }
+    if lost.is_empty() || lost.any({ l => relation(app, app.decls[m], l) is .None }) { return out }
+    let paths: Vec<str> = []
+    for r in c.fields {
+        for f in r.from {
+            let p = f.replace("[]", "")
+            if r.status != "empty" && relation(app, app.decls[m], p.split(".")[0]) is .Some(_) && !paths.contains(p) { paths.push(p) }
+        }
+    }
+    let key = s.emit.key.split(".")[s.emit.key.split(".").len() - 1].clone()
+    if !app.decls[m].fields.any({ f => f.name == key }) { return out }
+    out.lines = []
+    for l in s.lines {
+        if !l.contains("sendToBloodline(${s.emit.record}, ") {
+            out.lines.push(l.clone())
+            continue
+        }
+        let pad = indent_of(l)
+        let end = if l.ends_with(";") { ";" } else { "" }
+        let rows: Vec<str> = ["$pad${if l.contains("await ") { "await " } else { "" }}sendToBloodline(", "$pad  ${s.row}.findUnique({", "$pad    where: { $key: ${s.emit.key} },", "$pad    include: { ${asked_of(app, app.decls[m], paths)} },", "$pad  }),", "$pad  String(${s.emit.key}),"]
+        if !s.trx.is_empty() { rows.push("$pad  ${s.trx},") }
+        rows.push(if l.contains(".catch(") { "$pad).catch(console.error)$end" } else { "$pad)$end" })
+        for x in rows { out.lines.push(x.clone()) }
+    }
+    out
+}
+
 /// One more argument of a call, if there is one.
 fn also(x: str) -> str { if x.is_empty() { "" } else { ", $x" } }
 
 /// The place `s` with those of `lost` that are relations of its Objection model read along with the record.
 fn with_relations(app: App, from: Side, s: Site, lost: Vec<str>) -> Site needs { std.sys.Fs } {
     let out = s.clone()
-    if s.trx.is_empty() { return out }
+    if s.trx.is_empty() || !s.row.is_empty() { return out }
     let want = camel(stem(type_name(from.spec)))
     let plain = "${std.text.upper(want[0..1])}${want[1..want.len()]}"
     let rows: Vec<str> = []

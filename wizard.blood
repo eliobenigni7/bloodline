@@ -533,8 +533,8 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
     let lost: Vec<str> = []
     for i in 0..at.len() {
         let gone = not_saved(from_app, from, c, at[i])
-        at[i] = with_relations(from_app, from, at[i], gone)
-        for w in gone { if !at[i].lines.any({ l => l.contains("fetchGraph(") && l.contains(w) }) && !lost.contains(w) { lost.push(w.clone()) } }
+        at[i] = with_related(from_app, with_relations(from_app, from, at[i], gone), c, gone)
+        for w in gone { if !at[i].lines.any({ l => (l.contains("fetchGraph(") || l.contains(" include: { ")) && l.contains(w) }) && !lost.contains(w) { lost.push(w.clone()) } }
     }
     if !at.is_empty() { send = sending(from_app, c.from.app, at, c.port) }
     if send is .Some(_) {

@@ -144,7 +144,7 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 | TypeScript | `create`, `save` and `insert` of Prisma, TypeORM, Mongoose, Sequelize, Objection, Drizzle and repositories of your own, with or without `;`. What is saved without a name, as in `await orders.create(..)`, gets one |
 | All | A function such as `createOrder` that says in its signature that it gives back an `Order` |
 
-With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
+With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Prisma, Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along, with Prisma only the values that the rules use. Prisma doesn't say when a transaction ends, so the file listens inside it: that works with versions 4 to 7, and a version where it no longer does is in the app's log. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
 
 ### In a script, or by hand
 
@@ -245,6 +245,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST.
 - It sends JSON over HTTP in one direction, one event at a time. It can send a fixed key in a header, but not sign in or renew a token. An address can only use values that the record has, not an id that the destination gave out.
 - It finds single records that are saved, not lists (`bulk_create`, `insertMany`, `insert(rows)`), those made inside `Promise.all([..])`, or triggers. What it adds has to be read before you say yes: a place that it finds may be one of several, or save the record before it's finished.
+- With TypeORM, Mongoose, Sequelize and Drizzle it doesn't wait for a transaction to end: `connect` says when a save is inside one, and the record has gone even if that is undone.
 - The whole record is written to the folder `bloodline-unsent` of the source app until Bloodline has it, also the values that no rule uses.
 - `check` compares names, kinds and what may be missing. It doesn't see a new choice, such as a status that no `map` names, nor a value that keeps its name and changes meaning.
 - It listens on `127.0.0.1` only, and has no users or permissions.
@@ -277,7 +278,7 @@ blood test
 blood lint
 ```
 
-`python demo/test-django.py` connects a small Django app and checks what it sends (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn.
+`python demo/test-django.py` connects a small Django app and checks what it sends (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs` gets Prisma 6 and 7 from npm and checks that only what a transaction keeps is sent; it needs Node 22.18 or later, and takes other versions as arguments.
 
 `node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787.
 

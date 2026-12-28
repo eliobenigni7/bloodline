@@ -7,6 +7,7 @@ pub struct Field { name: str, ty: str, file: str, line: u64, doc: str = "", opti
 
 /// `from_types` are the declarations this one extends; `alias` is what a `type X = ..` stands for.
 /// `only` lists the inherited fields it keeps, as `'a 'b`, when not all.
+/// `keyed` is a model of Prisma: a record of its own, where a `type` is a part of another.
 /// `params` are its type parameters, or those of the function that `makes` a schema.
 pub struct Decl {
     name: str
@@ -16,6 +17,7 @@ pub struct Decl {
     from_types: Vec<str> = []
     alias: str = ""
     choice: bool = false
+    keyed: bool = false
     choices: Vec<str> = []
     only: str = ""
     params: Vec<str> = []
@@ -987,7 +989,7 @@ pub fn read_prisma(mut app: App, src: str, file: str) {
             c.step()
             continue
         }
-        let d = Decl { name: c.word(1), file: file.clone(), line: c.line(), choice: w == "enum" }
+        let d = Decl { name: c.word(1), file: file.clone(), line: c.line(), choice: w == "enum", keyed: w is "model" | "view" }
         let end = c.group_end(c.at + 2) - 1
         c.at += 3
         while c.at < end && w != "enum" {

@@ -239,7 +239,7 @@ let last = 0;
 const held = new Set<string>();
 const ends = new WeakMap<object, Promise<boolean>>();
 
-/** `trx` is the Knex transaction that saves the record, if there is one: the record goes when that is over, and only if it stays. */
+/** `trx` is the transaction of Knex or Prisma that saves the record, if there is one: the record goes when that is over, and only if it stays. */
 export async function sendToBloodline(record: unknown, key: string, trx?: unknown): Promise<void> {
   if (!key || key === "undefined" || key === "null") {
     console.error("Not sent to Bloodline: the record has no id to tell it from the others");
@@ -248,7 +248,7 @@ export async function sendToBloodline(record: unknown, key: string, trx?: unknow
   const version = (last = Math.max(Date.now() * 1000, last + 1));
   const kept = stays(trx);
   try {
-    const text = JSON.stringify({ key, version, record: await record });
+    const text = JSON.stringify({ key, version, record: await record }, plain);
     // People's data doesn't belong in version control.
     if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
     const file = join(folder, `${version}-${randomUUID()}`);
@@ -274,9 +274,78 @@ export async function sendToBloodline(record: unknown, key: string, trx?: unknow
   }
 }
 
-// Whether what a Knex transaction saves stays, once it and those around it are over. Nothing when it's no transaction.
+// The large and the exact numbers of a database as JSON has them: a number, or text where a number would lose digits.
+function plain(this: any, name: string, value: unknown): unknown {
+  const from = this[name];
+  if (typeof from !== "bigint" && !/Decimal/.test(Object.prototype.toString.call(from))) return value;
+  return String(Number(from)) === String(from) ? Number(from) : String(from);
+}
+
+// Whether what a transaction saves stays, once it and those around it are over. Nothing when it's no transaction.
 function stays(trx: any): Promise<boolean> | undefined {
-  if (!trx?.executionPromise || typeof trx.rollback !== "function") return undefined;
+  return trx ? (staysPrisma(trx) ?? staysKnex(trx)) : undefined;
+}
+
+type Waiting = { level: number; done: (kept: boolean) => void };
+type Ending = { waiting: Waiting[]; stack: unknown[]; undone?: { scope: unknown; level: number } };
+const engines = new WeakMap<object, Map<string, Ending>>();
+let told = false;
+
+// Prisma doesn't say when a transaction ends, but every end goes through its engine: that is where this listens.
+function staysPrisma(tx: any): Promise<boolean> | undefined {
+  // Only the client of a transaction can't connect.
+  if (typeof tx.$queryRaw !== "function" || typeof tx.$connect === "function") return undefined;
+  // From version 7 on transactions can stand in each other: `stack` has those that are open.
+  const scope = tx[Symbol.for("prisma.client.transaction.scope_context")];
+  const id = scope?.txId ?? tx[Symbol.for("prisma.client.transaction.id")];
+  const engine = tx._engine;
+  if (typeof id !== "string" || typeof engine?.transaction !== "function") {
+    if (!told) console.error("Bloodline can't tell when a transaction of this version of Prisma ends: its records are sent at once, also when it's undone");
+    told = true;
+    return undefined;
+  }
+  let open = engines.get(engine);
+  if (!open) {
+    open = new Map();
+    engines.set(engine, open);
+    listen(engine, open);
+  }
+  const stack: unknown[] = scope?.scopeState?.stack ?? [];
+  const ending = open.get(id) ?? { waiting: [], stack };
+  open.set(id, ending);
+  const level = Math.max(1, stack.indexOf(scope?.scopeId) + 1);
+  return new Promise((done) => ending.waiting.push({ level, done }));
+}
+
+function listen(engine: any, open: Map<string, Ending>): void {
+  const transaction = engine.transaction;
+  engine.transaction = async function (this: unknown, action: string, headers: unknown, info: any) {
+    const ending = action === "start" ? undefined : open.get(info?.id);
+    if (!ending) return transaction.call(this, action, headers, info);
+    // Which of the transactions in each other ends: the last one that is open. When one that wasn't closed is undone with
+    // those around it, Prisma says so once for each.
+    const scope = ending.stack.at(-1);
+    let level = Math.max(1, ending.stack.length);
+    let answer: unknown;
+    if (action === "rollback") {
+      if (ending.undone && ending.undone.scope === scope) level = Math.max(1, ending.undone.level - 1);
+      ending.undone = { scope, level };
+    } else {
+      // When this fails, Prisma undoes the transaction and says so.
+      answer = await transaction.call(this, action, headers, info);
+    }
+    const inside = ending.waiting.filter((w) => w.level >= level);
+    if (action === "rollback" || level === 1) {
+      ending.waiting = ending.waiting.filter((w) => w.level < level);
+      if (!ending.waiting.length && level === 1) open.delete(info.id);
+      for (const w of inside) w.done(action !== "rollback");
+    } else for (const w of inside) w.level = level - 1;
+    return action === "rollback" ? transaction.call(this, action, headers, info) : answer;
+  };
+}
+
+function staysKnex(trx: any): Promise<boolean> | undefined {
+  if (!trx.executionPromise || typeof trx.rollback !== "function") return undefined;
   const known = ends.get(trx);
   if (known) return known;
   // Undone without an error, as after a preview, it ends like one that is kept.
