@@ -23,14 +23,21 @@ pub struct Step { op: str, arg: str = "", cases: Vec<Case> = [] }
 pub struct Rule { to: str, status: str, required: bool, kind: str, from: Vec<str> = [], steps: Vec<Step> = [], why: str = "", seen: Vec<str> = [] }
 
 /// `auth` is the header that lets the requests in, such as `Authorization: Bearer {key}`. The key itself is never in the contract, which
-/// goes into version control: it's in a file of its own, `key`, beside it.
+/// goes into version control: it's in a file of its own, `key`, beside it. With `login`, `{key}` is the token that signing in gives.
 @derive(std.Json, Eq)
-pub struct End { app: str, type: str, method: str = "", url: str = "", auth: str = "" }
+pub struct End { app: str, type: str, method: str = "", url: str = "", auth: str = "", login: Option<Login> = .None, mutation: str = "" }
+
+/// How to get a token from an app that wants a name and a password. `send` is what goes to `url`: JSON, or a form when it doesn't start
+/// with a brace, with `{user}` and `{password}` in their places. `token` says where the answer has the token, as `data.token` or
+/// `header x-auth-token`; when it's empty, the names that apps use for it are tried. The name and the password are in the file `key`.
+@derive(std.Json, Eq)
+pub struct Login { url: str, send: str, token: str = "" }
 
 /// `port` is where the process listens, on this computer only. `at_once` is how many events may be on their way together, and
 /// `keep_days` how long the body of a delivered event is kept: 0 for ever.
 /// `scope` goes before each record's key on its way to the destination, which may get records with the same key from another integration.
 /// `to.url` may name destination values, as in `http://host/shipments/{client_reference}`: with `PUT` or `PATCH`, that is how a record
 /// that changes reaches the one it became.
+/// `to.mutation` is the GraphQL request that makes the record; the rules then fill its variables. What it asks of the answer tells whether the record was made: see `is_refused`.
 @derive(std.Json, Eq)
 pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", fields: Vec<Rule> }

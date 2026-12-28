@@ -87,6 +87,7 @@ class Turn:
         asks = sorted((n.lower(), v) for n, v in request.headers.items() if any(w in n.lower() for w in WHO) and n.lower() != "user-agent")
         said = [request.method, request.META.get("HTTP_HOST"), request.get_full_path(), key, request.META.get("REMOTE_USER"), asks]
         self.id = hashlib.sha256(json.dumps(said).encode()).hexdigest()
+        self.accept = request.headers.get("Accept", "")
         self.lock = None
         self.running = False
         # The answer to keep; "" when the request may be tried again, and None when only the app knows whether the record was made.
@@ -120,6 +121,9 @@ class Turn:
             self.ended = ""
             return
         body = answer.content if body is None else body
+        if is_refused(self.accept, body):
+            self.ended = ""
+            return
         # Without its cookies, which may be as good as a password.
         self.ended = json.dumps({"status": answer.status_code, "headers": list(answer.items()), "body": base64.b64encode(body).decode()})
 
@@ -271,6 +275,25 @@ async def in_one(body):
 
 def is_success(answer):
     return 200 <= answer.status_code < 300
+
+
+def is_refused(accept, body):
+    # A GraphQL server also says no with 200. Bloodline asks for `made`, which is only there when the record is, and for what went wrong.
+    if "graphql" not in accept:
+        return False
+    try:
+        said = json.loads(body)
+    except ValueError:
+        return True
+    data = said.get("data") if isinstance(said, dict) else None
+    if not isinstance(data, dict) or said.get("errors") or "bloodline" not in data:
+        return True
+    made = data["bloodline"]
+    each = made if isinstance(made, list) else [made]
+    return not each or any(
+        x is None or x is False or isinstance(x, dict) and (not x.get("made") or x.get("ok") is False or x.get("refused"))
+        for x in each
+    )
 
 
 def find(db, id):

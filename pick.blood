@@ -2,7 +2,7 @@
 namespace bloodline
 
 /// A type that could be sent or taken in, with what its values are about. `used` when an endpoint names it.
-struct Candidate { spec: str, name: str, leaves: Vec<Leaf>, words: Map<str, f64>, used: bool }
+struct Candidate { spec: str, name: str, leaves: Vec<Leaf>, words: Map<str, f64>, used: bool, mutation: bool = false }
 
 /// A type to choose, the likeliest first.
 struct Choice { spec: str, name: str, values: u64, score: f64 }
@@ -16,8 +16,11 @@ const SHORTLIST: u64 = 12
 /// tells them apart or no endpoint names one, as in an app that writes its answers by hand.
 fn candidates(app: App, out: bool, word: str) -> Vec<Candidate> {
     let specs: Vec<(str, str, bool)> = []
+    // The input of a mutation goes with the mutation, and so does what a tool made of it.
+    let within = Set.new<str>()
+    if !out { for d in app.decls { if d.graph && !d.mutation { let _ = within.insert(d.name.clone()) } } }
     for e in endpoint_types(app) { if e.out == out { specs.push((e.file.clone(), e.name.clone(), true)) } }
-    if specs.is_empty() || !word.is_empty() { for d in app.decls { if !d.name.is_empty() && !d.choice && !d.makes { specs.push((d.file.clone(), d.name.replace("~", ""), false)) } } }
+    if specs.is_empty() || !word.is_empty() { for d in app.decls { if !d.name.is_empty() && !d.choice && !d.makes && !d.graph && !within.contains(d.name) { specs.push((d.file.clone(), d.name.replace("~", ""), false)) } } }
     let lex = Lexicon.new()
     let asked = words_of(lex, word).words
     let done = Set.new<str>()
@@ -39,7 +42,7 @@ fn candidates(app: App, out: bool, word: str) -> Vec<Candidate> {
             for w in x.mean { if !is_filler(w) { words.insert(w.clone(), std.num.max(words.lookup(w) ?? 0.0, part)) } }
         }
         for w in about { if !is_role(w) { words.insert(w.clone(), 2.0) } }
-        all.push(Candidate { spec, name: s.1.clone(), leaves: ls, words, used: s.2 })
+        all.push(Candidate { spec, name: s.1.clone(), leaves: ls, words, used: s.2, mutation: !out && app.mutation(spec) is .Some(_) })
     }
     all
 }
@@ -114,6 +117,9 @@ fn best_first(mut all: Vec<Choice>) {
     all.sort_by { x, y => if x.score > y.score { Ordering.Less } else if x.score < y.score { Ordering.Greater } else if x.spec.len() != y.spec.len() { x.spec.len().cmp(y.spec.len()) } else { x.spec.cmp(y.spec) } }
 }
 
+/// A mutation is a way in, unlike a type that only has the same name, but few of them make something.
+fn Candidate.does(c: Candidate) -> f64 { if !c.mutation { 0.0 } else if is_one(split_name(c.name)[0], "create add insert register new submit place make open book save upsert") { 0.3 } else { -0.3 } }
+
 /// How well the values of `to` could be made from those of `from`, from 0 to 1.
 fn covers(from: Candidate, to: Candidate) -> f64 {
     let got: f64 = 0.0
@@ -151,7 +157,7 @@ fn targets(from: App, spec: str, to: App, word: str) -> Vec<Choice> {
     let b = candidates(to, false, word)
     if a.is_empty() { return [] }
     weigh(mut a, mut b)
-    let short: Vec<Choice> = [Choice { spec: "$j", name: b[j].name.clone(), values: b[j].leaves.len(), score: overlap(a[0].words, b[j].words) + role(b[j].spec, b[j].name, false, word) + (if b[j].used { 0.1 } else { 0.0 }) } for j in 0..b.len()]
+    let short: Vec<Choice> = [Choice { spec: "$j", name: b[j].name.clone(), values: b[j].leaves.len(), score: overlap(a[0].words, b[j].words) + role(b[j].spec, b[j].name, false, word) + (if b[j].used { 0.1 } else { 0.0 }) + b[j].does() } for j in 0..b.len()]
     best_first(mut short)
     short.truncate(SHORTLIST)
     for c in mut short {

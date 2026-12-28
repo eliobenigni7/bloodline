@@ -8,7 +8,7 @@ struct Change { path: str, name: str, old: Option<str>, new: str, added: Vec<(u6
 
 /// The lines that go and come.
 fn Change.show(x: Change) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    say("  ${x.name}${if x.old is .None { "  (new file)" } else { "" }}")?
+    say("  ${x.name}${if x.old is .None { "  (new file)" } else if x.added.is_empty() && x.gone.is_empty() { "  (brought up to date)" } else { "" }}")?
     let shown: u64 = 0
     for l in x.added {
         while shown < x.gone.len() && x.gone[shown].0 <= l.0 {
@@ -230,6 +230,19 @@ fn ours_beside(root: str, file: str, own: (str, str)) -> Option<Vec<Change>> nee
     let rel = "${folder(file)}${own.0}"
     if (try std.sys.Fs.read("$root/$rel")) is .Ok(b) { return if (std.bytes.to_str(b) ?? "") == own.1 { .Some([]) } else { .None } }
     .Some([Change { path: "$root/$rel", name: rel, old: .None, new: own.1.clone(), added: [] }])
+}
+
+/// The guards that an earlier version made, as they are now.
+fn newer_guards(root: str, app: App) -> Vec<Change> needs { std.sys.Fs } {
+    let out: Vec<Change> = []
+    for f in app.files {
+        let name = std.path.file_name(f) ?? ""
+        if !(name is "once_per_key.py" | "once-per-key.ts") { continue }
+        let old = std.bytes.to_str(std.sys.Fs.read("$root/$f") ?? []) ?? ""
+        let new = if name == "once-per-key.ts" { ONCE_TS } else if old.contains("django") { ONCE_DJANGO } else { ONCE_PY }
+        if old != new && old.contains("Made by `bloodline ") { out.push(Change { path: "$root/$f", name: f.clone(), old: .Some(old), new: new.clone(), added: [] }) }
+    }
+    out
 }
 
 /// The line before which to put a call that goes with the statement on line `at`, and the first line of that statement; `None` when

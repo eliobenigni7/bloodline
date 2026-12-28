@@ -1,0 +1,227 @@
+/// Finds where an app lets people in with a name and a password. Always a suggestion: a person says yes before anything is sent there.
+namespace bloodline
+
+/// A way to sign in: the request, what its parts are called, and the header that usually takes the token.
+struct Door { login: Login, path: str, user: str, password: str, header: str = "Authorization: Bearer" }
+
+fn Door.said(d: Door) -> str { "${d.path}, with ${d.user} and ${d.password}" }
+
+/// The names of the one who signs in, the likeliest first, without `_` and in lower case.
+const WHOM: str = "username email login identifier emailaddress loginname user userid account accountname credential handle"
+const SECRET: str = "password passwd passphrase pwd"
+
+fn plain_name(s: str) -> str { std.text.lower(s).replace("_", "").replace("-", "") }
+
+/// Which of `names` is the one, going by `list`.
+fn known_as(names: Vec<str>, list: str) -> str {
+    for want in list.split(" ") { for n in names { if plain_name(n) == want { return n.clone() } } }
+    ""
+}
+
+/// Whether a path or a name is about coming in, and not about joining or a forgotten password.
+fn lets_in(s: str) -> bool {
+    let p = plain_name(s)
+    let words = ["login", "signin", "logon", "token", "session", "auth"]
+    words.any({ w => p.contains(w) }) && !["register", "signup", "reset", "forgot", "change", "invite", "verify", "refresh", "logout", "revoke", "confirm", "create"].any({ w => p.contains(w) })
+}
+
+fn json_door(way: str, base: str, called: (str, str)) -> Door {
+    let (user, password) = called
+    let send = "{${std.json.encode(user)}:\"{user}\",${std.json.encode(password)}:\"{password}\"}"
+    Door { login: Login { url: "$base$way", send }, path: "POST $way", user: user.clone(), password: password.clone() }
+}
+
+/// What a person types: `POST /login email password`. The address may be another one than the app's own.
+fn door_said(said: str, base: str) -> Option<Door> {
+    let words = said.split_whitespace()
+    let at: u64 = if !words.is_empty() && std.text.upper(words[0]) == "POST" { 1 } else { 0 }
+    if words.len() != at + 3 { return .None }
+    let place = words[at]
+    if place.starts_with("/") && is_route(place) && !place.contains("{") { return .Some(json_door(place, base, (words[at + 1].clone(), words[at + 2].clone()))) }
+    if is_url(place) && holes(place).is_empty() { .Some(json_door(place, "", (words[at + 1].clone(), words[at + 2].clone()))) } else { .None }
+}
+
+/// The ways into the destination of `c`, which answers at `base`: those of its GraphQL when that is where records go, then the others.
+fn doors_of(app: App, c: Contract, base: str) -> Vec<Door> needs { std.sys.Fs } {
+    let out = if c.to.mutation.is_empty() { [] } else { graph_doors(app, c) }
+    let s = Shelf { root: c.to.app.clone(), files: [f.clone() for f in app.files if !"/$f".contains("/test") && !f.contains("e2e") && !f.contains(".spec.") && !f.contains(".test.")], read: Map.new() }
+    for d in typed_doors(app, c.to.app, base) { push_door(mut out, d) }
+    for d in django_doors(app, mut s, base) { push_door(mut out, d) }
+    for d in form_doors(app, mut s, base) { push_door(mut out, d) }
+    for d in bare_doors(app, mut s, base) { push_door(mut out, d) }
+    out
+}
+
+fn push_door(mut all: Vec<Door>, d: Door) { if !all.any({ x => x.login.url == d.login.url }) { all.push(d.clone()) } }
+
+/// The mutations that take a name and a password, by themselves or in one input. The schema that the record's own is in comes first.
+fn graph_doors(app: App, c: Contract) -> Vec<Door> {
+    let own = c.to.type[0..std.text.rfind(c.to.type, ":") ?? 0].clone()
+    let out: Vec<Door> = []
+    let near: Vec<u64> = []
+    for t in app.graph {
+        if t.kind != "type" || !(t.name == "Mutation" || app.graph_roots.contains(t.name)) { continue }
+        for f in t.fields {
+            if !lets_in(f.name) { continue }
+            let .Some(d) = graph_door(app, f, t.file) else { continue }
+            out.push(Door { login: Login { url: c.to.url.clone(), send: d.0 }, path: "the mutation ${f.name}", user: d.1, password: d.2 })
+            near.push(shared_prefix(t.file, own))
+        }
+    }
+    // An admin's records and a customer's sign-in are often in two schemas side by side.
+    let most: u64 = 0
+    for n in near { most = std.num.max(most, n) }
+    [out[i].clone() for i in 0..out.len() if near[i] == most]
+}
+
+/// The request for the mutation `f` that signs in, and what the name and the password are called in it.
+fn graph_door(app: App, f: GraphField, file: str) -> Option<(str, str, str)> {
+    let within = ""
+    let fields = f.args.clone()
+    if known_as([a.name.clone() for a in fields], SECRET).is_empty() {
+        // `login(input: LoginInput!)`
+        for a in f.args {
+            if app.graph_type(bare_graph(a.ty), file) is .Some(k) && app.graph[k].kind == "input" && !known_as([x.name.clone() for x in app.graph[k].fields], SECRET).is_empty() {
+                within = a.name.clone()
+                fields = app.graph[k].fields.clone()
+            }
+        }
+    }
+    let names = [a.name.clone() for a in fields]
+    let user = known_as(names, WHOM)
+    let password = known_as(names, SECRET)
+    if user.is_empty() || password.is_empty() { return .None }
+    let must = [a.clone() for a in fields if a.ty.ends_with("!") && !a.usual && a.name != user && a.name != password]
+    let others = [a.clone() for a in f.args if !within.is_empty() && a.name != within && a.ty.ends_with("!") && !a.usual]
+    if !must.is_empty() || !others.is_empty() { return .None }
+    let sent = [a.clone() for a in f.args if if within.is_empty() { a.name == user || a.name == password } else { a.name == within }]
+    let heads = ["\u{24}${a.name}: ${a.ty}" for a in sent]
+    let given = ["${a.name}: \u{24}${a.name}" for a in sent]
+    let query = "mutation (${std.text.join(heads, ", ")}) { $MADE: ${f.name}(${std.text.join(given, ", ")})${app.token_choice(f.ty, file)} }"
+    let both = "${std.json.encode(user)}:\"{user}\",${std.json.encode(password)}:\"{password}\""
+    let vars = if within.is_empty() { "{$both}" } else { "{${std.json.encode(within)}:{$both}}" }
+    .Some(("{\"query\":${std.json.encode(query)},\"variables\":$vars}", user, password))
+}
+
+/// What to ask of the answer: the token where the type has one, and the reason for a no. Some send the token in a header only.
+fn App.token_choice(app: App, ty: str, file: str) -> str {
+    let name = bare_graph(ty)
+    if !graph_ty(name).starts_with(GRAPH) { return "" }
+    let k = app.graph_type(name, file) ?? return " { __typename }"
+    if app.graph[k].kind is "scalar" | "enum" { return "" }
+    let members = app.members(ty, file)
+    if members.is_empty() { return " { __typename${app.tokens_of(k, file)} }" }
+    let good = app.likely_made(ty, file)
+    let out = " { __typename"
+    for m in members {
+        let .Some(g) = app.graph_type(m, file) else { continue }
+        // Under one name all have to give the same kind of value, so only one type is asked for its token.
+        if m == good[0] { if !app.tokens_of(g, file).is_empty() { out.push(" ... on $m {${app.tokens_of(g, file)} }") } } else if app.graph[g].fields.any({ f => f.name == "message" && f.ty == "String!" }) { out.push(" ... on $m { message }") }
+    }
+    "$out }"
+}
+
+/// The fields of a type that hold a token, also one object further in.
+fn App.tokens_of(app: App, k: u64, file: str) -> str {
+    let out = ""
+    for f in app.graph[k].fields {
+        if !f.args.is_empty() || f.ty.contains("[") { continue }
+        if app.is_plain(f.ty, file) {
+            if TOKENS.split(" ").contains(plain_name(f.name)) || f.name is "expires_in" | "expiresIn" { out.push(" ${f.name}") }
+            continue
+        }
+        let .Some(j) = app.graph_type(bare_graph(f.ty), file) else { continue }
+        let below = [x.name.clone() for x in app.graph[j].fields if x.args.is_empty() && app.is_plain(x.ty, file) && TOKENS.split(" ").contains(plain_name(x.name)) && !(plain_name(x.name) is "key" | "token" && !plain_name(f.name).contains("token") && !plain_name(f.name).contains("auth") && !plain_name(f.name).contains("session"))]
+        if !below.is_empty() { out.push(" ${f.name} { ${std.text.join(below, " ")} }") }
+    }
+    out
+}
+
+/// The endpoints whose type holds a name and a password, and nothing else that has to be there.
+fn typed_doors(app: App, root: str, base: str) -> Vec<Door> needs { std.sys.Fs } {
+    let out: Vec<Door> = []
+    let looked: u64 = 0
+    for d in app.decls {
+        if d.graph || looked == 8 || is_for_trying(d.file) { continue }
+        let names = [f.name.clone() for f in d.fields]
+        let user = known_as(names, WHOM)
+        let password = known_as(names, SECRET)
+        if user.is_empty() || password.is_empty() || d.fields.any({ f => !f.optional && f.name != user && f.name != password }) { continue }
+        looked += 1
+        for w in likely_ways(app, root, "${d.file}:${d.name}") {
+            if w.path.contains("{") || w.method != "POST" || !lets_in(w.path) { continue }
+            out.push(json_door(w.path, base, (user.clone(), password.clone())))
+        }
+    }
+    out.sort_by { a, b => a.path.len().cmp(b.path.len()) }
+    out
+}
+
+/// The views that Django REST and its best known companions bring along.
+fn django_doors(app: App, mut s: Shelf, base: str) -> Vec<Door> needs { std.sys.Fs } {
+    let out: Vec<Door> = []
+    let files = [f.clone() for f in s.files if f.ends_with(".py")]
+    let user = "username"
+    for f in files { if s.text(f).contains("USERNAME_FIELD = \"email\"") || s.text(f).contains("USERNAME_FIELD = 'email'") { user = "email" } }
+    for v in heirs(app, "TokenObtainPairView") { for p in django_ways(mut s, v) { if !p.contains("{") { out.push(json_door(p, base, (user.clone(), "password"))) } } }
+    for f in files {
+        let text = s.text(f)
+        for at in starts(text, "obtain_auth_token") {
+            let p = path_around(text, at) ?? continue
+            let whole = tidy("${django_front(mut s, f, list_around(text, at), 6)}$p")
+            if !whole.contains("{") { out.push(Door { header: "Authorization: Token", ..json_door(whole, base, ("username", "password")) }) }
+        }
+    }
+    out
+}
+
+/// FastAPI's own form, `OAuth2PasswordRequestForm`.
+fn form_doors(app: App, mut s: Shelf, base: str) -> Vec<Door> needs { std.sys.Fs } {
+    let out: Vec<Door> = []
+    let files = [f.clone() for f in s.files if f.ends_with(".py")]
+    let told: Vec<str> = []
+    for f in files { for at in starts(s.text(f), "tokenUrl=") {
+        let text = s.text(f)
+        let from = if at + 9 < text.len() && text.byte(at + 9) == 'f' { at + 10 } else { at + 9 }
+        if literal_at(text, from) is .Some(p) && !p.contains("{") && is_route(tidy("/$p")) { told.push(tidy("/$p")) }
+    } }
+    for f in files {
+        let text = s.text(f)
+        for at in starts(text, "OAuth2PasswordRequestForm") {
+            let line = starts(text[0..at].clone(), "\n").len() + 1
+            let path = ""
+            for r in app.routes { if r.file == f && r.line <= line && line - r.line < 12 && r.verb == "post" { path = r.path.clone() } }
+            if path.is_empty() || path.contains("{") { continue }
+            // Where the documentation page of the app itself signs in: that has what other files put before the path.
+            for p in told { if p.ends_with(path) { path = p.clone() } }
+            out.push(Door { login: Login { url: "$base$path", send: "grant_type=password&username={user}&password={password}" }, path: "POST $path", user: "username", password: "password" })
+        }
+    }
+    out
+}
+
+/// Handlers without types, as in Express: the names are taken from the lines that follow.
+fn bare_doors(app: App, mut s: Shelf, base: str) -> Vec<Door> needs { std.sys.Fs } {
+    let out: Vec<Door> = []
+    for r in app.routes {
+        if r.verb != "post" || !r.path.starts_with("/") || r.path.contains(":") || r.path.contains("{") || !s.files.contains(r.file) { continue }
+        let last = plain_name(std.text.strip_suffix(r.path, "/") ?? r.path)
+        if !["/login", "/signin", "/logon", "/token", "/session", "/sessions", "/authenticate"].any({ w => last.ends_with(w) }) { continue }
+        let lines = s.text(r.file).split("\n")
+        let words: Vec<str> = []
+        let from = std.num.min(r.line - 1, lines.len())
+        for x in lines[from..std.num.min(from + 15, lines.len())] {
+            let word = ""
+            for i in 0..x.len() + 1 {
+                if i < x.len() && is_word_byte(x.byte(i)) { word.push(x[i..i + 1]) } else if !word.is_empty() {
+                    words.push(word.clone())
+                    word = ""
+                }
+            }
+        }
+        let user = known_as(words, WHOM)
+        let password = known_as(words, SECRET)
+        if !user.is_empty() && !password.is_empty() { out.push(json_door(r.path, base, (user, password))) }
+    }
+    out
+}

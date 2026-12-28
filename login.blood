@@ -1,0 +1,236 @@
+/// Signs in to destinations that let nobody in with a fixed key. The name and the password are in the file `key`, on a line each. The
+/// token they give lives only in memory, and a new one is fetched before it runs out, or when the destination no longer takes it.
+namespace bloodline
+
+/// How long a sign-in that was refused isn't tried again with the same name and password: many tries lock an account.
+const REFUSED_MS: i64 = 300000
+/// A token as young as this, which has never been let in, isn't what's wrong when it's refused.
+const YOUNG_MS: i64 = 60000
+
+/// What the tasks that deliver share about being let in. `of` tells which sign-in and which password it comes from, `until` when a new
+/// token is needed, or 0 when only the destination knows. `no` is why there's none, and holds until `hold`.
+struct Pass { token: str = "", got: i64 = 0, until: i64 = 0, worked: bool = false, of: str = "", hold: i64 = 0, no: Reached = Reached { status: 0, why: "" } }
+
+/// A token, or why there's none.
+struct Leave { token: str, no: Reached }
+
+/// The name and the password in the file `key`, both empty when one that the request needs is missing.
+fn login_in(dir: str, l: Login) -> (str, str) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_regular_bounded("$dir/key", MAX_KEY_FILE)?.to_str()? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return ("", "") }
+    let lines = [(std.text.strip_suffix(x, "\r") ?? x).clone() for x in (std.text.strip_prefix(text, "\u{feff}") ?? text).split("\n")]
+    let n = lines.len()
+    while n > 0 && lines[n - 1].trim().is_empty() { n -= 1 }
+    let named = l.send.contains("{user}")
+    if n != (if named { 2 } else { 1 }) { return ("", "") }
+    for x in lines[0..n] { for i in 0..x.len() { if x.byte(i) < 32 || x.byte(i) == 127 { return ("", "") } } }
+    if named { (lines[0].trim(), lines[1].clone()) } else { ("", lines[0].clone()) }
+}
+
+/// What a person still has to write in the file `key`, or nothing.
+fn lacks(dir: str, c: Contract) -> str needs { std.sys.Fs } {
+    if c.to.login is .Some(l) {
+        if !login_in(dir, l).1.is_empty() { return "" }
+        return if l.send.contains("{user}") { "${c.to.app} wants a name and a password: write them in $dir/key, on a line each" } else { "${c.to.app} wants a password: write it in $dir/key" }
+    }
+    if !c.to.auth.is_empty() && key_in(dir).is_empty() { "${c.to.app} wants a key: write it in $dir/key" } else { "" }
+}
+
+fn login_problems(c: Contract) -> Vec<str> {
+    let .Some(l) = c.to.login else { return [] }
+    let out: Vec<str> = []
+    if !is_url(l.url) || !holes(l.url).is_empty() { out.push("to.login.url must be the full address where one signs in, not \"${l.url}\"") }
+    if c.to.auth.is_empty() { out.push("to.auth must say in which header the token goes, such as \"Authorization: Bearer {key}\"") }
+    if !l.send.contains("{password}") || is_json(l) && (try std.json.Value.parse(login_text(l, "x", "x"))) is .Err { out.push("to.login.send must be what signs in, such as {\"email\":\"{user}\",\"password\":\"{password}\"} or username={user}&password={password}") }
+    out
+}
+
+fn is_json(l: Login) -> bool { l.send.trim().starts_with("{\"") }
+
+/// The request with the name and the password in their places. What they hold is never read as a place itself.
+fn login_text(l: Login, user: str, password: str) -> str {
+    let parts = [std.text.join(p.split("{password}"), in_place(l, password)) for p in l.send.split("{user}")]
+    std.text.join(parts, in_place(l, user))
+}
+
+/// `s` as it stands inside a text of JSON, or in a form.
+fn in_place(l: Login, s: str) -> str {
+    if !is_json(l) { return escaped(s) }
+    let q = std.json.encode(s)
+    q[1..q.len() - 1].clone()
+}
+
+/// `why` without the password, which a destination may give back with the reason for its refusal.
+fn hushed(why: str, l: Login, password: str) -> str {
+    why.replace(password, "***").replace(in_place(l, password), "***").replace(escaped(password), "***")
+}
+
+/// The token to send with, fetched first if there's none that can still be good.
+fn Pass.enter(mut p: Pass, c: Contract, dir: str) -> Leave needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let .Some(l) = c.to.login else { return Leave { token: "", no: Reached { status: 0, why: "to.login is missing" } } }
+    let (user, password) = login_in(dir, l)
+    if password.is_empty() { return Leave { token: "", no: Reached { status: 0, why: lacks(dir, c) } } }
+    let of = digest("${std.json.encode(l)}\n$user\n$password")
+    if of != p.of { p = Pass { of } }
+    let now = now_ms()
+    if !p.token.is_empty() && (p.until == 0 || now < p.until) { return Leave { token: p.token.clone(), no: Reached { status: 0, why: "" } } }
+    // A time further off means that the computer's clock was put back.
+    if now < p.hold && p.hold <= now + REFUSED_MS { return Leave { token: "", no: p.no.clone() } }
+    p.token = ""
+    let (found, life, no) = sign_in(l, user, password)
+    now = now_ms()
+    if found.is_empty() {
+        let after_ms: i64 = if no.status == 0 { 1000 } else if no.counts == 401 { REFUSED_MS } else { 5000 }
+        p.hold = now + after_ms
+        p.no = Reached { why: hushed("can't sign in at ${l.url}: ${no.why}${if no.counts == 401 { ". It's tried again when the file `key` changes, or in ${REFUSED_MS / 60000} minutes" } else { "" }}", l, password), ..no }
+        return Leave { token: "", no: p.no.clone() }
+    }
+    p.token = found.clone()
+    p.got = now
+    p.worked = false
+    // A little early, so that it doesn't run out on its way.
+    p.until = if life <= 0 { 0 } else { now + life * 1000 - std.num.min(60000, life * 200) }
+    Leave { token: found, no }
+}
+
+/// Another token than `old`, which was refused. The same one when a new one wouldn't be let in either.
+fn Pass.renew(mut p: Pass, c: Contract, dir: str, old: str) -> Leave needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    if p.token == old {
+        let age = now_ms() - p.got
+        if !p.worked && age >= 0 && age < YOUNG_MS { return Leave { token: old.clone(), no: Reached { status: 0, why: "" } } }
+        p.token = ""
+        p.hold = 0
+    }
+    p.enter(c, dir)
+}
+
+/// Sends one event as somebody who signed in. A token that ran out unseen costs one more request, never the event.
+fn send_as(door: std.sync.Mutex<Pass>, c: Contract, dir: str, url: str, key: str, body: std.json.Value) -> Reached needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let first = door.with { mut p => p.enter(c, dir) }
+    if first.token.is_empty() { return first.no }
+    let got = send(c.to, url, key, first.token, body)
+    if got.who {
+        let next = door.with { mut p => p.renew(c, dir, first.token) }
+        if next.token.is_empty() { return next.no }
+        if next.token == first.token { return got }
+        first = next
+        got = send(c.to, url, key, first.token, body)
+    }
+    if got.status != 0 && !got.who { door.with { mut p => if p.token == first.token { p.worked = true } } }
+    got
+}
+
+/// One sign-in: the token and how many seconds it lasts, 0 when nothing says so. Without a token, the last part says why.
+fn sign_in(l: Login, user: str, password: str) -> (str, i64, Reached) needs { http.Client } {
+    let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
+    let text = login_text(l, user, password)
+    let ask = http.ClientRequest.new(http.Method.Post, l.url)
+    ask = ask.with_header("Accept", "application/json") catch { e => return ("", 0, Reached { status: 0, why: "$e" }) }
+    ask = if is_json(l) { ask.with_json_body(text) } else { ask.with_text_body(text).with_header("Content-Type", "application/x-www-form-urlencoded") catch { e => return ("", 0, Reached { status: 0, why: "$e" }) } }
+    try {
+        let r = http.Client.execute(ask.with_timeout(limit))?
+        let headers: Vec<(str, str)> = [(std.text.lower(h.name), std.text.from_utf8_lossy(h.value.view_of())) for h in r.headers.entries()]
+        token_in(r.status, headers, r.body, l.token)
+    } catch {
+        http.ClientError.Response { status, body, .. } => ("", 0, not_in(status, body))
+        http.ClientError.Request { kind, .. } => ("", 0, Reached { status: 0, why: clean("no answer: $kind", 297) })
+    }
+}
+
+/// A refusal to let anyone in. Too many requests and errors of the server pass; the rest needs a person.
+fn not_in(status: u16, body: Vec<u8>) -> Reached {
+    let r = answered(status, body)
+    Reached { counts: if status is 408 | 425 | 429 || status >= 500 { status } else { 401 }, ..r }
+}
+
+/// The token in the answer to a sign-in: where `place` says, as `data.token` or `header x-auth-token`, or else under the names that apps use for it.
+fn token_in(status: u16, headers: Vec<(str, str)>, body: Vec<u8>, place: str) -> (str, i64, Reached) {
+    if status < 200 || status >= 300 { return ("", 0, not_in(status, body)) }
+    let v: std.json.Value = if body.len() > MAX_ANSWER { .Null } else { std.json.Value.parse(std.text.from_utf8_lossy(body.view_of())) ?? .Null }
+    // A GraphQL server says no with 200, and may open a session for the stranger all the same.
+    let no = ""
+    if v.get_view("errors") is .Some(e) { if e.is_array() && e.len() > 0 { no = refusal(v, false) } }
+    if no.is_empty() && v.get_view("data") is .Some(d) { if d.get_view(MADE) is .Some(r) { if r.is_null() || r.get_view("message") is .Some(m) && m.as_str() is .Some(_) { no = graph_refusal(v) } } }
+    if !no.is_empty() { return ("", 0, Reached { status, counts: 401, why: "the destination refused it: ${clean(no, 600)}" }) }
+    let (found, life): (str, i64) = if (try std.text.strip_prefix(place, "header ")) is .Ok(name) { (header_in(headers, [std.text.lower(name.trim())]), 0) } else if !place.is_empty() { token_at(v, place) } else { token_in_any(v) }
+    if found.is_empty() && place.is_empty() { found = header_in(headers, ["x-auth-token", "x-access-token", "authorization"]) }
+    if found.is_empty() { return ("", 0, Reached { status, counts: 401, why: "there's no token in the answer, which has ${clean(names_of(v), 300)}. Say where it is in `token` of to.login, such as data.token or header x-auth-token" }) }
+    if life <= 0 { life = jwt_life(found) }
+    (found, if life > 315360000 { 0 } else { life }, Reached { status, why: "" })
+}
+
+/// Whether it can stand in a header.
+fn is_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 16000 { return false }
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) > 126 { return false } }
+    true
+}
+
+/// The first of `names` that a header has, or one whose name ends in `-auth-token`, such as `vendure-auth-token`.
+fn header_in(headers: Vec<(str, str)>, names: Vec<str>) -> str {
+    for n in names { for h in headers { if h.0 == n && is_token(h.1) { return h.1.clone() } } }
+    if names.len() > 1 { for h in headers { if h.0.ends_with("-auth-token") && is_token(h.1) { return h.1.clone() } } }
+    ""
+}
+
+fn token_at(v: std.json.Value, place: str) -> (str, i64) {
+    let at = v.clone()
+    let life: i64 = 0
+    for step in place.split(".") {
+        life = lasts(at)
+        at = at.get(step) ?? return ("", 0)
+    }
+    let s = at.as_str() ?? ""
+    if is_token(s) { (s, life) } else { ("", 0) }
+}
+
+/// The names that apps give a token, the surest first, without `_` and in lower case. What only sounds like one, such as the
+/// `challengeToken` of a second step, isn't taken for it.
+const TOKENS: str = "accesstoken access token authtoken jwt jwttoken idtoken sessiontoken bearertoken apitoken plaintexttoken key"
+
+fn token_in_any(v: std.json.Value) -> (str, i64) {
+    if v.as_str() is .Some(s) && is_token(s) && !s.contains(" ") { return (s, 0) }
+    // The surest name wins wherever it stands: `data.accessToken` before `user.token`.
+    for want in TOKENS.split(" ") {
+        let found = token_under(v, want, if want == "key" { 3 } else { 0 })
+        if !found.0.is_empty() { return found }
+    }
+    ("", 0)
+}
+
+/// The value called `want`, down to three objects further in.
+fn token_under(v: std.json.Value, want: str, deep: u64) -> (str, i64) {
+    let std.json.Value.Object { keys, values } = v else { return ("", 0) }
+    for i in 0..keys.len() { if plain_name(keys[i]) == want && values[i].as_str() is .Some(s) && is_token(s) { return (s, lasts(v)) } }
+    if deep == 3 { return ("", 0) }
+    for i in 0..keys.len() {
+        if ["refresh", "challenge", "reset", "csrf", "mfa", "factor"].any({ w => plain_name(keys[i]).contains(w) }) { continue }
+        let below = token_under(values[i], want, deep + 1)
+        if !below.0.is_empty() { return below }
+    }
+    ("", 0)
+}
+
+/// The seconds that an answer says its token lasts.
+fn lasts(v: std.json.Value) -> i64 {
+    for name in ["expires_in", "expiresIn"] { if v.get_view(name) is .Some(n) { if n.as_i64() is .Some(s) { return s } } }
+    0
+}
+
+/// The seconds between the two times that a JWT holds, so that the clocks of the two computers needn't agree.
+fn jwt_life(token: str) -> i64 {
+    let own = std.text.strip_prefix(token, "Bearer ") ?? token
+    let parts = own.split(".")
+    if parts.len() != 3 { return 0 }
+    let text = std.bytes.to_str(std.enc.base64_decode_vec(std.bytes.of_str(parts[1]).view_of(), .UrlNoPad) ?? return 0) ?? return 0
+    let v = std.json.Value.parse(text) ?? return 0
+    let .Some(to) = v.get_view("exp") else { return 0 }
+    let .Some(from) = v.get_view("iat") else { return 0 }
+    (to.as_i64() ?? 0) - (from.as_i64() ?? 0)
+}
+
+/// The names in an answer, never its values: one of them may be a secret.
+fn names_of(v: std.json.Value) -> str {
+    let std.json.Value.Object { keys, values } = v else { return "no names at all" }
+    if keys.len() == 1 && values[0].is_object() { return names_of(values[0]) }
+    if keys.len() == 0 { "no names at all" } else { std.text.join([keys[i].clone() for i in 0..keys.len()], ", ") }
+}

@@ -1,0 +1,370 @@
+/// Reads GraphQL schemas, from `.graphql` files and from the texts in TypeScript that hold one, and writes the request that carries out
+/// a mutation. The arguments of a mutation are what a record becomes: `input.firstName`.
+namespace bloodline
+
+/// A field of a type, or an argument. `ty` is as the schema writes it, such as `[ID!]!`.
+struct GraphField { name: str, ty: str, line: u64, doc: str = "", args: Vec<GraphField> = [], usual: bool = false }
+
+/// A type of a schema. `kind` is `type`, `input`, `interface`, `enum`, `union` or `scalar`. `names` are the values of an `enum`, the members
+/// of a `union`, or the interfaces that a type implements. `more` is an `extend`.
+struct GraphType { kind: str, name: str, file: str, line: u64, doc: str = "", fields: Vec<GraphField> = [], names: Vec<str> = [], more: bool = false }
+
+/// Reads the schema in `src`, whose first line is line `first` of `file`. Queries that a client sends aren't declarations, and say nothing.
+fn read_graph(mut app: App, src: str, file: str, first: u64) {
+    let c = Cur.new(src, true, file)
+    let doc = ""
+    let more = false
+    while c.more() {
+        if c.is_text(c.at) {
+            doc = plain(c.toks[c.at].text)
+            c.at += 1
+            continue
+        }
+        let w = c.word(0)
+        let line = first + c.line() - 1
+        if c.kind() == .Line {
+            c.at += 1
+            continue
+        }
+        if w == "extend" {
+            more = true
+            c.at += 1
+            continue
+        }
+        if w == "schema" {
+            // `schema { mutation: RootMutation }`
+            while c.more() && !c.is(0, "{") { c.at += 1 }
+            let end = c.group_end(c.at)
+            for i in c.at..end { if c.at_is(i, "mutation") && c.at_is(i + 1, ":") { app.graph_roots.push(c.word_at(c.solid(i + 2))) } }
+            c.at = end
+        } else if w is "type" | "input" | "interface" | "enum" | "union" | "scalar" && !c.word(1).is_empty() {
+            let t = GraphType { kind: w.clone(), name: c.word(1), file: file.clone(), line, doc: doc.clone(), more }
+            c.at += 2
+            // Up to what it holds: interfaces and directives.
+            loop {
+                let k = c.solid(c.at)
+                if c.at_is(k, "@") { c.at = if c.at_is(k + 2, "(") { c.group_end(k + 2) } else { k + 2 } } else if c.at_is(k, "implements") || c.at_is(k, "&") || c.at_is(k, ",") {
+                    c.at = k + 1
+                } else if k > 0 && (c.at_is(k - 1, "implements") || c.at_is(k - 1, "&")) && !c.word_at(k).is_empty() {
+                    t.names.push(c.word_at(k))
+                    c.at = k + 1
+                } else { break }
+            }
+            let k = c.solid(c.at)
+            if w == "union" && c.at_is(k, "=") {
+                c.at = k + 1
+                loop {
+                    let m = c.solid(c.at)
+                    if c.at_is(m, "|") { m = c.solid(m + 1) } else if !t.names.is_empty() { break }
+                    if c.word_at(m).is_empty() { break }
+                    t.names.push(c.word_at(m))
+                    c.at = m + 1
+                }
+            } else if c.at_is(k, "{") {
+                let end = c.group_end(k)
+                c.at = k + 1
+                if w == "enum" {
+                    while c.at < end - 1 {
+                        if c.is(0, "@") { c.at = if c.is(2, "(") { c.group_end(c.at + 2) } else { c.at + 2 } } else {
+                            if !c.word(0).is_empty() { t.names.push(c.word(0)) }
+                            c.at += 1
+                        }
+                    }
+                } else { t.fields = graph_fields(mut c, end - 1, first) }
+                c.at = end
+            }
+            app.graph.push(move t)
+        } else { c.step() }
+        doc = ""
+        more = false
+    }
+}
+
+/// The fields or arguments up to `end`.
+fn graph_fields(mut c: Cur, end: u64, first: u64) -> Vec<GraphField> {
+    let out: Vec<GraphField> = []
+    let doc = ""
+    while c.at < end {
+        if c.is_text(c.at) {
+            doc = plain(c.toks[c.at].text)
+            c.at += 1
+            continue
+        }
+        let f = GraphField { name: c.word(0), ty: "", line: first + c.line() - 1, doc: doc.clone() }
+        if f.name.is_empty() {
+            c.step()
+            continue
+        }
+        doc = ""
+        c.at = c.solid(c.at + 1)
+        if c.is(0, "(") {
+            let close = c.group_end(c.at)
+            c.at += 1
+            f.args = graph_fields(mut c, close - 1, first)
+            c.at = c.solid(close)
+        }
+        if !c.is(0, ":") {
+            // `${more}` in a text of TypeScript.
+            if c.is(0, "{") { c.step() }
+            continue
+        }
+        c.at = c.solid(c.at + 1)
+        let to = c.group_end(c.at)
+        for i in c.at..to { if c.toks[i].kind != .Line { f.ty.push(c.toks[i].text) } }
+        c.at = to
+        if c.is(0, "!") {
+            f.ty.push("!")
+            c.at += 1
+        }
+        if c.at_is(c.solid(c.at), "=") {
+            f.usual = true
+            c.at = c.solid(c.solid(c.at) + 1)
+            if c.is(0, "-") { c.at += 1 }
+            c.step()
+        }
+        while c.at_is(c.solid(c.at), "@") {
+            let k = c.solid(c.at)
+            c.at = if c.at_is(k + 2, "(") { c.group_end(k + 2) } else { k + 2 }
+        }
+        if !f.ty.is_empty() { out.push(move f) }
+    }
+    out
+}
+
+/// The schemas in the texts of a TypeScript file: `gql`, or any that declares a mutation.
+fn ts_graphs(c: Cur, mut app: App) {
+    for i in 0..c.toks.len() {
+        if !c.is_text(i) { continue }
+        let t = c.toks[i].text
+        let tagged = i > 0 && c.word_at(i - 1) is "gql" | "graphql" || t.starts_with("#graphql")
+        if tagged || t.contains("type Mutation") && t.contains("{") { read_graph(mut app, t, c.file, c.toks[i].line) }
+    }
+}
+
+/// A type of the schema without what says that it's a list, or that it has to be there.
+fn bare_graph(ty: str) -> str { ty.replace("[", "").replace("]", "").replace("!", "") }
+
+/// A type of the schema as `Field.ty` has it. The app's own ones get a name that nothing in its code has.
+fn graph_ty(ty: str) -> str {
+    let t = (std.text.strip_suffix(ty, "!") ?? ty).clone()
+    if t.starts_with("[") && t.ends_with("]") { return "${graph_ty(t[1..t.len() - 1])} [ ]" }
+    match t {
+        "ID" | "String" | "UUID" | "Uuid" | "uuid" | "GUID" | "URL" | "Url" | "URI" | "Email" | "EmailAddress" | "PhoneNumber" | "CountryCode" | "Slug" | "HTML" | "text" | "citext" | "varchar" => "string"
+        "Int" | "Float" | "Decimal" | "BigDecimal" | "PositiveDecimal" | "Money" | "BigInt" | "Long" | "Short" | "PositiveInt" | "NonNegativeInt" | "PositiveFloat" | "NonNegativeFloat"
+            | "UnsignedInt64" | "bigint" | "numeric" | "float8" | "smallint" => "number"
+        "Boolean" => "boolean"
+        "Date" | "DateTime" | "DateTimeISO" | "ISO8601Date" | "ISO8601DateTime" | "LocalDate" | "LocalDateTime" | "OffsetDateTime" | "Instant" | "Timestamp" | "timestamp" | "timestamptz" | "date" => "Date"
+        _ => "$GRAPH$t"
+    }
+}
+
+const GRAPH: str = "graphql:"
+
+fn graph_field(f: GraphField, file: str) -> Field {
+    Field { name: f.name.clone(), ty: graph_ty(f.ty), file: file.clone(), line: f.line, doc: f.doc.clone(), optional: f.usual || !f.ty.ends_with("!") }
+}
+
+/// The type called `name` that a file means: the nearest one.
+fn App.graph_type(app: App, name: str, near: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..app.graph.len() {
+        let t = app.graph[i]
+        if t.name != name || t.more { continue }
+        let close = shared_prefix(t.file, near) + if t.file == near { 9000 } else { 1 }
+        if close > most {
+            most = close
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Turns what the schemas say into types that a record can become: each mutation with its arguments, and what these hold.
+fn App.settle_graph(mut app: App) {
+    if app.graph.is_empty() { return }
+    // What an `extend input` adds belongs to the type itself.
+    for i in 0..app.graph.len() {
+        if !app.graph[i].more || app.graph[i].kind == "type" { continue }
+        let t = app.graph[i].clone()
+        if app.graph_type(t.name, t.file) is .Some(k) {
+            for f in t.fields { app.graph[k].fields.push(f.clone()) }
+            for n in t.names { app.graph[k].names.push(n.clone()) }
+        }
+    }
+    let all = app.graph.clone()
+    for t in all {
+        if t.kind is "input" | "enum" && !t.more {
+            let d = Decl { name: t.name.clone(), file: t.file.clone(), line: t.line, doc: t.doc.clone(), graph: true, choice: t.kind == "enum", choices: t.names.clone(), fields: t.fields.map { f => graph_field(f, t.file) } }
+            // Relay's own number of a request isn't part of a record.
+            d.fields.retain { f => f.name != "clientMutationId" }
+            if t.kind == "enum" { d.fields = [] }
+            app.by_name.push_entry("$GRAPH${t.name}", app.decls.len())
+            app.decls.push(move d)
+        }
+        if t.kind == "type" && (t.name == "Mutation" || app.graph_roots.contains(t.name)) {
+            for f in t.fields {
+                if f.args.is_empty() { continue }
+                app.add(Decl { name: f.name.clone(), file: t.file.clone(), line: f.line, doc: f.doc.clone(), graph: true, mutation: true, fields: f.args.map { a => graph_field(a, t.file) } })
+                app.uses.push(Use { out: false, ty: f.name.clone(), file: t.file.clone(), line: f.line })
+            }
+        }
+    }
+}
+
+/// The mutation that `spec` names, and the file it is declared in.
+fn App.mutation(app: App, spec: str) -> Option<(GraphField, str)> {
+    let cut = std.text.rfind(spec, ":") ?? return .None
+    let file = spec[0..cut].clone()
+    let name = spec[cut + 1..spec.len()].clone()
+    for t in app.graph {
+        if t.file != file || t.kind != "type" || !(t.name == "Mutation" || app.graph_roots.contains(t.name)) { continue }
+        for f in t.fields { if f.name == name && !f.args.is_empty() { return .Some((f.clone(), file)) } }
+    }
+    .None
+}
+
+/// Whether a type is an answer that says no, going by its name.
+fn says_no(name: str) -> bool {
+    for w in ["Error", "Invalid", "Fail", "NotFound", "Problem", "Denied", "Conflict", "Exception", "Violation", "Forbidden", "Unauthorized", "Reject", "Refus", "OperationInfo"] { if name.contains(w) { return true } }
+    false
+}
+
+/// What to ask of the answer to a mutation. `made` is there only when the record is; `refused` holds what stood in the way, `ok` whether it went well.
+/// Both the engine and the guards against repeats go by these names, see `is_refused`.
+/// `chosen` are the types that count as made where a mutation has several answers, or nothing for the likeliest.
+fn App.selection(app: App, ty: str, near: str, chosen: Vec<str>) -> str {
+    let name = bare_graph(ty)
+    if !graph_ty(name).starts_with(GRAPH) { return "" }
+    let k = app.graph_type(name, near) ?? return " { made: __typename }"
+    let t = app.graph[k]
+    if t.kind is "scalar" | "enum" { return "" }
+    let members = app.members(ty, near)
+    if members.is_empty() { return " { made: __typename${app.troubles(t, near)} }" }
+    let good = [m.clone() for m in members if chosen.contains(m)]
+    // Stopping at an answer that nobody expected is better than taking a "no" for done.
+    if good.is_empty() { good.push(app.likely_made(ty, near)[0].clone()) }
+    let out = " { __typename"
+    for m in good { out.push(" ... on $m { made: __typename${if members.len() == 1 && app.graph_type(m, near) is .Some(g) { app.troubles(app.graph[g], near) } else { "" }} }") }
+    // Under one name all have to give the same kind of value.
+    for m in members {
+        if good.contains(m) { continue }
+        let told = app.graph_type(m, near) is .Some(g) && app.graph[g].fields.any({ f => f.name == "message" && f.ty == "String!" })
+        out.push(" ... on $m { ${if told { "message" } else { "__typename" }} }")
+    }
+    "$out }"
+}
+
+/// The types that an answer of type `ty` can have, when it's a union or an interface.
+fn App.members(app: App, ty: str, near: str) -> Vec<str> {
+    let name = bare_graph(ty)
+    let k = app.graph_type(name, near) ?? return []
+    let t = app.graph[k]
+    if t.kind == "union" { return t.names.clone() }
+    let out: Vec<str> = []
+    if t.kind == "interface" { for m in app.graph { if m.kind == "type" && !m.more && m.names.contains(name) && !out.contains(m.name) { out.push(m.name.clone()) } } }
+    out
+}
+
+/// Those of them that may well mean that the record was made, the likeliest first. Never none.
+fn App.likely_made(app: App, ty: str, near: str) -> Vec<str> {
+    let all = app.members(ty, near)
+    let good = [m.clone() for m in all if !says_no(m) && !app.implements_no(m, near)]
+    // What has a message and no id tells about something, and isn't it.
+    let things = [m.clone() for m in good if !(app.graph_type(m, near) is .Some(k) && app.graph[k].fields.any({ f => f.name is "message" | "messages" | "reason" }) && !app.graph[k].fields.any({ f => f.name == "id" }))]
+    if !things.is_empty() { things } else if !good.is_empty() { good } else { all.slice(0, std.num.min(all.len(), 1)) }
+}
+
+fn App.implements_no(app: App, name: str, near: str) -> bool {
+    let k = app.graph_type(name, near) ?? return false
+    app.graph[k].kind == "type" && app.graph[k].names.any({ i => says_no(i) })
+}
+
+/// Where a type says that something went wrong: `errors`, `userErrors { field message }`, `success`.
+fn App.troubles(app: App, t: GraphType, near: str) -> str {
+    let out = ""
+    let found: Option<GraphField> = .None
+    for want in ["errors", "userErrors", "error"] { for f in t.fields { if found is .None && f.name == want && f.args.is_empty() { found = .Some(f.clone()) } } }
+    for f in t.fields { if found is .None && f.args.is_empty() && f.ty.starts_with("[") && std.text.lower(f.name).ends_with("errors") { found = .Some(f.clone()) } }
+    if found is .Some(f) {
+        let of = bare_graph(f.ty)
+        if app.graph_type(of, near) is .Some(k) && !(app.graph[k].kind is "scalar" | "enum") {
+            let picked = [x.name.clone() for x in app.graph[k].fields if x.args.is_empty() && x.name is "message" | "messages" | "field" | "path" | "code" && app.is_plain(x.ty, near)]
+            out.push(" refused: ${f.name} { ${if picked.is_empty() { "__typename" } else { std.text.join(picked, " ") }} }")
+        } else { out.push(" refused: ${f.name}") }
+    }
+    for want in ["success", "ok", "successful"] { for f in t.fields { if f.name == want && bare_graph(f.ty) == "Boolean" && !out.contains(" ok: ") { out.push(" ok: ${f.name}") } } }
+    if !out.is_empty() { for f in t.fields { if f.name == "message" && bare_graph(f.ty) == "String" { out.push(" message") } } }
+    out
+}
+
+/// Whether a value of this type is asked for by its name alone.
+fn App.is_plain(app: App, ty: str, near: str) -> bool {
+    if !graph_ty(bare_graph(ty)).starts_with(GRAPH) { return true }
+    let k = app.graph_type(bare_graph(ty), near) ?? return false
+    app.graph[k].kind is "scalar" | "enum"
+}
+
+/// The request that carries out the mutation `spec`, or nothing when it isn't one. Its values go beside it, never into it.
+fn mutation_text(app: App, spec: str, chosen: Vec<str>) -> str {
+    let .Some(m) = app.mutation(spec) else { return "" }
+    let takes = [a.clone() for a in m.0.args if a.name != "clientMutationId"]
+    let heads = ["\u{24}${a.name}: ${a.ty}" for a in takes]
+    let given = ["${a.name}: \u{24}${a.name}" for a in takes]
+    "mutation (${std.text.join(heads, ", ")}) { $MADE: ${m.0.name}(${std.text.join(given, ", ")})${app.selection(m.0.ty, m.1, chosen)} }"
+}
+
+/// What the answer to a mutation is called in every request.
+const MADE: str = "bloodline"
+
+/// The answers of a mutation that count as done, and those that say no, for a person to see: both empty when there's only one kind.
+fn outcomes(text: str) -> (Vec<str>, Vec<str>) {
+    let good: Vec<str> = []
+    let bad: Vec<str> = []
+    let parts = text.split("... on ")
+    for i in 1..parts.len() {
+        let name = parts[i].split(" ")[0].clone()
+        if parts[i].contains("made: ") { good.push(name) } else { bad.push(name) }
+    }
+    (good, bad)
+}
+
+/// Where an app may answer GraphQL, the likeliest first. No schema says it, so this is only ever a suggestion.
+fn graph_ways(app: App, root: str, spec: str) -> Vec<Way> needs { std.sys.Fs } {
+    let s = Shelf { root: root.clone(), files: [f.clone() for f in app.files if !"/$f".contains("/test") && !f.contains("e2e") && !f.ends_with(".tsx") && !f.ends_with(".d.ts")], read: Map.new() }
+    let out: Vec<str> = []
+    for view in ["GraphQLView", "AsyncGraphQLView", "FileUploadGraphQLView"] { for p in django_ways(mut s, view) { if !out.contains(p) { out.push(p.clone()) } } }
+    let files = s.files.clone()
+    // `schema/admin-api/customer.graphql` next to `adminApiPath: 'admin-api'`.
+    let place = spec[0..std.text.rfind(spec, "/") ?? 0].clone()
+    let near = [d.clone() for d in place.split("/") if d.contains("api") && d != "api"]
+    let plain: Vec<str> = []
+    for f in files {
+        // Next.js: the folder is the path.
+        for own in ["/api/graphql/route.ts", "/api/graphql.ts"] { if "/$f".ends_with(own) { out.push("/api/graphql") } }
+        if !f.ends_with(".ts") && !f.ends_with(".py") { continue }
+        let text = s.text(f)
+        for d in near { for q in ["ath: '", "ath: \"", "ath: '/", "ath: \"/"] { if text.contains("$q$d${if q.contains("'") { "'" } else { "\"" }}") && !out.contains("/$d") { out.push("/$d") } } }
+        for q in ["'", "\"", "`"] { for at in starts(text, "$q/") {
+            let p = literal_at(text, at) ?? continue
+            if std.text.lower(p).ends_with("graphql") && is_route(p) && !p.contains("{") && !p.contains(":") && !plain.contains(p) { plain.push(p) }
+        } }
+    }
+    plain.sort_by { a, b => a.len().cmp(b.len()) }
+    for p in plain { if !out.contains(p) { out.push(p.clone()) } }
+    if !out.contains("/graphql") && !out.any({ p => p == "/graphql/" }) { out.push("/graphql") }
+    [Way { method: "POST", path: p.clone() } for p in out]
+}
+
+/// How to get a schema that an app keeps only in its code, or nothing when it has none, or when it was read.
+fn missing_schema(app: App, root: str) -> str needs { std.sys.Fs } {
+    if app.graph.any({ t => t.name == "Mutation" || app.graph_roots.contains(t.name) }) { return "" }
+    for f in app.files {
+        if !f.ends_with(".ts") && !f.ends_with(".py") || is_for_trying(f) { continue }
+        let text = std.bytes.to_str(std.sys.Fs.read("$root/$f") ?? []) ?? ""
+        if f.ends_with(".ts") {
+            if text.contains("@Mutation(") && (text.contains("@nestjs/graphql") || text.contains("type-graphql")) { return if text.contains("@nestjs/graphql") { "autoSchemaFile: 'schema.gql' in GraphQLModule.forRoot, and start the app once" } else { "emitSchemaFile: true in buildSchema, and start the app once" } }
+        } else if text.contains("strawberry.mutation") || text.contains("strawberry_django.mutations") { return "strawberry export-schema yourapp.schema:schema --output schema.graphql" } else if text.contains("graphene.Mutation") || text.contains("relay.ClientIDMutation") { return "python manage.py graphql_schema --schema yourapp.schema.schema --out schema.graphql" }
+    }
+    ""
+}
