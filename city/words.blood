@@ -109,6 +109,7 @@ fn Line.issue_title(l: Line) -> str {
     if w.starts_with("This folder") { "The folder is missing" }
     else if w.starts_with("There is no") { "contract.json is missing" }
     else if l.look.lost { "contract.json can't be read" }
+    else if w.ends_with("go on connecting.") { "Not finished" }
     else if !w.is_empty() { "contract.json can't be used" }
     else { "The queue has a problem" }
 }
@@ -123,8 +124,8 @@ fn Line.start_said(l: Line) -> str {
     let why: Vec<str> = []
     if missing > 0 { why.push(many(missing, "required value has no rule", "required values have no rule")) }
     if unsure > 0 { why.push(many(unsure, "required rule isn't approved", "required rules aren't approved")) }
-    if why.is_empty() { return "Start it from a terminal:" }
-    "It can't start yet: ${listing(why)}. When that is done, start it from a terminal:"
+    if why.is_empty() { return "To run it without the window:" }
+    "It can't start yet: ${listing(why)}. When that is done, this runs it without the window:"
 }
 
 /// The command that starts it. The folder's name is quoted when a shell could read something else in it.

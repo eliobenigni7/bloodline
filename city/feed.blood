@@ -102,6 +102,7 @@ fn trouble(c: bloodline.Contract) -> str {
         if r.status == "confirm" { r.status = "ok" }
         if r.status != "ok" { r.required = false }
     }
+    if decided.to.url.is_empty() { return "${bloodline.shown(decided.to.app)} has no address yet: go on connecting." }
     let all = bloodline.problems(decided)
     if all.is_empty() { return "" }
     let first = [bloodline.clean(p, 200) for p in all.slice(0, std.num.min(all.len(), 3))]

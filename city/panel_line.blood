@@ -50,6 +50,7 @@ fn draw_line(w: World, i: u64, d: Desk, mut v: ui.View<Msg>) {
         }
     }
     // With a folder or a contract that can't be used, the command would only fail.
+    if !l.replay() && !w.demo { draw_deeds(w, l, i, d, mut v) }
     if !l.replay() && !l.live && l.look.wrong.is_empty() { draw_start(l, d, mut v) }
     draw_missing(l, d, mut v)
     draw_waiting(w, i, d, mut v)
@@ -81,6 +82,33 @@ fn draw_route(l: Line, d: Desk, mut v: ui.View<Msg>) {
             space(mut v, "gap", 12.0)
             wordy(mut v, d, "url", bloodline.shown("${to.method} ${to.url}"), 300, d.meta, "address")
         }
+    }
+}
+
+/// What can be done with an integration as a whole.
+fn draw_deeds(w: World, l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
+    let ready = bloodline.can_run(l.contract)
+    part(mut v, "deeds", false) { mut v =>
+        v.row("run", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            if w.mine.contains(l.dir) { press(mut v, d, "stop", "Stop", l.route_name(), d.act, .Do(.Stop { line: i })) }
+            else if l.live { v.text_box("elsewhere", "It runs outside this window: stop it where it was started.", .Fill, .Hug, d.quiet) }
+            else {
+                if ready { press(mut v, d, "start", "Start", l.route_name(), d.works, .Do(.Start { line: i })) }
+                press(mut v, d, "resume", if ready { "Go through it again" } else { "Go on connecting" }, l.route_name(), if ready { d.act } else { d.works }, .Do(.Resume { line: i }))
+            }
+        }
+        if ready && (w.mine.contains(l.dir) || !l.live) {
+            space(mut v, "gap", 6.0)
+            v.text_box("while", "It runs as long as this window is open.", .Fill, .Hug, d.quiet)
+        }
+        space(mut v, "gap 2", 12.0)
+        v.row("more", ui.Box { gap: 18.0 }) { mut v =>
+            link(mut v, d, "rules", "Change rules", l.route_name(), 0u8, .Do(.Tool { line: i, what: "rules" }))
+            link(mut v, d, "check", "Check the apps", "whether their types still are what the rules were made for", 0u8, .Do(.Tool { line: i, what: "check" }))
+            link(mut v, d, "try", "Try a record", l.route_name(), 0u8, .TryOne { line: i })
+        }
+        space(mut v, "gap 3", 6.0)
+        link(mut v, d, "sender", "Bring the sender up to date", "the piece of Bloodline in the source app", 0u8, .Do(.Tool { line: i, what: "sender" }))
     }
 }
 
@@ -230,7 +258,7 @@ fn draw_missing(l: Line, d: Desk, mut v: ui.View<Msg>) {
         part(mut v, "missing", true) { mut v =>
             heading(mut v, "title", many(must.len().to_i64(), "required value has no rule", "required values have no rule"), d.section)
             space(mut v, "gap", 6.0)
-            v.text_box("how", if l.replay() { "The route needs a rule for each missing value." } else { "Write ${if must.len() == 1 { "the rule" } else { "these rules" }} in contract.json." }, .Fill, .Hug, d.quiet)
+            v.text_box("how", if l.replay() { "The route needs a rule for each missing value." } else { "Go on connecting to answer ${if must.len() == 1 { "this" } else { "these" }}, or write ${if must.len() == 1 { "the rule" } else { "the rules" }} in contract.json." }, .Fill, .Hug, d.quiet)
             if !l.replay() {
                 link(mut v, d, "path", "Copy contract path", l.paper(), 0u8, .Copy { text: std.path.join(l.dir, "contract.json") })
             }

@@ -1,0 +1,214 @@
+/// What the window has others do: `connect`, `check` and the like, and the integrations that it runs, each in a process of its own that
+/// is this same program again. When the window closes, they end too.
+namespace city
+
+/// What the person asked for that touches files or processes.
+@derive(Eq)
+pub enum Deed {
+    /// Look for folders that begin with what is typed.
+    Look
+    Browse { box: u8 }
+    Go
+    Say { text: str }
+    Hang
+    Resume { line: u64 }
+    Tool { line: u64, what: str }
+    Start { line: u64 }
+    Stop { line: u64 }
+}
+
+/// One integration that runs, and the end of what it said.
+struct Run { dir: str, child: std.sys.IoChild, tail: str = "" }
+
+/// `exe` is this program, `talk` the process that asks, `got` what came from it and isn't a whole line yet.
+struct Hands { exe: str, talk: Vec<std.sys.IoChild> = [], got: Vec<u8> = [], runs: Vec<Run> = [] }
+
+/// The program was started for one of these: `None` when it is to be the window. A running integration ends with the window, which
+/// holds its input.
+fn as_helper(args: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    if args.len() < 2 || args[0] != "--helper" { return .None }
+    let rest = args.slice(1, args.len())
+    if rest[0] != "run" { return .Some(bloodline.cli(rest)) }
+    let code: u8 = 0
+    scope {
+        let t = fork { until_let_go() }
+        code = bloodline.cli(rest)
+        // Nothing can wake the reader: the program ends with it.
+        std.sys.Process.exit(code)
+        std.tasks.Task.cancel(move t)
+    }
+    .Some(code)
+}
+
+fn until_let_go() needs { std.sys.Process, std.sys.Stdio } {
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut got) ?? 0) > 0 { got.clear() }
+    std.sys.Process.exit(0)
+}
+
+fn Hands.begin(h: Hands, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(h.exe)
+    std.sys.arg(mut cmd, "--helper")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
+}
+
+/// Starts the process that asks, or does, one thing. Only one at a time: the page shows only that one.
+fn Hands.talk_to(mut h: Hands, args: Vec<str>) -> bool needs { std.sys.Process } {
+    h.hang()
+    match try h.begin(args) {
+        .Ok(c) => { h.talk.push(move c); true }
+        .Err(_) => false
+    }
+}
+
+fn Hands.hang(mut h: Hands) needs { std.sys.Process } {
+    loop {
+        let c = h.talk.pop() catch { std.NotFound { .. } => break }
+        c.abort()
+    }
+    h.got.clear()
+}
+
+fn Hands.tell(mut h: Hands, text: str) {
+    let line = std.bytes.of_str("${text.replace("\r", " ").replace("\n", " ")}\n")
+    // One that has ended can't be told anything: `hear` finds that out.
+    for c in mut h.talk { let _ = (try c.write_all(line.view_of())).ok() }
+}
+
+/// The lines that came since the last time, and whether the process has ended, and how.
+fn Hands.hear(mut h: Hands) -> (Vec<str>, Option<bool>) {
+    let out: Vec<str> = []
+    let ended: Option<bool> = .None
+    for c in mut h.talk {
+        // First whether it has ended: what it said before that is then all there.
+        ended = match c.try_wait() ?? .None { .Some(e) => .Some(e is .Code { code: 0 }), .None => .None }
+        let more = std.bytes.Bytes.new()
+        for _ in 0..200 { if (c.read_stdout_within(mut more, 1000000) ?? 0) == 0 { break } }
+        for b in more.view_of() { h.got.push(b) }
+        let all = h.got.clone()
+        let from: u64 = 0
+        for i in 0..all.len() { if all[i] == '\n' {
+            out.push(std.text.from_utf8_lossy(all[from..i]))
+            from = i + 1
+        } }
+        if ended is .Some(_) && from < all.len() {
+            out.push(std.text.from_utf8_lossy(all[from..all.len()]))
+            from = all.len()
+        }
+        h.got = all[from..all.len()].to_vec()
+    }
+    (out, ended)
+}
+
+fn Hands.runs_it(h: Hands, dir: str) -> bool { h.runs.any({ r => r.dir == dir }) }
+
+fn Hands.start(mut h: Hands, dir: str) -> bool needs { std.sys.Process } {
+    if h.runs_it(dir) { return true }
+    match try h.begin(["run", dir.clone()]) {
+        .Ok(c) => { h.runs.push(Run { dir: dir.clone(), child: move c }); true }
+        .Err(_) => false
+    }
+}
+
+/// Its events are in its queue, whatever way it ends.
+fn Hands.stop(mut h: Hands, dir: str) needs { std.sys.Process } {
+    if h.runs.find_index({ r => r.dir == dir }) is .Some(i) {
+        let r = h.runs.remove(i) catch { std.NotFound { .. } => return }
+        r.child.abort()
+    }
+}
+
+/// The integrations that ended by themselves, with the last that each said.
+fn Hands.fallen(mut h: Hands) -> Vec<(str, str)> needs { std.sys.Process } {
+    let out: Vec<(str, str)> = []
+    for r in mut h.runs {
+        let over = r.child.try_wait() ?? .None
+        let more = std.bytes.Bytes.new()
+        for _ in 0..50 { if (r.child.read_stdout_within(mut more, 0) ?? 0) == 0 { break } }
+        for l in std.text.from_utf8_lossy(more.view_of()).split("\n") { if !l.trim().is_empty() { r.tail = l.trim() } }
+        if over is .Some(_) { out.push((r.dir.clone(), r.tail.clone())) }
+    }
+    for o in out { h.stop(o.0) }
+    out
+}
+
+fn Hands.let_go(move h: Hands) needs { std.sys.Process } {
+    let Hands { talk, runs, .. } = move h
+    for c in move talk { c.abort() }
+    for r in move runs { r.child.abort() }
+}
+
+// Where integrations are kept.
+
+/// The folder that new integrations go into.
+fn home_folder() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("BLOODLINE_HOME") ?? ""
+    if !own.is_empty() { return own }
+    "${user_folder()}/Bloodline"
+}
+
+fn user_folder() -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var(if std.os.windows() { "USERPROFILE" } else { "HOME" }) ?? "."
+    h.replace("\\", "/")
+}
+
+const ALSO: str = "opened.txt"
+
+/// The integrations in `home`, and those elsewhere that were opened once.
+fn known(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(home) ?? [] { if std.sys.Fs.exists("$home/${e.name}/contract.json") ?? false { out.push("$home/${e.name}") } }
+    out.sort_by { a, b => a.cmp(b) }
+    let also = std.text.from_utf8_lossy((std.sys.Fs.read("$home/$ALSO") ?? []))
+    for l in also.split("\n") {
+        let d = l.trim()
+        if !d.is_empty() && !out.contains(d) && (std.sys.Fs.exists("$d/contract.json") ?? false) { out.push(d) }
+    }
+    out
+}
+
+fn remember(home: str, dir: str) needs { std.sys.Fs } {
+    if known(home).contains(dir) { return }
+    let also = std.text.from_utf8_lossy((std.sys.Fs.read("$home/$ALSO") ?? []))
+    // Without it the integration is only missing from the list next time.
+    let _ = (try std.sys.Fs.make_dir_all(home)).ok()
+    let _ = (try std.sys.write_text("$home/$ALSO", "$also$dir\n")).ok()
+}
+
+/// A folder for the integration that isn't there yet.
+fn free_folder(home: str, from: str, to: str) -> str needs { std.sys.Fs } {
+    let name = "${last_part(neat(from))}-to-${last_part(neat(to))}"
+    let out = "$home/$name"
+    let n: u64 = 2
+    while std.sys.Fs.exists(out) ?? true {
+        out = "$home/$name-$n"
+        n += 1
+        if n > 1000 { break }
+    }
+    out
+}
+
+/// A path as typed, without the spaces, quotes and slashes at its ends. `~` is the person's own folder.
+fn neat(path: str) -> str {
+    let p = path.trim().replace("\"", "").replace("\\", "/")
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    p
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { !path.is_empty() && (try std.sys.Fs.list(path)).ok() is .Some(_) }
+
+/// The folders in the one that is typed, or beside it, that begin with the rest of it.
+fn folders_like(typed: str) -> Vec<str> needs { std.sys.Fs } {
+    let p = typed.trim().replace("\\", "/")
+    let cut = std.text.rfind(p, "/") ?? return []
+    let dir = if cut == 0 { "/" } else { p[0..cut].clone() }
+    let start = p[cut + 1..p.len()].lower()
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(if dir.ends_with(":") { "$dir/" } else { dir }) ?? [] {
+        if !(e.kind is .Dir) || e.name.starts_with(".") || e.name is "node_modules" | "__pycache__" || !e.name.lower().starts_with(start) { continue }
+        out.push("${if dir == "/" { "" } else { dir }}/${e.name}")
+    }
+    out.sort_by { a, b => a.lower().cmp(b.lower()) }
+    out
+}

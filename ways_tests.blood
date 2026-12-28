@@ -85,3 +85,26 @@ test "a Django endpoint behind a module under another name, and a router's list 
         assert first_way("/d", "CrateSerializer")? == "POST /api/crates/"
     }
 }
+
+test "a FastAPI endpoint for each organization, in an app that another one mounts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g/cases")?
+        std.sys.write_text("/g/main.py", "from api import api_router\n\napp = FastAPI()\nfront = FastAPI()\nfront.include_router(api_router)\napp.mount(\"/api/v1\", app=front)\n")?
+        std.sys.write_text("/g/api.py", "from cases.views import router as case_router\n\napi_router = APIRouter()\norg_router = APIRouter(prefix=\"/{organization}\")\norg_router.include_router(case_router, prefix=\"/cases\")\napi_router.include_router(org_router)\n")?
+        std.sys.write_text("/g/cases/views.py", "router = APIRouter()\n\nclass CaseIn(BaseModel):\n    title: str\n\n@router.post(\"\")\ndef add(case: CaseIn): pass\n")?
+        assert first_way("/g", "CaseIn")? == "POST /api/v1/{organization}/cases"
+    }
+}
+
+test "Django URLs that an app adds when it's ready" {
+    provide { std.sys.MemFs } {
+        for d in ["/h/core", "/h/api/task"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/h/core/urls.py", "urlpatterns = []\n")?
+        std.sys.write_text("/h/api/apps.py", "class ApiConfig(AppConfig):\n    def ready(self):\n        from core.urls import urlpatterns\n        # It's at /api/<app>/ too.\n        urlpatterns.append(\n            path(\"api/v1/\", include(\"api.urls\")),\n        )\n")?
+        std.sys.write_text("/h/api/urls.py", "urlpatterns = [\n    path(\"project/\", include(\"api.task.urls\")),\n]\n")?
+        std.sys.write_text("/h/api/task/urls.py", "urlpatterns = [path(\"task/\", TaskView.as_view())]\n")?
+        std.sys.write_text("/h/api/task/views.py", "class TaskView(APIView):\n    def post(self, request):\n        s = TaskSerializer(data=request.data)\n")?
+        std.sys.write_text("/h/api/task/serializers.py", "class TaskSerializer(serializers.Serializer):\n    name = serializers.CharField()\n")?
+        assert first_way("/h", "TaskSerializer")? == "POST /api/v1/project/task/"
+    }
+}

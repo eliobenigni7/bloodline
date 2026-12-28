@@ -1,0 +1,198 @@
+/// Carries out what the person asked for on the page that connects two apps, and with the integrations that this window runs.
+namespace city
+
+/// The page for a process that says something about the integration in `dir`.
+fn talk_page(title: str, dir: str) -> Join { Join { stage: .Talk, title: title.clone(), dir: dir.clone() } }
+
+/// Whether there is something new to draw, and whether a new question came.
+fn State.work(mut s: State, mut h: Hands) -> (bool, bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let deeds = std.mem.take(mut s.deeds)
+    let news = !deeds.is_empty()
+    for x in deeds { s.do_it(x, mut h) }
+    let asked = false
+    if !h.talk.is_empty() {
+        let (lines, ended) = h.hear()
+        if !lines.is_empty() { asked = s.join.hear(lines) }
+        if ended is .Some(good) && s.join.over is .None {
+            s.join.over = .Some(good)
+            news = true
+        }
+        if !lines.is_empty() { news = true }
+        if ended is .Some(_) { h.hang() }
+        s.busy = s.join.form is .None && ended is .None
+    }
+    for f in h.fallen() {
+        s.notice = "${app_name(f.0)} stopped${if f.1.is_empty() { "." } else { ": ${bloodline.shown(f.1)}" }}"
+        news = true
+    }
+    let mine = [r.dir.clone() for r in h.runs]
+    if mine != s.world.mine {
+        s.world.mine = mine
+        news = true
+    }
+    (news, asked)
+}
+
+/// The folders to choose from for a box: those that go with what is typed. Before that, the apps that are connected already, what
+/// lies beside the `other` app, and the person's own folders.
+fn State.folders_for(s: State, box: u8, other: u8) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let typed = s.join.boxes[box.to_u64()].value.trim().replace("~", user_folder())
+    if !typed.is_empty() { return folders_like(typed) }
+    let taken = s.join.path_in(other)
+    let out: Vec<str> = if s.join.stage == .Folders { [t.root.clone() for t in s.world.towns if t.issue.is_empty() && t.root != taken] } else { [] }
+    let near = if s.join.stage == .Folders && is_folder(taken) { folders_like("${taken[0..std.text.rfind(taken, "/") ?? 0]}/") } else { folders_like("${user_folder()}/") }
+    for f in near { if f != taken && !out.contains(f) { out.push(f.clone()) } }
+    out
+}
+
+/// The integrations as they are on disk now, with `dir` on show if it is one.
+fn State.reopen(mut s: State, dir: str) needs { std.sys.Clock, std.sys.Fs } {
+    if !dir.is_empty() && !s.dirs.contains(dir) && (std.sys.Fs.exists("$dir/contract.json") ?? false) { s.dirs.push(dir.clone()) }
+    s.world = World { mine: s.world.mine.clone(), ..open_world(s.dirs) }
+    s.city = City.new(s.world)
+    s.section = .None
+    s.pan = .None
+    s.moved = false
+    s.hover = .Nothing
+    s.pick = .Nothing
+    s.choose(.Nothing)
+    s.open = []
+    s.sheet = Sheet {}
+    let full = std.sys.Fs.resolve(dir) ?? dir.clone()
+    if s.world.lines.find_index({ l => l.dir == full }) is .Some(i) { s.choose(.Line(i)) }
+}
+
+fn State.show_page(mut s: State, j: Join) {
+    s.join = j.clone()
+    s.open = []
+    s.sheet = Sheet {}
+}
+
+fn State.do_it(mut s: State, x: Deed, mut h: Hands) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let n = s.world.lines.len()
+    match x {
+        .Look => {
+            s.join.like = [s.folders_for(BOX_FROM, BOX_TO), s.folders_for(BOX_TO, BOX_FROM)]
+            s.join.fine_from = is_folder(s.join.path_in(BOX_FROM))
+            s.join.fine_to = is_folder(s.join.path_in(BOX_TO))
+        }
+        .Browse { box } => {
+            let file = s.join.stage == .Record
+            s.join.hint = ""
+            match try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(s.join.title.clone()), can_choose_files: file, can_choose_directories: !file }) {
+                .Ok(.Some(paths)) => if !paths.is_empty() {
+                    s.join.at = box
+                    s.join.write(box, paths[0].replace("\\", "/"))
+                    s.deeds.push(.Look)
+                }
+                .Ok(.None) => {}
+                .Err(_) => { s.join.hint = "This system has no window to choose with. Type the start of the path, and press a folder below it." }
+            }
+        }
+        .Go => s.go(mut h)
+        .Say { text } => {
+            h.tell(text)
+            s.join.answered()
+            s.busy = true
+            s.sheet = Sheet {}
+            s.open = []
+        }
+        .Hang => {
+            h.hang()
+            s.busy = false
+            let dir = s.join.dir.clone()
+            let talked = s.join.stage == .Talk
+            let asked = s.join.steps > 0
+            s.join = shut()
+            if talked { s.reopen(dir) }
+            let full = std.sys.Fs.resolve(dir) ?? dir.clone()
+            // It took in its contract when it began.
+            if talked && asked && h.runs_it(full) {
+                h.stop(full)
+                s.notice = if h.start(full) { "Started again, with the rules as they are now." } else { "It couldn't be started again." }
+            }
+            s.sheet = Sheet {}
+        }
+        .Resume { line } => if line < n {
+            let l = s.world.lines[line]
+            let dir = l.dir.clone()
+            s.ask(mut h, "Connect two apps", dir, ["connect", s.world.towns[l.from.town].root.clone(), s.world.towns[l.to.town].root.clone(), dir.clone(), "--forms"])
+        }
+        .Tool { line, what } => {
+            let dir = if line < n { s.world.lines[line].dir.clone() } else { s.join.dir.clone() }
+            let full = std.sys.Fs.resolve(dir) ?? dir.clone()
+            let l = s.world.lines.find_index({ l => l.dir == full }) ?? return
+            let from = s.world.towns[s.world.lines[l].from.town].root.clone()
+            let to = s.world.towns[s.world.lines[l].to.town].root.clone()
+            match what {
+                "rules" => s.ask(mut h, "Rules", dir, ["connect", from, to, dir.clone(), "--forms", "--rules"])
+                "sender" => s.ask(mut h, "Sender", dir, ["sender", dir.clone(), "--forms"])
+                "accept" => s.ask(mut h, "Check", dir, ["check", dir.clone(), "--from", from, "--to", to, "--accept"])
+                _ => {
+                    s.ask(mut h, "Check", dir, ["check", dir.clone(), "--from", from, "--to", to])
+                    s.join.check = true
+                }
+            }
+        }
+        .Start { line } => {
+            let dir = if line < n { s.world.lines[line].dir.clone() } else { s.join.dir.clone() }
+            if line >= n {
+                h.hang()
+                s.busy = false
+                s.join = shut()
+                s.reopen(dir)
+            }
+            // The name that the list has it by.
+            let full = std.sys.Fs.resolve(dir) ?? dir.clone()
+            s.notice = if h.start(full) { "Started. Restart both apps if they don't run the new lines yet." } else { "It couldn't be started." }
+        }
+        .Stop { line } => if line < n {
+            h.stop(s.world.lines[line].dir)
+            s.notice = "Stopped. New records wait in the source app until it runs again."
+        }
+    }
+}
+
+fn Join.path_in(j: Join, box: u8) -> str needs { std.sys.Env } {
+    let p = neat(j.boxes[box.to_u64()].value)
+    if p.starts_with("~") { "${user_folder()}${p[1..p.len()]}" } else { p }
+}
+
+/// Begins a process that asks or says something.
+fn State.ask(mut s: State, mut h: Hands, title: str, dir: str, args: Vec<str>) needs { std.sys.Process } {
+    s.show_page(talk_page(title, dir))
+    s.busy = h.talk_to(args)
+    if !s.busy {
+        s.join.said.push("! The part that does this couldn't be started.")
+        s.join.over = .Some(false)
+    }
+}
+
+/// The folders, or the file, are chosen.
+fn State.go(mut s: State, mut h: Hands) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let j = s.join.clone()
+    let from = j.path_in(BOX_FROM)
+    let to = j.path_in(BOX_TO)
+    let hint = ""
+    match j.stage {
+        .Folders => {
+            if !is_folder(from) || !is_folder(to) { hint = "Choose two folders that exist." } else if (std.sys.Fs.resolve(from) ?? from.clone()) == (std.sys.Fs.resolve(to) ?? to.clone()) { hint = "Both are the same folder: choose the two apps." } else {
+                // `connect` says it when the folder can't be made.
+                let _ = (try std.sys.Fs.make_dir_all(s.home)).ok()
+                let dir = free_folder(s.home, from, to)
+                s.ask(mut h, "Connect two apps", dir, ["connect", from, to, dir.clone(), "--forms"])
+            }
+        }
+        .Open => {
+            if !(std.sys.Fs.exists("$from/contract.json") ?? false) { hint = "There is no contract.json in that folder." } else {
+                let full = std.sys.Fs.resolve(from) ?? from.clone()
+                remember(s.home, full)
+                s.join = shut()
+                s.reopen(full)
+            }
+        }
+        .Record => if !(std.sys.Fs.exists(from) ?? false) || is_folder(from) { hint = "There is no such file." } else { s.ask(mut h, "Try a record", j.dir, ["try", j.dir.clone(), from]) }
+        _ => {}
+    }
+    if !hint.is_empty() { s.join.hint = hint }
+}

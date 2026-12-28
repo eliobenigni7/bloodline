@@ -1,5 +1,6 @@
 /// The data without the window, for `demo/test-city.mjs`: `check DIR...` answers each line it reads with one line of JSON.
-/// The lines are `look`, `approve LINE [VALUE]` and `again LINE [KEY]`.
+/// The lines are `look`, `approve LINE [VALUE]` and `again LINE [KEY]`. With `--window`, for `demo/test-window.mjs`, it does what the window
+/// does with its buttons: `new`, `box N TEXT`, `go`, `say TEXT`, `leave`, `start LINE`, `stop LINE`, `resume LINE` and `tool LINE WHAT`.
 namespace city.check
 
 @derive(std.Json)
@@ -37,19 +38,72 @@ fn answer(mut w: city.World, ask: str, live: Vec<bool>) -> Answer needs { std.sy
     Answer { news: told, us, changes: w.changes, towns: ["${t.name} ${t.houses.len()} ${t.issue}" for t in w.towns], lines: [seen(l) for l in w.lines], said }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
-    let w = city.open_world(std.os.args())
+/// What the window shows of the page that asks, and of the integrations.
+@derive(std.Json)
+struct Shown { page: str, dir: str, busy: bool, ended: bool, good: bool, said: Vec<str>, form: Option<bloodline.Form>, hint: str, like: Vec<Vec<str>>, notice: str, lines: Vec<str>, mine: u64 }
+
+fn window() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
+    let home = city.home_folder()
+    let dirs = city.known(home)
+    let world = city.open_world(dirs)
+    let s = city.State { city: city.City.new(world), world: move world, dirs: move dirs, home }
+    let hands = city.Hands { exe: std.sys.Process.self_path() ?? "city-check" }
+    let got = std.bytes.Bytes.new()
+    loop {
+        if (std.sys.Stdio.read_in(mut got) ?? 0) == 0 { break }
+        let ask = std.text.from_utf8_lossy(got.view_of())
+        if !ask.ends_with("\n") { continue }
+        got.clear()
+        ask = ask[0..ask.len() - 1].clone()
+        let words = ask.split(" ")
+        let rest = if words.len() > 1 { ask[words[0].len() + 1..ask.len()].clone() } else { "" }
+        let n = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+        match words[0] {
+            "new" => s.show_page(city.Join { })
+            "box" => {
+                s.join.write(n.to_u8(), rest[2..rest.len()])
+                s.deeds.push(.Look)
+            }
+            "go" => s.deeds.push(.Go)
+            "say" => s.deeds.push(.Say { text: rest })
+            "leave" => s.deeds.push(.Hang)
+            "start" => s.deeds.push(.Start { line: if rest.is_empty() { city.line_none() } else { n } })
+            "stop" => s.deeds.push(.Stop { line: n })
+            "resume" => s.deeds.push(.Resume { line: n })
+            "tool" => s.deeds.push(.Tool { line: n, what: rest[2..rest.len()].clone() })
+            _ => {}
+        }
+        let _ = s.work(mut hands)
+        let j = s.join.clone()
+        let out = Shown {
+            page: match j.stage { .Shut => "", .Talk => "talk", _ => "folders" }, dir: j.dir.clone(), busy: s.busy, ended: j.over is .Some(_), good: j.over == .Some(true), said: j.said.clone(), form: j.form.clone()
+            hint: j.hint.clone(), like: j.like.clone(), notice: s.notice.clone(), lines: [l.dir.clone() for l in s.world.lines], mine: s.world.mine.len()
+        }
+        std.sys.Stdio.write_out("${std.json.encode(out)}\n") catch { std.sys.IoError { .. } => break }
+    }
+    city.Hands.let_go(move hands)
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let args = std.os.args()
+    let helped = provide { std.tasks.PoolTasks } { city.as_helper(args) }
+    if helped is .Some(code) { return code }
+    if args == ["--window"] {
+        provide { ui.desktop.Host.Memory } { window() }
+        return 0
+    }
+    let w = city.open_world(args)
     let asked = [l.dir.clone() for l in w.lines]
-    let live = std.sync.Mutex.new([false for _ in asked])
+    let live = std.sync.Mutex.new([(d.clone(), false) for d in asked])
     provide { std.tasks.PoolTasks } {
         scope {
-            let t = fork { bloodline.watch(asked, live) }
+            let t = fork { bloodline.watch(live) }
             let got = std.bytes.Bytes.new()
             loop {
                 let n = std.sys.Stdio.read_in(mut got) ?? 0
                 if n == 0 { break }
                 if !std.text.from_utf8_lossy(got.view_of()).ends_with("\n") { continue }
-                let a = answer(mut w, std.text.from_utf8_lossy(got.view_of()), live.with { mut v => v.clone() })
+                let a = answer(mut w, std.text.from_utf8_lossy(got.view_of()), live.with { mut v => [x.1 for x in v] })
                 got.clear()
                 std.sys.Stdio.write_out("${std.json.encode(a)}\n") catch { std.sys.IoError { .. } => break }
             }

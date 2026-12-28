@@ -34,11 +34,23 @@ struct State {
     again: Option<(u64, str)> = .None
     /// Where the button went down and where the pointer was last, while it is down.
     drag: Option<(f32, f32, f32, f32)> = .None
+    /// The page that connects two apps, while it is on show, and whether a process is working for it.
+    join: Join = shut()
+    busy: bool = false
+    /// What `work.blood` is to do after this frame.
+    deeds: Vec<Deed> = []
+    /// The folders of the integrations, and the one that new ones go into.
+    dirs: Vec<str> = []
+    home: str = ""
 }
 
 fn State.view(s: State, size: ui.Size) -> Camera { if s.moved { s.cam } else { s.city.fit(size) } }
 
 fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
+    if s.join.stage != .Shut {
+        v.row("window", ui.Box.fill()) { mut v => draw_join(s.join, s.busy, s.open, s.sheet, mut v) }
+        return
+    }
     let ground = v.style(ui.Style { bg: .Some(hex(GROUND)) })
     v.row("window", ui.Box { h: .Fill, style: ground }) { mut v =>
         // Not `v.vp()`: only these two have the frame drawn anew when the window changes size.
@@ -70,7 +82,7 @@ fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
 }
 
 fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
-    if s.demo && m is .Approve { .. } | .ApproveAll { .. } | .SendAgain { .. } {
+    if s.demo && m is .Approve { .. } | .ApproveAll { .. } | .SendAgain { .. } | .Connect | .OpenOne | .Do(_) {
         s.notice = "Showcase is read-only."
         return
     }
@@ -158,7 +170,38 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
         .Approve { line, to } => s.todo.push(.Approve { line, to: move to })
         .ApproveAll { line } => s.todo.push(.ApproveAll { line })
         .SendAgain { line, key } => s.todo.push(.SendAgain { line, key: move key })
+        .Connect => s.page(Join {}, mut c)
+        .OpenOne => s.page(Join { stage: .Open, title: "Open an integration" }, mut c)
+        .TryOne { line } => if line < s.world.lines.len() { s.page(Join { stage: .Record, title: "Try a record", dir: s.world.lines[line].dir.clone() }, mut c) }
+        .Leave => s.deeds.push(.Hang)
+        .Type { box, change } => {
+            let _ = s.join.boxes[box.to_u64()].apply_change(change)
+            if s.join.stage != .Talk && !(change.operation is .Select) {
+                s.join.at = box
+                s.join.hint = ""
+                s.deeds.push(.Look)
+            }
+        }
+        .Fill { box, path } => {
+            // The next look shows what is in it.
+            s.join.write(box, "$path/")
+            s.join.at = box
+            s.deeds.push(.Look)
+            c.focus(box_id(box))
+        }
+        .Tick { say } => if s.join.ticked.contains(say) { s.join.ticked = [t.clone() for t in s.join.ticked if t != say] } else { s.join.ticked.push(move say) }
+        // With nothing typed, a value stays as it is, as at a terminal.
+        .Send => if !s.join.typed(BOX_ANSWER).is_empty() || s.join.form is .Some(f) && f.kind == "value" && !f.usual.is_empty() { s.deeds.push(.Say { text: s.join.typed(BOX_ANSWER) }) }
+        .Asked => c.focus(s.join.first_stop())
+        .Do(x) => s.deeds.push(move x)
     }
+}
+
+fn State.page(mut s: State, j: Join, mut c: ui.Cmds<Msg>) {
+    s.notice = ""
+    s.show_page(j)
+    s.deeds.push(.Look)
+    c.focus(box_id(BOX_FROM))
 }
 
 fn State.focus(mut s: State) {
@@ -320,7 +363,8 @@ fn State.auto_hide(mut s: State, now: u64) -> bool {
 
 /// The folders are looked at between one turn of the window and the next, not from a message: every message draws the window
 /// again, and at rest nothing has to be drawn.
-fn show(mut s: State, live: std.sync.Mutex<Vec<bool>>) needs { std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+fn show(mut s: State, live: std.sync.Mutex<Vec<(str, bool)>>, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    let hands = Hands { exe: exe.clone() }
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     r.font(SIGN, "Segoe UI")
@@ -343,8 +387,14 @@ fn show(mut s: State, live: std.sync.Mutex<Vec<bool>>) needs { std.sys.Clock, st
         if r.window(.Main) is .Some(i) { s.size = ui.Size { w: std.num.max(i.w - (if s.collapsed { 0.0 } else { panel_width(i.w) }), 1.0), h: i.h } }
         if !s.todo.is_empty() || now - looked >= LOOK_EVERY_NS {
             looked = now
-            let changed = if s.demo { s.replay.advance(mut s.world, mut s.city, now, s.reduced) } else { s.catch_up(live.with { mut v => v.clone() }, now) }
+            let changed = if s.demo { s.replay.advance(mut s.world, mut s.city, now, s.reduced) } else { s.catch_up(answering(s.world, live), now) }
             if changed { r.invalidate(.Main) }
+        }
+        if !s.demo {
+            let (news, asked) = s.work(mut hands)
+            if asked { let _ = r.send(mut s, .Main, .Asked, { mut s, move m, mut c => on(mut s, move m, mut c) }) }
+            if news || asked { r.invalidate(.Main) }
+            r.set_idle_wait_ms(if s.busy { 30 } else { LOOK_EVERY_NS / 1000000 })
         }
         if s.section is .Some(a) && a.closing && now >= a.opened + CLOSE_NS { s.section = .None }
         let animate = s.ease(now) || s.city.moving(now) || s.articulating(now)
@@ -357,26 +407,42 @@ fn show(mut s: State, live: std.sync.Mutex<Vec<bool>>) needs { std.sys.Clock, st
             r.invalidate(.Main)
         }
     }
+    Hands.let_go(move hands)
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+/// Whether each line runs, as `live` has it, which is told of new lines here.
+fn answering(w: World, live: std.sync.Mutex<Vec<(str, bool)>>) -> Vec<bool> {
+    live.with { mut v =>
+        let old = v.clone()
+        v = [(l.dir.clone(), old.any({ x => x.0 == l.dir && x.1 })) for l in w.lines]
+        [x.1 for x in v]
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
     let args = std.os.args()
+    let helped = provide { std.tasks.PoolTasks } { as_helper(args) }
+    if helped is .Some(code) { return code }
     let demo = args.contains("--showcase")
     let reduced = args.contains("--reduced-motion")
     let dirs = [a.clone() for a in args if a != "--showcase" && a != "--reduced-motion"]
-    if demo != dirs.is_empty() {
-        std.sys.Stdio.eprintln("usage: bloodline-city [--reduced-motion] (DIR... | --showcase)\nDIR is a folder made by `bloodline make`")
+    if demo && !dirs.is_empty() || dirs.any({ d => d.starts_with("--") }) {
+        std.sys.Stdio.eprintln("usage: bloodline-city [--reduced-motion] [DIR... | --showcase]\nDIR is the folder of an integration; without one, those in ${home_folder()} are shown")
         return 2
     }
-    let world = if demo { showcase_world() } else { open_world(dirs) }
+    let home = home_folder()
+    if dirs.is_empty() && !demo { dirs = known(home) }
+    let world = if demo { World { demo: true, ..showcase_world() } } else { open_world(dirs) }
     let city = City.new(world)
-    let s = State { demo, reduced, world: move world, city: move city }
-    let asked = [l.dir.clone() for l in s.world.lines if !demo]
-    let live = std.sync.Mutex.new([false for _ in asked])
-    provide { ui.WindowHost, std.tasks.PoolTasks } {
-        if demo { show(mut s, live) } else { scope {
-            let t = fork { bloodline.watch(asked, live) }
-            show(mut s, live)
+    let s = State { demo, reduced, world: move world, city: move city, dirs: move dirs, home }
+    // With nothing to show there is one thing to do.
+    if !demo && s.world.lines.is_empty() { s.show_page(Join {}) }
+    let live = std.sync.Mutex.new([(l.dir.clone(), false) for l in s.world.lines if !demo])
+    let exe = std.sys.Process.self_path() ?? "bloodline-city"
+    provide { ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks } {
+        if demo { show(mut s, live, exe) } else { scope {
+            let t = fork { bloodline.watch(live) }
+            show(mut s, live, exe)
             std.tasks.Task.cancel(move t)
         } }
     }

@@ -128,27 +128,32 @@ fn Desk.turn(d: Desk, e: ui.InputEvent) -> ui.Reply<Msg> {
     }
 }
 
-/// `open` are the parts the person unfolded.
+/// The page under the bar, that can be scrolled.
 ///
 /// The page isn't a `v.scroll`: Tab would skip what is scrolled away, and nothing could bring it into view. Here a column justified
 /// at its end lifts the page: `sheet` below is as tall as the view plus the scroll, but never taller than the page.
+fn sheet_of(d: Desk, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let edge = v.style(edged(ui.Style {}))
+    v.col("hold", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: BAR_H, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("sheet", ui.Box { min_h: d.view, max_h: d.view + d.sheet.at }) { mut v =>
+            v.col("page", ui.Box { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 40.0 }, style: edge }) { mut v => body(mut v) }
+            v.on_input({ move e => d.turn(e) })
+        }
+    }
+}
+
+/// `open` are the parts the person unfolded.
 fn draw_panel(w: World, pick: Pick, open: Vec<str>, sheet: Sheet, mut v: ui.View<Msg>) {
     let d = Desk.new(mut v, sheet, open)
-    let edge = v.style(edged(ui.Style {}))
     let surface = filled(mut v, PANEL)
     let width = panel_width(v.width())
     v.stack("panel", ui.Box { w: .Fixed(width), h: .Fill, style: surface }) { mut v =>
         draw_bar(w, pick, d, mut v)
-        v.col("hold", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: BAR_H, right: 0.0, bottom: 0.0 } }) { mut v =>
-            v.col("sheet", ui.Box { min_h: d.view, max_h: d.view + sheet.at }) { mut v =>
-                v.col("page", ui.Box { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 40.0 }, style: edge }) { mut v =>
-                    match pick {
-                        .Nothing => draw_all(w, d, mut v)
-                        .Line(i) => if i < w.lines.len() { draw_line(w, i, d, mut v) }
-                        .House(p) => if p.town < w.towns.len() && p.house < w.towns[p.town].houses.len() { draw_house(w, p, d, mut v) }
-                    }
-                }
-                v.on_input({ move e => d.turn(e) })
+        sheet_of(d, mut v) { mut v =>
+            match pick {
+                .Nothing => draw_all(w, d, mut v)
+                .Line(i) => if i < w.lines.len() { draw_line(w, i, d, mut v) }
+                .House(p) => if p.town < w.towns.len() && p.house < w.towns[p.town].houses.len() { draw_house(w, p, d, mut v) }
             }
         }
         v.rect("rim", ui.Box { w: .Fixed(1.0), h: .Fill, style: d.line })
@@ -536,10 +541,16 @@ fn draw_all(w: World, d: Desk, mut v: ui.View<Msg>) {
     v.col("head", ui.Box { gap: 18.0, pad: ui.Insets { left: SIDE, top: 16.0, right: SIDE, bottom: 20.0 } }) { mut v =>
         if w.lines.is_empty() {
             heading(mut v, "title", "No integrations", d.title)
-            v.text_box("make", "Use bloodline make to create an integration, then open its folder.", .Fill, .Hug, d.body)
+            v.text_box("make", "Connect two apps: new records of one then reach the other by themselves.", .Fill, .Hug, d.body)
         } else {
             heading(mut v, "title", "01   STATUS", d.label)
             counts(mut v, d, ["Running", "Offline", "Attention"], [running, w.lines.len().to_i64() - running, waiting.len().to_i64()])
+        }
+        if !w.demo {
+            v.row("do", ui.Box { gap: 12.0 }) { mut v =>
+                press(mut v, d, "connect", "Connect two apps", "", d.works, .Connect)
+                press(mut v, d, "open", "Open one", "an integration that is already there", d.act, .OpenOne)
+            }
         }
     }
     if !w.lines.is_empty() {

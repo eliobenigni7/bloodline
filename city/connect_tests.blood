@@ -1,0 +1,112 @@
+namespace city
+
+fn typed_into(mut k: Desktop, text: str) needs { std.sys.Clock, std.sys.Fs } {
+    for i in 0..text.len() { k.does(.Commit { text: text[i..i + 1].clone() }) }
+}
+
+fn asks(f: bloodline.Form) -> Desktop {
+    let k = desktop(fixture(), .Nothing, 700.0)
+    k.s.join = Join { stage: .Talk, dir: "x" }
+    assert k.s.join.hear(["  a  \u{2190}  b", "${bloodline.MARK}${std.json.encode(f)}"])
+    k.w.invalidate()
+    k.look()
+    k
+}
+
+fn press_on(mut k: Desktop, id: ui.Id) -> Vec<Deed> needs { std.sys.Clock, std.sys.Fs } {
+    assert k.reach(id)
+    k.key(.Enter)
+    deeds(mut k)
+}
+
+fn deeds(mut k: Desktop) -> Vec<Deed> { std.mem.take(mut k.s.deeds) }
+
+test "what is typed stays in order, whatever the box is called" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Nothing, 700.0)
+        k.s.join = Join {}
+        k.w.invalidate()
+        k.look()
+        assert k.reach(box_id(BOX_TO))
+        typed_into(mut k, "/home/someone/apps/warehouse")
+        assert k.s.join.typed(BOX_TO) == "/home/someone/apps/warehouse" && k.s.join.typed(BOX_FROM).is_empty()
+        assert k.s.join.at == BOX_TO && deeds(mut k).contains(.Look)
+        // Enter goes on, and Escape goes back.
+        k.key(.Enter)
+        assert deeds(mut k) == [.Go]
+        k.key(.Escape)
+        assert deeds(mut k) == [.Hang]
+    }
+}
+
+test "each kind of question can be answered with the keyboard alone" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let two: Vec<bloodline.Pickable> = [bloodline.Pickable { say: "1", name: "Order", note: "id, total" }, bloodline.Pickable { say: "2", name: "Customer", near: true }]
+        let one = asks(bloodline.Form { kind: "one", title: "Which?", options: two.clone(), usual: "2", free: "Look for another" })
+        assert one.s.join.first_stop() == ask_id().child("list").index(1) && one.s.join.said.len() == 1
+        assert press_on(mut one, ask_id().child("list").index(1)) == [.Say { text: "2" }]
+        let yes = asks(bloodline.Form { kind: "one", title: "Sure?", options: [bloodline.Pickable { say: "y", name: "Yes" }, bloodline.Pickable { say: "n", name: "No" }], usual: "n" })
+        assert press_on(mut yes, yes.s.join.first_stop()) == [.Say { text: "n" }]
+
+        let many = asks(bloodline.Form { kind: "many", title: "Which?", options: two.clone(), usual: "1" })
+        assert press_on(mut many, ask_id().child("list").index(1)).is_empty() && many.s.join.ticked == ["1", "2"]
+        assert press_on(mut many, ask_id().child("do").child("go")) == [.Say { text: "1 2" }]
+
+        let text = asks(bloodline.Form { kind: "text", title: "Where?", usual: "http://127.0.0.1:1" })
+        assert text.reach(box_id(BOX_ANSWER))
+        typed_into(mut text, "23")
+        text.key(.Enter)
+        assert deeds(mut text) == [.Say { text: "http://127.0.0.1:123" }]
+
+        let value = asks(bloodline.Form { kind: "value", title: "What goes into x?", options: two.clone(), usual: "total" })
+        assert value.reach(box_id(BOX_ANSWER))
+        value.key(.Enter)
+        assert deeds(mut value) == [.Say { text: "" }]
+        typed_into(mut value, "cust")
+        // Only the second is left.
+        assert press_on(mut value, ask_id().child("list").index(0)) == [.Say { text: "2" }]
+        assert press_on(mut value, ask_id().child("do").child("same")) == [.Say { text: "=cust" }]
+        assert press_on(mut value, ask_id().child("do").child("nothing")) == [.Say { text: "-" }]
+
+        let rules = asks(bloodline.Form { kind: "rules", title: "What x will get", options: [bloodline.Pickable { say: "1", name: "a", near: true }, bloodline.Pickable { say: "2", name: "b", alert: true }] })
+        // What is missing comes first.
+        assert press_on(mut rules, ask_id().child("list").index(0)) == [.Say { text: "2" }]
+        assert press_on(mut rules, ask_id().child("right")) == [.Say { text: "" }]
+
+        let done = asks(bloodline.Form { kind: "done", title: "x", usual: "start" })
+        assert press_on(mut done, done.s.join.first_stop()) == [.Start { line: line_none() }]
+    }
+}
+
+test "a password never shows, and stays whole" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = asks(bloodline.Form { kind: "secret", title: "The key" })
+        assert k.reach(box_id(BOX_ANSWER))
+        typed_into(mut k, "s3cr3t")
+        assert k.s.join.on_show(BOX_ANSWER).value == "******"
+        k.key(.Enter)
+        assert deeds(mut k) == [.Say { text: "s3cr3t" }]
+        k.s.join.answered()
+        assert k.s.join.typed(BOX_ANSWER).is_empty()
+    }
+}
+
+test "folders are found while one types, and a new integration never takes one that's there" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        std.r#test.with_temp_dir("bloodline-city") { root =>
+            for d in ["shop/src", "shop/node_modules", "Shelf", "crm", "home/shop-to-crm"] { std.sys.Fs.make_dir_all("$root/$d")? }
+            std.sys.write_text("$root/shut.txt", "")?
+            assert folders_like("$root/sh") == ["$root/Shelf", "$root/shop"] && folders_like("$root/shop/") == ["$root/shop/src"]
+            assert folders_like("shop").is_empty() && is_folder("$root/crm") && !is_folder("$root/shut.txt") && !is_folder("")
+            assert neat("  \"C:\\apps\\shop\\\" ") == "C:/apps/shop" && neat("/") == "/"
+            assert free_folder("$root/home", "$root/shop/", "$root/crm") == "$root/home/shop-to-crm-2"
+            // Integrations elsewhere are remembered once.
+            std.sys.Fs.make_dir_all("$root/old")?
+            std.sys.write_text("$root/old/contract.json", "{}")?
+            assert known("$root/home").is_empty()
+            remember("$root/home", "$root/old")
+            remember("$root/home", "$root/old")
+            assert known("$root/home") == ["$root/old"]
+        }?
+    }
+}
