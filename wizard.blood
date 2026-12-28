@@ -361,8 +361,9 @@ fn help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     say("For each, a number or the name of a value will do. Also: a - b, a * b, a + b    =the same text every time    a or =text, for when a is empty    ? to see all values    - for nothing    Enter to go on")?
 }
 
-/// The rules after the questions: first what is required and open, then everything on one page to say yes to.
-fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+/// The rules after the questions: first what is required and open, then everything on one page to say yes to. Without a `dir` nothing is
+/// written down on the way.
+fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, when: str = "") needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     let told = false
     let astray = strays(c.fields)
     for i in 0..c.fields.len() {
@@ -387,10 +388,10 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool) n
         let a = t.value(p, r, c.fields)?
         c.fields[i] = if a == r { Rule { status: "empty", from: [], steps: [], why: if r.from.is_empty() { r.why.clone() } else { "perhaps ${r.plainly()}" }, ..r.clone() } } else { a }
         // Each answer is kept, so that nobody has to give it twice.
-        write_contract(dir, c)?
+        if !dir.is_empty() { write_contract(dir, c)? }
     }
     say("")?
-    say("What ${p.to.name()} will get:")?
+    say("What ${p.to.name()} will get$when:")?
     let wide: u64 = 0
     for r in c.fields { wide = std.num.min(std.num.max(wide, r.to.len()), 40) }
     for i in 0..c.fields.len() {
@@ -417,10 +418,10 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool) n
             help()?
         }
         c.fields[k - 1] = t.value(p, c.fields[k - 1], c.fields)?
-        write_contract(dir, c)?
+        if !dir.is_empty() { write_contract(dir, c)? }
     }
     for r in mut c.fields { if r.status == "confirm" { r.status = "ok" } }
-    write_contract(dir, c)?
+    if !dir.is_empty() { write_contract(dir, c)? }
 }
 
 fn Side.name(s: Side) -> str { short_name(s.root) }
@@ -532,6 +533,85 @@ fn Talk.login(mut t: Talk, dir: str, mut c: Contract, doors: Vec<Door>, base: st
     say("  kept in $dir/key, which git leaves out")?
 }
 
+/// Asks whether what changes later should change in the destination too, if that has an endpoint for it.
+fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
+    if c.to.change is .Some(_) || c.to.method != "POST" || !c.to.mutation.is_empty() || !is_url(c.to.url) { return }
+    let target = short_name(c.to.app)
+    let what = type_name(c.from.type)
+    let host = c.to.url.split("/").slice(0, 3)
+    let path = c.to.url[std.text.join(host, "/").len()..c.to.url.len()].clone()
+    let ways = change_ways(app, c.to.app, c.to.type, path)
+    say("")?
+    if ways.is_empty() {
+        say("Only new records go: I found no endpoint of $target that changes what ${c.to.method} $path makes.")?
+        return
+    }
+    let w = ways[0]
+    say("$target can change it later too, at ${w.method} ${w.path}.${if w.method == "PUT" { " With PUT it may empty there what the rules don't fill." } else { "" }}")?
+    if !t.yes("When a $what of ${short_name(c.from.app)} changes, should it change there?", true)? { return }
+    let place = if w.id.is_empty() { id_place(app, path, w.hole) } else { w.id.clone() }
+    let end = if w.path.ends_with("/") { "/" } else { "" }
+    let l = Later { method: w.method.clone(), url: "${std.text.strip_suffix(c.to.url, "/") ?? c.to.url}/$ITS_ID$end", id: place }
+    let to = goal_of(app, c.to.app, w.type)
+    if !w.type.is_empty() && type_name(w.type) != type_name(c.to.type) && !to.leaves.is_empty() {
+        let p = Pair { from: from.clone(), to: to.clone(), links: propose(from.leaves, from.spec, to.leaves, to.spec) }
+        let own = Contract { to: End { type: w.type.clone(), ..c.to.clone() }, fields: rules_of_change(c, p), ..c.clone() }
+        let more = own.fields.any({ r => !c.fields.any({ o => o.to == r.to }) && (r.required || r.status != "empty" && works(r) && !is_weak(r)) })
+        if more { t.rules("", mut own, p, false, " when a $what changes")? }
+        for r in mut own.fields { if r.status != "ok" { r = Rule { status: "empty", from: [], steps: [], ..r.clone() } } }
+        if own.active().is_empty() {
+            say("  ${type_name(w.type)} takes none of the values that the rules fill, so only new records go")?
+            return
+        }
+        l.type = w.type.clone()
+        l.fields = own.fields.clone()
+        // `bloodline check` compares with it.
+        let noted = if std.sys.Fs.exists("$dir/$SHAPES")? { std.sys.Fs.read_regular_bounded("$dir/$SHAPES", MAX_CONTRACT)?.to_str()? } else { "" }
+        if !noted.is_empty() { write_shapes(dir, read_shapes(noted, "from"), read_shapes(noted, "to"), to.leaves)? }
+    }
+    c.to.change = .Some(l)
+    write_contract(dir, c)?
+}
+
+/// Where the source app changes a record, as the person chooses.
+fn Talk.where_changed(mut t: Talk, app: App, from: Side, c: Contract) -> Vec<Site> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let source = short_name(c.from.app)
+    let name = type_name(c.from.type)
+    let all = changes_of(app, from)
+    let good = [s.clone() for s in all if s.bad.is_empty() && sending(app, c.from.app, [s.clone()], c) is .Some(_)]
+    let out: Vec<Site> = []
+    if good.len() > 1 {
+        say("")?
+        say("$source changes a $name in more than one place:")?
+        for i in 0..std.num.min(good.len(), 2 * SCREEN) { say("  ${i + 1}  ${good[i].emit.file}:${good[i].emit.line}  ${clean(good[i].saved, 100)}")? }
+        if good.len() > 2 * SCREEN { say("  and ${good.len() - 2 * SCREEN} more")? }
+        loop {
+            let said = t.ask("Enter to send from all of them, numbers such as 1 3, or none >")?
+            if said == "none" { break }
+            if said.is_empty() || said == "all" {
+                out = good.clone()
+                break
+            }
+            for w in said.replace(",", " ").split_whitespace() {
+                let k = std.num.parse_u64(w) ?? 0
+                if k == 0 || k > good.len() {
+                    out = []
+                    break
+                }
+                out.push(good[k - 1].clone())
+            }
+            if !out.is_empty() { break }
+        }
+    } else { out = good.clone() }
+    if all.is_empty() { say("? The code doesn't tell me where $source changes a $name. Where it does, add ${if is_py(from.place) { "send_to_bloodline(.., change=True)" } else { "sendToBloodline.change(..)" }}, with the same arguments as for a new one.")? }
+    for s in all { if !good.any({ g => g.emit.file == s.emit.file && g.emit.line == s.emit.line }) { say("? ${s.emit.file}:${s.emit.line} changes a $name too, and nothing sends that: ${if s.bad.is_empty() { "I can't put a line there safely" } else { s.bad }}.")? } }
+    for i in 0..out.len() {
+        let gone = not_saved(app, from, c, out[i])
+        out[i] = with_related(app, with_relations(app, from, out[i], gone), c, gone)
+    }
+    out
+}
+
 /// Offers to put the pieces into the apps. True when both ends are done.
 fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side, spot: Option<Emit>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let source = short_name(c.from.app)
@@ -591,6 +671,17 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         for w in gone { if !at[i].lines.any({ l => (l.contains("fetchGraph(") || l.contains(" include: { ")) && l.contains(w) }) && !lost.contains(w) { lost.push(w.clone()) } }
     }
     if !at.is_empty() { send = sending(from_app, c.from.app, at, c) }
+    let follows = c.to.change is .Some(_) && (sites.is_empty() || !at.is_empty())
+    let moves: Vec<Site> = if follows { t.where_changed(from_app, from, c)? } else { [] }
+    if !moves.is_empty() {
+        let both = at.clone()
+        for m in moves { both.push(m.clone()) }
+        if sending(from_app, c.from.app, both, c) is .Some(xs) {
+            // Without a place for new ones, the changes alone aren't all of it.
+            if send is .Some(_) { send = .Some(xs) } else { moves = [] }
+            at = both
+        } else { moves = [] }
+    }
     if send is .Some(_) {
         for s in at { if !s.note.is_empty() || !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line}: ${if s.bad.is_empty() { s.note } else { s.bad }}")? } }
         if !lost.is_empty() { say("? What is saved there may lack ${std.text.join(lost, ", ")}, which $name has and the rules use: check, or add it to the record.")? }
@@ -693,6 +784,7 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
         }
         if c.fields.any({ r => r.status == "confirm" || r.required && r.status != "ok" }) { t.rules(dir, mut c, p, !by.is_empty())? }
         if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? }
+        t.changes(dir, mut c, to_app, p.from)?
         // The answers decide what the source app sends.
         let own = sender(is_py(p.from.place), c)
         std.sys.write_text("$dir/${own.0}", own.1)?
@@ -708,7 +800,7 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
             say("The integration is in $dir. When that is done: bloodline run $dir")?
             return ""
         }
-        say("Done: every new ${type_name(c.from.type)} of $source goes to $target. The integration is in $dir.")?
+        say("Done: every new ${type_name(c.from.type)} of $source goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}. The integration is in $dir.")?
         say("Restart both apps, so that they run the new lines. To start Bloodline later: bloodline run $dir")?
         if t.yes("Start it now?", true)? { dir } else { "" }
     } catch {

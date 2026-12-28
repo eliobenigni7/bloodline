@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import shutil
 import sys
 import tempfile
 import threading
@@ -77,6 +78,14 @@ class Checkout(APIView):
             if request.data.get("fail"):
                 raise ValueError("undone")
         return Response({"id": str(order.pk)})
+
+
+class Discount(APIView):
+    def post(self, request, pk):
+        order = Order.objects.get(pk=pk)
+        order.total = request.data["total"]
+        order.save()
+        return Response({"id": str(order.pk)})
 """,
     "urls.py": """
 from django.urls import include, path
@@ -85,16 +94,20 @@ from shop import views
 
 router = DefaultRouter()
 router.register("orders", views.OrderViewSet)
-urlpatterns = [path("api/", include(router.urls)), path("checkout/", views.Checkout.as_view())]
+urlpatterns = [path("api/", include(router.urls)), path("checkout/", views.Checkout.as_view()), path("discount/<uuid:pk>/", views.Discount.as_view())]
 """,
 }
 came = {}
+changed = []
 
 
 class Bloodline(BaseHTTPRequestHandler):
     def do_POST(self):
         record = json.loads(self.rfile.read(int(self.headers["content-length"])))
-        came.setdefault(self.headers["idempotency-key"], []).append(record)
+        if self.headers["bloodline-change"]:
+            changed.append((self.headers["idempotency-key"], record))
+        else:
+            came.setdefault(self.headers["idempotency-key"], []).append(record)
         self.send_response(202)
         self.end_headers()
 
@@ -108,9 +121,9 @@ def check(what, true):
         sys.exit(1)
 
 
-def wait_for(n):
+def wait_for(n, what=came):
     end = time.time() + 10
-    while len(came) < n and time.time() < end:
+    while len(what) < n and time.time() < end:
         time.sleep(0.02)
 
 
@@ -123,11 +136,17 @@ with tempfile.TemporaryDirectory() as dir:
     listener = HTTPServer(("127.0.0.1", 0), Bloodline)
     threading.Thread(target=listener.serve_forever, daemon=True).start()
 
-    # The record, what it becomes, Enter to the rest, and `all` once it asks where to send from. The demo's own warehouse must stay as it
-    # is, so nothing is written here: the lines go in by hand below.
+    # The demo's warehouse, with an endpoint that changes a shipment.
+    shutil.copytree(ROOT / "demo/warehouse", root / "depot")
+    main = (root / "depot/main.py").read_text()
+    patch = '@app.patch("/shipments/{shipment_id}")\ndef change_shipment(shipment_id: int, shipment: ShipmentIn) -> Shipment: ...\n\n\n'
+    (root / "depot/main.py").write_text(main.replace("if __name__", patch + "if __name__"))
+
+    # The record, what it becomes, Enter to the rest, and `all` once it asks where to send from. Nothing is written
+    # here: the lines go in by hand below.
     first = iter(["order", ""])
     text = talk(
-        [ROOT / "bloodline", "connect", root / "web", ROOT / "demo/warehouse", root / "link", "--url", "http://127.0.0.1:1"],
+        [ROOT / "bloodline", "connect", root / "web", root / "depot", root / "link", "--url", "http://127.0.0.1:1"],
         lambda question: next(first, None) or ("all" if "all, or none" in question else "n" if "Write them?" in question else ""),
     )
     check("both places that save an order are found", "in more than one place" in text and "Write them?" in text)
@@ -180,4 +199,11 @@ with tempfile.TemporaryDirectory() as dir:
 
     lost = web.post("/checkout/", {"code": "A3", "total": "9.99", "fail": True}, content_type="application/json")
     time.sleep(0.5)
+    check("no new order was taken for a change", not changed)
     check("one that is undone is never sent", lost.status_code == 500 and len(came) == 2 and not list((root / "bloodline-unsent/link").glob("*.event")))
+
+    web.patch(f"/api/orders/{whole['id']}/", {"total": "8.00"}, content_type="application/json")
+    wait_for(1, changed)
+    web.post(f"/discount/{done.json()['id']}/", {"total": "2.00"}, content_type="application/json")
+    wait_for(2, changed)
+    check("a change by the framework and one by hand are sent once each, as changes", [(k, r["total"]) for k, r in changed] == [(whole["id"], "8.00"), (done.json()["id"], "2.00")] and len(came) == 2)

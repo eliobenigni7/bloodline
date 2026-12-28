@@ -8,7 +8,7 @@ struct Want { stops: Vec<str>, whole: bool }
 /// The rules that send something, or will when a person says yes.
 fn Contract.wants(c: Contract, waiting: bool) -> Vec<(str, Want)> {
     let out: Vec<(str, Want)> = []
-    for r in c.fields {
+    for r in c.every() {
         if !(r.status == "ok" || waiting && r.status == "confirm") { continue }
         let counts = !r.steps.is_empty() && r.steps[0].op == "count"
         for p in r.sources() { out.push((r.to.clone(), Want { stops: stops(if counts && !is_list(p) { "$p[]" } else { p }), whole: !counts })) }
@@ -91,7 +91,7 @@ fn Named.beside(root: str, file: str, c: Contract) -> Named needs { std.sys.Fs }
 }
 
 /// A line that calls the sender, by the name that it has here.
-fn Named.called(n: Named, line: str) -> str { line.replace("${n.usual}(", "${n.call}(") }
+fn Named.called(n: Named, line: str) -> str { line.replace("${n.usual}(", "${n.call}(").replace("${n.usual}.change(", "${n.call}.change(") }
 
 /// What to import.
 fn Named.what(n: Named) -> str { if n.call == n.usual { n.call.clone() } else { "${n.usual} as ${n.call}" } }
@@ -170,7 +170,10 @@ fn used_line(text: str) -> Vec<(u64, str)> {
 
 /// Puts `own` in the place of the sender `text`, showing the values that it lets out.
 fn renewed(path: (str, str), text: str, own: str) -> Change {
-    Change { path: "${path.0}/${path.1}", name: path.1.clone(), old: .Some(text.clone()), new: own.clone(), added: used_line(own), gone: used_line(text) }
+    let was = used_line(text)
+    let now = used_line(own)
+    let rest = if was.is_empty() || now.is_empty() { "" } else { text.replace("\r\n", "\n").replace(was[0].1, now[0].1) }
+    Change { more: rest != own, path: "${path.0}/${path.1}", name: path.1.clone(), old: .Some(text.clone()), new: own.clone(), added: used_line(own), gone: used_line(text) }
 }
 
 /// The sender beside `file`, like `ours_beside`; one that this integration put there before is brought up to date.

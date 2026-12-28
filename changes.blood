@@ -1,0 +1,142 @@
+/// Finds where a Django app changes a record that is there already: the views of Django REST that leave it to the framework, and what
+/// calls `save()` on a row that was looked up. The rest of it is in `saves.blood`.
+namespace bloodline
+
+/// The places in a Django file that change a `model`.
+fn django_changed(app: App, from: Side, model: str, file: str, src: str) -> Vec<Site> needs { std.sys.Fs } {
+    let k = Code.new(src, file)
+    let rows = k.rows()
+    let lines = src.lines()
+    let out: Vec<Site> = []
+    let c = k.c
+    for r in 0..rows.len() {
+        let row = rows[r]
+        if c.at_is(row.at, "class") {
+            if update_method(k, rows, r, app, from, model, lines) is .Some(s) { out.push(s) }
+            continue
+        }
+        let f = k.around(rows, r, "def") ?? continue
+        if c.at_is(rows[f].at, "async") || is_pretend(c.word_at(rows[f].at + 1)) || k.is_undone(rows, r) { continue }
+        let line = c.toks[row.at].line
+        let whole = line_of(lines, line)
+        let quote = whole.trim()
+        if k.changes_many(rows, r, model) {
+            out.push(Site { saved: quote.clone(), emit: Emit { file: file.clone(), line, quote, record: "", key: "" }, bad: "it changes rows without reading them", change: true })
+            continue
+        }
+        let record = k.changed(app, rows, r, f, model)
+        if record.is_empty() { continue }
+        let names: Vec<str> = [record.split(".")[0].clone()]
+        let before = k.py_gap(rows, r, names)
+        if before == 0 || !k.leads(row.at) { continue }
+        let d = dressed(app, from, k, r, record) ?? continue
+        let pad = k.pad_at(rows, r, names, lines)
+        let more = ["$pad$g" for g in d.get]
+        more.push("$pad${d.call}")
+        out.push(Site { saved: quote.clone(), emit: Emit { file: file.clone(), line, quote, record: record.clone(), key: "$record.pk", call: d.call.clone() }, before, lines: more, note: d.note.clone(), bad: d.bad.clone(), change: true })
+    }
+    out
+}
+
+/// `Order.objects.filter(..).update(status="paid")`
+fn Code.changes_many(k: Code, rows: Vec<Phrase>, r: u64, model: str) -> bool {
+    let c = k.c
+    if !k.says(rows, r, r + 1, [model.clone(), ".", "objects"]) { return false }
+    for i in rows[r].at..rows[r].end { if k.up[i] == 0 && c.at_is(i, "update") && c.at_is(i + 1, "(") && i > 0 && c.at_is(i - 1, ".") || c.at_is(i, "bulk_update") { return true } }
+    false
+}
+
+/// What holds the `model` that the statement at row `r` of the function at `f` changes, or nothing.
+fn Code.changed(k: Code, app: App, rows: Vec<Phrase>, r: u64, f: u64, model: str) -> str {
+    let c = k.c
+    let row = rows[r]
+    let class = k.around(rows, r, "class")
+    let called = c.word_at(rows[f].at + 1)
+    let of = if class is .Some(cl) { k.view_model(app, rows, cl) } else { "" }
+    let at = if c.at_is(row.at + 1, "=") && !c.at_is(row.at + 2, "=") { row.at + 2 } else { row.at }
+    // `super().perform_update(serializer)`
+    if c.at_is(at, "super") && called == "perform_update" && c.at_is(at + 4, called) && of == model && !c.word_at(at + 6).is_empty() { return "${c.word_at(at + 6)}.instance" }
+    let who = c.word_at(at)
+    if who.is_empty() || !c.at_is(at + 1, ".") || !c.at_is(at + 2, "save") || !c.at_is(at + 3, "(") || c.group_end(at + 3) != row.end { return "" }
+    for i in at + 4..row.end { if c.at_is(i, "commit") { return "" } }
+    if who == "self" {
+        // A method of the model itself, such as `order.mark_paid()`.
+        let cl = class ?? return ""
+        return if c.word_at(rows[cl].at + 1) == model && !(called is "save" | "clean" | "__init__" | "delete") { "self" } else { "" }
+    }
+    // A serializer's own `update` is part of a save that a view asks for.
+    if class is .Some(cl) { if !model_of(app, c.word_at(rows[cl].at + 1), c.file, 8).is_empty() { return "" } }
+    if called == "perform_update" && c.at_is(rows[f].at + 5, who) { return if of == model { "$who.instance" } else { "" } }
+    if k.made_as(rows, f, r, who) is .Some(m) {
+        // `OrderSerializer(order, data=..)`, `self.get_serializer(order, data=..)`
+        let its = model_of(app, m.0, c.file, 8)
+        if its == model || m.0 == "get_serializer" && of == model { return if m.1 { "" } else { "$who.instance" } }
+        if !its.is_empty() { return "" }
+    }
+    let i = r
+    while i > f + 1 {
+        i -= 1
+        if !k.becomes(rows[i], who) { continue }
+        let from = rows[i]
+        let looks = false
+        for j in from.at..from.end {
+            // New ones are sent where they are made.
+            if c.word_at(j) is "create" | "bulk_create" | "get_or_create" | "update_or_create" && c.at_is(j + 1, "(") || c.at_is(j, model) && c.at_is(j + 1, "(") { return "" }
+            if c.at_is(j, model) || c.at_is(j, "get_object") && of == model { looks = true }
+        }
+        return if looks { who } else { "" }
+    }
+    // Handed to the function, under its own name.
+    for j in rows[f].at + 2..rows[f].end { if c.at_is(j, who) && !c.at_is(j - 1, "=") { return if stem(who) == stem(model) { who } else { "" } } }
+    ""
+}
+
+/// The model of a view: of its serializer or form, or the one that it names as its `queryset` or `model`.
+fn Code.view_model(k: Code, app: App, rows: Vec<Phrase>, class: u64) -> str {
+    let of = k.class_model(app, rows, class)
+    if !of.is_empty() { return of }
+    let c = k.c
+    for i in class + 1..past(rows, class) {
+        let a = rows[i].at
+        if rows[i].indent == rows[class + 1].indent && c.at_is(a + 1, "=") && (c.at_is(a, "queryset") || c.at_is(a, "model")) { return c.word_at(a + 2) }
+    }
+    ""
+}
+
+/// A view that leaves changing to the framework gets a `perform_update`, or a `form_valid`, that sends too.
+fn update_method(k: Code, rows: Vec<Phrase>, class: u64, app: App, from: Side, model: str, src: Vec<str>) -> Option<Site> needs { std.sys.Fs } {
+    let c = k.c
+    let head = [c.word_at(i) for i in rows[class].at + 2..rows[class].end]
+    let form = head.any({ w => w.ends_with("UpdateView") })
+    if !form && !head.any({ w => w is "ModelViewSet" | "UpdateModelMixin" || w.ends_with("UpdateAPIView") || w.starts_with("RetrieveUpdate") }) { return .None }
+    let end = past(rows, class)
+    if end == class + 1 || k.view_model(app, rows, class) != model { return .None }
+    let indent = rows[class + 1].indent
+    for i in class + 1..end {
+        if rows[i].indent != indent { continue }
+        // The router offers no change at all.
+        if c.at_is(rows[i].at, "http_method_names") && !k.says_text(rows[i], "put") && !k.says_text(rows[i], "patch") { return .None }
+        let m = if c.at_is(rows[i].at, "def") { c.word_at(rows[i].at + 1) } else if c.at_is(rows[i].at, "async") { c.word_at(rows[i].at + 2) } else { "" }
+        if m is "update" | "partial_update" | "perform_update" | "get_serializer" | "put" | "patch" | "post" | "form_valid" { return .None }
+    }
+    let before = k.line_after(rows[end - 1])
+    if before == 0 { return .None }
+    let pad = indent_of(line_of(src, c.toks[rows[class + 1].at].line))
+    let step = std.text.strip_prefix(pad, indent_of(line_of(src, c.toks[rows[class].at].line))) ?? return .None
+    let deep = "$pad$step"
+    let (does, who) = if form { ("form_valid", "form") } else { ("perform_update", "serializer") }
+    let x = "$who.instance"
+    let d = dressed(app, from, k, class, x, if form { ", {\"request\": self.request}" } else { ", self.get_serializer_context()" }) ?? return .None
+    let e = Emit { file: c.file.clone(), line: c.toks[rows[class].at].line, quote: "class ${c.word_at(rows[class].at + 1)}", record: x.clone(), key: "$x.pk", call: d.call.clone() }
+    let more: Vec<str> = ["", "${pad}def $does(self, $who):"]
+    for g in d.get { more.push("$deep$g") }
+    if form { more.push("${deep}response = super().$does($who)") } else { more.push("${deep}super().$does($who)") }
+    more.push("$deep${d.call}")
+    if form { more.push("${deep}return response") }
+    .Some(Site { saved: "${e.quote}, which leaves changing to the framework", emit: e, before, lines: more, note: d.note.clone(), bad: d.bad.clone(), change: true })
+}
+
+fn Code.says_text(k: Code, r: Phrase, what: str) -> bool {
+    for i in r.at..r.end { if k.c.is_text(i) && std.text.lower(k.c.toks[i].text) == what { return true } }
+    false
+}

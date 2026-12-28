@@ -1,7 +1,7 @@
 namespace bloodline
 
 /// What sending adds to a file of an app with these files, as `line text`; `-` for a line that goes.
-fn added(files: Vec<(str, str)>, spec: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn added(files: Vec<(str, str)>, spec: str, change: bool = false) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     for f in files {
         std.sys.Fs.make_dir_all("/s/${folder(f.0)}")?
         std.sys.write_text("/s/${f.0}", f.1)?
@@ -9,7 +9,7 @@ fn added(files: Vec<(str, str)>, spec: str) -> Vec<str> needs { std.sys.Fs } fai
     let app = read_app("/s")?
     let from = side_of(app, "/s", spec)
     let out: Vec<str> = []
-    let sites = places(app, from)
+    let sites = if change { changes_of(app, from) } else { places(app, from) }
     for s in sites { if !s.bad.is_empty() { out.push("BAD ${s.bad}") } }
     for c in sending(app, "/s", [s.clone() for s in sites if s.bad.is_empty()], port_only()) ?? [] {
         for l in c.gone { out.push("-${l.0}${l.1}") }
@@ -328,11 +328,11 @@ test "half a file ends too" {
             let _ = k.ts_gap(i, "order")
             let _ = k.block(i)
         }
-        assert ts_saves(kin, "a.ts", src).len() <= 1
+        assert ts_saves(kin, "a.ts", src, false).len() <= 1 && ts_saves(kin, "a.ts", src, true).len() <= 1
         let p = Code.new(src, "a.py")
         let rows = p.rows()
         for r in 0..rows.len() { let _ = p.py_gap(rows, r, ["order"]) }
-        assert alchemy_saves(kin, "a.py", src).is_empty()
+        assert alchemy_saves(kin, "a.py", src, false).is_empty() && alchemy_saves(kin, "a.py", src, true).is_empty()
     }
 }
 

@@ -8,14 +8,18 @@ namespace bloodline
 /// `trx` is the transaction of Objection, Knex, Prisma or TypeORM that it saves in, or a repository of one: the sender waits for that to end.
 /// `clear` is false when something else than the app's own database may be meant; `typed` is the type that the code gives the record.
 /// `by` is the type and the method that save, as `OrderRepository.create`, when what they give back had no name before.
+/// `change` holds where the record was there before.
 /// `row` is where Prisma has the record, as `tx.order`, and `brings` the relations that it gives back along with it.
-struct Site { emit: Emit, saved: str = "", before: u64 = 0, lines: Vec<str> = [], swap: Option<(u64, str)> = .None, note: str = "", bad: str = "", clear: bool = true, typed: str = "", trx: str = "", by: str = "", row: str = "", brings: Vec<str> = [] }
+struct Site { emit: Emit, saved: str = "", before: u64 = 0, lines: Vec<str> = [], swap: Option<(u64, str)> = .None, note: str = "", bad: str = "", clear: bool = true, typed: str = "", trx: str = "", by: str = "", row: str = "", brings: Vec<str> = [], change: bool = false }
 
 /// Functions named so change or remove a record that is already there.
 const CHANGERS: str = "update edit change patch put modify delete remove destroy cancel archive restore set mark sync merge seed replace toggle rename move partial get find load"
 
 /// Functions named so bring over a record that is already somewhere else, or put a new one in its place.
 const COPIERS: str = "sync merge seed restore move promote copy clone duplicate update edit change patch modify delete remove"
+
+/// The calls that change a record and give it back, and those that change it without.
+const UPDATERS: str = "save update patchAndFetch patchAndFetchById updateAndFetch updateAndFetchById findByIdAndUpdate findOneAndUpdate updateMany updateOne updateManyAndReturn patch"
 
 /// The calls that save, and give back or complete what they saved.
 const SAVERS: str = "create save insert insertOne insertAndFetch insertGraph insertGraphAndFetch upsertGraph upsertGraphAndFetch createOne saveOne"
@@ -154,8 +158,8 @@ fn verb_of(name: str) -> str { std.text.lower(split_name(name).get(0) ?? "") }
 /// The type of the record: what it's about, its name and the value that identifies it.
 struct Kin { about: str, name: str, key: str }
 
-/// Every place where the app saves a new record of the type, the clearest first.
-fn saves(app: App, from: Side) -> Vec<Site> needs { std.sys.Fs } {
+/// Every place where the app saves a new record of the type, or with `change` one that was there before, the clearest first.
+fn saves(app: App, from: Side, change: bool = false) -> Vec<Site> needs { std.sys.Fs } {
     let name = type_name(from.spec)
     let near = if (try std.text.rfind(from.spec, ":")) is .Ok(i) { from.spec[0..i].clone() } else { std.text.join(from.place.split(":").slice(0, 1), "") }
     let key = key_name(from.leaves)
@@ -179,11 +183,11 @@ fn saves(app: App, from: Side) -> Vec<Site> needs { std.sys.Fs } {
         let found: Vec<Site> = []
         if is_py(from.place) {
             if !model.is_empty() {
-                if raw.contains(".save(") || raw.contains("create(") || raw.contains("ViewSet") || raw.contains("APIView") || raw.contains("CreateView") { found = django_saves(app, from, model, file, raw) }
-            } else if raw.contains(".refresh(") { found = alchemy_saves(kin, file, raw) }
+                if raw.contains(".save(") || raw.contains("create(") || raw.contains(".update(") || raw.contains("ViewSet") || raw.contains("APIView") || raw.contains("CreateView") || raw.contains("UpdateView") { found = if change { django_changed(app, from, model, file, raw) } else { django_saves(app, from, model, file, raw) } }
+            } else if raw.contains(".refresh(") { found = alchemy_saves(kin, file, raw, change) }
         } else if raw.contains("await ") || raw.contains("return ") {
-            if !SAVERS.split(" ").any({ s => raw.contains("$s(") || raw.contains("$s<") }) && !raw.contains("Repository.") { continue }
-            for s in ts_saves(kin, file, raw) { if !gives_nothing(app, from.root, s) { found.push(with_id(app, name, s)) } }
+            if !(if change { UPDATERS } else { SAVERS }).split(" ").any({ s => raw.contains("$s(") || raw.contains("$s<") }) && !raw.contains("Repository.") { continue }
+            for s in ts_saves(kin, file, raw, change) { if !gives_nothing(app, from.root, s) { found.push(with_id(app, name, s)) } }
         }
         // Where one is only made if it isn't there yet comes after where one is made for sure.
         for f in found { if !f.clear { rest.push(f.clone()) } else if f.saved.contains("get_or_create(") { maybe.push(f.clone()) } else { out.push(f.clone()) } }
@@ -827,7 +831,7 @@ fn view_method(k: Code, rows: Vec<Phrase>, class: u64, app: App, from: Side, mod
 }
 
 /// The places in a Python file that add a new record to an SQLAlchemy session and read it again: `add(order)`, `commit()`, `refresh(order)`.
-fn alchemy_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
+fn alchemy_saves(kin: Kin, file: str, src: str, change: bool) -> Vec<Site> {
     let Kin { about, name, key } = kin.clone()
     let k = Code.new(src, file)
     let c = k.c
@@ -841,18 +845,35 @@ fn alchemy_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
         if !c.at_is(call, "refresh") || !c.at_is(call + 1, "(") { continue }
         let who = c.word_at(call + 2)
         let f = k.around(rows, r, "def") ?? continue
-        if who.is_empty() || !(c.at_is(call + 3, ")") || c.at_is(call + 3, ",")) || !k.says(rows, f, r, ["add", "(", who.clone(), ")"]) || !k.says(rows, f, r, ["commit", "("]) { continue }
-        let made = k.made_as(rows, f, r, who) ?? continue
+        if who.is_empty() || !(c.at_is(call + 3, ")") || c.at_is(call + 3, ",")) || !change && !k.says(rows, f, r, ["add", "(", who.clone(), ")"]) || !k.says(rows, f, r, ["commit", "("]) { continue }
+        let made = k.made_as(rows, f, r, who) ?? if change { ("", true) } else { continue }
         let maker = if made.0 is "model_validate" | "from_orm" { k.receiver(rows, f, r, who) } else { made.0.clone() }
-        if stem(maker) != about { continue }
+        if (stem(maker) == about) == change { continue }
+        if change {
+            // `order = db.get(Order, id)`, or by its name: one that was looked up, or that the function is given.
+            if stem(who) != about && !k.looks_up(rows, f, r, who, about) { continue }
+            maker = name.clone()
+        }
         let before = k.py_gap(rows, r, [who.clone()])
         if before == 0 || maker != name && !here { continue }
         let call = "send_to_bloodline($who, \"$key\", $name)"
         let line = c.toks[rows[r].at].line
         let e = Emit { file: file.clone(), line, quote: line_of(lines, line).trim(), record: who.clone(), key: "$who.$key", call: call.clone() }
-        out.push(Site { saved: e.quote.clone(), lines: ["${k.pad_at(rows, r, [who.clone()], lines)}$call"], emit: e, before })
+        out.push(Site { saved: e.quote.clone(), lines: ["${k.pad_at(rows, r, [who.clone()], lines)}$call"], emit: e, before, change })
     }
     out
+}
+
+/// Whether what gives `who` its value before row `at` names a type about `about`.
+fn Code.looks_up(k: Code, rows: Vec<Phrase>, f: u64, at: u64, who: str, about: str) -> bool {
+    let i = at
+    while i > f + 1 {
+        i -= 1
+        if !k.becomes(rows[i], who) { continue }
+        for j in rows[i].at..rows[i].end { if k.is_type(j, about) { return true } }
+        return false
+    }
+    false
 }
 
 /// `Order` in `order = Order.model_validate(..)`.
@@ -987,7 +1008,7 @@ fn Code.above_notes(k: Code, line: u64, after: u64) -> u64 {
 }
 
 /// The places in a TypeScript file that save a new record about `about`.
-fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
+fn ts_saves(kin: Kin, file: str, src: str, change: bool) -> Vec<Site> {
     let Kin { about, name, key } = kin.clone()
     let k = Code.new(src, file)
     let c = k.c
@@ -997,8 +1018,8 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
         let saver = c.word_at(i)
         if saver.is_empty() || !c.at_is(i - 1, ".") { continue }
         // `topicRepository.createTopic(..)` is a method of the repository's own.
-        let by_name = verb_of(saver) is "create" | "insert" | "save" && stem(saver[verb_of(saver).len()..saver.len()]) == about && k.is_kept_by(i - 2, i - 1)
-        if !by_name && !is_one(saver, SAVERS) { continue }
+        let by_name = (if change { verb_of(saver) is "update" | "edit" | "change" | "patch" | "set" } else { verb_of(saver) is "create" | "insert" | "save" }) && stem(saver[verb_of(saver).len()..saver.len()]) == about && k.is_kept_by(i - 2, i - 1)
+        if !by_name && !is_one(saver, if change { UPDATERS } else { SAVERS }) { continue }
         let args = i + 1
         if c.at_is(args, "<") { while args < c.toks.len() && !c.at_is(args, "(") && !c.at_is(args, ";") { args += 1 } }
         if !c.at_is(args, "(") { continue }
@@ -1046,7 +1067,7 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
             way = c.solid(other + 1)
             if !makes || !c.at_is(way, "await") || into.is_empty() { continue }
         }
-        if !k.is_all(way, i, args, end) { continue }
+        if !k.is_all(way, i, args, end, change) { continue }
         // Who saves: every name on the way there.
         // `manager.save(Order, order)` of TypeORM says first what it saves.
         let named = saver == "save" && k.is_type(c.solid(args + 1), about) && c.at_is(c.solid(args + 1) + 1, ",")
@@ -1062,17 +1083,37 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
         let asked = false
         for j in from..i { if k.up[j] == k.up[i] && c.at_is(j, "query") { asked = true } }
         if !chain && k.is_list(args, what, about) { continue }
+        // What a change gives back: with `data` Prisma the record, others only when asked, or how many there were.
+        let holder = c.solid(args + 1)
+        let by_prisma = c.at_is(holder, "{") && k.has_key(holder, "data") && std.text.lower(src).contains("prisma")
+        let itself = change && saver == "update" && !by_prisma && into.is_empty() && !gives && !c.at_is(i - 3, ".") && k.is_known(from, c.word_at(i - 2), about)
+        if change && !by_name && !itself && saver != "save" {
+            let blind = ""
+            if saver is "findByIdAndUpdate" | "findOneAndUpdate" {
+                let after = false
+                for j in args..end { if (c.at_is(j, "new") || c.at_is(j, "returnOriginal") || c.at_is(j, "returnDocument") || c.at_is(j, "returnNewDocument")) && c.at_is(j + 1, ":") { after = true } }
+                if !after { blind = "it gives back the record as it was before: ask for the new one with { new: true }" }
+            } else if saver is "updateMany" | "updateOne" | "updateManyAndReturn" | "patch" || saver == "update" && !by_prisma && !chain && !(!into.is_empty() && (typed == name || stem(into) == about)) { blind = "it gives back no record" }
+            if !blind.is_empty() {
+                if owner && (k.is_kept_by(at, i) || by_prisma || asked) || chain && stem(first) == about {
+                    let line = c.toks[from].line
+                    let quote = line_of(lines, line).trim()
+                    out.push(Site { saved: quote.clone(), emit: Emit { file: file.clone(), line, quote, record: "", key: "" }, bad: blind, change })
+                }
+                continue
+            }
+        }
         // One record at a time: no `save(orders)`, no `const rows = await db.insert(..).returning()`.
-        if alone && saver != "insert" && singular(first) != first && std.text.lower(first) != about || !into.is_empty() && singular(into) != into && !ends_alike(into, name) || chain && !asked && !first_one { continue }
+        if alone && saver != "insert" && !(change && chain) && singular(first) != first && std.text.lower(first) != about || !into.is_empty() && singular(into) != into && !ends_alike(into, name) || chain && !asked && !first_one { continue }
         let record = ""
         let naming = false
-        if saver == "save" && alone && (owner || stem(first) == about) {
+        if itself { record = c.word_at(i - 2).clone() } else if saver == "save" && alone && (owner || stem(first) == about) {
             // `save(order)` completes what it's given.
             record = if into.is_empty() { first.clone() } else { into.clone() }
         } else if saver == "save" && c.at_is(args + 1, ")") {
             // `order.save()`, if it was made just before.
             let who = c.word_at(i - 2)
-            if !into.is_empty() || !k.is_new(from, who, about) { continue }
+            if !into.is_empty() || (if change { !k.is_known(from, who, about) } else { !k.is_new(from, who, about) }) { continue }
             record = who
         } else if into.is_empty() && !gives && owner {
             // `await orders.create(..)` on its own: what it gives back needs a name.
@@ -1102,11 +1143,14 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
         // Only an `async` function can wait.
         if waits && known { is_async = true }
         let certain = verb_of(saver) is "create" | "insert"
-        if !known || is_one(verb_of(around), if certain { COPIERS } else { CHANGERS }) && !(certain && is_elsewhere(around, about)) || is_pretend(around) || is_hook(around) { continue }
+        if change && (!known || is_pretend(around) || is_hook(around)) { continue }
+        // Saving changes a record that was looked up, or one that the function around it is there to change.
+        if change && saver == "save" && !k.is_known(from, if first.is_empty() { record } else { first }, about) && !is_one(verb_of(around), CHANGERS) { continue }
+        if !change && !known || !change && (is_one(verb_of(around), if certain { COPIERS } else { CHANGERS }) && !(certain && is_elsewhere(around, about)) || is_pretend(around) || is_hook(around)) { continue }
         // `execute` says nothing: the class around it does.
-        if around is "execute" | "handle" | "run" && verb_of(k.class_around(from)) is "promote" | "copy" | "clone" { continue }
+        if !change && around is "execute" | "handle" | "run" && verb_of(k.class_around(from)) is "promote" | "copy" | "clone" { continue }
         for j in i..end { if c.word_at(j) is "session" | "trx" | "tx" | "queryRunner" { trade = true } }
-        if saver == "save" && !record.is_empty() && k.is_found(from, if first.is_empty() { record } else { first }) { continue }
+        if !change && saver == "save" && !record.is_empty() && k.is_found(from, if first.is_empty() { record } else { first }) { continue }
         // `.query(trx)` of Objection, `tx.order.create({ data })` of Prisma, or handed to a method of the app's own.
         let trx = ""
         for j in from..i { if k.up[j] == k.up[i] && c.at_is(j, "query") && c.at_is(j + 1, "(") && !c.word_at(j + 2).is_empty() && c.at_is(j + 3, ")") { trx = c.word_at(j + 2).clone() } }
@@ -1129,7 +1173,7 @@ fn ts_saves(kin: Kin, file: str, src: str) -> Vec<Site> {
         let line = c.toks[from].line
         let pad = indent_of(line_of(lines, line))
         let e = Emit { file: file.clone(), line, quote: line_of(lines, line).trim(), record: record.clone(), key: "$record.${k.id_of(record, key)}" }
-        let s = Site { saved: e.quote.clone(), emit: e.clone(), typed: typed.clone(), trx: trx.clone(), row: row.clone(), brings: if prisma { k.brings(data) } else { [] }, note: if trade && trx.is_empty() && !prisma { "it's inside a transaction: if that is undone at its very end, the record has gone all the same" } else { "" } }
+        let s = Site { change, saved: e.quote.clone(), emit: e.clone(), typed: typed.clone(), trx: trx.clone(), row: row.clone(), brings: if prisma { k.brings(data) } else { [] }, note: if trade && trx.is_empty() && !prisma { "it's inside a transaction: if that is undone at its very end, the record has gone all the same" } else { "" } }
         for j in args..end {
             // `select: { id: true }`, `returning({ id })`
             if c.at_is(j, "select") && k.up[j] > 0 && k.up[k.up[j] - 1] == args + 1 && !c.at_is(j - 1, ".") || c.at_is(j, "returning") && c.at_is(j + 1, "(") && !c.at_is(j + 2, ")") && !c.is_text(j + 2) { s.note = "it gives back only some of the values: check that those the rules use are among them" }
@@ -1260,7 +1304,7 @@ fn Code.reads(k: Code, who: str, what: str) -> bool {
 fn is_reserved(w: str) -> bool { is_one(w, "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await async and as assert def del elif except from global is lambda nonlocal not or pass raise") }
 
 /// Whether the call at `i` is all that the statement does from `at` to its `;` at `end`: no `a || x.save()`, no `x.save().then(..)`.
-fn Code.is_all(k: Code, at: u64, i: u64, args: u64, end: u64) -> bool {
+fn Code.is_all(k: Code, at: u64, i: u64, args: u64, end: u64, change: bool) -> bool {
     let c = k.c
     let own = k.up[i]
     for j in at..i {
@@ -1271,7 +1315,7 @@ fn Code.is_all(k: Code, at: u64, i: u64, args: u64, end: u64) -> bool {
         if k.up[j] != own || c.toks[j].kind == .Line || c.at_is(j, ".") || c.turn(j) != 0 { continue }
         if c.at_is(j, "as") { return true }
         if c.at_is(j, "catch") && c.at_is(j + 1, "(") && k.rethrows(j + 1) { continue }
-        if !(c.word_at(j) is "values" | "returning" | "returningAll" | "executeTakeFirstOrThrow" | "onConflictDoNothing" | "onConflictDoUpdate" | "withGraphFetched" | "withGraphJoined" | "query") { return false }
+        if !(c.word_at(j) is "values" | "returning" | "returningAll" | "executeTakeFirstOrThrow" | "onConflictDoNothing" | "onConflictDoUpdate" | "withGraphFetched" | "withGraphJoined" | "query") && !(change && c.word_at(j) is "set" | "where" | "findById" | "throwIfNotFound") { return false }
     }
     // A missing `;` makes two statements look like one.
     for j in at..end { if k.up[j] == own && j > at && k.leads(j) && k.text(j) is "const" | "let" | "var" | "return" | "throw" | "if" | "for" { return false } }
@@ -1467,6 +1511,8 @@ fn Code.is_found(k: Code, at: u64, who: str) -> bool {
         i -= 1
         // `manager.getRepository(Order).create(dto)` finds nothing.
         if !k.c.at_is(i, who) || !k.c.at_is(i + 1, "=") && !k.c.at_is(i + 1, ":") { continue }
+        // What a function is given isn't looked up, whatever the code after it does.
+        if k.up[i] > 0 && k.c.at_is(k.up[i] - 1, "(") { return false }
         let end = k.end(k.start(i)) ?? return false
         let makes = false
         for j in i..end { if k.c.at_is(j, "create") { makes = true } }
@@ -1474,6 +1520,35 @@ fn Code.is_found(k: Code, at: u64, who: str) -> bool {
         return false
     }
     false
+}
+
+/// Whether `who` is a record about `about` that was there before `at`: looked up, or handed to the function around it.
+fn Code.is_known(k: Code, at: u64, who: str, about: str) -> bool {
+    if who.is_empty() || k.is_new(at, who, about) { return false }
+    if k.is_found(at, who) { return stem(who) == about || stem(k.declared(who)) == about || k.found_as(at, who, about) }
+    k.is_given(who, at) && k.is_about(who, about) && !is_one(verb_of(k.function_around(at)), "create add insert new make")
+}
+
+/// Whether the statement that looks `who` up names something about `about`.
+fn Code.found_as(k: Code, at: u64, who: str, about: str) -> bool {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if !k.c.at_is(i, who) || !k.c.at_is(i + 1, "=") { continue }
+        for j in i..k.end(k.start(i)) ?? i { if !k.c.word_at(j).is_empty() && k.is_about(k.c.word_at(j), about) { return true } }
+        return false
+    }
+    false
+}
+
+/// The name of the function around a token, past those that are only handed to a call.
+fn Code.function_around(k: Code, i: u64) -> str {
+    let o = k.up[i]
+    while o > 0 {
+        if k.c.at_is(o - 1, "{") && k.block(o - 1) is .Function { name, handed, .. } && !handed { return name.clone() }
+        o = k.up[o - 1]
+    }
+    ""
 }
 
 /// Whether the function already sends the record that the statement on line `at` saves.
@@ -1510,8 +1585,10 @@ fn Code.sends(k: Code, at: u64, record: str, send: str) -> bool {
     let words = [t.text.clone() for t in want.c.toks if t.kind != .Line]
     for j in (if whole { from } else { after })..to {
         if !whole && c.at_is(j, who) && c.at_is(j + 1, "=") && !c.at_is(j + 2, "=") && !c.at_is(j - 1, ".") { return false }
-        if c.word_at(j) != send || !c.at_is(j + 1, "(") { continue }
-        let p = c.solid(j + 2)
+        if c.word_at(j) != send { continue }
+        let open = if c.at_is(j + 1, ".") && c.at_is(j + 2, "change") { j + 3 } else { j + 1 }
+        if !c.at_is(open, "(") { continue }
+        let p = c.solid(open + 1)
         let n: u64 = 0
         while n < words.len() && c.at_is(p + n, words[n]) { n += 1 }
         // `record.$clone()` is that record too.
@@ -1544,7 +1621,7 @@ fn not_saved(app: App, from: Side, c: Contract, s: Site) -> Vec<str> {
     if s.emit.file.ends_with(".py") || s.lines.is_empty() { return out }
     if row_of(app, s) is .Some(m) {
         // Of its relations Prisma gives back only what the call asks for.
-        for r in c.fields {
+        for r in c.every() {
             for f in r.from {
                 let top = f.replace("[]", "").split(".")[0].clone()
                 if r.status != "empty" && !s.brings.contains(top) && !out.contains(top) && relation(app, app.decls[m], top) is .Some(_) { out.push(top) }
@@ -1557,7 +1634,7 @@ fn not_saved(app: App, from: Side, c: Contract, s: Site) -> Vec<str> {
     if has.is_empty() { return out }
     // A base class or the library brings these.
     for w in ["id", "_id", "createdAt", "updatedAt"] { has.push(w.clone()) }
-    for r in c.fields {
+    for r in c.every() {
         if r.status == "empty" { continue }
         for f in r.from {
             let top = f.replace("[]", "").split(".")[0].clone()
@@ -1610,7 +1687,7 @@ fn with_related(app: App, s: Site, c: Contract, lost: Vec<str>) -> Site {
     let .Some(m) = row_of(app, s) else { return out }
     if lost.is_empty() || lost.any({ l => relation(app, app.decls[m], l) is .None }) { return out }
     let paths: Vec<str> = []
-    for r in c.fields {
+    for r in c.every() {
         for f in r.from {
             let p = f.replace("[]", "")
             if r.status != "empty" && relation(app, app.decls[m], p.split(".")[0]) is .Some(_) && !paths.contains(p) { paths.push(p) }
