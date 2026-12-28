@@ -25,7 +25,13 @@ pub struct Rule { to: str, status: str, required: bool, kind: str, from: Vec<str
 /// `auth` is the header that lets the requests in, such as `Authorization: Bearer {key}`. The key itself is never in the contract, which
 /// goes into version control: it's in a file of its own, `key`, beside it. With `login`, `{key}` is the token that signing in gives.
 @derive(std.Json, Eq)
-pub struct End { app: str, type: str, method: str = "", url: str = "", auth: str = "", login: Option<Login> = .None, mutation: str = "" }
+pub struct End { app: str, type: str, method: str = "", url: str = "", auth: str = "", login: Option<Login> = .None, mutation: str = "", change: Option<Later> = .None }
+
+/// How a record that was delivered before is changed there. `url` may have `{@id}`, the id that the destination gave the record when it
+/// was made; `id` says where that answer has it, as `data.id`, and when it's empty the names that apps use for it are tried. `fields` are
+/// the rules for what a change sends, and `type` what they fill; without them it's the same as for a new record.
+@derive(std.Json, Eq)
+pub struct Later { type: str = "", method: str, url: str, id: str = "", fields: Vec<Rule> = [] }
 
 /// How to get a token from an app that wants a name and a password. `send` is what goes to `url`: JSON, or a form when it doesn't start
 /// with a brace, with `{user}` and `{password}` in their places. `token` says where the answer has the token, as `data.token` or

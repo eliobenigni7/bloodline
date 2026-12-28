@@ -1,0 +1,125 @@
+namespace bloodline
+
+priv fn change_deal(l: Later) -> Contract {
+    let r = Rule { to: "city", status: "ok", required: true, kind: "text", from: ["town"], steps: [] }
+    Contract { name: "t", from: End { app: "a", type: "A" }, to: End { app: "b", type: "B", method: "POST", url: "http://localhost:1/x", change: .Some(l.clone()) }, fields: [r] }
+}
+
+priv fn its(text: str, place: str = "", headers: Vec<(str, str)> = []) -> str { id_in(std.bytes.of_str(text), headers, place) }
+
+test "the id in the answer to a new record" {
+    assert its(r#"{"id": 17, "customer": {"id": 3}}"#) == "17" && its(r#"{"_id": "a/b"}"#) == "a/b" && its(r#"{"data": {"uuid": "x"}}"#) == "x"
+    assert its(r#"{"order": {"id": 5}}"#) == "5" && its("12") == "12" && its(r#""k7""#) == "k7"
+    // Something else's id isn't the record's.
+    assert its(r#"{"total": 1, "customer": {"id": 3}}"#) == "" && its(r#"{"id": null}"#) == "" && its(r#"{"id": ".."}"#) == "" && its(r#"{"id": "a b"}"#) == ""
+    assert its("not json") == "" && its("") == "" && its("[1, 2]") == ""
+    // Where the contract says, and nowhere else.
+    assert its(r#"{"id": 1, "a": {"code": "P/1"}}"#, "a.code") == "P/1" && its(r#"{"id": 1}"#, "code") == ""
+    // An answer without a body may still say where the record is.
+    assert its("", "", [("Location", "http://h/orders/17/?a=1")]) == "17" && its("", "", [("location", "/orders/")]) == "orders"
+}
+
+test "a change goes to the record's own address, with its own rules" {
+    let c = change_deal(Later { method: "PATCH", url: "http://localhost:1/x/{@id}" })
+    let own = c.for_change("a/b c")
+    assert own.to.method == "PATCH" && own.to.url == "http://localhost:1/x/a%2Fb%20c" && own.fields == c.fields && own.to.type == "B" && own.to.change is .None
+    assert c.for_new().to.change is .None && c.for_new().to.method == "POST" && c.every() == c.fields
+    let status = Rule { to: "status", status: "ok", required: false, kind: "text", from: ["state"], steps: [] }
+    let two = change_deal(Later { type: "BPatch", method: "PATCH", url: "http://localhost:1/x/{@id}", fields: [c.fields[0].clone(), status.clone()] })
+    assert two.for_change("1").to.type == "BPatch" && two.for_change("1").fields.len() == 2 && two.every() == [c.fields[0].clone(), status.clone()]
+    // What only a change needs has to be sent too.
+    assert two.used().encode().contains("state") && !c.used().encode().contains("state")
+}
+
+test "problems of a change" {
+    let ok = Later { method: "PATCH", url: "http://localhost:1/x/{@id}" }
+    assert problems(change_deal(ok)).is_empty()
+    assert problems(change_deal(Later { method: "GET", ..ok.clone() })).any({ p => p.contains("to.change.method") })
+    assert problems(change_deal(Later { url: "http://localhost:1/x", ..ok.clone() })).any({ p => p.contains("to.change.url must name the record") })
+    assert problems(change_deal(Later { url: "localhost/{@id}", ..ok.clone() })).any({ p => p.starts_with("to.change: ") })
+    assert problems(change_deal(Later { id: "a..b", ..ok.clone() })).any({ p => p.starts_with("to.change.id") })
+    let put = change_deal(ok)
+    put.to.method = "PUT"
+    assert problems(put).any({ p => p.contains("needs POST") })
+}
+
+test "the end of a path that names one record" {
+    assert below("/orders/{order_id}", "/orders") == "order_id" && below("/orders/:id", "/api/orders/") == "id" && below("/{pk}/", "/") == "pk"
+    assert below("/orders/{id}/items", "/orders") == "" && below("/orders", "/orders") == "" && below("/users/{id}", "/orders") == "" && below("/{id}", "/orders") == ""
+}
+
+/// The endpoints for a change of what `POST path` makes, as `METHOD path type hole id`.
+priv fn ways_of(files: Vec<(str, str)>, spec: str, path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        std.sys.Fs.make_dir_all("/w/${folder(f.0)}")?
+        std.sys.write_text("/w/${f.0}", f.1)?
+    }
+    let app = read_app("/w")?
+    ["${w.method} ${w.path} ${type_name(w.type)} ${w.hole} ${if w.id.is_empty() { id_place(app, path, w.hole) } else { w.id }}" for w in change_ways(app, "/w", spec, path)]
+}
+
+test "the endpoint of a change in FastAPI" {
+    provide { std.sys.MemFs } {
+        let main = "from fastapi import FastAPI\nfrom pydantic import BaseModel\n\napp = FastAPI()\n\nclass OrderIn(BaseModel):\n    city: str\n\nclass OrderPatch(BaseModel):\n    city: str | None = None\n    status: str | None = None\n\nclass Order(BaseModel):\n    code: str\n    city: str\n\n@app.post(\"/orders\")\ndef add(order: OrderIn) -> Order:\n    return save(order)\n\n@app.put(\"/orders/{code}\")\ndef swap(code: str, order: OrderIn) -> Order:\n    return save(order)\n\n@app.patch(\"/orders/{code}\")\ndef change(code: str, change: OrderPatch) -> Order:\n    return save(change)\n\n@app.patch(\"/people/{id}\")\ndef other(id: str, change: OrderPatch) -> Order:\n    return save(change)\n"
+        assert ways_of([("main.py", main)], "OrderIn", "/orders")? == ["PATCH /orders/{code} OrderPatch code code", "PUT /orders/{code} OrderIn code code"]
+    }
+}
+
+test "the endpoint of a change in a router that is put under a path elsewhere" {
+    provide { std.sys.MemFs } {
+        let main = "from fastapi import FastAPI\nimport items\n\napp = FastAPI()\napp.include_router(items.router, prefix=\"/v1/items\")\n"
+        let items = "from fastapi import APIRouter\nfrom pydantic import BaseModel\n\nrouter = APIRouter()\n\nclass ItemIn(BaseModel):\n    name: str\n\nclass ItemUpdate(BaseModel):\n    name: str | None = None\n\n@router.post(\"/\")\ndef add(item: ItemIn) -> dict: ...\n\n@router.put(\"/{id}\")\ndef change(id: int, item: ItemUpdate) -> dict: ...\n"
+        assert ways_of([("main.py", main), ("items.py", items)], "ItemIn", "/v1/items")? == ["PUT /{id} ItemUpdate id "]
+    }
+}
+
+test "the endpoint of a change in NestJS" {
+    provide { std.sys.MemFs } {
+        let dto = "export class CreateOrderDto {\n  city: string;\n}\nexport class UpdateOrderDto {\n  city?: string;\n  status?: string;\n}\n"
+        let controller = "import { CreateOrderDto, UpdateOrderDto } from './order.dto';\n\n@Controller('orders')\nexport class OrdersController {\n  @Post()\n  create(@Body() dto: CreateOrderDto) { return this.orders.create(dto); }\n\n  @Patch(':id')\n  update(@Param('id') id: string, @Body() dto: UpdateOrderDto) { return this.orders.update(id, dto); }\n\n  @Put(':id/lines')\n  lines(@Param('id') id: string, @Body() dto: UpdateOrderDto) { return this.orders.lines(id, dto); }\n}\n"
+        assert ways_of([("src/order.dto.ts", dto), ("src/orders.controller.ts", controller)], "CreateOrderDto", "/orders")? == ["PATCH /orders/{id} UpdateOrderDto id "]
+    }
+}
+
+priv fn shop_of(views: str) -> Vec<(str, str)> {
+    let models = "from django.db import models\n\nclass Order(models.Model):\n    city = models.CharField(max_length=20)\n"
+    let serializers = "from rest_framework import serializers\nfrom shop.models import Order\n\nclass OrderSerializer(serializers.ModelSerializer):\n    class Meta:\n        model = Order\n        fields = [\"id\", \"city\"]\n"
+    let urls = "from django.urls import include, path\nfrom rest_framework.routers import DefaultRouter\nfrom shop import views\n\nrouter = DefaultRouter()\nrouter.register(\"orders\", views.OrderViewSet)\nurlpatterns = [path(\"api/\", include(router.urls))]\n"
+    [("shop/models.py", models), ("shop/serializers.py", serializers), ("urls.py", urls), ("shop/views.py", views.clone())]
+}
+
+test "the endpoint of a change in Django REST" {
+    let top = "from rest_framework import viewsets\nfrom shop.serializers import OrderSerializer\n\nclass OrderViewSet(viewsets.ModelViewSet):\n    serializer_class = OrderSerializer\n"
+    provide { std.sys.MemFs } { assert ways_of(shop_of(top), "OrderSerializer", "/api/orders/")? == ["PATCH /api/orders/{pk}/ OrderSerializer pk "] }
+    // Closed to changes, and an id of its own.
+    provide { std.sys.MemFs } { assert ways_of(shop_of("$top    http_method_names = [\"get\", \"post\"]\n"), "OrderSerializer", "/api/orders/")?.is_empty() }
+    provide { std.sys.MemFs } { assert ways_of(shop_of("$top    lookup_field = \"code\"\n"), "OrderSerializer", "/api/orders/")? == ["PATCH /api/orders/{pk}/ OrderSerializer pk code"] }
+}
+
+test "a change waits for its record's id, and one of an older record makes nothing" {
+    let path = "events.db"
+    let c = change_deal(Later { method: "PATCH", url: "http://localhost:1/x/{@id}" })
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        assert store(path, "r", "[1]", 10)? is .New && store(path, "r", "[2]", 11, "", true)? is .New
+        settle(path, "r", .Sent, 1, Reached { status: 201, why: "", made: "P/1" })?
+        assert next_due(path, c, [])? is .Some(e) && e.again && e.made == "P/1" && e.key == "r#2"
+        // The answer to a change tells no id, and the first one still counts.
+        settle(path, "r#2", .Sent, 1, Reached { status: 200, why: "" })?
+        assert store(path, "r", "[2]", 12, "", true)? is .Same && store(path, "r", "[3]", 13, "", true)? is .New
+        assert next_due(path, c, [])? is .Some(e) && e.made == "P/1" && e.key == "r#3"
+        settle(path, "r#3", .Sent, 1, Reached { status: 200, why: "" })?
+
+        assert store(path, "old", "[1]", 20, "", true)? is .Alone && store(path, "old", "[2]", 21, "", true)? is .Alone && next_due(path, c, [])? is .None && left_alone(path)? == 1
+        // Its new one was only late: what goes is the record as it is by now.
+        assert store(path, "old", "[0]", 19)? is .New && left_alone(path)? == 0
+        assert next_due(path, c, [])? is .Some(e) && e.key == "old" && e.body == "[2]" && !e.again
+        settle(path, "old", .Sent, 1, Reached { status: 201, why: "" })?
+
+        // After a day only the name of the record is left.
+        assert store(path, "older", "[7]", 30, "", true)? is .Alone
+        let _ = sweep(path, 0, now_ms() + 2 * DAY_MS)?
+        assert store(path, "older", "[6]", 29)? is .New
+        assert next_due(path, c, [])? is .Some(e) && e.key == "older" && e.body == "[6]"
+    }
+}

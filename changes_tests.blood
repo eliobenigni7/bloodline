@@ -1,0 +1,84 @@
+namespace bloodline
+
+fn moved(body: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { added(ts_with(body), "Order", true)? }
+
+test "the ways to change a record in TypeScript" {
+    let a = "await sendToBloodline.change(order, String(order.id));"
+    let u = "await sendToBloodline.change(updated, String(updated.id));"
+    provide { std.sys.MemFs } {
+        // Looked up, changed and saved; or handed to a function that is there to change it.
+        assert moved("export async function pay(id: string) {\n  const order = await this.orderRepository.findOneBy({ id });\n  order.total = 0;\n  await this.orderRepository.save(order);\n}\n")? == ["8  $a"]
+        assert moved("export async function updateOrder(order: Order) {\n  await this.orderRepository.save(order);\n}\n")? == ["6  $a"]
+        assert moved("async function pay(id) {\n  const order = await OrderModel.findById(id);\n  order.total = 0;\n  await order.save();\n}\n")? == ["8  $a"]
+        // Prisma, given back at once
+        assert moved("export class A {\n  async pay(id: string) {\n    return this.prisma.order.update({\n      where: { id },\n      data: { total: 0 },\n    });\n  }\n}\n")? ==
+            ["-5    return this.prisma.order.update({", "6    const order = await this.prisma.order.update({", "10    await sendToBloodline.change(order, String(order.id));", "11    return order;"]
+        // Objection, Drizzle, Mongoose, Sequelize
+        assert moved("async function pay(id) {\n  const updated = await this.orderModel().query().patchAndFetchById(id, { total: 0 });\n  await log(updated);\n}\n")? == ["7  $u"]
+        assert moved("async function pay(id) {\n  const [updated] = await db.update(orders).set({ total: 0 }).where(eq(orders.id, id)).returning();\n  await log(updated);\n}\n")? == ["7  $u"]
+        assert moved("async function pay(id) {\n  const updated = await OrderModel.findByIdAndUpdate(id, { total: 0 }, { new: true });\n  await log(updated);\n}\n")? == ["7  $u"]
+        assert moved("async function pay(id) {\n  const order = await OrderModel.findByPk(id);\n  await order.update({ total: 0 });\n}\n")? == ["7  $a"]
+    }
+}
+
+test "what changes without giving the record back is told, and what isn't a change is left" {
+    provide { std.sys.MemFs } {
+        assert moved("async function pay(id) {\n  await OrderModel.findByIdAndUpdate(id, { total: 0 });\n}\n")? == ["BAD it gives back the record as it was before: ask for the new one with { new: true }"]
+        assert moved("async function pay() {\n  await this.prisma.order.updateMany({ where: { total: 1 }, data: { total: 0 } });\n}\n")? == ["BAD it gives back no record"]
+        assert moved("async function pay(id) {\n  await this.orderRepository.update(id, { total: 0 });\n}\n")? == ["BAD it gives back no record"]
+        for body in [
+            // New ones
+            "async function add(dto) {\n  const order = await this.orderRepository.save(dto);\n  return order;\n}\n",
+            "async function add(dto) {\n  const order = new OrderModel(dto);\n  await order.save();\n}\n",
+            // Something else
+            "async function pay(id) {\n  const line = await this.lineRepository.findOneBy({ id });\n  await this.lineRepository.save(line);\n}\n",
+            "async function pay(hash) {\n  const order = await this.orderRepository.findOneBy({ hash });\n  hash.update(order.id);\n}\n",
+        ] { assert moved(body)? == [] }
+        // A new one stays a new one next to a change.
+        let both = "async function add(dto: Order) {\n  const order = await this.orderRepository.save(dto);\n  return order;\n}\n\nasync function pay(id) {\n  const order = await this.orderRepository.findOneBy({ id });\n  await this.orderRepository.save(order);\n}\n"
+        assert moved(both)? == ["12  await sendToBloodline.change(order, String(order.id));"] && added(ts_with(both), "Order")? == ["6  await sendToBloodline(order, String(order.id));"]
+    }
+}
+
+fn amended(body: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { added(django_with("shop/views.py", "$TOP$body"), "OrderSerializer", true)? }
+
+test "the ways to change a record in Django" {
+    let send = "send_to_bloodline(order, \"pk\", OrderSerializer, change=True)"
+    provide { std.sys.MemFs } {
+        // What the framework does by itself
+        assert amended("class OrderViewSet(viewsets.ModelViewSet):\n    serializer_class = OrderSerializer\n")? ==
+            ["7", "8    def perform_update(self, serializer):", "9        super().perform_update(serializer)", "10        send_to_bloodline(serializer.instance, \"pk\", OrderSerializer, self.get_serializer_context(), change=True)"]
+        assert amended("class OrderViewSet(viewsets.ModelViewSet):\n    serializer_class = OrderSerializer\n\n    def perform_update(self, serializer):\n        serializer.save()\n")? == ["10        send_to_bloodline(serializer.instance, \"pk\", OrderSerializer, self.get_serializer_context(), change=True)"]
+        assert amended("class Edit(UpdateView):\n    model = Order\n")? ==
+            ["7", "8    def form_valid(self, form):", "9        response = super().form_valid(form)", "10        send_to_bloodline(form.instance, \"pk\", OrderSerializer, {\"request\": self.request}, change=True)", "11        return response"]
+        // A row that was looked up, or handed over; a method of the model itself
+        assert amended("def pay(pk):\n    order = Order.objects.get(pk=pk)\n    order.total = 0\n    order.save()\n")? == ["9    $send"]
+        assert amended("def pay(pk):\n    order = get_object_or_404(Order, pk=pk)\n    order.save(update_fields=[\"total\"])\n")? == ["8    $send"]
+        assert amended("def pay(order):\n    order.total = 0\n    order.save()\n")? == ["8    $send"]
+        assert amended("def pay_all():\n    for order in Order.objects.filter(total=1):\n        order.total = 0\n        order.save()\n")? == ["9        $send"]
+        assert amended("def edit(request, pk):\n    old = Order.objects.get(pk=pk)\n    s = OrderCreateSerializer(old, data=request.data)\n    s.save()\n")? == ["9    send_to_bloodline(s.instance, \"pk\", OrderSerializer, {\"request\": request}, change=True)"]
+    }
+}
+
+test "what isn't a change in Django" {
+    provide { std.sys.MemFs } {
+        assert amended("def pay():\n    Order.objects.filter(total=1).update(total=0)\n")? == ["BAD it changes rows without reading them"]
+        for body in [
+            "def place(cart):\n    order = Order(total=1)\n    order.save()\n",
+            "def place(cart):\n    order = Order.objects.create(total=1)\n    order.save()\n",
+            "def add(request):\n    s = OrderCreateSerializer(data=request.data)\n    s.save()\n",
+            "def pay(pk):\n    line = Line.objects.get(pk=pk)\n    line.save()\n",
+            "def add(form):\n    order = form.save(commit=False)\n",
+            "class OrderViewSet(viewsets.ModelViewSet):\n    serializer_class = OrderSerializer\n    http_method_names = [\"get\", \"post\"]\n",
+            "class Lines(viewsets.ModelViewSet):\n    serializer_class = LineSerializer\n",
+        ] { assert amended(body)? == [] }
+    }
+}
+
+test "a change in SQLAlchemy" {
+    provide { std.sys.MemFs } {
+        let app = "from fastapi import FastAPI\nfrom pydantic import BaseModel\n\nclass OrderOut(BaseModel):\n    id: int\n    total: int\n    email: str\n\n@app.patch('/orders/{id}', response_model=OrderOut)\ndef pay(id: int, db: Session):\n    order = db.get(Order, id)\n    order.total = 0\n    db.commit()\n    db.refresh(order)\n    return order\n"
+        assert added([("main.py", app.clone())], "OrderOut", true)? == ["16    send_to_bloodline(order, \"id\", OrderOut, change=True)"]
+        assert added([("main.py", app.replace("db.get(Order, id)", "Order(id=id)"))], "OrderOut", true)? == []
+    }
+}

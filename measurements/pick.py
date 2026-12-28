@@ -49,14 +49,14 @@ def measure(job):
         out = talk([exe, "connect", apps / a["app"], apps / b["app"], dir + "/x", "--url", "http://localhost:1"], answer)
     asked = len(re.findall(r", required$", out, re.M)) + len(re.findall(r"becomes\?", out))
     way = (re.findall(r"Enter for (POST \S+?),? ", out) or [""])[0]
-    shown = re.search(r"^  (\S+)$(?:\n    .*)*?\n    (\d+) \+ .*loodline\(", out, re.M)
+    shown = re.search(r"^  (\S+)$(?:\n    .*)*?\n    (\d+) \+ (?!.*change=True).*loodline\(", out, re.M)
     return pair["name"], got, asked, f"{way}  from {shown[1]}:{shown[2]}" if shown else f"{way}  from ?"
 
 
 pairs = json.load(open(pathlib.Path(__file__).parent / "key-final.json"))["integrations"]
 with ThreadPoolExecutor(4) as pool:
     rows = list(pool.map(measure, zip(pairs, WORDS)))
-print("place in the list, 0 if not in the six shown: record at once, with a word; what it becomes at once, with a word; questions about values; endpoint; first line that sends")
+print("place in the list, 0 if not in the six shown: record at once, with a word; what it becomes at once, with a word; questions about values; endpoint; first line that sends a new one")
 for name, got, asked, way in rows:
     print(f"{name:45}", *got, "", asked, "", way)
 for i, what in enumerate(["record, at once", "record, with a word", "what it becomes, at once", "what it becomes, with a word"]):

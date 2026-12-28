@@ -58,9 +58,10 @@ const ASK_EVERY_MS: i64 = 2000
 /// bodies that were forgotten.
 const TABLES: str = """
 begin immediate;
-create table if not exists events(id integer primary key, key text not null unique, body text not null, state text not null default 'pending', tries integer not null default 0, due integer not null, error text not null default '', answer integer, received integer not null, sent integer, record text not null default '', version integer not null default 0, digest text not null default '', used text not null default '');
+create table if not exists events(id integer primary key, key text not null unique, body text not null, state text not null default 'pending', tries integer not null default 0, due integer not null, error text not null default '', answer integer, received integer not null, sent integer, record text not null default '', version integer not null default 0, digest text not null default '', used text not null default '', made text not null default '');
 create index if not exists events_record on events(record);
 create index if not exists events_kept on events(due) where state = 'sent' and body <> '';
+create table if not exists alone(record text primary key, body text not null, version integer not null, used text not null, received integer not null) without rowid;
 create table if not exists origin(id integer not null, loose integer not null default 0);
 create index if not exists events_due on events(state, due);
 create index if not exists events_stuck on events(id) where state = 'failed' or state = 'pending' and tries > 0;
@@ -277,6 +278,7 @@ pub fn problems(c: Contract) -> Vec<str> {
     }
     for r in c.fields { if r.required && r.status != "ok" { out.push("${r.to} is required but its rule is \"${r.status}\", not \"ok\"") } }
     for w in login_problems(c) { out.push(w.clone()) }
+    for w in change_problems(c) { out.push(w.clone()) }
     let rules = c.active()
     if rules.is_empty() { out.push("no rule is \"ok\", so there is nothing to send") }
     for name in holes(c.to.url) { if !rules.any({ r => r.to == name && depth(name) == 0 }) { out.push("to.url needs $name, but no rule that is \"ok\" makes it a single value") } }
@@ -344,8 +346,8 @@ fn is_url(s: str) -> bool {
     let rest = std.text.strip_prefix(s, "http://") ?? std.text.strip_prefix(s, "https://") ?? return false
     let host = rest.split("/")[0]
     if host.contains("{") || host.contains("}") { return false }
-    let whole = s.clone()
-    for name in holes(s) {
+    let whole = s.replace(ITS_ID, "x")
+    for name in holes(s.replace(ITS_ID, "")) {
         if !is_sound(name) { return false }
         whole = whole.replace("{$name}", "x")
     }
@@ -772,6 +774,7 @@ fn make_tables(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Er
     let _ = db.exec(TABLES)?
     // Made before senders said which values they send.
     if !has_column(mut db, "used")? { let _ = db.exec("alter table events add column used text not null default ''")? }
+    if !has_column(mut db, "made")? { let _ = db.exec("alter table events add column made text not null default ''")? }
     if db.query("select id from origin limit 1")?.is_empty() { let _ = db.exec_params("insert into origin(id) values (?)", [bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns)])? }
 }
 
@@ -785,16 +788,18 @@ fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str { if rows.cell(ro
 
 fn number_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 { if rows.cell(row, column) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
 
-/// `Old`: a later version of the same record is here already.
+/// `Old`: a later version of the same record is here already. `Alone`: a change of a record that was never sent.
 @derive(Copy, Eq, Show)
-enum Stored { New, Same, Other, Old }
+enum Stored { New, Same, Other, Old, Alone }
 
 fn digest(body: str) -> str { hex(std.crypto.sha256(std.bytes.of_str(body))) }
 
 /// Keeps an event. When this returns `New` it's on the disk. With a `version`, another body under the same key is the record as it is
 /// now, and waits behind the one before it; without one (0) nothing tells a change from a mistake. `used` says which part of the record
 /// the body holds, in the form of `Contract.used`, and is empty for all of it.
-fn store(path: str, key: str, body: str, version: i64, used: str = "") -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+/// A `change` of a record that never came as a new one was there before the integration: it makes nothing in the destination, which may
+/// have it from elsewhere. It's kept apart for a day, in case the new one is only late.
+fn store(path: str, key: str, body: str, version: i64, used: str = "", change: bool = false) -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     // Nobody may write between the look and the insert. Closing without a commit takes everything back.
@@ -820,6 +825,23 @@ fn store(path: str, key: str, body: str, version: i64, used: str = "") -> Stored
         name = "$key#$n"
     }
     let now = bsqlite.OwnedVal.Int(now_ms())
+    if old.is_empty() {
+        let early = db.query_params("select body, version, used from alone where record = ?", [bsqlite.OwnedVal.text(key)])?
+        let later = !early.is_empty() && number_at(early, 0, 1) > version
+        if change {
+            if !later { let _ = db.exec_params("insert or replace into alone(record, body, version, used, received) values (?, ?, ?, ?, ?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.Int(version), bsqlite.OwnedVal.text(used), now])? }
+            let _ = db.exec("commit")?
+            return .Alone
+        }
+        if !early.is_empty() { let _ = db.exec_params("delete from alone where record = ?", [bsqlite.OwnedVal.text(key)])? }
+        if later && !text_at(early, 0, 0).is_empty() {
+            let text = text_at(early, 0, 0)
+            let _ = db.exec_params("insert into events(key, body, due, received, record, version, digest, used) values (?, ?, ?, ?, ?, ?, ?, ?)", [
+                bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(text), now.clone(), now, bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.Int(number_at(early, 0, 1)), bsqlite.OwnedVal.text(digest(text)), bsqlite.OwnedVal.text(text_at(early, 0, 2))])?
+            let _ = db.exec("commit")?
+            return .New
+        }
+    }
     let _ = db.exec_params("insert into events(key, body, due, received, record, version, digest, used) values (?, ?, ?, ?, ?, ?, ?, ?)", [
         bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(body), now.clone(), now, bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.Int(version), bsqlite.OwnedVal.text(sum), bsqlite.OwnedVal.text(used)])?
     let _ = db.exec("commit")?
@@ -881,7 +903,12 @@ layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.
         if host != "127.0.0.1:$port" && host != "localhost:$port" { return http.Response.text(403, "wrong Host") }
         try {
             match req.route_id {
-                1 => receive("$dir/events.db", req)?
+                1 => {
+                    // Two integrations on one port: whoever answers there must not take what is meant for the other. Older senders don't say.
+                    let meant = req.header("Bloodline-For") ?? ""
+                    if !meant.is_empty() && meant != slug(name) { return http.Response.text(421, "port $port is answered by the integration ${slug(name)}, not by $meant") }
+                    receive("$dir/events.db", req)?
+                }
                 2 => {
                     let q = queue("$dir/events.db", "'pending', 'sent', 'failed'")?
                     http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), counts: q.counts, latest: q.latest.clone() })
@@ -904,10 +931,11 @@ fn receive(path: str, req: http.Request) -> http.Response needs { std.sys.Clock,
     if (try std.json.Value.parse(body)) is .Err { return http.Response.text(400, "the body isn't valid JSON") }
     let used = req.header("Bloodline-Used") ?? ""
     if !used.is_empty() && (try std.json.Value.parse(used)) is .Err { return http.Response.text(400, "Bloodline-Used must be JSON") }
-    match store(path, key, body, version, used)? {
+    match store(path, key, body, version, used, req.header("Bloodline-Change") == .Some("1"))? {
         .New => http.Response.text(202, "accepted")
         .Same => http.Response.text(200, "already accepted")
         .Old => http.Response.text(200, "a later version is already here")
+        .Alone => http.Response.text(200, "left alone: this record never came as a new one")
         .Other => http.Response.text(409, "this Idempotency-Key was used with another body, and without a Bloodline-Version it can't be told which is the later one")
     }
 }
@@ -928,8 +956,8 @@ fn after(status: u16, tries: i64) -> Next {
 
 /// `why` is one line for a person. When that leaves out part of what the destination wrote, its own words are on a second one.
 /// `counts` is what the answer comes down to where that isn't its status, else 0: a GraphQL server also says no with 200.
-/// `who` holds when it's about who asks, not about what.
-struct Reached { status: u16, why: str, counts: u16 = 0, who: bool = false }
+/// `who` holds when it's about who asks, not about what. `made` is the id that the destination gave a new record.
+struct Reached { status: u16, why: str, counts: u16 = 0, who: bool = false, made: str = "" }
 
 /// A longer answer isn't looked into, and of a list of faults only the first ones are told.
 const MAX_ANSWER: u64 = 100000
@@ -1060,15 +1088,18 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reach
     let text = if graph { "{\"query\":${std.json.encode(to.mutation)},\"variables\":${body.encode()}}" } else { body.encode() }
     try {
         let r = http.Client.execute(request.with_json_body(text).with_timeout(limit))?
-        if graph { answered_graph(r.status, r.body) } else { answered(r.status, r.body) }
+        let got = if graph { answered_graph(r.status, r.body) } else { answered(r.status, r.body) }
+        if to.change is .Some(l) { got.made = id_in(r.body, [(h.name.clone(), std.text.from_utf8_lossy(h.value.view_of())) for h in r.headers.entries()], l.id) }
+        got
     } catch {
         http.ClientError.Response { status, body: said, .. } => answered(status, said)
         http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
     }
 }
 
-/// An event on its way out. `again` holds when an earlier version of the same record may already have made something there.
-struct Errand { contract: Contract, key: str, record: str, body: str, used: str, tries: i64, again: bool }
+/// An event on its way out. `again` holds when an earlier version of the same record may already have made something there, and `made` is
+/// the id that this got.
+struct Errand { contract: Contract, key: str, record: str, body: str, used: str, tries: i64, again: bool, made: str = "" }
 
 /// What the tasks that deliver share: the contract in force, the records that one of them has in hand, until when there was nothing to
 /// do and when the bodies of old events were last looked at.
@@ -1104,18 +1135,23 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.
     let got = Reached { status: 0, why: "" }
     let log = ""
     try {
-        let to = j.contract.to
-        let to_scope = j.contract.scope
-        unsent(j.contract, j.used, std.text.strip_suffix(path, "/events.db") ?? path)?
-        let body = transform(j.contract, std.json.Value.parse(j.body)?)?
-        if j.again && to.method == "POST" {
-            got.why = if to.mutation.is_empty() { "this record changed after it was delivered, and POST would make a second one: let contract.json send it with PUT or PATCH to the record's own address" } else { "this record changed after it was delivered, and the mutation would make a second one: change it there by hand" }
+        let changes = j.again && j.contract.to.change is .Some(_)
+        let c = if changes { j.contract.for_change(j.made) } else { j.contract.clone() }
+        let to = c.to
+        let to_scope = c.scope
+        unsent(if changes { c } else { c.for_new() }, j.used, std.text.strip_suffix(path, "/events.db") ?? path)?
+        let body = transform(c, std.json.Value.parse(j.body)?)?
+        if changes && j.made.is_empty() && (if j.contract.to.change is .Some(l) { l.url.contains(ITS_ID) } else { false }) {
+            got.why = "this record changed, but ${c.to.app} never told which id it gave it, so there's no telling which one to change: change it there by hand. If its answer to a new record has the id, say where in to.change.id"
+            log = "changed, id unknown"
+        } else if j.again && !changes && to.method == "POST" {
+            got.why = if to.mutation.is_empty() { "this record changed after it was delivered, and POST would make a second one: give contract.json a to.change, which says how to change it there, as `bloodline connect` does by itself" } else { "this record changed after it was delivered, and the mutation would make a second one: change it there by hand" }
             log = "changed after delivery"
         } else {
             let dir = std.text.strip_suffix(path, "/events.db") ?? path
             let own = if to_scope.is_empty() { j.key.clone() } else { "$to_scope:${j.key}" }
             let there = address(to.url, body)?
-            got = if to.login is .None { send(to, there, own, key_in(dir), body) } else { send_as(door, j.contract, dir, there, own, body) }
+            got = if to.login is .None { send(to, there, own, key_in(dir), body) } else { send_as(door, c, dir, there, own, body) }
             next = after(if got.counts == 0 { got.status } else { got.counts }, tries)
             log = if got.why.starts_with("can't sign in") { "not signed in" } else if got.status == 0 { "no answer" } else { "${got.status}${if got.counts == 0 { "" } else { " but refused" }}" }
         }
@@ -1168,7 +1204,8 @@ fn next_due(path: str, c: Contract, busy: Vec<str>) -> Option<Errand> needs { st
             // One given up after a day without a clear answer may have arrived.
             let again = !db.query_params("select 1 from events where record = ? and id < $id and (state = 'sent' or tries >= $MAX_TRIES) limit 1", [mine])?.is_empty()
             let held = db.query("select body, used from events where id = $id")?
-            return .Some(Errand { contract: c.clone(), key, record, body: text_at(held, 0, 0), used: text_at(held, 0, 1), tries: number_at(rows, i, 3), again })
+            let made = if again && c.to.change is .Some(_) { text_at(db.query_params("select made from events where record = ? and made <> '' order by id desc limit 1", [bsqlite.OwnedVal.text(record)])?, 0, 0) } else { "" }
+            return .Some(Errand { made, contract: c.clone(), key, record, body: text_at(held, 0, 0), used: text_at(held, 0, 1), tries: number_at(rows, i, 3), again })
         }
         if rows.len().to_i64() < DUE_PAGE { break }
     }
@@ -1187,10 +1224,10 @@ fn settle(path: str, key: str, next: Next, tries: i64, got: Reached) needs { std
         .Failed => "failed"
     }
     let _ = db.exec("begin immediate")?
-    let _ = db.exec_params("update events set state = ?, tries = ?, due = ?, error = ?, answer = ?, sent = ? where key = ?", [
+    let _ = db.exec_params("update events set state = ?, tries = ?, due = ?, error = ?, answer = ?, sent = ?, made = ? where key = ?", [
         bsqlite.OwnedVal.text(state), bsqlite.OwnedVal.Int(tries), bsqlite.OwnedVal.Int(if next is .Again { wait_ms } { now + wait_ms } else { now }),
         bsqlite.OwnedVal.text(got.why), if got.status == 0 { .Null } else { .Int(got.status.to_i64()) },
-        if next is .Sent { .Int(now) } else { .Null }, bsqlite.OwnedVal.text(key)])?
+        if next is .Sent { .Int(now) } else { .Null }, bsqlite.OwnedVal.text(if next is .Sent { got.made } else { "" }), bsqlite.OwnedVal.text(key)])?
     if next is .Sent {
         let me = db.query_params("select id, record from events where key = ?", [bsqlite.OwnedVal.text(key)])?
         if !text_at(me, 0, 1).is_empty() {
@@ -1225,6 +1262,11 @@ fn sweep(path: str, days: u64, now: i64) -> Swept needs { std.sys.Clock, std.sys
     let upto = std.num.min(last - NEWS_KEPT, first + 10 * SWEEP_AT_ONCE)
     if upto > first { let _ = db.exec("delete from news where id < $upto")? }
     let more = upto > first && upto < last - NEWS_KEPT
+    // The day is over in which the new record might still have come.
+    if !db.query("select 1 from alone where body <> '' and received < ${now - DAY_MS} limit 1")?.is_empty() {
+        let _ = db.exec("update alone set body = '' where received < ${now - DAY_MS}")?
+        let _ = db.exec("update origin set loose = 1")?
+    }
     let loose = number_at(db.query("select loose from origin limit 1")?, 0, 0) == 1
     if days == 0 { return Swept { more, loose } }
     let old = db.query("select id, body, digest from events where state = 'sent' and body <> '' and due < ${now - days.to_i64() * DAY_MS} order by due limit $SWEEP_AT_ONCE")?
@@ -1496,9 +1538,19 @@ pub fn status(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     try {
         let q = queue(path, "'failed'")?
         let out = "${q.counts.pending} pending, ${q.counts.sent} sent, ${q.counts.failed} failed"
+        let old = left_alone(path)?
+        if old > 0 { out.push("\n$old ${if old == 1 { "record" } else { "records" }} from before the integration changed, and ${if old == 1 { "was" } else { "were" }} left alone") }
         for r in q.latest { out.push("\n${shown(r.key)}: ${shown(r.error.split("\n")[0])}") }
         report(out)
     } catch { e => refused(path, e) }
+}
+
+/// How many records changed that were never sent as new ones.
+fn left_alone(path: str) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    // A queue made before there was such a table gets it at the next `run`.
+    number_at(db.query("select count(*) from alone") catch { bsqlite.Error.NotFound => return 0, e => fail e }, 0, 0)
 }
 
 /// Opening a queue that isn't there would create it.
