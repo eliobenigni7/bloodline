@@ -1,0 +1,21 @@
+  id: expected [], proposed [] NOT READ
+rallly -> AdventureLog: {'fields': 15, 'read': 14, 'with_source': 5, 'first': 5, 'top5': 5, 'sure': 0, 'sure_right': 0, 'no_source': 10, 'empty_right': 7, 'empty_sure_wrong': 0, 'optional': 0, 'optional_right': 0} | extra leaves 0 | 
+  conferencing.provider: expected [], proposed [] NOT READ
+  conferencing.label: expected [], proposed [] NOT READ
+  conferencing.uri: expected [], proposed [] NOT READ
+  organizer.email: expected [], proposed [] NOT READ
+  options[].date: expected ['visits[].start_date'], proposed [] Verdict.Missing
+  options[].startTime: expected ['visits[].start_date'], proposed [] NOT READ
+  options[].duration: expected [], proposed [] NOT READ
+AdventureLog -> rallly: {'fields': 26, 'read': 20, 'with_source': 4, 'first': 3, 'top5': 3, 'sure': 1, 'sure_right': 1, 'no_source': 20, 'empty_right': 13, 'empty_sure_wrong': 0, 'optional': 2, 'optional_right': 1} | extra leaves 2 | 
+  projectName: expected ['name'], proposed [] NOT READ
+  projectDescription: expected ['description'], proposed [] NOT READ
+  template: expected [], proposed [] NOT READ
+  kmsKeyId: expected [], proposed [] NOT READ
+  shouldCreateDefaultEnvs: expected [], proposed [] NOT READ
+netbox -> infisical: {'fields': 8, 'read': 3, 'with_source': 3, 'first': 1, 'top5': 1, 'sure': 0, 'sure_right': 0, 'no_source': 5, 'empty_right': 2, 'empty_sure_wrong': 0, 'optional': 0, 'optional_right': 0} | extra leaves 28 | 
+  owner: expected [], proposed [] NOT READ
+  add_tags[]: expected [], proposed [] NOT READ
+  changelog_message: expected [], proposed [] NOT READ
+infisical -> netbox: {'fields': 16, 'read': 13, 'with_source': 2, 'first': 2, 'top5': 2, 'sure': 0, 'sure_right': 0, 'no_source': 14, 'empty_right': 10, 'empty_sure_wrong': 0, 'optional': 0, 'optional_right': 0} | extra leaves 15 | 
+TOTAL {'fields': 65, 'read': 50, 'with_source': 14, 'first': 11, 'top5': 11, 'sure': 1, 'sure_right': 1, 'no_source': 49, 'empty_right': 32, 'empty_sure_wrong': 0, 'optional': 2, 'optional_right': 1}

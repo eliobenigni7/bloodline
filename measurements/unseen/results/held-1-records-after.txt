@@ -1,0 +1,40 @@
+## a new form result of typebot.io becomes a new ticket of peppermint
+  want resultWithAnswersSchema -> Ticket | POST /api/v1/ticket/create | ['packages/bot-engine/src/queries/upsertResult.ts:85', 'packages/bot-engine/src/saveStateToDatabase.ts:81', 'packages/bot-engine/src/startBotFlow.ts:87']
+   from_rank 6
+   from_shown [('Result', 'packages/prisma/mysql/schema.prisma'), ('Result', 'packages/prisma/postgresql/schema.prisma'), ('Result', 'packages/results/src/schemas/results.ts'), ('resultSchema', 'packages/results/src/schemas/results.ts'), ('ResultWithAnswers', 'packages/results/src/schemas/results.ts'), ('resultWithAnswersSchema', 'packages/results/src/schemas/results.ts')]
+   to_at_once 0
+   to_word 2
+   to_shown [('Ticket', 'apps/client/@/shadcn/types/tickets.ts'), ('Ticket', 'apps/api/src/prisma/schema.prisma'), ('TicketFile', 'apps/api/src/prisma/schema.prisma'), ('TicketKanbanProps', 'apps/client/@/shadcn/components/tickets/TicketKanban.tsx'), ('TicketFiltersProps', 'apps/client/@/shadcn/components/tickets/TicketFilters.tsx'), ('TicketListProps', 'apps/client/@/shadcn/components/tickets/TicketList.tsx')]
+   no_way True
+   asked 87
+   sites []
+## a new ticket of peppermint becomes a new case of dispatch
+  want Ticket -> CaseCreate | POST /api/v1/{organization}/cases | ['apps/api/src/controllers/ticket.ts:53', 'apps/api/src/controllers/ticket.ts:157', 'apps/api/src/lib/services/imap.service.ts:116']
+   from_rank 1
+   from_shown [('Ticket', 'apps/api/src/prisma/schema.prisma'), ('Ticket', 'apps/client/@/shadcn/types/tickets.ts'), ('TicketFile', 'apps/api/src/prisma/schema.prisma'), ('TicketFiltersProps', 'apps/client/@/shadcn/components/tickets/TicketFilters.tsx'), ('TicketKanbanProps', 'apps/client/@/shadcn/components/tickets/TicketKanban.tsx'), ('TicketListProps', 'apps/client/@/shadcn/components/tickets/TicketList.tsx')]
+   to_at_once 6
+   to_word 1
+   to_shown [('CaseCreate', 'src/dispatch/case/models.py'), ('CaseTypeCreate', 'src/dispatch/case/type/models.py'), ('CaseCostTypeCreate', 'src/dispatch/case_cost_type/models.py'), ('CaseBase', 'src/dispatch/case/models.py'), ('CaseCostCreate', 'src/dispatch/case_cost/models.py'), ('CaseSeverityCreate', 'src/dispatch/case/severity/models.py')]
+   no_way True
+   asked 0
+   sites ['1  apps/api/src/lib/services/imap.service.ts:116', '2  apps/api/src/controllers/ticket.ts:53', '3  apps/api/src/controllers/ticket.ts:157', '1  apps/api/src/controllers/ticket.ts:501', '2  apps/api/src/controllers/ticket.ts:558', '3  apps/api/src/controllers/ticket.ts:582', '4  apps/api/src/controllers/ticket.ts:589', '5  apps/api/src/controllers/ticket.ts:726', '6  apps/api/src/controllers/ticket.ts:792', '7  apps/api/src/controllers/ticket.ts:814', '8  apps/api/src/controllers/ticket.ts:1039', '9  apps/api/src/controllers/ticket.ts:1084']
+## a new task of dispatch becomes a new project task of horilla
+  want TaskRead -> TaskSerializer | POST /api/v1/project/task/ | ['src/dispatch/task/service.py:155', 'src/dispatch/task/views.py:60', 'src/dispatch/task/flows.py:172']
+   from_rank 1
+   from_shown [('TaskRead', 'src/dispatch/task/models.py'), ('TaskRead', 'src/dispatch/incident/models.py'), ('TaskBase', 'src/dispatch/task/models.py'), ('Task', 'src/dispatch/task/models.py'), ('TaskCreate', 'src/dispatch/task/models.py'), ('TaskUpdate', 'src/dispatch/task/models.py')]
+   to_at_once 1
+   to_word 1
+   to_shown [('TaskSerializer', 'horilla_api/api_serializers/project/serializers.py'), ('Task', 'project/models.py'), ('TaskFormCreate', 'project/forms.py'), ('EmployeeTaskSerializer', 'horilla_api/api_serializers/offboarding/serializers.py'), ('OnboardingTaskSerializer', 'horilla_api/api_serializers/onboarding/serializers.py'), ('OffboardingTaskSerializer', 'horilla_api/api_serializers/offboarding/serializers.py')]
+   way Which endpoint of horilla takes in a new TaskSerializer? Enter for POST /project/task/, a number, or another one >
+   asked 2
+   sites []
+## a new recruitment of horilla becomes a new typebot (application bot) of typebot.io
+  want RecruitmentSerializer -> createTypebotInputSchema | POST /api/v1/typebots | ['recruitment/cbv/recruitment_view.py:790', 'horilla_api/api_views/recruitment/views.py:123', 'master_import/datasets/candidates.py:402']
+   from_rank 1
+   from_shown [('RecruitmentSerializer', 'horilla_api/api_serializers/recruitment/serializers.py'), ('Recruitment', 'recruitment/models.py'), ('RecruitmentForm', 'recruitment/cbv/recruitment_view.py'), ('RecruitmentCreationForm', 'recruitment/forms.py'), ('RecruitmentDetailView', 'recruitment/cbv/recruitment_view.py'), ('RecruitmentCreationFormExtended', 'recruitment/cbv/recruitment_view.py')]
+   to_at_once 0
+   to_word 2
+   to_shown [('importTypebotInputSchema', 'apps/builder/src/features/typebot/api/handleImportTypebot.ts'), ('createTypebotInputSchema', 'apps/builder/src/features/typebot/api/handleCreateTypebot.ts'), ('TypebotInDashboard', 'apps/builder/src/features/dashboard/types.ts'), ('publishTypebotInputSchema', 'apps/builder/src/features/typebot/api/handlePublishTypebot.ts'), ('PublicTypebot', 'packages/typebot/src/schemas/publicTypebot.ts'), ('publicTypebotSchema', 'packages/typebot/src/schemas/publicTypebot.ts')]
+   no_way True
+   asked 1
+   sites ['1  master_import/datasets/candidates.py:402', '2  horilla_api/api_views/recruitment/views.py:123']

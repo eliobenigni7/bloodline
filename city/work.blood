@@ -37,7 +37,7 @@ fn State.work(mut s: State, mut h: Hands) -> (bool, bool) needs { std.sys.Clock,
 /// lies beside the `other` app, and the person's own folders.
 fn State.folders_for(s: State, box: u8, other: u8) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let typed = s.join.boxes[box.to_u64()].value.trim().replace("~", user_folder())
-    if !typed.is_empty() { return folders_like(typed) }
+    if !typed.is_empty() { return [f.clone() for f in folders_like(typed) if f != typed] }
     let taken = s.join.path_in(other)
     let out: Vec<str> = if s.join.stage == .Folders { [t.root.clone() for t in s.world.towns if t.issue.is_empty() && t.root != taken] } else { [] }
     let near = if s.join.stage == .Folders && is_folder(taken) { folders_like("${taken[0..std.text.rfind(taken, "/") ?? 0]}/") } else { folders_like("${user_folder()}/") }

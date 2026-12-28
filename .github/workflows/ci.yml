@@ -39,6 +39,7 @@ jobs:
       - run: ./bloodline check demo/integration
       - run: node demo/test.mjs
       - run: node demo/test-city.mjs
+      - run: node demo/test-window.mjs
       - run: node demo/test-two.mjs
       - run: node demo/test-node-guard.mjs
       - run: node demo/test-graphql.mjs

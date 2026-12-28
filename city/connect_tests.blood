@@ -39,6 +39,20 @@ test "what is typed stays in order, whatever the box is called" {
     }
 }
 
+test "a folder offered under a box goes into that box" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Nothing, 900.0)
+        k.s.join = Join {}
+        k.s.join.like[0] = ["/apps/shop"]
+        k.s.join.like[1] = ["/apps/depot"]
+        k.w.invalidate()
+        k.look()
+        assert k.reach(ask_id().child("like 1").index(0))
+        k.key(.Enter)
+        assert k.s.join.typed(BOX_TO).starts_with("/apps/depot") && k.s.join.typed(BOX_FROM).is_empty()
+    }
+}
+
 test "each kind of question can be answered with the keyboard alone" {
     provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
         let two: Vec<bloodline.Pickable> = [bloodline.Pickable { say: "1", name: "Order", note: "id, total" }, bloodline.Pickable { say: "2", name: "Customer", near: true }]

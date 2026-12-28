@@ -90,7 +90,15 @@ Add `--reduced-motion` to either launch command to open floors instantly and tur
 
 ## Connect your own apps
 
-One command, with the folders of the two apps:
+In the window: open `./bloodline-city` without a folder, choose the two apps and answer what it asks.
+
+[![The window asks what goes into client_reference and lists the values of the order, the likeliest first.](docs/connect.png)](docs/connect.png)
+
+It asks the same questions as the command below and writes the same files, into `~/Bloodline`. An integration then has its own buttons: **Start** and **Stop**, **Change rules**, **Check the apps**, **Try a record** to see what the destination would get without sending it, and **Bring the sender up to date**. Close the window halfway and **Go on connecting** picks up from there. **Open one** adds an integration made elsewhere.
+
+What you start in the window runs while the window is open.
+
+Or one command, with the folders of the two apps:
 
 ```sh
 ./bloodline connect path/to/shop path/to/warehouse
@@ -310,6 +318,18 @@ The second is the way back: new items of BigCapital become products of Django-CR
 
 The right column isn't blind any more. Vendure takes customers in by GraphQL, which Bloodline has learned since: a customer sent to a running Vendure was created, one with an address already in use was stopped with Vendure's own reason, and one sent while Vendure was off arrived when it was back. The requests made for all 211 mutations of Vendure and all 285 of GitHub's public schema are valid against those schemas. What is still wrong: an order is proposed when the cart is opened, not when it's placed, and its code isn't recognised as the customer's reference. For a variant the first place to send from is one of its tools, not the service that saves it.
 
+**Eight apps nobody had opened.** In December 2026 we drew sixteen more apps at random from a list of 24. On eight we studied what goes wrong and fixed what other apps would share. Then we froze the version and ran it, and the one from before the fixes, once on the other eight, against keys written from their code alone.
+
+| | Before the fixes | After |
+|---|---|---|
+| The record to send is among the six shown, given a word | 6 of 8 | 6 of 8 |
+| The record it becomes is among the six shown, given a word | 7 of 8 | 7 of 8 |
+| Right endpoint proposed | 2 of 8 | 2 of 8 |
+| Right source as first proposal, rules only | 18 of 32 | 18 of 32 |
+| Matches marked as sure that were right | 3 of 3 | 3 of 3 |
+
+The fixes helped the apps they were made on and hardly any other. On an app of your own, expect the right records to be offered, about half of the values matched by the rules alone, and to type the endpoint yourself more often than not. [What failed and why](measurements/unseen/README.md).
+
 `check` was replayed over the last year of the same four apps, with contracts that use every value of 15 types. In 56 comparisons, three or six months apart, it reported 9 breaks among 3,072 values. We looked each of them up in the code: all were real changes, 3 of them renames whose new name it suggested. One change it couldn't follow came out as `?`. This tells how rarely it's wrong when it speaks, not how much it misses.
 
 Complete contracts, constants and conversions included, were tested blind on two pairs of small apps written for the purpose, three times each:
@@ -339,7 +359,9 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
-- The window has been used only on Windows 11. On Ubuntu 24.04 every pull request and every push to `main` runs all the tests and the demos below, with real processes, but we haven't opened the window there: it needs the Wayland, XCB and xkbcommon headers when it's built.
+- An endpoint isn't found when its handler doesn't declare what it takes in, when the body is written inside the call (`body: z.object({ .. })`), or with oRPC. You can always type it.
+- Integrations that the window started stop when it closes. Records wait in the source app until it's open again. For a server, use `bloodline run`.
+- The window has been used on Windows 11 and, on a virtual display only, on Ubuntu 24.04. The page that connects two apps has been clicked through only on the second, where **Browse folders...** has no system dialog to open: type the path or press one of the folders shown. On Ubuntu every pull request and every push to `main` also runs all the tests and the demos below, with real processes.
 
 ## Commands
 
@@ -357,7 +379,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `run DIR...` | Receives and delivers events until you stop it, for one integration or several |
 | `status DIR`, `retry DIR` | Counts events, with the changed records that were left alone, and sends the stopped ones again |
 
-`bloodline-city [--reduced-motion] (DIR... | --showcase)` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation.
+`bloodline-city [--reduced-motion] [DIR... | --showcase]` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation. Without a folder it opens those in `~/Bloodline`, or in `BLOODLINE_HOME` if that is set, and those opened before with **Open one**.
 
 ## Development
 
@@ -369,7 +391,7 @@ blood lint
 
 CI runs these and all the demos below. `python demo/test-django.py` connects a small Django app and checks what it sends, changes included (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 

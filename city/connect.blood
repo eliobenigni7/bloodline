@@ -180,11 +180,11 @@ fn draw_folders(j: Join, d: Desk, mut v: ui.View<Msg>) {
             if j.stage != .Record && (j.at == box || j.typed(box).is_empty()) {
                 let some = j.like[box.to_u64()]
                 if !some.is_empty() {
-                    space(mut v, "like gap", 10.0)
-                    v.col("like", ui.Box { gap: 2.0 }) { mut v =>
+                    space(mut v, "like gap $box", 10.0)
+                    v.col("like $box", ui.Box { gap: 2.0 }) { mut v =>
                         for k in 0..std.num.min(some.len(), 8) { choice(mut v, d, k, bloodline.Pickable { say: "", name: bloodline.shown(some[k]) }, "", false, .Fill { box, path: some[k].clone() }) }
                     }
-                    if some.len() > 8 { v.text_box("rest", "and ${some.len() - 8} more: type the next letters", .Fill, .Hug, d.quiet) }
+                    if some.len() > 8 { v.text_box("rest $box", "and ${some.len() - 8} more: type the next letters", .Fill, .Hug, d.quiet) }
                 }
             }
             space(mut v, "after $box", 22.0)

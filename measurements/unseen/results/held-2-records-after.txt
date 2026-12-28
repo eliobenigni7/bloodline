@@ -1,0 +1,39 @@
+## rallly scheduled event -> AdventureLog trip
+  want ScheduledEvent -> CollectionSerializer | POST /api/collections/ | ['apps/web/src/features/poll/schedule/mutations.ts:666']
+   from_rank 0
+   from_shown [('NewEventData', 'apps/web/src/features/poll/components/forms/types.ts'), ('EventType', 'packages/database/prisma/models/event-type.prisma'), ('participantResponseEventData', 'apps/web/src/features/webhook/schema.ts'), ('EventTypeDTO', 'apps/web/src/features/event-types/types.ts'), ('participantEventData', 'apps/web/src/features/webhook/schema.ts'), ('EventTypeInput', 'apps/web/src/features/event-types/schema.ts')]
+   from_rank_by_type_name 1
+   to_at_once 5
+   to_word 1
+   to_shown [('CollectionSerializer', 'backend/server/adventures/serializers/collection.py'), ('components.schemas.CollectionRequest', 'frontend/src/lib/api/schema.d.ts'), ('Collection', 'backend/server/adventures/models/collection.py'), ('Collection', 'frontend/src/lib/types.ts'), ('CollectionMember', 'backend/server/adventures/models/collection.py'), ('components.schemas.Collection', 'frontend/src/lib/api/schema.d.ts')]
+   way Which endpoint of AdventureLog takes in a new CollectionSerializer? Enter for POST /api/collections/, or another one >
+   asked 0
+   sites []
+## AdventureLog location -> rallly poll
+  want LocationSerializer -> createPollInputSchema | POST /api/v1/polls | ['backend/server/adventures/views/locations.py:211', 'backend/server/adventures/serializers/location.py:308']
+   from_rank 1
+   from_shown [('LocationSerializer', 'backend/server/adventures/serializers/location.py'), ('Location', 'backend/server/adventures/models/location.py'), ('Location', 'frontend/src/lib/types.ts'), ('NewLocation', 'frontend/e2e/support/locations.ts'), ('LocationListSerializer', 'backend/server/adventures/serializers/location.py'), ('LocationSuggestResponseSerializer', 'backend/server/adventures/serializers/location.py')]
+   to_at_once 1
+   to_word 1
+   to_shown [('createPollInputSchema', 'apps/web/src/app/api/v1/schemas.ts'), ('CreatePollInput', 'apps/web/src/features/poll/schema.ts'), ('createPollSchema', 'apps/web/src/features/poll/schema.ts'), ('pollSchema', 'apps/web/src/app/api/v1/schemas.ts'), ('createTimePollInputSchema', 'apps/web/src/app/api/v1/schemas.ts'), ('Poll', 'packages/database/prisma/models/poll.prisma')]
+   no_way True
+   asked 9
+   sites ['1  backend/server/adventures/views/locations.py:211', '2  backend/server/adventures/services/locations/copy.py:81', '3  backend/server/adventures/services/backup/restorer.py:302']
+## netbox tenant -> infisical project
+  want TenantSerializer -> ProjectsSchema | POST /api/v1/projects | ['netbox/netbox/views/generic/object_views.py:305', 'netbox/netbox/api/viewsets/__init__.py:366']
+   from_rank 1
+   from_shown [('TenantSerializer', 'netbox/tenancy/api/serializers_/tenants.py'), ('Tenant', 'netbox/tenancy/models/tenants.py'), ('TenantForm', 'netbox/tenancy/forms/model_forms.py'), ('TenantGroupSerializer', 'netbox/tenancy/api/serializers_/tenants.py'), ('TenantType', 'netbox/tenancy/graphql/types.py'), ('NestedTenantGroupSerializer', 'netbox/tenancy/api/serializers_/nested.py')]
+   to_at_once 0
+   to_word 0
+   to_shown [('TCreateProjectInput', 'backend/src/domains/platform/project-management/ce/services/projects/projects-tr...'), ('TNewProjectInput', 'backend/src/domains/platform/projects/ce/models/project.ts'), ('ProjectCreateEvent', 'backend/src/domains/platform/audit-log-core/ce/models/catalog/project.ts'), ('Project', 'frontend/src/hooks/api/projects/types.ts'), ('Project', 'backend/src/domains/platform/projects/ce/models/project.ts'), ('TCreateProjectDTO', 'backend/src/services/project/project-types.ts')]
+## infisical user -> netbox contact
+  want UsersSchema -> ContactSerializer | POST /api/tenancy/contacts/ | ['backend/src/domains/platform/user-accounts/ce/services/signup/service.ts:200', 'backend/src/domains/platform/user-accounts/ce/services/federated-accounts/service.ts:364', 'backend/src/domains/platform/user-accounts/ce/services/invitee-accounts/service.ts:39']
+   from_rank 0
+   from_shown [('User', 'backend/src/domains/platform/user-accounts/ce/models/user.ts'), ('User', 'backend/src/ee/services/dynamic-secret/providers/azure-entra-id.ts'), ('User', 'frontend/src/hooks/api/users/types.ts'), ('User', 'frontend/src/pages/v4/data/agent-vault-resources/demo.ts'), ('UserParamsSchema', 'backend/src/server/routes/v1/pki-application-membership-routers/users-router.ts'), ('UserNotificationsSchema', 'backend/src/db/schemas/user-notifications.ts')]
+   from_rank_by_type_name 3
+   to_at_once 0
+   to_word 1
+   to_shown [('ContactSerializer', 'netbox/tenancy/api/serializers_/contacts.py'), ('Contact', 'netbox/tenancy/models/contacts.py'), ('ContactGroupSerializer', 'netbox/tenancy/api/serializers_/contacts.py'), ('ContactRoleSerializer', 'netbox/tenancy/api/serializers_/contacts.py'), ('ContactAssignmentSerializer', 'netbox/tenancy/api/serializers_/contacts.py'), ('ContactTable', 'netbox/tenancy/tables/contacts.py')]
+   way Which endpoint of netbox takes in a new ContactSerializer? Enter for POST /api/tenancy/contacts/, or another one >
+   asked 2
+   sites []
