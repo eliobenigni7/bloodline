@@ -902,6 +902,22 @@ fn judge(lex: Lexicon, d: Seen, s: Seen) -> Fit {
     Fit { score: v, sure: true, why }
 }
 
+/// Whether the record has the value itself, under the same name: `name` for `name`, where `owner.name` is someone else's.
+/// Ids go by rules of their own.
+fn is_own(d: Seen, s: Seen) -> bool {
+    !s.avoid && d.parents.is_empty() && s.parents.is_empty() && d.depth == s.depth && s.leaf.words == d.leaf.words && s.leaf.words != ["id"] && outside_id(d.leaf.words) is .None
+}
+
+/// Whether `s` hangs from the very thing that the destination is: `account.name` of a project, for an account. Or from someone, when
+/// a person is wanted and the record isn't one: `user.email` of a token, for a lead. Both sides are read with the strict lexicon.
+fn is_of_it(d: Seen, s: Seen) -> bool {
+    if s.parents.is_empty() || s.depth > d.depth { return false }
+    if !d.root.is_empty() && same_words(nearest(s), d.root) { return true }
+    // English puts the thing last: a `LeadPipeline` is no lead.
+    let someone = !d.root.is_empty() && is_party(d.root[d.root.len() - 1]) && nearest(s).any({ w => is_party(w) }) && !s.root.any({ w => is_party(w) })
+    someone && d.leaf.words.any({ w => w is "name" | "email" | "phone" })
+}
+
 const MARGIN: f64 = 0.05
 const FLOOR: f64 = 0.40
 
@@ -988,13 +1004,26 @@ pub fn propose(from: Vec<Leaf>, from_type: str, to: Vec<Leaf>, to_type: str) -> 
             if f.sure { sure.push(from[i].path.clone()) }
             guesses.push(Guess { from: from[i].path.clone(), score, why: f.why.clone(), file: from[i].file.clone(), line: from[i].line })
         }
+        // The record's own value goes first, but it isn't sure when another one looked likelier.
+        let own = 0.0
+        let passed = false
+        for i in 0..from.len() { if is_own(to_exact[k], from_exact[i]) { for g in guesses { if g.from == from[i].path { own = std.num.max(own, g.score) } } } }
+        if own > 0.0 {
+            for i in 0..from.len() {
+                if is_own(to_exact[k], from_exact[i]) || is_of_it(to_exact[k], from_exact[i]) { continue }
+                for j in 0..guesses.len() { if guesses[j].from == from[i].path && guesses[j].score >= own {
+                    guesses[j].score = own - MARGIN - 0.01
+                    passed = true
+                } }
+            }
+        }
         guesses.sort_by { a, b => if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else if a.from.len() != b.from.len() { a.from.len().cmp(b.from.len()) } else { a.from.cmp(b.from) } }
         guesses.truncate(5)
         let verdict = Verdict.Missing
         let change = ""
         if !guesses.is_empty() {
             for l in from { if l.path == guesses[0].from && l.optional && !to[k].optional { guesses[0].why.push("; may be empty, but the destination requires it") } }
-            verdict = if sure.contains(guesses[0].from) { .Sure } else { .Ask }
+            verdict = if sure.contains(guesses[0].from) && !passed { .Sure } else { .Ask }
             if guesses.len() > 1 && guesses[0].score - guesses[1].score < MARGIN && !guesses[0].why.starts_with("join") {
                 verdict = .Ask
                 guesses[0].why.push("; as likely: ${guesses[1].from}")

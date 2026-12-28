@@ -89,6 +89,19 @@ test "a record's own name and only address come before those of its lists" {
     check("customer.firstName customer.lastName customer.displayName", "Invoice", "client_name", "InvoiceCreate", "client_name=Ask=customer.displayName")
 }
 
+test "a record's own value comes before that of who it belongs to" {
+    check("name owner.name owner.email", "Organisation", "name email", "AccountCreate", "name=Ask=name email=Sure=owner.email")
+    check("name owner.details.name", "Board", "name", "CreateAccountDto", "name=Ask=name")
+    check("created_at:m user.created_at:m", "Webhook", "created_at:m", "LeadCreate", "created_at=Ask=created_at")
+    check("datetime:m payment_date:m", "Order", "payment_date:m", "PaymentCreate", "payment_date=Ask=payment_date")
+    // A lead pipeline is no lead.
+    check("name user.name", "Folder", "name", "LeadPipelineCreate", "name=Ask=name")
+    // It hangs from the very thing that is wanted, or a person is wanted and the record isn't one.
+    check("name account.name", "Project", "name", "CreateAccountDto", "name=Sure=account.name")
+    check("name user.name", "ApiToken", "name", "LeadCreate", "name=Ask=user.name")
+    check("name user.name", "Recipient", "name", "LeadCreate", "name=Ask=name")
+}
+
 test "a product is what is sold, not what is bought" {
     check("costPrice:n sellPrice:n purchaseDescription sellDescription type categoryId:n category.id:n category.name", "Item", "price:n description category", "ProductCreate",
         "price=Ask=sellPrice description=Ask=sellDescription category=Ask=category.name")
