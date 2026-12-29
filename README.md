@@ -325,7 +325,7 @@ Some destinations know a record by a value of yours, and make or change it at th
 The shipment leaves, and the order should say so. When the source has an endpoint such as `PATCH /orders/{id}`, `connect` finds it and asks whether a change in the destination should change the source's record too. If you say yes:
 
 - It proposes only what the destination alone knows, such as a status or a tracking code. What came from the source stays the source's own, unless you choose otherwise.
-- It puts a line where the destination's code changes a record, as it does [in the source app](#records-that-change), with a sender of its own beside it. Where the code doesn't tell, as with plain SQL, you can point at the line, as in `main.py:62 shipment`.
+- It puts a line where the destination's code changes a record, as it does [in the source app](#records-that-change), with a sender of its own beside it. Where the code doesn't tell, as with plain SQL, you can point at the line, as in `main.py:62 shipment`. Then the usual answer to the whole question is no, and it says what you'd have to add.
 - Bloodline finds the source's record from the id that the destination gave, and changes that one. News that comes before the destination has answered the delivery waits for the answer.
 - A record that Bloodline didn't deliver is left alone. `status` counts those, and shows the way back on a line of its own.
 - What Bloodline changes never comes back as news, whichever way it went. Its requests say who sent them, and the senders mark what is saved while the app answers one.
@@ -335,6 +335,10 @@ An app may save only after it has answered, in a job. Then the mark is lost, and
 A change that stopped on its way back needs you like any other, and so does a record that went round. The [alerts](#leave-it-running), `/health`, `/ready` and `/metrics` tell of both ways, and `log` marks each row that is about the way back with `back`. `retry` alone sends again what stopped either way. An order and a parcel may have the same key, so for a single one of the way back, or a time, add `--back` to `retry` and `drop`.
 
 The way back has rules, but no conditions and no lookups, and it can't be used where each item of a list became a record of its own: the contract says so when you try.
+
+The way there never waits for the way back. Until the destination has its sender, or the source its key in `back/key`, the integration runs all the same, and `connect`, `status` and `check` say what is missing and where it goes.
+
+A status such as `to_prepare` may have no equal in the source. Press Enter when `connect` asks for it, and nothing comes back for it: in `contract.json` its case then has `"leave": true`. What else changed still comes back, and when nothing is left, the change is left alone and `status` counts it. A value without a case stops as before, since nobody has said what it means.
 
 Without such an endpoint, `connect` says so in one line. For an integration that you already have, run the same `connect` again. By hand, write `back` in `contract.json`; then `./bloodline sender my-integration` makes the sender for the destination in the folder `back`:
 

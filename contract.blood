@@ -2,9 +2,12 @@
 /// moves the data obeys. What to do to a value comes from a closed list of steps, never from free text.
 namespace bloodline
 
-/// One case of a `map` step. `is` may be `*`, for whatever no other case names.
+/// One case of a `map` step. `is` may be `*`, for whatever no other case names. With `leave` the other app has nothing that says the same, and
+/// a person agreed that nothing is said: on the way back such a change is left alone and counted. A value without a case still stops.
 @derive(std.Json, Eq)
-pub struct Case { is: str, then: str }
+pub struct Case { is: str, then: str = "", @std.Json(omit_empty) leave: Option<bool> = .None }
+
+fn Case.is_left(c: Case) -> bool { c.leave == .Some(true) }
 
 /// One thing done to a value:
 /// `const` (`arg` is the JSON value to send; the rule has no source), `default` (`arg` is the JSON value used when the source is

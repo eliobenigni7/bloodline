@@ -59,7 +59,7 @@ try {
 
   const before = readFileSync(join(work, 'storefront/src/orders.ts'), 'utf8');
   const known = {
-    'What should storefront send to warehouse?': '1', 'What does AT become?': 'AUT', 'The day in which time zone?': 'Europe/Rome', 'Where does warehouse answer?': WH, 'What does to_prepare become?': 'paid',
+    'What should storefront send to warehouse?': '1', 'What does AT become?': 'AUT', 'The day in which time zone?': 'Europe/Rome', 'Where does warehouse answer?': WH, "When a Shipment of warehouse changes, should its Order in storefront change too? You'd have to say the line of warehouse where a Shipment changes, which its code doesn't tell me.": 'y',
     // Looked up when it's asked, since the guard against repeats goes into the same file before.
     get 'After which line has a Shipment changed, and what holds it there?'() { return `main.py:${readFileSync(join(work, 'warehouse/main.py'), 'utf8').split('\n').indexOf('    return shipped') + 1} shipped`; },
     ...Object.fromEntries(Object.entries({ client_reference: 'orderNumber', site_code: '=VR2', service: '=ECO', release_date: 'paidAt', 'rows[].article_code': 'upper lines[].sku', 'rows[].description': 'lines[].title', 'declared_value.amount': 'totalCents' }).map(([k, v]) => [`What goes into ${k}?`, v])),

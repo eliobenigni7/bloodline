@@ -183,6 +183,14 @@ const connect = (words, apps = ['shop', 'depot', 'link']) => new Promise((done, 
 
 try {
   for (const [name, text] of Object.entries(FILES)) { mkdirSync(dirname(join(work, name)), { recursive: true }); writeFileSync(join(work, name), text); }
+  // Enter alone, where the depot's code tells all that is needed: both ways, and it can start.
+  for (const n of ['shop', 'depot']) cpSync(join(work, n), join(work, 'enter', n), { recursive: true });
+  const plainly = await connect([['Start it now', 'n']], ['enter/shop', 'enter/depot', 'enter/link']);
+  assert.match(plainly, /should its Order in shop change too\? \[Y\/n\]/, plainly);
+  assert.match(plainly, /^Done: every new Order of shop goes to depot, .*\. What changes there comes back\..*\n.*\nStart it now\?|^Done: [^]*What changes there comes back\.[^]*Start it now\?/m, plainly);
+  rmSync(join(work, 'enter'), { recursive: true });
+  said('Enter alone gives both ways where the code tells all that is needed, and it can start');
+
   // The shop wants a key of its own, which has nothing to do with the depot's.
   const KEY = 'k-7f3a91';
   mkdirSync(join(work, 'link/back'), { recursive: true });
@@ -471,13 +479,31 @@ try {
   // has changed is pointed at.
   for (const n of ['storefront', 'warehouse']) cpSync(join(demo, n), join(work, n), { recursive: true, filter: (f) => !/\.db|__pycache__/.test(f) });
   const WEB_SHOP = 'http://127.0.0.1:3001', WH = 'http://127.0.0.1:8001';
-  const chat = await connect([
+  const lead = [
     ['client_reference  ', 'orderNumber'], ['site_code  ', '=VR2'], ['service  ', '=ECO'], ['release_date  ', 'paidAt'], ['time zone', 'Europe/Rome'], ['AT becomes', 'AUT'],
-    ['rows[].article_code  ', 'upper lines[].sku'], ['rows[].description  ', 'lines[].title'], ['declared_value.amount  ', 'totalCents'], ['to_prepare becomes', 'paid'],
+    ['rows[].article_code  ', 'upper lines[].sku'], ['rows[].description  ', 'lines[].title'], ['declared_value.amount  ', 'totalCents'],
+  ];
+  // Only what the warehouse requires is answered; about the way back, Enter. The integration runs, and nothing in it waits for a line.
+  const enter = await connect([...lead, ['Start it now', 'n']], ['storefront', 'warehouse', 'goods']);
+  assert.match(enter, /should its Order in storefront change too\? You'd have to say the line of warehouse where a Shipment changes, which its code doesn't tell me\. \[y\/N\]/, enter);
+  assert.match(enter, /^Done: every new Order of storefront goes to warehouse\. The integration/m, enter);
+  assert.match(enter, /Start it now\?/);
+  assert.equal(contract('goods').back, null);
+  assert.deepEqual((await (async () => { const p = await bloodline('goods'), v = await status('goods'); await stop(p); return v; })()).counts.failed, 0);
+  // A yes without the line: the way there still doesn't wait, and whoever asks hears what is missing.
+  const halfway = await connect([['change too?', 'y'], ['Start it now', 'n']], ['storefront', 'warehouse', 'goods']);
+  const missing = /othing comes back (yet: |until you )put goods\/back\/send_to_bloodline\.py into warehouse, and where a Shipment has changed there, call send_to_bloodline\(shipment, str\(shipment\.id\), change=True\)/;
+  assert(missing.test(halfway) && /Start it now\?/.test(halfway), halfway);
+  assert.match(says('check', 'goods'), missing);
+  assert.match(says('status', 'goods'), missing);
+  const chat = await connect([
     ['The line, and what holds it there', () => `main.py:${readFileSync(join(work, 'warehouse/main.py'), 'utf8').split('\n').indexOf('    return shipped') + 1} shipped`], ['Start it now', 'n'],
   ], ['storefront', 'warehouse', 'goods']);
+  said('where the code lacks a line, Enter alone leaves the way back out and the integration runs; with a yes it runs too, and connect, status and check say which line is missing');
+  assert.doesNotMatch(says('status', 'goods') + says('check', 'goods'), missing);
   assert.match(chat, /^Done: every new Order of storefront goes to warehouse\. What changes there comes back\./m, chat);
-  assert.match(chat, /storefront can take changes back, at PATCH \/orders\/\{@key\}\. warehouse knows its status\./, chat);
+  assert.match(halfway, /storefront can take changes back, at PATCH \/orders\/\{@key\}\. warehouse knows its status\./, halfway);
+  assert.deepEqual(contract('goods').back.fields[0].steps[0].cases, [{ is: 'to_prepare', then: '', leave: true }, { is: 'shipped', then: 'shipped' }]);
   assert.deepEqual([contract('goods').back.from, contract('goods').back.type, contract('goods').back.url], ['models.py:Shipment', 'src/types.ts:OrderChange', WEB_SHOP + '/orders/{@key}']);
   assert.match(readFileSync(join(work, 'warehouse/main.py'), 'utf8'), /\n    send_to_bloodline\(shipped, str\(shipped\.id\), change=True\)\n    return shipped\n/);
   assert.match(says('check', 'goods'), /^0 breaks/m);
@@ -491,6 +517,11 @@ try {
   const ship = async (id) => { const { orderNumber } = await call(`${WEB_SHOP}/orders/${id}`); const [x] = await until('a shipment', async () => { const l = await call(`${WH}/shipments?client_reference=${orderNumber}`); return l.length && l; }); await call(`${WH}/shipments/${x.id}/ship`, 'POST', {}); };
   const marked = (id) => until('the order says shipped', async () => (await call(`${WEB_SHOP}/orders/${id}`)).status === 'shipped');
   const one = await bought(1), two = await bought(2);
+  // A shipment that changes before it leaves says nothing that the shop knows: it's left alone and counted, and stops nothing.
+  await settled('goods');
+  const early = await call(`${WH}/shipments`, 'GET').then((l) => l[0]);
+  assert.equal((await fetch(`http://127.0.0.1:${contract('goods').port}/back`, { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': String(early.id), 'bloodline-version': '1' }, body: JSON.stringify({ status: early.status }) })).status, 202);
+  await until('left alone', () => /^back: 0 pending, 0 sent, 0 failed, 1 left alone since the source has nothing for what changed$/m.test(says('status', 'goods')));
   await ship(one);
   await marked(one);
   assert.equal((await call(`${WEB_SHOP}/orders/${two}`)).status, 'paid');

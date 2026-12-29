@@ -48,14 +48,13 @@ test "a contract from before there was a way back" {
 }
 
 test "the source's key has a file of its own" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let c = both_ways()
         std.sys.Fs.make_dir_all("d/back")?
-        assert lacks_any("d", c) == ""
         c.back = .Some(Back { auth: "X-Api-Key: {key}", from: "P", method: "PATCH", url: "http://h/{@key}", fields: [] })
-        assert lacks_any("d", c) == "shop wants a key: write it in d/back/key"
+        assert back_missing("d", c, "nowhere")? == "nothing comes back yet: shop wants a key: write it in d/back/key"
         std.sys.write_text("d/back/key", "k\n")?
-        assert lacks_any("d", c) == ""
+        assert back_missing("d", c, "nowhere")? == ""
     }
 }
 
@@ -294,5 +293,39 @@ test "the numbers of both ways, each heading once" {
         let _ = store("d/events.db", "out", "{}", 1)?
         settle("d/events.db", "out", .Left, 1, Reached { status: 0, why: "", made: "7" })?
         assert news_of("7", 1)? is .Alone && !welcome("d", "7")?
+    }
+}
+
+test "a value that the source has nothing for" {
+    let map = Step { op: "map", cases: [Case { is: "waiting", leave: .Some(true) }, Case { is: "gone", then: "shipped" }] }
+    let state = Rule { steps: [map], ..rule_of("status", "state") }
+    let c = both_ways().returning() ?? both_ways()
+    c.fields = [state.clone(), rule_of("code", "code")]
+    let of = std.json.Value.parse(r#"{"state":"waiting"}"#)?
+    let more = std.json.Value.parse(r#"{"state":"waiting","code":"x"}"#)?
+    // What else changed still comes back, unless the source can't do without the status.
+    assert c.says_nothing(of)? == "state is waiting that shop has nothing for" && c.says_nothing(more)? == "" && transform(c, more)?.encode() == r#"{"code":"x"}"#
+    c.fields[0].required = true
+    assert c.says_nothing(more)?.starts_with("state is waiting") && c.says_nothing(std.json.Value.parse(r#"{"state":"gone"}"#)?)? == ""
+    // One that nobody thought of is for a person.
+    let odd = try { transform(c, std.json.Value.parse(r#"{"state":"lost"}"#)?)?.encode() } catch { Unfit { why, .. } => why, _ => ? }
+    assert c.says_nothing(std.json.Value.parse(r#"{"state":"lost"}"#)?)? == "" && odd == "no case for \"lost\""
+    // Contracts from before don't change.
+    assert !std.json.encode(Case { is: "a", then: "b" }).contains("leave") && std.json.decode<Case>(r#"{"is":"a","then":"b"}"#)? == Case { is: "a", then: "b" }
+}
+
+test "what is said while the destination has no sender" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = both_ways()
+        for d in ["d", "depot/src"] { std.sys.Fs.make_dir_all(d)? }
+        let said = back_missing("d", c, "depot")?
+        assert said == "nothing comes back yet: put d/back/send-to-bloodline.ts into depot, and where a Parcel has changed there, call sendToBloodline.change(parcel, String(parcel.id))"
+        set_up("d/events.db")?
+        open_back("d")?
+        assert back_missing("d", c, "depot")? == said && back_missing("d", c, "nowhere")? == ""
+        std.sys.write_text("depot/src/send-to-bloodline.ts", sender(false, c.returning() ?? c).1)?
+        assert back_missing("d", c, "depot")? == ""
+        std.sys.Fs.remove("depot/src/send-to-bloodline.ts")?
+        assert news_of("1", 1)? is .Alone && back_missing("d", c, "depot")? == ""
     }
 }

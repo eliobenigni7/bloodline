@@ -68,11 +68,70 @@ fn back_problems(c: Contract) -> Vec<str> {
     out
 }
 
-/// What a person still has to write down before both ways can go.
-fn lacks_any(dir: str, c: Contract) -> str needs { std.sys.Fs } {
-    let first = lacks(dir, c)
-    if !first.is_empty() { return first }
-    if c.returning() is .Some(r) { lacks(back_dir(dir), r) } else { "" }
+/// Why nothing can come back yet, or nothing: the source's key isn't there or, until the first news has come, the destination has no sender for
+/// it at `root`. The way there goes on without either.
+fn back_missing(dir: str, c: Contract, root: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let r = c.returning() ?? return ""
+    let key = lacks(back_dir(dir), r)
+    if !key.is_empty() { return "nothing comes back yet: $key" }
+    if has_back(dir) {
+        let db = open("$dir/back.db", LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        if !db.query("select 1 from events limit 1")?.is_empty() || !db.query("select 1 from alone limit 1")?.is_empty() { return "" }
+    }
+    // Where the app's code isn't at hand, nobody can tell.
+    if !((try std.sys.Fs.list(root)) is .Ok) || !senders_in(root, sender_names(root), r).is_empty() { return "" }
+    "nothing comes back yet: ${r.sender_wanted(dir)}"
+}
+
+/// What has to be done by hand for the way back.
+fn Contract.sender_wanted(r: Contract, dir: str) -> str {
+    let py = is_py(r.from.type)
+    let what = std.text.lower(type_name(r.from.type))
+    "put ${back_dir(dir)}/${sender(py, r).0} into ${short_name(r.from.app)}, and where a ${type_name(r.from.type)} has changed there, call ${if py { "send_to_bloodline($what, str($what.id), change=True)" } else { "sendToBloodline.change($what, String($what.id))" }}"
+}
+
+/// The files of an app that are called as a sender is, without reading any.
+fn sender_names(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [""]
+    while !todo.is_empty() {
+        let dir = todo.pop() ?? ""
+        for e in std.sys.Fs.list("$root/$dir") ?? [] {
+            if e.name.starts_with(".") || is_skipped(e.name) { continue }
+            let rel = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            if e.kind == .Dir { todo.push(rel) } else if is_sender_name(rel) { out.push(rel) }
+        }
+    }
+    out
+}
+
+/// Why this change has nothing to say to the source: a value has no equal there, as the contract says, and nothing else is left to bring back.
+fn Contract.says_nothing(c: Contract, event: std.json.Value) -> str fails { Unfit } {
+    let why = ""
+    for r in c.active() {
+        let is = r.left_case(event)?
+        if is.is_empty() { continue }
+        why = "${r.from[0]} is ${if is == "*" { "a value" } else { is }} that ${short_name(c.to.app)} has nothing for"
+        if r.required { return why }
+    }
+    if why.is_empty() || !is_empty(transform(c, event)?) { "" } else { why }
+}
+
+/// The case of its `map` that leaves this value alone, or nothing.
+fn Rule.left_case(r: Rule, event: std.json.Value) -> str fails { Unfit } {
+    if r.from.len() != 1 || depth(r.from[0]) > 0 || !r.steps.any({ s => s.op == "map" && s.cases.any({ c => c.is_left() }) }) { return "" }
+    let v = look(event, stops(r.from[0]), 0, [], r.to)?
+    for s in r.steps {
+        if v is .Null { return "" }
+        if s.op == "map" {
+            let t = text_of(v, r.to)?
+            let hit = s.cases.find_index({ c => c.is == t }) ?? s.cases.find_index({ c => c.is == "*" }) ?? return ""
+            if s.cases[hit].is_left() { return s.cases[hit].is.clone() }
+        }
+        v = s.apply(v, r.to)?
+    }
+    ""
 }
 
 /// Whether what an app saved while it answered Bloodline is no news: only a new record in it is. Of another, how it is now is noted, or
@@ -174,6 +233,8 @@ fn back_status(dir: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsql
     if !((try std.sys.Fs.lstat(path)) is .Ok) { return "" }
     let q = queue(path, "'failed'")?
     let out = "\nback: ${q.counts.pending} pending, ${q.counts.sent} sent, ${q.counts.failed} failed"
+    let silent = q.counts.left ?? 0
+    if silent > 0 { out.push(", $silent left alone since the source has nothing for what changed") }
     let n = left_alone(path)?
     if n > 0 { out.push("\n$n ${if n == 1 { "record" } else { "records" }} changed there that Bloodline didn't deliver, and ${if n == 1 { "was" } else { "were" }} left alone") }
     for r in q.latest { out.push("\nback ${shown(r.key)}: ${shown(r.error.split("\n")[0])}") }
@@ -287,9 +348,19 @@ fn Talk.back(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App)
     let news = type_name(from.spec)
     let brings = [r.to.clone() for r in rules if is_good(r)]
     say("$source can take changes back, at ${w.method} ${w.path}.${if brings.is_empty() { " I see nothing that only $target knows and that it takes in." } else { " $target knows its ${few(brings)}." }}")?
-    if !t.yes("When a $news of $target changes, should its $what in $source change too?", !brings.is_empty())? { return }
-    let own = Contract { name: "${c.name}$BACK", from: End { app: c.to.app.clone(), type: from.spec.clone() }, to: End { app: c.from.app.clone(), type: w.type.clone(), method: w.method.clone() }, fields: rules, back: .None, ..c.clone() }
+    let own = Contract { name: "${c.name}$BACK", from: End { app: c.to.app.clone(), type: from.spec.clone() }, to: End { app: c.from.app.clone(), type: w.type.clone(), method: w.method.clone() }, fields: rules.clone(), back: .None, ..c.clone() }
+    // Whoever says yes without a thought has to end with something that works.
+    let wanted: Vec<str> = []
+    if brings.is_empty() { wanted.push("what comes back") }
+    for r in rules { if r.required && !is_good(r) { wanted.push("what goes into ${r.to}") } }
+    let trial = Contract { to: End { url: ITS_KEY, ..own.to.clone() }, ..own.clone() }
+    let places = [s.clone() for s in changes_of(to_app, from) if s.bad.is_empty() && sending(to_app, c.to.app, [s.clone()], trial) is .Some(_)]
+    if places.is_empty() { wanted.push("the line of $target where a $news changes, which its code doesn't tell me") }
+    let ask = "When a $news of $target changes, should its $what in $source change too?${if wanted.is_empty() { "" } else { " You'd have to say ${std.text.join(wanted, " and ")}." }}"
+    if !t.yes(ask, wanted.is_empty())? { return }
+    t.back = true
     t.rules("", mut own, p, false, " when a $news changes")?
+    t.back = false
     if !own.only.is_empty() || !own.lookup.is_empty() || !own.each.is_empty() {
         say("? Conditions, looked up values and a record per item don't work on the way back, so those are left out.")?
         for i in 0..own.fields.len() { if own.fields[i].from.any({ f => looked_up(f) is .Some(_) }) { own.fields[i].status = "empty" } }
@@ -363,16 +434,18 @@ fn Talk.install_back(mut t: Talk, dir: str, c: Contract) -> bool needs { std.sys
     }
     let all = if at.is_empty() { Option.None<Vec<Change>> } else { sending(app, c.to.app, at, r) }
     let .Some(some) = all else {
-        say("The line that sends what changes in $target is yours to add: ${back_dir(dir)}/${own.0} goes there, and says how it is called.")?
+        say("? Nothing comes back until you ${r.sender_wanted(dir)}.")?
         return false
     }
     for s in at { if !s.note.is_empty() || !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line}: ${if s.bad.is_empty() { s.note } else { s.bad }}")? } }
-    if some.is_empty() { return true }
+    let key = lacks(back_dir(dir), r)
+    if !key.is_empty() { say("? Nothing comes back until its key is there: $key.")? }
+    if some.is_empty() { return key.is_empty() }
     say("")?
     say("For the way back, these lines go into $target:")?
     for x in some { Change { name: "$target/${x.name}", ..x.clone() }.show()? }
     if !t.yes("Write them?", true, "", "Write them", "Leave the app as it is")? {
-        say("Left as it is. The sender for $target is in ${back_dir(dir)}.")?
+        say("Left as it is. Nothing comes back until you ${r.sender_wanted(dir)}.")?
         return false
     }
     if !carry_out(some)? {
@@ -380,7 +453,7 @@ fn Talk.install_back(mut t: Talk, dir: str, c: Contract) -> bool needs { std.sys
         return false
     }
     say("Written.")?
-    true
+    key.is_empty()
 }
 
 // The brake for apps that answer each other.
