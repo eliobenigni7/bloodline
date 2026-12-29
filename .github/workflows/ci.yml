@@ -47,6 +47,7 @@ jobs:
       - run: node demo/test-graphql.mjs
       - run: node demo/test-login.mjs
       - run: node demo/test-changes.mjs
+      - run: node demo/test-start.mjs
       - run: node demo/test-logic.mjs
       - name: A database for the transactions
         run: |

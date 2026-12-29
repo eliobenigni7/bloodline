@@ -195,7 +195,8 @@ const connect = (words, dir = 'link', args = [], env = {}, end = '') => new Prom
 
 // Another server, which has the rates and must not be told the depot's key.
 const heard = [];
-const rates = createServer((q, r) => { heard.push([q.url, q.headers['x-api-key'] ?? '']); if (q.url === '/rate/EUR') r.end('{"rate": 1.5}'); else { r.statusCode = 404; r.end('no'); } });
+let listed = [];
+const rates = createServer((q, r) => { if (q.url === '/orders') return void r.setHeader('content-type', 'application/json').end(JSON.stringify(listed)); heard.push([q.url, q.headers['x-api-key'] ?? '']); if (q.url === '/rate/EUR') r.end('{"rate": 1.5}'); else { r.statusCode = 404; r.end('no'); } });
 
 try {
   await new Promise((r) => rates.listen(0, '127.0.0.1', r));
@@ -351,6 +352,43 @@ console.log(JSON.stringify({ is_error: false, subtype: 'success', total_cost_usd
   said('after a condition is changed, what it left out can be asked for again');
 
   writeFileSync(join(work, 'link/contract.json'), JSON.stringify({ ...contract(), only: c.only }));
+  // Records that Bloodline reads by itself, and those that are posted to it, go the same way.
+  await stop(b);
+  const own = (dir, start) => {
+    mkdirSync(join(work, dir));
+    writeFileSync(join(work, dir, 'key'), 'k-1\n');
+    writeFileSync(join(work, dir, 'contract.json'), JSON.stringify({ ...contract(), name: dir, scope: dir, only: c.only, start }));
+    return run(exe, ['run', dir], '.');
+  };
+  const sent = async (dir) => (await state()).asked.filter(([, key]) => key.startsWith(dir + ':')).map(([how, key]) => `${how} ${key}`);
+  const holds = (dir, line) => log.split(`${dir}: ${line}`).length - 1;
+  await state({ asked: [] });
+  listed = [order('20', 'open', [line('a')]), order('21', 'paid', [line('a'), line('b')])];
+  b = own('polled', { by: 'poll', every: '1s', url: `${RATES}/orders`, key: 'id', all: true });
+  await until('the paid one', async () => (await sent('polled')).length === 2);
+  await until('the open one', () => holds('polled', 'left out 20') === 1);
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.deepEqual([holds('polled', 'left out 20'), await sent('polled')], [1, ['POST polled:21/a', 'POST polled:21/b']], log);
+  listed[0] = order('20', 'paid', [line('a')]);
+  await until('the one that is paid now', async () => (await sent('polled')).includes('POST polled:20/a'));
+  listed[1] = order('21', 'cancelled', [line('a')]);
+  await until('the one that is cancelled', () => holds('polled', 'left out 21#2') === 1);
+  assert.match(await says('retry', 'polled', '--left'), /^1 record that was left out/);
+  await until('it was held again', () => holds('polled', 'left out 21#2') === 2);
+  assert.equal((await sent('polled')).length, 3);
+  assert.match(await says('try', 'polled'), /"sku": "sku-a"/);
+  await stop(b);
+  b = own('posted', { by: 'webhook', url: '/hooks/shop', key: 'id', sign: 'none' });
+  const post = async (o) => { const r = await fetch(`http://127.0.0.1:${contract().port}/hooks/shop`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(o) }); return r.status; };
+  await until('it listens', async () => (await post(order('30', 'open', [line('a')]))) === 202);
+  await until('that it stays out', () => holds('posted', 'left out 30') === 1);
+  assert.deepEqual([await post(order('30', 'open', [line('a')])), await post(order('30', 'paid', [line('a'), line('b')]))], [200, 202]);
+  await until('its picks', async () => (await sent('posted')).length === 2);
+  assert.deepEqual(await sent('posted'), ['POST posted:30/a', 'POST posted:30/b']);
+  assert.equal((await picks('30'))[0].customer_id, 'C7');
+  for (const dir of ['link', 'polled', 'posted']) assert(!readFileSync(join(work, dir, 'events.db')).includes('hush'), dir);
+  said('orders that are read from a list or posted go through the same conditions, lookups and lines; one left out is looked at again only when it changes');
+
   writeFileSync(join(work, 'record.json'), JSON.stringify(order('9', 'paid', [line('a', 'cup', 2)])));
   await state({ asked: [] });
   const tried = await says('try', 'link', 'record.json');

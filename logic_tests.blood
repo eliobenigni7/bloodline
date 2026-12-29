@@ -181,3 +181,54 @@ test "the items that arrived are known, and those that are gone" {
         assert !known_items(path, "o")?.get("b")?.gone && left_said(path, 0)? == ""
     }
 }
+
+priv fn polled(status: str, note: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse("{\"id\":\"o\",\"status\":\"$status\",\"buyer\":{\"email\":\"a@b.it\",\"hash\":\"hush\"},\"note\":\"$note\",\"lines\":[{\"id\":1,\"sku\":\"A\",\"cost\":3}]}")? }
+
+/// How many records a look or a message with `v` puts into the queue.
+priv fn taken_in(path: str, c: Contract, v: std.json.Value) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } { start_store(path, [StartRecord.new("o", v, c.used())], c.used())? }
+
+test "what is polled or posted keeps what conditions, lookups and each read, and nothing else" {
+    let c = logic_of([asks("status", "is", "paid")], [found_at("who", "http://h/c?email={buyer.email}")], "lines[]", "lines[].id")
+    c.fields[0].steps = [Step { op: "default_when", cases: [Case { is: "note is x", then: "1" }] }]
+    let r = StartRecord.new("o", polled("paid", "n")?, c.used())
+    let v = std.json.Value.parse(r.text)?
+    assert !r.text.contains("hush") && !r.text.contains("cost") && v.len() == 4
+    unsent(c, c.used().encode(), "d")?
+    // All that comes after the queue finds its values in what was kept.
+    assert left_out(c, v, [], false)? is .None && left_out(c, std.json.Value.parse(StartRecord.new("o", polled("open", "n")?, c.used()).text)?, [], false)? is .Some(_)
+    let items = items_of(c, v)?
+    assert items.len() == 1 && items[0].key == "1" && look_address(c.lookup[0], v, items[0].spots)? == "http://h/c?email=a%40b.it" && transform(c, v, items[0].spots)?.encode() == r#"{"sku":"A"}"#
+}
+
+test "a polled record that was left out is stored again only when it changed or the rules ask for more" {
+    let path = "d/events.db"
+    let ok = Reached { status: 200, why: "" }
+    let c = logic_of([asks("status", "is", "paid")], [], "", "")
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("d")?
+        set_up(path)?
+        assert taken_in(path, c, polled("open", "n")?)? == 1
+        settle(path, "o", .Left, 1, ok)?
+        // Look after look, also with another value that no rule reads, and after its body was forgotten.
+        for n in ["n", "m", "n"] { assert taken_in(path, c, polled("open", n)?)? == 0 && next_key(path)? == "" }
+        std.sys.Clock.Test.advance(std.time.seconds(31 * 86400))
+        let _ = sweep(path, 30, now_ms())?
+        assert taken_in(path, c, polled("open", "n")?)? == 0 && next_key(path)? == ""
+        // Changed: held against the conditions again, as a new record since none went.
+        assert taken_in(path, c, polled("paid", "n")?)? == 1
+        assert next_due(path, c, [])? is .Some(e) && e.key == "o#2" && !e.again && left_out(c, std.json.Value.parse(e.body)?, [], false)? is .None
+        settle(path, "o#2", .Sent, 1, ok)?
+        assert taken_in(path, c, polled("cancelled", "n")?)? == 1
+        settle(path, "o#3", .Left, 1, ok)?
+        assert taken_in(path, c, polled("cancelled", "n")?)? == 0
+        // After a condition was changed it's the person who asks for those left out.
+        assert retry_left("d") == 0 && next_due(path, c, [])? is .Some(e) && e.key == "o#3" && e.again
+        settle(path, "o#3", .Left, 1, ok)?
+        // A condition on a value that wasn't kept: it comes once more, with it.
+        c.only.push(asks("note", "is", "n"))
+        assert taken_in(path, c, polled("cancelled", "n")?)? == 1
+        assert next_due(path, c, [])? is .Some(e) && e.body.contains("\"note\":\"n\"") && (try unsent(c, e.used, "d")) is .Ok
+        settle(path, "o#4", .Left, 1, ok)?
+        assert taken_in(path, c, polled("cancelled", "n")?)? == 0 && next_key(path)? == ""
+    }
+}

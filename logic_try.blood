@@ -5,9 +5,14 @@ namespace bloodline
 /// rules read what they give, and they only read. The records go to the output, and what led to them is told beside it.
 fn try_out(dir: str, file: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let c = load(dir)?
+    try_event(dir, c, start_record(c, std.json.Value.parse(std.sys.Fs.read_regular_bounded(file, MAX_FILE)?.to_str()?)?))?
+}
+
+/// The same for a record that is at hand, wherever it came from.
+fn try_event(dir: str, whole: Contract, event: std.json.Value) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let c = whole.clone()
     for r in mut c.fields { if r.status == "confirm" { r.status = "ok" } }
     for t in mut c.only { t.status = "ok" }
-    let event = std.json.Value.parse(std.sys.Fs.read_regular_bounded(file, MAX_FILE)?.to_str()?)?
     let wrong = logic_problems(c)
     if !wrong.is_empty() {
         for w in wrong { note(w) }

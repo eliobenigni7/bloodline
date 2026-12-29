@@ -300,6 +300,6 @@ fn retry_left(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
         let db = open(path, LOCK_TRIES)?
         defer bsqlite.Database.close(move db)
         let n = db.exec_params("update events set state = 'pending', tries = 0, due = ? where state = 'left' and body <> '' and record not in (select record from events where state = 'failed')", [bsqlite.OwnedVal.Int(now_ms())])?
-        report("$n records that were left out are held against the conditions again")
+        report("$n ${if n == 1 { "record that was left out is" } else { "records that were left out are" }} held against the conditions again")
     } catch { e => refused(path, e) }
 }

@@ -52,6 +52,22 @@ pub struct Test { value: str, is: str, arg: str = "", status: str = "ok" }
 @derive(std.Json, Eq)
 pub struct Lookup { name: str, url: str, take: str = "", missing: str = "stop" }
 
+/// Where the records come from when no line in the source app sends them. `by` is `app` (that line does), `poll` or `webhook`.
+/// `key` is the value that tells one record from the others, and `items` where the records are in what comes: empty for the usual names.
+///
+/// `poll` asks `url`, the full address of a list, `every` so often (`5m`, `1h`) or at set times (`daily 06:00 Europe/Rome`,
+/// `mon 08:00 Europe/Rome`). What the source wants to let it in is in `from.auth` and `from.login`, as the destination's is in `to`, and
+/// the key itself in the file `from/key`. `since`, such as `updated_since=updatedAt`, asks only for what changed: a parameter, and the
+/// value of a record that goes in it. `pages` says how to get the rest of a long list: `link`, `next`, `next PATH`, `page PARAMETER`,
+/// `offset PARAMETER`, `cursor PARAMETER` or `cursor PARAMETER PATH`, and `one` when there's no more; empty follows a link to the next
+/// page and stops when there seems to be more. What the list held at the first look isn't sent, unless `all` says so.
+///
+/// `webhook` takes what is posted to `url`, a path such as `/hooks/shop`. `sign` is how it's signed with the secret in `from/key`: `stripe`,
+/// `github`, `hex HEADER`, `base64 HEADER`, or `none` to let anyone on this computer in. `since` is the value of the whole message that
+/// grows with each change, `type` the one that says what it's about, as `type` or `header X-GitHub-Event`, and `types` those to take.
+@derive(std.Json, Eq)
+pub struct Start { by: str = "app", every: str = "", url: str = "", items: str = "", key: str = "", since: str = "", pages: str = "", all: bool = false, sign: str = "", type: str = "", types: Vec<str> = [] }
+
 /// `port` is where the process listens, on this computer only. `at_once` is how many events may be on their way together, and
 /// `keep_days` how long the body of a delivered event is kept: 0 for ever.
 /// `scope` goes before each record's key on its way to the destination, which may get records with the same key from another integration.
@@ -62,4 +78,4 @@ pub struct Lookup { name: str, url: str, take: str = "", missing: str = "stop" }
 /// without it their place in the list does.
 /// `to.mutation` is the GraphQL request that makes the record; the rules then fill its variables. What it asks of the answer tells whether the record was made: see `is_refused`.
 @derive(std.Json, Eq)
-pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], @std.Json(omit_empty) each: str = "", @std.Json(omit_empty) each_key: str = "", fields: Vec<Rule> }
+pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", start: Option<Start> = .None, @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], @std.Json(omit_empty) each: str = "", @std.Json(omit_empty) each_key: str = "", fields: Vec<Rule> }
