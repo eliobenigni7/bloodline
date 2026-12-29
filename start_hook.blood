@@ -1,0 +1,121 @@
+/// Takes in what the source, or a service outside, posts: only what is signed with the secret that both know, unless the contract says
+/// plainly that nothing is.
+namespace bloodline
+
+/// How old a signed message may be, or how far ahead its clock: as much as Stripe's own libraries allow.
+const START_STALE_S: i64 = 300
+
+/// The kind of a signature and the header it comes in. Only these are known:
+/// https://docs.stripe.com/webhooks, https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries, and the plain
+/// HMAC-SHA256 of the body that many others send, such as Shopify in `base64 X-Shopify-Hmac-SHA256`.
+fn start_signed(sign: str) -> Option<(str, str)> {
+    let w = sign.split(" ")
+    match w[0] {
+        "none" if w.len() == 1 => .Some(("none", ""))
+        "stripe" if w.len() == 1 => .Some(("stripe", "Stripe-Signature"))
+        "github" if w.len() == 1 => .Some(("github", "X-Hub-Signature-256"))
+        "hex" | "base64" if w.len() == 2 && start_header(w[1]) => .Some((w[0].clone(), w[1].clone()))
+        _ => .None
+    }
+}
+
+fn start_header(name: str) -> bool {
+    for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '-' { return false } }
+    !name.is_empty()
+}
+
+/// Why a message isn't let in, or nothing. `given` is what its header holds, and `now` the time in seconds.
+fn start_unsigned(kind: str, given: str, body: [u8], secret: str, now: i64) -> str {
+    let wrong = "its signature doesn't match the secret in from/key"
+    if secret.is_empty() { return "there's no secret in from/key to check it with" }
+    if given.is_empty() { return "it isn't signed" }
+    if given.len() > 4000 { return wrong }
+    let key = std.bytes.of_str(secret)
+    if kind == "stripe" {
+        // `t=1492774577,v1=5257a8..,v1=..`: one for each secret that is good now. What isn't v1 says nothing.
+        let at = ""
+        let tags: Vec<str> = []
+        for p in given.split(",") {
+            if p.trim().starts_with("t=") { at = p.trim()[2..p.trim().len()].clone() } else if p.trim().starts_with("v1=") { tags.push(p.trim()[3..p.trim().len()].clone()) }
+        }
+        let then = std.num.parse_i64(at) ?? return wrong
+        let m = std.crypto.HmacSha256.new(key)
+        m.update(std.bytes.of_str("$at."))
+        m.update(body)
+        let own = m.finish()
+        let good = false
+        for t in tags { if std.crypto.ct_eq(std.enc.hex_decode_vec(t) ?? [], own) { good = true } }
+        if !good { return wrong }
+        return if then < now - START_STALE_S || then > now + START_STALE_S { "it was signed more than ${START_STALE_S / 60} minutes ago, or a clock is wrong" } else { "" }
+    }
+    let own = std.crypto.hmac_sha256(key, body)
+    let tag: Vec<u8> = match kind {
+        "github" => std.enc.hex_decode_vec(std.text.strip_prefix(given, "sha256=") ?? "") ?? []
+        "hex" => std.enc.hex_decode_vec(given.trim()) ?? []
+        "base64" => std.enc.base64_decode_vec(std.bytes.of_str(given.trim()), .Standard) ?? []
+        _ => return wrong
+    }
+    if std.crypto.ct_eq(tag, own) { "" } else { wrong }
+}
+
+/// Notes why a message was refused, for `status`; of many in a row that are refused for the same reason, one every few seconds.
+fn start_refused(path: str, name: str, status: u16, why: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let st = start_read(path)?
+    let now = now_ms()
+    if st.error != why || now - st.again > 5000 || now < st.again {
+        note("$name: refused a message: $why")
+        st.error = why.clone()
+        st.again = now
+        start_keep(path, st, [], "")?
+    }
+    http.Response.text(status, why.clone())
+}
+
+/// One message to `/hooks/..`. It's in the queue before it gets its answer, so whoever sends it again after silence makes nothing twice.
+fn start_hooked(dir: str, port: u16, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let path = "$dir/events.db"
+    let c = usable(dir) catch { Unusable { .. } => return http.Response.text(503, "the integration can't be used now") }
+    let .Some(s) = c.start else { return http.Response.status(404) }
+    if s.by != "webhook" || s.url != "$START_HOOKS${req.param(0) ?? ""}" { return http.Response.status(404) }
+    let .Some((kind, header)) = start_signed(s.sign) else { return http.Response.status(404) }
+    let body = req.body_bytes()
+    if kind == "none" {
+        // A web page can point its own name at this computer; the name it asks for gives it away. A signature can't be had that way.
+        let host = (req.header("Host") ?? "").lower()
+        if host != "127.0.0.1:$port" && host != "localhost:$port" { return http.Response.text(403, "wrong Host") }
+    } else {
+        let why = start_unsigned(kind, req.header(header) ?? "", body, key_in(start_folder(dir)), now_ms() / 1000)
+        if !why.is_empty() { return start_refused(path, c.name, 401, why)? }
+    }
+    let form = (req.header("Content-Type") ?? "").lower().split(";")[0].trim()
+    if form != "application/json" && !form.ends_with("+json") { return start_refused(path, c.name, 415, "a message must be JSON, with the Content-Type application/json")? }
+    let text = std.bytes.to_str(body) catch { std.Malformed { .. } => return start_refused(path, c.name, 400, "a message isn't UTF-8")? }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return start_refused(path, c.name, 400, "a message isn't valid JSON")? }
+    if !s.types.is_empty() {
+        let type = if (try std.text.strip_prefix(s.type, "header ")) is .Ok(name) { req.header(name.trim()) ?? "" } else { start_text(start_at(v, s.type)) }
+        if !s.types.contains(type) { return http.Response.text(200, "not one of the types to take") }
+    }
+    let .Some(at) = start_at(v, s.items) else { return start_refused(path, c.name, 400, "there's no ${s.items} in a message, which has ${clean(names_of(v), 300)}")? }
+    let used = c.used()
+    let when: Option<(i64, i64)> = if s.since.is_empty() { .None } else { start_moment(start_text(start_at(v, s.since))) }
+    if !s.since.is_empty() && when is .None { return start_refused(path, c.name, 400, "${s.since} of a message isn't a time or a number")? }
+    let all: Vec<StartRecord> = []
+    let list: Vec<std.json.Value> = if at is .List { items } { [x.clone() for x in items.view_of()] } else { [at.clone()] }
+    for x in list {
+        let key = start_key(x, s.key)
+        if key.is_empty() { return start_refused(path, c.name, 400, "a record has no ${s.key} that can be its key")? }
+        let r = StartRecord.new(key, x, used)
+        if when is .Some((t, loose)) {
+            r.at = t
+            r.loose = loose
+        }
+        all.push(r)
+    }
+    let news = start_store(path, all, used)?
+    let st = start_read(path)?
+    st.begun = now_ms()
+    st.seen = true
+    st.error = ""
+    start_keep(path, st, [], "")?
+    if news > 0 { http.Response.text(202, "accepted") } else { http.Response.text(200, "nothing new") }
+}
