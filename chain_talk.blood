@@ -1,0 +1,227 @@
+/// Going on to a third app in the talk of `connect`, and to a fourth: one question, whose usual answer is no. What the apps before it answer can go into it.
+namespace bloodline
+
+/// The address that stands for the answer of an earlier destination among the lookups, while the rules of a link are talked over. Nothing is ever asked there.
+const CHAIN_ANSWER: str = "http://answer.invalid/"
+
+fn is_answer(l: Lookup) -> bool { l.url == CHAIN_ANSWER }
+
+/// Whether the contract at hand is that of a further destination alone, as `Talk.further` makes it.
+fn Contract.is_further(c: Contract) -> bool { c.lookup.any { l => is_answer(l) } }
+
+/// One more app that an idea goes on to.
+@derive(std.Json, Eq)
+pub struct Onward { app: str, body: str, method: str = "", path: str = "" }
+
+/// ` and then to accounts`, or nothing.
+fn Contract.onward(c: Contract) -> str { std.text.join([" and then to ${t.name}" for t in c.then], "") }
+
+/// A name for the app that the rules can use: `fattura_ufficio`.
+fn chain_name(app: str, c: Contract) -> str {
+    let own = slug(short_name(app)).replace("-", "_")
+    let name = own.clone()
+    let n: u64 = 2
+    while name is "to" | "id" | "key" || c.lookup.any({ l => l.name == name }) || c.then.any({ t => std.text.lower(t.name) == name }) {
+        name = "$own$n"
+        n += 1
+    }
+    name
+}
+
+/// What fills a value of the next app: the record or, where that says less, what an app before it answered.
+fn chain_link(own: Link, answers: Vec<Link>) -> Link {
+    let best = own.clone()
+    for a in answers {
+        if a.guesses.is_empty() { continue }
+        let better = best.guesses.is_empty() || a.verdict == "Verdict.Sure" && best.verdict != "Verdict.Sure" || best.verdict != "Verdict.Sure" && a.guesses[0].score > best.guesses[0].score
+        // What isn't taken is still offered.
+        let more = if better { best.guesses.clone() } else { a.guesses.clone() }
+        let kept = if better { a.clone() } else { best.clone() }
+        for g in more { if !g.why.starts_with("combined with") && !kept.guesses.any({ k => k.from == g.from }) { kept.guesses.push(Guess { why: "perhaps", ..g.clone() }) } }
+        best = kept
+    }
+    best
+}
+
+/// The same proposals about an answer, by the names that rules have for it.
+fn of_answer(l: Link, name: str) -> Link { Link { guesses: [Guess { from: "@$name.${g.from}", why: g.why.replace("combined with ", "combined with @$name."), ..g.clone() } for g in l.guesses], ..l.clone() } }
+
+/// Offers to go on to another app, as often as the person wants, and finishes what was left open before. `planned` is what an idea said already.
+fn Talk.further(mut t: Talk, dir: str, mut c: Contract, from_app: App, from: Side, by: str, planned: Vec<Onward>) needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
+    // One record that became many has no single answer to go on with.
+    if !c.each.is_empty() || !is_address(c.to.url) { return }
+    for i in 1..=c.then.len() { if !is_address(c.then[i - 1].to.url) { t.further_end(dir, mut c, i, from)? } else { t.further_sign(dir, mut c, i)? } }
+    for o in planned { if c.then.len() < CHAIN_MOST && !c.then.any({ x => same_app(x.to.app, o.app) }) { let _ = t.go_on(dir, mut c, from_app, from, by, o.app, o)? } }
+    let known = discovery_in(home_folder()).apps
+    let what = type_name(c.from.type)
+    while c.then.len() < CHAIN_MOST {
+        let last = c.link_said(c.then.len())
+        let others = [k.clone() for k in known if k.takes && k.root != c.to.app && k.root != c.from.app && !c.then.any({ x => x.to.app == k.root })]
+        others.truncate(MOST_APPS)
+        let options: Vec<Pickable> = [Pickable { say: "", name: "No, that's all" }]
+        for k in others { options.push(Pickable { say: k.root.clone(), name: k.name.clone(), note: k.about.clone() }) }
+        say("")?
+        let said = t.put("From $last, does each $what go on to another app? Enter for no, that's all, or its folder or OpenAPI description >", Form { kind: "one", title: "Does each $what go on to another app after $last?", note: "It can use what $last answers, such as the number of what was made there.", options, free: "The folder of an app, or the OpenAPI description of a service" })?
+        if said.is_empty() || std.text.lower(said) is "n" | "no" { return }
+        let place = said.replace("\"", "")
+        if place.starts_with("~") { place = "${user_folder()}${place[1..place.len()]}" }
+        for k in others { if std.text.lower(k.name) == std.text.lower(place) { place = k.root.clone() } }
+        let wrong = if data_is_far(place) || !data_files_in(place).is_empty() { "" } else if is_remote(place) { address_fault(place) } else if is_service(place) { if std.sys.Fs.exists(place)? { "" } else { "there's no file $place" } } else if is_dir(place) { "" } else { "there's no folder $place" }
+        if wrong.is_empty() && c.start_by() != "app" && same_app(place, c.from.app) { wrong = "the records come from there, and without a line in its code nothing could tell what Bloodline changes in it from news" }
+        if !wrong.is_empty() {
+            say("${if t.forms { "?" } else { " " }} $wrong")?
+            continue
+        }
+        let _ = t.go_on(dir, mut c, from_app, from, by, place, Onward { app: place.clone(), body: "" })?
+    }
+}
+
+/// Adds the app at `root` to the chain: what the record becomes there, the rules, the address. False when nothing came of it.
+fn Talk.go_on(mut t: Talk, dir: str, mut c: Contract, from_app: App, from: Side, by: str, typed: str, plan: Onward) -> bool needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
+    let root = data_root(typed)
+    let name = chain_name(root, c)
+    let place = chain_dir(dir, name)
+    std.sys.Fs.make_dir_all(place)?
+    // Before a key is written there.
+    leave_out(place, ["key", "$TOKENS_FILE*"])?
+    let app = try {
+        t.data_ready(place, typed, true)?
+        first_look(place, root, true)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            say("${if t.forms { "?" } else { " " }} I can't read $path")?
+            return false
+        }
+        _ => ?
+    }
+    let record = c.from.type.clone()
+    let what = type_name(record)
+    let body = plan.body.clone()
+    if body.is_empty() || taken(app, body).is_empty() {
+        let ways = targets(from_app, record, app, "")
+        if ways.is_empty() {
+            say("${if t.forms { "?" } else { " " }} I found nothing that ${short_name(root)} takes in.")?
+            return false
+        }
+        body = if ways.len() == 1 { ways[0].spec.clone() } else { t.pick("What does $what become in ${short_name(root)}?", app, ways, { w => targets(from_app, record, app, w) })? }
+    }
+    let to = goal_of(app, root, body)
+    if to.leaves.is_empty() {
+        say("${if t.forms { "?" } else { " " }} I see no values in ${type_name(body)}.")?
+        return false
+    }
+    if is_service(root) { to.seat = files_of(place, root, true) }
+    say("")?
+    say("$what then becomes ${type_name(body)} of ${short_name(root)}, which the rules call $name.")?
+
+    // Drafted from the record as for the first destination, then from what the apps before it answer.
+    let way = sure_way(app, root, body)
+    if way.path.is_empty() && way.mutation.is_empty() && !plan.path.is_empty() {
+        way = Way { method: plan.method.clone(), path: plan.path.clone() }
+        t.fill_holes(mut way)?
+    }
+    let d = drafted(from, to, way, place, DEFAULT_BASE, by)
+    let links = propose(from.leaves, from.spec, to.leaves, to.spec)
+    let all = [l.clone() for l in from.leaves]
+    let marks = [l.clone() for l in c.lookup]
+    let said: Vec<Vec<Link>> = []
+    for k in 0..=c.then.len() {
+        let end = c.link(k)
+        // It may be the app that this one goes to as well.
+        let near = read_end(chain_dir(dir, c.link_name(k)), end.to.app, true)?
+        marks.push(Lookup { name: c.link_name(k), url: CHAIN_ANSWER.clone() })
+        let ty = answer_type(near, end)
+        if ty.is_empty() {
+            if end.to.mutation.is_empty() && !is_data(end.to.app) { say("? I can't tell from the code what ${c.link_said(k)} answers. If you know a value of it that belongs here, write it as @${c.link_name(k)}.number.")? }
+            continue
+        }
+        // What it only gives back is taken from where it came from.
+        let given = [r.to.clone() for r in end.active()]
+        said.push([of_answer(l, c.link_name(k)) for l in propose([l.clone() for l in leaves(near, ty) if !given.contains(l.path)], ty, to.leaves, to.spec)])
+        for l in link_answers(c, k, near) { all.push(l.clone()) }
+    }
+    for i in 0..links.len() {
+        links[i] = chain_link(links[i], [s[i].clone() for s in said])
+        let r = d.contract.fields[i]
+        let from_answer = !links[i].guesses.is_empty() && links[i].guesses[0].from.starts_with("@")
+        if from_answer && r.status != "ok" && (by.is_empty() || r.status == "empty") { d.contract.fields[i] = draft_rule(links[i], to.leaves[i], all) }
+    }
+    let end = d.contract.to.clone()
+    // Only the path until its app's address is known.
+    end.url = (std.text.strip_prefix(end.url, DEFAULT_BASE) ?? "").clone()
+    let own = Contract { to: end, only: [], lookup: marks, fields: [r.clone() for r in d.contract.fields], back: .None, then: [], ..c.clone() }
+    t.rules("", mut own, Pair { from: Side { leaves: all.clone(), ..from.clone() }, to: to.clone(), links }, !by.is_empty())?
+    c.lookup = [l.clone() for l in own.lookup if !is_answer(l)]
+    c.then.push(Then { name: name.clone(), to: own.to.clone(), only: own.only.clone(), fields: own.fields.clone() })
+    write_contract(dir, c)?
+    write_shapes(place, [l.clone() for l in all if l.path.starts_with("@")], to.leaves)?
+    if !is_service(root) { std.sys.write_text("$place/${if is_py(to.place) { "once_per_key.py" } else { "once-per-key.ts" }}", if !is_py(to.place) { ONCE_TS } else if django_module(root, to.place.split(":")[0]).is_empty() { ONCE_PY } else { ONCE_DJANGO })? }
+    chain_guide(dir, c, is_service(root), is_py(to.place))?
+    t.further_end(dir, mut c, c.then.len(), from)?
+    true
+}
+
+/// Adds to the integration's README.md what belongs to the last destination of the chain.
+priv fn chain_guide(dir: str, c: Contract, service: bool, py: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.bytes.to_str(std.sys.Fs.read("$dir/README.md") ?? []) ?? ""
+    let n: u64 = 8
+    while text.contains("\n$n. ") { n += 1 }
+    let name = c.link_name(c.then.len())
+    let before = c.link_name(c.then.len() - 1)
+    let guard = if service { "" } else { " `${if py { "once_per_key.py" } else { "once-per-key.ts" }}` there goes into that app, as in step 4." }
+    std.sys.write_text("$dir/README.md", "$text$n. After ${c.link_said(c.then.len() - 1)} each record goes on to $name. Its rules are in `then` in `contract.json`, and can read what the apps before it answered, as `@$before.id`. If it wants a key, that is in the file `then/$name/key`, which git leaves out.$guard\n")?
+}
+
+/// Goes once more through what each further destination gets, for an integration that is there.
+fn Talk.further_rules(mut t: Talk, dir: str, mut c: Contract, from: Side) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    for i in 1..=c.then.len() {
+        let end = c.then[i - 1].to.clone()
+        let app = read_end(chain_dir(dir, c.link_name(i)), end.app, true)?
+        let to = goal_of(app, end.app, end.type)
+        if to.leaves.is_empty() { continue }
+        let all = [l.clone() for l in from.leaves]
+        all.append_move(chain_answers(dir, c, i)?)
+        let marks = [l.clone() for l in c.lookup]
+        for k in 0..i { marks.push(Lookup { name: c.link_name(k), url: CHAIN_ANSWER.clone() }) }
+        let own = Contract { lookup: marks, ..c.link(i) }
+        t.rules("", mut own, Pair { from: Side { leaves: all, ..from.clone() }, to: to.clone(), links: propose(from.leaves, from.spec, to.leaves, to.spec) }, false)?
+        c.lookup = [l.clone() for l in own.lookup if !is_answer(l)]
+        c.then[i - 1] = Then { only: own.only.clone(), fields: own.fields.clone(), ..c.then[i - 1].clone() }
+        write_contract(dir, c)?
+    }
+}
+
+/// Where a further destination answers, what lets requests in, and whether it follows changes.
+fn Talk.further_end(mut t: Talk, dir: str, mut c: Contract, i: u64, from: Side) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
+    let place = chain_dir(dir, c.link_name(i))
+    let own = c.link(i)
+    let app = read_end(place, own.to.app, true)?
+    t.address(place, mut own, app, "", false)?
+    // Nothing changes there later if nothing tells of changes.
+    if c.to.change is .Some(_) || c.to.method != "POST" || c.start_by() != "app" { t.changes(place, mut own, app, from, false)? }
+    c.then[i - 1].to = own.to.clone()
+    write_contract(dir, c)?
+}
+
+/// Signs in once more where a further destination's tokens ran out for good, or were never given.
+fn Talk.further_sign(mut t: Talk, dir: str, mut c: Contract, i: u64) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let place = chain_dir(dir, c.link_name(i))
+    let own = c.link(i)
+    let .Some(l) = own.to.login else { return }
+    if l.kind.is_empty() || oauth_lacks(place, own, l).is_empty() { return }
+    if t.signed_in(place, mut own)? {
+        c.then[i - 1].to = own.to.clone()
+        write_contract(dir, c)?
+    }
+}
+
+/// Offers the guard against repeats for each further destination. Nothing goes into the source app for them. True when all is done.
+fn Talk.further_install(mut t: Talk, dir: str, c: Contract, from_app: App, from: Side) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let ready = true
+    for i in 1..=c.then.len() {
+        let own = Contract { start: .Some(Start { by: "webhook" }), ..c.link(i) }
+        let app = read_end(chain_dir(dir, c.link_name(i)), own.to.app, true)?
+        ready = t.install(own, from_app, app, from, .None)? && ready
+    }
+    ready
+}

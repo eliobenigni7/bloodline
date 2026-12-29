@@ -1,6 +1,6 @@
 // node demo/test-data.mjs : files, databases and mail as the ends of an integration, with real processes that are killed in between.
 // CSV files in a folder become parcels of a depot; orders of a shop become rows in SQLite and PostgreSQL, lines of a file and messages; and
-// rows of a table become parcels. With names after it, only those parts: tables, lines, mail, files, rows. It needs Node 22.18 or later, uses ports 8021 to 8024 and 8831 to 8839, and deletes what it makes.
+// rows of a table become parcels. With names after it, only those parts: tables, lines, mail, chain, files, rows. It needs Node 22.18 or later, uses ports 8021 to 8024 and 8831 to 8839, and deletes what it makes.
 // PostgreSQL is the one that POSTGRES_URL names, if there is one: it works in a new schema there with two roles of its own, and deletes both.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -463,6 +463,29 @@ async function appToFile(order) {
   said(`${n + 1} lines at the end of a CSV file with eight kills: each once and whole; half a line is put right, and a new file begins with its names`);
 }
 
+/** An app, and then a table that keeps the number that the app gave. */
+async function onwards(order) {
+  const db = new DatabaseSync(at('ledger.db')), depot = node('depot');
+  db.exec('create table entries (id integer primary key, order_code text not null unique, parcel_id text not null, total real not null)');
+  const talk = await connect('shop', 'depot', 'chain', 8839, [['should shop send', 'order'], ['go on to another app', 'ledger.db'], ['parcel_id  text', '@to.id'], ['Write them', 'y']]);
+  const c = contract('chain'), link2 = c.then[0];
+  assert.deepEqual([link2.to.method, link2.to.url, link2.fields.find((f) => f.to === 'parcel_id').from], ['PUT', `sqlite:${at('ledger.db')}/entries?order_code={order_code}`, ['@to.id']], talk);
+  port('chain');
+  const b = link('chain');
+  await b.start();
+  const shop = node('shop');
+  await until('both apps', async () => (await get(`${SHOP}/orders`)) && get(`${DEPOT}/parcels`));
+  for (let i = 0; i < 20; i++) { await send('POST', `${SHOP}/orders`, order(7000 + i)); if (i % 7 === 3) { await b.kill(); await b.start(); } }
+  const rows = await until('20 entries', () => { const r = db.prepare('select order_code, parcel_id, total from entries order by order_code').all(); return r.length === 20 && r; });
+  const parcels = await get(`${DEPOT}/parcels`);
+  assert.equal(parcels.length, 20);
+  for (const r of rows) assert.equal(parcels.find((p) => p.id === r.parcel_id).code, r.order_code);
+  assert.equal(asks('check', 'chain').code, 0, asks('check', 'chain').text);
+  await b.kill(); await kill(shop); await kill(depot); db.close();
+  rmSync(at('depot/state.json'));
+  said('20 orders to an app and from there into a table, with the number that the app gave each, and kills in between');
+}
+
 /** From one file of JSON lines to another: no app at all. */
 async function linesToLines() {
   write('in.jsonl', '{"code":"J-1","customer":{"name":"Anna"},"total":1.5,"paid":true}\n');
@@ -516,6 +539,8 @@ try {
   await part('lines', linesToLines);
   fresh();
   await part('mail', () => appToMail(order));
+  fresh();
+  await part('chain', () => onwards(order));
   const depot = node('depot');
   await until('the depot', () => get(`${DEPOT}/parcels`));
   await part('files', csvToApp);
@@ -527,7 +552,7 @@ try {
   });
   await kill(depot);
   // Nothing secret anywhere but in the files that hold it.
-  for (const dir of ['files', 'lite', 'lines', 'json', 'mail', 'till', 'pg', 'pgtill'].filter((d) => existsSync(at(d)))) for (const f of readdirSync(at(dir), { recursive: true })) {
+  for (const dir of ['files', 'lite', 'lines', 'json', 'mail', 'chain', 'till', 'pg', 'pgtill'].filter((d) => existsSync(at(d)))) for (const f of readdirSync(at(dir), { recursive: true })) {
     if (/(^|[\\/])key$/.test(f) || !statSync(at(dir, f)).isFile()) continue;
     const t = readFileSync(at(dir, f));
     for (const s of [SECRET, encodeURIComponent(SECRET)]) assert(!t.includes(s), `${dir}/${f}`);

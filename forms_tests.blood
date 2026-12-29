@@ -3,7 +3,7 @@ namespace bloodline
 test "the window gets each question as a form, and answers it as one would type it" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         two_apps()?
-        typed(["none", "1", "speed", "ECO", "FAST", "-", "totalCents", "y", "paidAt", "Europe/Rome", "1", "code", "", "http://127.0.0.1:8055", "Authorization: Bearer", "s3cr3t", "y"])
+        typed(["none", "1", "speed", "ECO", "FAST", "-", "totalCents", "y", "paidAt", "Europe/Rome", "1", "code", "", "http://127.0.0.1:8055", "Authorization: Bearer", "s3cr3t", "", "y"])
         assert guided(("/shop", "/depot"), "/link", Options { forms: true })? == ""
         let forms: Vec<Form> = []
         let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")

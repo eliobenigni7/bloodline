@@ -76,8 +76,8 @@ fn data_preview(root: str, given: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-/// Where the records go: which column finds a row again, or what a change does to a file or a mailbox.
-fn Talk.data_to(mut t: Talk, dir: str, mut c: Contract) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+/// Where the records go: which column finds a row again, or what a change does to a file or a mailbox. Without `keep` the contract isn't written.
+fn Talk.data_to(mut t: Talk, dir: str, mut c: Contract, keep: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     let noted = data_noted(dir, true)
     let (name, what) = (short_name(c.to.app), type_name(c.from.type))
     let base = data_base(c.to.app)
@@ -95,7 +95,7 @@ fn Talk.data_to(mut t: Talk, dir: str, mut c: Contract) needs { std.sys.Fs, std.
             let good = [k.clone() for k in keys if c.fields.any({ r => r.to == k && r.status == "ok" && !r.from.is_empty() })]
             if good.is_empty() {
                 say("? $table has no unique column that a rule fills, so a record that comes twice, or changes, would make a second row. ${if keys.is_empty() { "Make one unique in the database, such as a column for the ${what}'s own number" } else { "Fill ${std.text.join(keys, " or ")} with the ${what}'s own number, or make another column unique in the database" }}, and connect them again.")?
-                write_contract(dir, c)?
+                if keep { write_contract(dir, c)? }
                 return
             }
             let by = good[0].clone()
@@ -129,7 +129,7 @@ fn Talk.data_to(mut t: Talk, dir: str, mut c: Contract) needs { std.sys.Fs, std.
             say("Each $what becomes a line at the end of $name.")?
         }
     }
-    write_contract(dir, c)?
+    if keep { write_contract(dir, c)? }
 }
 
 /// How the rows come in: how often to look, and whether those that are there go too.

@@ -1,0 +1,208 @@
+namespace bloodline
+
+fn chained(name: str, app: str, fields: Vec<Rule>) -> Then { Then { name: name.clone(), to: End { app: app.clone(), type: "X", method: "POST", url: "https://$name.example.com/$name" }, fields: [f.clone() for f in fields] } }
+
+fn needed(to: str, from: str) -> Rule { Rule { to: to.clone(), status: "ok", required: true, kind: "unknown", from: [from.clone()] } }
+
+/// An order that makes a shipment and then an invoice with its number.
+fn chain_deal() -> Contract {
+    Contract { name: "x", scope: "x", from: End { app: "/shop", type: "Order" }, to: End { app: "/depot", type: "Parcel", method: "POST", url: "https://depot.example.com/depot" }, fields: [needed("ref", "id")], then: [chained("books", "/books", [needed("ref", "id"), needed("parcel", "@to.data.number")])] }
+}
+
+test "what can't work in a chain is said with what to do" {
+    let good = chain_deal()
+    assert problems(good).is_empty()
+    assert problems(Contract { each: "lines[]", ..good.clone() }).any({ p => p.contains("Take each out") })
+    let bad = good.clone()
+    bad.then[0].fields[1].from = ["@tax.number"]
+    assert problems(bad).any({ p => p == "books: parcel reads @tax.number, and there is no earlier destination and no lookup called tax" })
+    bad.then.push(chained("tax", "/tax", [needed("a", "id")]))
+    assert problems(bad).any({ p => p.ends_with("put tax before books") })
+    bad.then.push(chained("Tax", "/tax", [needed("a", "id")]))
+    assert problems(bad).any({ p => p == "two further destinations are called Tax" })
+    let graph = good.clone()
+    graph.to.mutation = "mutation (\u{24}ref: ID) { made: add(ref: \u{24}ref) { made: __typename } }"
+    assert problems(graph).any({ p => p.contains("the answer of a GraphQL mutation only says") })
+    let wrong = good.clone()
+    wrong.then[0].to.url = "books"
+    wrong.then[0].fields[0].status = "confirm"
+    assert problems(wrong).any({ p => p.starts_with("books: to.url must be a full") }) && problems(wrong).any({ p => p.starts_with("books: ref is required") })
+    // Nobody could tell its own change from news in an app that is only read.
+    let round = Contract { start: .Some(Start { by: "poll", every: "5m", url: "https://shop.example.com/orders", key: "id" }), ..good.clone() }
+    round.then[0].to.app = "/shop/"
+    assert problems(round).any({ p => p.contains("it would come back as news") })
+    // A key goes to its own server only, and only for the rules of that destination.
+    let peek = good.clone()
+    peek.lookup = [Lookup { name: "zone", url: "https://depot.example.com/zones/{id}" }]
+    peek.then[0].fields.push(needed("zone", "@zone"))
+    assert problems(peek).is_empty()
+    peek.to.auth = "X-Key: {key}"
+    assert problems(peek).any({ p => p.starts_with("books: @zone is looked up on the server of depot") })
+    peek.lookup[0].url = "https://books.example.com/zones/{id}"
+    assert problems(peek).is_empty()
+    round.start = .None
+    assert problems(round).is_empty() && round.link_echo(1) == "x" && good.link_echo(1) == ""
+}
+
+test "the source sends what every destination uses, and only what is used of an answer is kept" {
+    let c = chain_deal()
+    c.then[0].fields.push(needed("mail", "email"))
+    c.then[0].only = [Test { value: "total", is: "greater", arg: "0" }]
+    assert c.used().encode() == r#"{"id":true,"email":true,"total":true}"#
+    let shape = c.link_wanted(0) ?? .Null
+    assert shape.encode() == r#"{"data":{"number":true}}"# && c.link_wanted(1) is .None
+    let answer = r#"{"data":{"number":"S1","by":"Carla"},"ok":true}"#
+    assert chain_kept(std.bytes.of_str(answer), shape) == (r#"{"data":{"number":"S1"}}"#, "")
+    // Without the value it's told what there is, never what it holds.
+    assert chain_kept(std.bytes.of_str(r#"{"data":{"nr":"S1"}}"#), shape) == (r#"{"data":{}}"#, "nr")
+    assert chain_kept(std.bytes.of_str("done"), shape) == ("", "")
+    assert chain_merged(r#"{"a":1,"b":{"c":2}}"#, r#"{"b":{"d":3}}"#) == r#"{"a":1,"b":{"c":2,"d":3}}"# && chain_merged("{\"a\":1}", "") == "{\"a\":1}"
+}
+
+/// Delivers what is due once, as the process does, and gives back what became of it.
+fn chain_turn(c: Contract, desk: std.sync.Mutex<Desk>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bsqlite.Error } {
+    let j = next_due("/l/events.db", c, [])? ?? return "nothing due"
+    let door = std.sync.Mutex.new(Pass { })
+    let gates = Vec.new_linear<std.sync.Mutex<Pass>>()
+    for _ in 0..CHAIN_MOST { gates.push_linear(std.sync.Mutex.new(Pass { })) }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    deliver_one(j, "/l/events.db", desk, door, gates, stop)
+    let _ = std.sync.Mutex.into_inner(move door)
+    gates.drain_with { move g => { let _ = std.sync.Mutex.into_inner(move g) } }
+    event_state("/l/events.db", j.key)?
+}
+
+/// The requests so far, as `host key`.
+fn chain_asked() -> Vec<str> needs { http.ClientStubCtrl } { ["${r.url.split("/")[2].split(".")[0]} ${r.headers.get("Idempotency-Key") ?? ""}" for r in http.ClientStubCtrl.requests()] }
+
+fn chain_value(sql: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open("/l/events.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    text_at(db.query(sql)?, 0, 0)
+}
+
+test "a link that asks to wait keeps the rest waiting, and its trouble is its own" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(100000))
+        std.sys.Fs.make_dir_all("/l")?
+        set_up("/l/events.db")?
+        let c = chain_deal()
+        c.tell = [Tell { down: "5m" }]
+        write_contract("/l", c)?
+        let desk = std.sync.Mutex.new(Desk { force: InForce { contract: c.clone() } })
+        defer { let _ = std.sync.Mutex.into_inner(move desk) }
+        let _ = store("/l/events.db", "a", r#"{"id":"a"}"#, 1)?
+        http.ClientStubCtrl.on_post("/depot", 201, r#"{"data":{"number":"S1","by":"Carla"}}"#)
+        http.ClientStubCtrl.on_post("/books", 429, "slow down")
+        assert chain_turn(c, desk)? == "pending" && chain_asked() == ["depot x:a", "books x:a/books"]
+        assert desk.with({ mut d => d.resting(now_ms()) && !d.rest.holds(now_ms()) })
+        assert status("/l") == 0 && std.sys.Stdio.Capture.stdout_text()?.contains("1 of them is halfway")
+        std.sys.Clock.Test.advance(std.time.seconds(400))
+        // The depot takes another record, and the books are still away.
+        let _ = store("/l/events.db", "b", r#"{"id":"b"}"#, 1)?
+        let _ = chain_turn(c, desk)?
+        let _ = chain_turn(c, desk)?
+        let heard = alerts_now("/l/events.db", c.tell[0], "app", now_ms(), 0)?
+        assert heard.len() == 1 && heard[0].who == "books" && heard[0].text(c, now_ms()).starts_with("x: books hasn't taken anything for")
+        assert health_of("/l", 1).able
+        // Asking to wait for as long as this is being away.
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        assert !health_of("/l", 1).able && health_of("/l", 1).why[0].starts_with("books hasn't taken anything since")
+        // Taken out of the contract, it's nobody's trouble any more.
+        chain_calm("/l/events.db", Contract { then: [], ..c.clone() })?
+        assert alerts_now("/l/events.db", c.tell[0], "app", now_ms(), 0)?.is_empty()
+    }
+}
+
+test "what a link answered is forgotten with the bodies, and a stopped chain goes on or from the start as a person says" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(100000))
+        std.sys.Fs.make_dir_all("/l")?
+        let path = "/l/events.db"
+        set_up(path)?
+        let c = chain_deal()
+        write_contract("/l", c)?
+        let desk = std.sync.Mutex.new(Desk { force: InForce { contract: c.clone() } })
+        defer { let _ = std.sync.Mutex.into_inner(move desk) }
+        let _ = store(path, "a", r#"{"id":"a"}"#, 1)?
+        // The depot answers under another name than the rule thinks.
+        http.ClientStubCtrl.on_post("/depot", 201, r#"{"data":{"nr":"S1"}}"#)
+        http.ClientStubCtrl.on_post("/books", 201, "{}")
+        assert chain_turn(c, desk)? == "failed" && chain_asked() == ["depot x:a"]
+        assert chain_value("select error from events")?.starts_with("books: parcel: it's made from @to.data.number, and that wasn't in what depot answered, which has nr. Correct the rule")
+        let fixed = c.clone()
+        fixed.then[0].fields[1].from = ["@to.data.nr"]
+        // Of the first answer only what was used is there, so the depot is asked again if a person wants that, with the same key.
+        assert put_back(path, "a", 0, LOCK_TRIES)? == 1 && chain_turn(fixed, desk)? == "failed" && chain_asked().len() == 1
+        assert again("/l", path, AgainAsk { key: "a", delivered: true, sure: true })? == 0
+        assert chain_turn(fixed, desk)? == "sent" && chain_asked() == ["depot x:a", "depot x:a", "books x:a/books"]
+        assert chain_value("select kept from chain where link = 'to'")? == r#"{"data":{"nr":"S1"}}"#
+
+        // As old as a body may get.
+        std.sys.Clock.Test.advance(std.time.seconds(31 * 86400))
+        assert sweep(path, 30, now_ms())?.loose && chain_value("select kept from chain where link = 'to'")? == CHAIN_GONE
+        let _ = store(path, "a", r#"{"id":"a","v":2}"#, 2)?
+        fixed.to.method = "PUT"
+        http.ClientStubCtrl.on_put("/depot", 200, "")
+        fixed.fields.push(needed("v", "v"))
+        assert chain_turn(fixed, desk)? == "failed" && chain_value("select error from events where key = 'a#2'")?.contains("what depot answered was forgotten after 30 days")
+        // Given up by a person, nothing of it stays.
+        assert drop_event(path, "a#2", "by hand")? && event_state(path, "a#2")? == "dropped"
+
+        // One whose further destinations are taken out while it's halfway doesn't go to the first again.
+        let _ = store(path, "z", r#"{"id":"z"}"#, 1)?
+        let n = chain_asked().len()
+        assert chain_turn(c, desk)? == "failed" && put_back(path, "z", 0, LOCK_TRIES)? == 1
+        assert chain_turn(Contract { then: [], ..c.clone() }, desk)? == "sent" && chain_asked().len() == n + 1
+    }
+}
+
+test "a record from before a link was added isn't new to it, and one left out goes when it may" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Clock.Test.advance(std.time.seconds(100000))
+        std.sys.Fs.make_dir_all("/l")?
+        let path = "/l/events.db"
+        set_up(path)?
+        let c = chain_deal()
+        c.to.method = "PUT"
+        c.then[0].only = [Test { value: "paid", is: "is", arg: "true" }]
+        c.then[0].to.change = .Some(Later { method: "PATCH", url: "https://books.example.com/books/$ITS_ID" })
+        let desk = std.sync.Mutex.new(Desk { force: InForce { contract: c.clone() } })
+        defer { let _ = std.sync.Mutex.into_inner(move desk) }
+        http.ClientStubCtrl.on_put("/depot", 200, r#"{"data":{"number":"S1"}}"#)
+        http.ClientStubCtrl.on_post("/books", 201, r#"{"id":"I1"}"#)
+        http.ClientStubCtrl.on_patch("/books/I1", 200, "")
+        let _ = store(path, "old", r#"{"id":"old"}"#, 1)?
+        assert chain_turn(Contract { then: [], ..c.clone() }, desk)? == "sent"
+        for v in 2..4i64 {
+            let _ = store(path, "old", "{\"id\":\"old\",\"paid\":true,\"v\":$v}", v)?
+            assert chain_turn(c, desk)? == "sent"
+        }
+        assert chain_asked().all({ a => a.starts_with("depot") })
+        // Unless a person says so.
+        assert again("/l", path, AgainAsk { key: "old#3", delivered: true, sure: true })? == 0 && chain_turn(c, desk)? == "sent"
+        assert chain_asked()[2..4].to_vec() == ["depot x:old#3", "books x:old#3/books"]
+        http.ClientStubCtrl.clear_requests()
+        let _ = store(path, "n", r#"{"id":"n","paid":false}"#, 1)?
+        assert chain_turn(c, desk)? == "sent" && chain_asked().all({ a => a.starts_with("depot") })
+        let _ = store(path, "n", r#"{"id":"n","paid":true}"#, 2)?
+        assert chain_turn(c, desk)? == "sent" && chain_asked().filter({ a => a.starts_with("books") }) == ["books x:n#2/books"]
+    }
+}
+
+test "a yes, two versions and an idea know the further destinations" {
+    let c = chain_deal()
+    c.then[0].fields[0].status = "confirm"
+    let one = c.clone()
+    assert chain_confirm(mut one, ["books.ref"]) == ["books.ref"] && one.then[0].fields[0].status == "ok" && chain_confirm(mut one, []).is_empty()
+    let two = chain_deal()
+    two.then[0].fields[1].from = ["@to.id"]
+    two.then[0].to.auth = "X-Key: {key}"
+    two.then.push(chained("tax", "/tax", [needed("a", "id")]))
+    let told = version_changes(chain_deal(), two)
+    assert told == ["books.to.auth: added, \"X-Key: {key}\"", "parcel in books: @to.id, it was @to.data.number", "tax: added after books, X of /tax at POST https://tax.example.com/tax"]
+    assert version_changes(two, chain_deal()).contains("tax: gone, nothing goes there any more")
+    assert chain_name("/x/Fattura Ufficio", c) == "fattura_ufficio" && chain_name("/y/books", c) == "books2" && c.onward() == " and then to books"
+    let d = Discovery { apps: [Known { root: "/shop", name: "shop" }, Known { root: "/depot", name: "depot" }, Known { root: "/books", name: "books" }] }
+    assert Idea { title: "", why: "", from: "/shop", to: "/depot", then: [Onward { app: "/books", body: "a.ts:X" }] }.card(d, "1").name == "shop  \u{2192}  depot  \u{2192}  books"
+}

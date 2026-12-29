@@ -60,6 +60,8 @@ fn again(dir: str, path: str, ask: AgainAsk) -> u8 needs { std.sys.Clock, std.sy
         }
     }
     let stopped = again_count(path, ask, "state = 'failed'")?
+    // Of a chain that stopped, only what is missing goes, unless this very record is to go from the start.
+    let links = if ask.delivered && !ask.key.is_empty() && stopped == 1 { chain_again(path, ask.key, false)? } else { 0 }
     let sent = if ask.delivered { again_count(path, ask, "state = 'sent' and body <> '' and $AGAIN_LATEST")? } else { 0 }
     let lost = if ask.delivered { again_count(path, ask, "state = 'sent' and not (body <> '' and $AGAIN_LATEST)")? } else { 0 }
     if lost > 0 { say("$lost delivered can't go again: their bodies were forgotten, a later version of the record came after them, or they are later versions whose items are records of their own")? }
@@ -69,6 +71,11 @@ fn again(dir: str, path: str, ask: AgainAsk) -> u8 needs { std.sys.Clock, std.sy
         if ask.back && c is .Some(x) { c = x.returning() }
         say(again_warning(sent, c))?
         if !agreed(ask.sure, "Send ${if sent == 1 { "it" } else { "them" }} again?")? { return 1 }
+    }
+    if links > 0 {
+        say("$links ${if links == 1 { "destination" } else { "destinations" }} of ${ask.key} had it already, and ${if links == 1 { "gets" } else { "get" }} it again with the same Idempotency-Key as before. One with the guard that `connect` adds answers as it did then and makes nothing. ONE WITHOUT A GUARD MAKES A SECOND RECORD.")?
+        if !agreed(ask.sure, "Send it to all of them again?")? { return 1 }
+        let _ = chain_again(path, ask.key, true)?
     }
     let n = again_put(path, ask, "state = 'failed'")?
     if ask.delivered { n += again_put(path, ask, "state = 'sent' and body <> '' and $AGAIN_LATEST")? }
@@ -124,6 +131,7 @@ fn again_put(path: str, ask: AgainAsk, which: str) -> i64 needs { std.sys.Clock,
         let _ = db.exec("begin immediate")?
         // Items that arrived with it would pass for done.
         let _ = db.exec("update items set sure = 0 where record in (select record from events where id in ($ids) and state = 'sent') and event in (select key from events where id in ($ids) and state = 'sent')")?
+        let _ = db.exec("update chain set state = 'again' where state = 'sent' and event in (select key from events where id in ($ids) and state = 'sent')")?
         n += db.exec_params("update events set state = 'pending', tries = 0, due = ? where id in ($ids) and state in ('failed', 'sent')", [bsqlite.OwnedVal.Int(now_ms())])?
         let _ = db.exec("commit")?
         from = number_at(some, some.len() - 1, 0)
@@ -179,6 +187,7 @@ fn drop_event(path: str, key: str, why: str) -> bool needs { std.sys.Clock, std.
     let state = if number_at(rows, 0, 2) > 0 { "sent" } else { "dropped" }
     let _ = db.exec_params("update events set state = '$state', body = '', error = '', digest = ? where key = ?", [bsqlite.OwnedVal.text(sum), mine])?
     if state == "sent" { let _ = db.exec_params("update items set sure = 1 where event = ? and record in (select record from events where key = ?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(key)])? }
+    if state == "sent" { let _ = db.exec_params("update chain set state = 'sent' where event = ? and state = 'again'", [bsqlite.OwnedVal.text(key)])? } else { let _ = db.exec_params("update chain set kept = '$CHAIN_GONE' where event = ? and kept <> ''", [bsqlite.OwnedVal.text(key)])? }
     let _ = db.exec("update origin set loose = 1")?
     runlog_note(mut db, key, "dropped", why, now_ms())?
     let _ = db.exec("commit")?
