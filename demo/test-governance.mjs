@@ -192,6 +192,14 @@ try {
   // From test to live, from elsewhere.
   assert.equal(as('chi', ['promote', 'link', '--yes']).status, 0);
   assert.equal(read(live).fields[0].steps[0].op, 'map');
+  // Whoever has only the test of an integration here can't reach the live one that somebody else runs.
+  const LENT = await free();
+  write(inside, { ...read(inside), port: await free(), at_once: 1 });
+  const lent = spawn(exe, ['run', inside, '--control', String(LENT)], { stdio: 'ignore', env });
+  await until('the test that is lent out', async () => ask(['status', '--at', `http://127.0.0.1:${LENT}`], '', { BLOODLINE_TOKEN: T.chi }).out.includes('old/test  running'));
+  const over = ask(['promote', 'old/test', '--yes', '--at', `http://127.0.0.1:${LENT}`], '', { BLOODLINE_TOKEN: T.chi });
+  assert(over.status === 1 && over.all.includes("live isn't run by this Bloodline") && read(old).at_once !== 1, over.all);
+  await new Promise((r) => { lent.once('exit', r); lent.kill('SIGTERM'); });
   said('a contract, a retry, a stop that outlives a crash, a start and a promotion, all from elsewhere');
 
   // Thrown out, and over.

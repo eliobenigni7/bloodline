@@ -83,3 +83,15 @@ test "people: put in, listed and thrown out, with the token shown once" {
         assert people_command(["people", "remove", "anna"])? == 0 && people_in("/me")?.people.is_empty()
     }
 }
+
+test "people: a role for the test is none for a live one that runs elsewhere" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/link/test")?
+        let one: Vec<(str, str)> = [("link/test", "/w/link/test")]
+        let both: Vec<(str, str)> = [("link/test", "/w/link/test"), ("link", "/w/link")]
+        // Nobody said where live is, and that isn't for here.
+        assert !people_reaches("/w/link/test", both)
+        place_keep("/w/link/test", Place { folder: ".." })?
+        assert !people_reaches("/w/link/test", one) && people_reaches("/w/link/test", both)
+    }
+}

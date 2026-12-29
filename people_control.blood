@@ -214,6 +214,7 @@ fn people_do(p: Person, home: str, ask: PeopleAsk, served: Vec<(str, str)>) -> (
     args[1] = dir.clone()
     // A file is read where the person is, and its text is `given`. A name of one here would let them read this computer's.
     if what == "contract" && args.len() > 2 && !(args.len() > 3 && args[2] == "--set" && args[3] == "-") { return people_no(400, "the text of the contract has to come along") }
+    if what == "promote" && !people_reaches(dir, served) { return people_no(403, "live isn't run by this Bloodline, or nobody said yet where it is: promote it on the computer itself") }
     if what == "status" {
         let out = people_status(args[1], dir).replace(dir, served[k].0)
         // The rest is what the destination or the source said, and that may quote a record.
@@ -232,6 +233,15 @@ fn people_do(p: Person, home: str, ask: PeopleAsk, served: Vec<(str, str)>) -> (
         return (200, done.called(dir, served[k].0))
     }
     (200, people_asked(p.name, home, args, ask).called(dir, served[k].0))
+}
+
+/// Whether the live place of the one in `dir` is run by this process too. A role here says nothing about what somebody else runs, which may be
+/// the live one of a test that is lent out.
+fn people_reaches(dir: str, served: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+    let p: Option<Place> = (try place_of(dir)).ok() ?? .None
+    let .Some(x) = p else { return false }
+    let live = std.sys.Fs.resolve("$dir/${x.folder}") ?? return false
+    served.any { s => s.1 == live }
 }
 
 /// With the name of the integration where a command says its folder: so it can be repeated from elsewhere as it stands.
