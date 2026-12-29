@@ -7,7 +7,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio
 const DEFAULT_BASE: str = "http://127.0.0.1:8000"
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bloodline discover [FOLDER...] [--agent [AI]] [--again]\n       bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [AI]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [AI]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR [RECORD.json]\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP]\n       bloodline run DIR... | status DIR | retry DIR\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets an AI read both apps, which costs money: claude (your Claude Code), codex (your Codex) or api (Claude with a key of yours), each with :MODEL if you like. Without a name it is the one you chose last, or the first that is there")
+    std.sys.Stdio.eprintln("usage: bloodline discover [FOLDER...] [--agent [AI]] [--again]\n       bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [AI]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [AI]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR [RECORD.json]\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP]\n       bloodline run DIR... | status DIR | retry DIR [--left]\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets an AI read both apps, which costs money: claude (your Claude Code), codex (your Codex) or api (Claude with a key of yours), each with :MODEL if you like. Without a name it is the one you chose last, or the first that is there")
     2
 }
 
@@ -178,7 +178,7 @@ pub fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env
         } else if a.len() == 2 && a[0] == "try" {
             provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { start_try(a[1])? }
         } else if a.len() == 3 && a[0] == "try" {
-            try_out(a[1], a[2])?
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { try_out(a[1], a[2])? }
         } else if a.len() >= 2 && a[0] == "check" {
             check_command(a)?
         } else if a.len() >= 2 && a[0] == "sender" {
@@ -189,6 +189,8 @@ pub fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env
             status(a[1])
         } else if a.len() == 2 && a[0] == "retry" {
             retry(a[1])
+        } else if a.len() == 3 && a[0] == "retry" && a[2] == "--left" {
+            retry_left(a[1])
         } else {
             usage()
         }

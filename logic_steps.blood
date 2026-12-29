@@ -1,0 +1,449 @@
+/// The steps that take texts and lists apart, divide, and work on days and moments. Characters are counted as people do, not in bytes.
+/// `split` (a text into a list, at every `arg`), `item` (the `arg`th of a list, from 1; -1 is the last), `replace` (each `is` of `cases` by its
+/// `then`, one case after the other), `substring` (`2-5` for the second to the fifth character, `3-` for all from the third, `last 4`), `pad`
+/// (`8 0` for eight characters with zeros in front; `20 right` for spaces after it), `length` (characters of a text), `absolute`, `divide` (the
+/// first source by the others, to `arg` decimals; first step only), `divide_by` (`1.22 2` divides by 1.22, to 2 decimals), `add_days` (to a day or
+/// to the day of a moment, `arg` may be negative), `moment` (an ISO moment written as `arg` says, such as `dd/mm/yyyy hh:mi Europe/Rome`),
+/// `filter` (the items for which `arg` holds, such as `it greater 0`, or `kind is billing` for another value of the same item), `sort`
+/// (`it`, or another value of the same item, and `down` for the largest first; empty ones go last), `default_when` (for a missing value, the JSON
+/// value `then` of the first of `cases` whose condition `is` holds, such as `country is US`).
+/// Divisions round halves away from zero, as `round` does.
+namespace bloodline
+
+const NEW_STEPS: str = "split item replace substring pad length absolute divide divide_by add_days moment filter sort default_when"
+
+const MOST_PADDED: u64 = 1000
+const MOST_DAYS: i64 = 100000
+
+fn Step.is_new(s: Step) -> bool { is_one(s.op, NEW_STEPS) }
+
+/// Whether the step makes one value of a list.
+fn is_reducer(op: str) -> bool { op is "first" | "count" | "sum" | "item" | "join" }
+
+/// Whether the rule gives a whole list, to go into a list of single values.
+fn Rule.spreads(r: Rule) -> bool {
+    let out = false
+    for s in r.steps { if s.op is "split" | "filter" | "sort" { out = true } else if is_reducer(s.op) { out = false } }
+    out
+}
+
+/// Why the step can't be carried out, as `Step.problem` says it.
+fn Step.fault(s: Step) -> Option<str> {
+    let good = match s.op {
+        "split" => !s.arg.is_empty()
+        "item" => (std.num.parse_i64(s.arg) ?? 0) != 0
+        "replace" => !s.cases.is_empty() && s.cases.all({ c => !c.is.is_empty() })
+        "substring" => span(s.arg) is .Some
+        "pad" => padding(s.arg) is .Some
+        "divide" => (std.num.parse_u64(s.arg) ?? 99) <= MAX_PLACES
+        "divide_by" => divisor(s.arg) is .Some
+        "add_days" => size(std.num.max(std.num.parse_i64(s.arg) ?? -MOST_DAYS - 1, -MOST_DAYS - 1)) <= MOST_DAYS
+        "moment" => is_moment_form(s.arg)
+        "filter" => s.keeps() is .Some
+        "sort" => sorting(s.arg) is .Some
+        "default_when" => !s.cases.is_empty() && s.cases.all({ c => said_test(c.is) is .Some(_) && !((std.json.Value.parse(c.then) ?? .Null) is .Null) })
+        "length" | "absolute" => true
+        _ => return .Some("unknown step \"${s.op}\"")
+    }
+    if good { .None } else if s.op is "replace" | "default_when" { .Some("step ${s.op} needs cases, each with what it's about and what comes instead") } else { .Some("step ${s.op} can't use \"${s.arg}\"") }
+}
+
+/// What is wrong with how the new steps stand in a rule.
+fn step_problems(r: Rule, c: Contract) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.spreads() && !is_list(r.to) { out.push("its steps make a list, and it's one value: add first, item, join, count or sum after them") }
+    let leading = true
+    for s in r.steps {
+        if !(s.op is "filter" | "sort") { leading = false } else if s.fault() is .None {
+            let by = s.goes_by()
+            if by != "it" && (!leading || r.from.len() != 1 || lists(r.from[0]).is_empty()) { out.push("step ${s.op} by $by comes first, on one list of the record, such as lines[].price") }
+            if r.from.len() > 1 { out.push("step ${s.op} works on one source") }
+        }
+    }
+    for p in r.also() {
+        if !is_sound(p) {
+            out.push("\"$p\" is not a path")
+            continue
+        }
+        // The other value of the same item is as deep as the list itself.
+        if r.steps.any({ s => s.op is "filter" | "sort" && !r.from.is_empty() && p == "${list_of_path(r.from[0])}.${s.goes_by()}" }) { continue }
+        for l in lists(p) { if !c.own_lists().contains(l) && !(depth(r.to) > 0 && r.sources().any({ x => lists(x).contains(l) })) { out.push("step default_when needs a single value, and $p is a list") } }
+    }
+    out
+}
+
+/// The condition of a `filter`, on `it` or on another value of the same item.
+fn Step.keeps(s: Step) -> Option<Test> {
+    let t = said_test(s.arg)?
+    if is_sound(t.value) && depth(t.value) == 0 { .Some(t) } else { .None }
+}
+
+/// What a `filter` or a `sort` goes by: `it`, the item itself, or another value beside it.
+fn Step.goes_by(s: Step) -> str {
+    if s.op == "sort" { if sorting(s.arg) is .Some(o) { return o.0.clone() } } else if s.keeps() is .Some(t) { return t.value.clone() }
+    "it"
+}
+
+/// What to sort by, and whether the largest comes first.
+fn sorting(arg: str) -> Option<(str, bool)> {
+    let w = arg.split_whitespace()
+    let down = !w.is_empty() && w[w.len() - 1] == "down"
+    let n = if down { w.len() - 1 } else { w.len() }
+    if n > 1 || n == 1 && !(is_sound(w[0]) && depth(w[0]) == 0) { .None } else { .Some((if n == 0 { "it" } else { w[0].clone() }, down)) }
+}
+
+/// The value after all the steps. Those that ask for other values than their own are carried out here, where the record is at hand.
+fn Rule.worked(r: Rule, move v: std.json.Value, spots: Vec<Spot>, event: std.json.Value) -> std.json.Value fails { Unfit } {
+    let done: u64 = 0
+    if !r.steps.is_empty() && r.steps[0].op is "filter" | "sort" && v is .List { items } {
+        let all: Vec<std.json.Value> = [i.clone() for i in items.view_of()]
+        // Places in the list as the record has it, so that the values beside the items are found also after some are gone.
+        let kept: Vec<u64> = [i for i in 0..all.len()]
+        while done < r.steps.len() && r.steps[done].op is "filter" | "sort" {
+            let s = r.steps[done]
+            let by = s.goes_by()
+            if by == "it" { kept = s.arranged(kept, all, r.to)? } else {
+                let list = list_of_path(r.from[0])
+                let found = look(event, stops("$list.$by"), 0, [x.clone() for x in spots if x.list != list], r.to)?
+                let beside: Vec<std.json.Value> = if found is .List { items: more } { [m.clone() for m in more.view_of()] } else { [] }
+                if beside.len() != all.len() { fail Unfit { to: r.to.clone(), why: "step ${s.op} can't tell which $by belongs to which item" } }
+                kept = s.arranged(kept, beside, r.to)?
+            }
+            done += 1
+        }
+        v = list_of([all[i].clone() for i in kept])
+    }
+    for i in done..r.steps.len() {
+        let s = r.steps[i]
+        if s.op != "default_when" { v = s.apply(v, r.to)? } else if is_empty(v) {
+            for c in s.cases {
+                let t = said_test(c.is) ?? fail Unfit { to: r.to.clone(), why: "step default_when can't use \"${c.is}\"" }
+                if !t.holds(look(event, stops(t.value), 0, spots, r.to)?)? { continue }
+                v = std.json.Value.parse(c.then) ?? fail Unfit { to: r.to.clone(), why: "step default_when has no JSON value" }
+                break
+            }
+        }
+    }
+    v
+}
+
+/// The places in `kept` that a `filter` leaves, or as a `sort` puts them, going by what `held` has there.
+fn Step.arranged(s: Step, kept: Vec<u64>, held: Vec<std.json.Value>, to: str) -> Vec<u64> fails { Unfit } {
+    if s.op == "sort" { return sorted(kept, held, s, to)? }
+    let t = s.keeps() ?? fail Unfit { to: to.clone(), why: "step filter can't use \"${s.arg}\"" }
+    let some: Vec<u64> = []
+    for i in kept { if t.holds(held[i])? { some.push(i) } }
+    some
+}
+
+/// The places in `kept` in the order of what `held` has there. Numbers go by size, texts by their characters; the same ones stay as they were.
+fn sorted(kept: Vec<u64>, held: Vec<std.json.Value>, s: Step, to: str) -> Vec<u64> fails { Unfit } {
+    let down = (sorting(s.arg) ?? ("it", false)).1
+    let some = [i for i in kept if !is_empty(held[i])]
+    let none = [i for i in kept if is_empty(held[i])]
+    let texts = some.all { i => held[i].is_str() }
+    if !texts && !some.all({ i => held[i].is_number() }) { fail Unfit { to: to.clone(), why: "step sort needs all numbers or all texts" } }
+    let numbers: Map<u64, Decimal> = Map.new()
+    if !texts { for i in some { numbers.insert(i, exact(decimal_in(held[i]), to)?) } }
+    let zero = Decimal { units: 0, places: 0 }
+    some.sort_by { a, b =>
+        let order = if texts { (held[a].as_str() ?? "").cmp(held[b].as_str() ?? "") } else {
+            let (x, y) = (numbers.lookup(a) ?? zero, numbers.lookup(b) ?? zero)
+            if x.less(y) { Ordering.Less } else if y.less(x) { Ordering.Greater } else { Ordering.Equal }
+        }
+        if order == .Equal { a.cmp(b) } else if (order == .Less) != down { Ordering.Less } else { Ordering.Greater }
+    }
+    some.append_move(none)
+    some
+}
+
+/// One of the new steps on a value that is there. On a list, those that aren't about lists change every item.
+fn Step.work(s: Step, v: std.json.Value, to: str) -> std.json.Value fails { Unfit } {
+    let no = Unfit { to: to.clone(), why: "step ${s.op} can't work on ${named_kind(v)}" }
+    if v is .List { items } {
+        match s.op {
+            "divide" => {
+                for i in items.view_of() { if i is .Null { return .Null } }
+                if items.len() < 2 { fail no }
+                let by = exact(decimal_in(items[1]), to)?
+                for i in 2..items.len() { by = exact(by.times(exact(decimal_in(items[i]), to)?), to)? }
+                return divided(exact(decimal_in(items[0]), to)?, by, std.num.parse_u64(s.arg) ?? 0, to)?.json()
+            }
+            "item" => {
+                let n = std.num.parse_i64(s.arg) ?? 0
+                let i = if n < 0 { items.len().to_i64() + n } else { n - 1 }
+                return if i < 0 || i >= items.len().to_i64() { .Null } else { items[i.to_u64()].clone() }
+            }
+            "filter" | "sort" => return Rule { to: to.clone(), status: "ok", required: false, kind: "unknown", steps: [s.clone()] }.worked(v.clone(), [], .Null)?
+            _ => {
+                let out: Vec<std.json.Value> = []
+                for i in items.view_of() { out.push(s.apply(i, to)?) }
+                return list_of(move out)
+            }
+        }
+    }
+    match s.op {
+        "absolute" => {
+            let d = exact(decimal_in(v), to)?
+            return Decimal { units: size(d.units), places: d.places }.json()
+        }
+        "divide_by" => {
+            let (by, places) = divisor(s.arg) ?? fail no
+            return divided(exact(decimal_in(v), to)?, by, places, to)?.json()
+        }
+        _ => ()
+    }
+    let .Str(t) = v else { fail no }
+    match s.op {
+        "split" => if t.is_empty() { list_of([]) } else { list_of([std.json.Value.Str(p.clone()) for p in t.split(s.arg)]) }
+        "length" => std.json.Value.from_u64(letters(t).len())
+        "replace" => {
+            let out = t.clone()
+            for c in s.cases { out = out.replace(c.is, c.then) }
+            .Str(out)
+        }
+        "substring" => {
+            let all = letters(t)
+            let (from, upto, last) = span(s.arg) ?? fail no
+            let start = if last > 0 { all.len() - std.num.min(last, all.len()) } else { std.num.min(from - 1, all.len()) }
+            .Str(worded(all.slice(start, std.num.max(start, std.num.min(upto, all.len())))))
+        }
+        "pad" => {
+            let (n, fill, right) = padding(s.arg) ?? fail no
+            let more = fill.repeat(n - std.num.min(letters(t).len(), n))
+            .Str(if right { "$t$more" } else { "$more$t" })
+        }
+        "add_days" => {
+            if !starts_with_day(t) { fail Unfit { to: to.clone(), why: "it doesn't start with a day like 2026-12-31" } }
+            let day = std.time.parse_date(t[0..10]) ?? fail Unfit { to: to.clone(), why: "it doesn't start with a day like 2026-12-31" }
+            let n = std.time.days_from_civil(day) + (std.num.parse_i64(s.arg) ?? 0)
+            // The years 0000 to 9999: others can't be written that way.
+            if n < -719528 || n > 2932896 { fail Unfit { to: to.clone(), why: "that day can't be written" } }
+            .Str("${day_text(n)}${t[10..t.len()]}")
+        }
+        "moment" => .Str(moment_in(s.arg, t) ?? fail Unfit { to: to.clone(), why: "it isn't an ISO moment, or one without a time zone, which this needs" })
+        _ => fail no
+    }
+}
+
+/// `a` by `b`, to `places` decimals, halves away from zero. Digit by digit, so that nothing is lost on the way.
+fn divided(a: Decimal, b: Decimal, places: u64, to: str) -> Decimal fails { Unfit } {
+    if b.units == 0 { fail Unfit { to: to.clone(), why: "it can't be divided by 0" } }
+    let long = Unfit { to: to.clone(), why: "the result has too many digits to be kept exact" }
+    let by = size(b.units).to_u64()
+    let q = size(a.units).to_u64() / by
+    let left = size(a.units).to_u64() % by
+    // How many more digits the result has than the two whole numbers give.
+    let more = b.places.to_i64() + places.to_i64() - a.places.to_i64()
+    let up = false
+    if more >= 0 {
+        for _ in 0..more {
+            let digit: u64 = 0
+            let sum: u64 = 0
+            // Ten times what is left, without going over what a number can hold.
+            for _k in 0..10u64 {
+                sum += left
+                if sum >= by {
+                    sum -= by
+                    digit += 1
+                }
+            }
+            left = sum
+            if q > (std.i64.MAX.to_u64() - digit) / 10 { fail long }
+            q = q * 10 + digit
+        }
+        up = left >= by - left
+    } else {
+        let unit = tens((-more).to_u64()).to_u64()
+        up = q % unit >= unit / 2
+        q = q / unit
+    }
+    if up { q += 1 }
+    if q > std.i64.MAX.to_u64() { fail long }
+    let units = q.to_i64()
+    Decimal.new(if (a.units < 0) != (b.units < 0) { -units } else { units }, places) ?? fail long
+}
+
+/// What to divide by, never 0, and to how many decimals.
+fn divisor(arg: str) -> Option<(Decimal, u64)> {
+    let w = arg.split(" ")
+    if w.len() != 2 { return .None }
+    let by = Decimal.parse(w[0])?
+    let places = std.num.parse_u64(w[1]) ?? return .None
+    if by.units == 0 || places > MAX_PLACES { .None } else { .Some((by, places)) }
+}
+
+fn letters(t: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in t.chars() { out.push(c) }
+    out
+}
+
+fn worded(all: Vec<std.text.Char>) -> str {
+    let out = ""
+    for c in all { std.text.push_char(mut out, c) }
+    out
+}
+
+/// `2-5`, `3-` or `last 4`: the first and the last character to take, or how many from the end.
+fn span(arg: str) -> Option<(u64, u64, u64)> {
+    if (try std.text.strip_prefix(arg, "last ")) is .Ok(n) {
+        let last = std.num.parse_u64(n) ?? 0
+        return if last == 0 { .None } else { .Some((1, u64.MAX, last)) }
+    }
+    let w = arg.split("-")
+    if w.len() != 2 { return .None }
+    let from = std.num.parse_u64(w[0]) ?? 0
+    let upto = if w[1].is_empty() { u64.MAX } else { std.num.parse_u64(w[1]) ?? 0 }
+    if from == 0 || upto < from { .None } else { .Some((from, upto, 0)) }
+}
+
+/// `8 0`, `20 right` or `20 . right`: how long, with what, and whether it goes after the text.
+fn padding(arg: str) -> Option<(u64, str, bool)> {
+    let w = arg.split(" ")
+    let n = std.num.parse_u64(w[0]) ?? 0
+    let right = w.len() > 1 && w[w.len() - 1] == "right"
+    let middle = w.slice(1, if right { w.len() - 1 } else { w.len() })
+    if n == 0 || n > MOST_PADDED || middle.len() > 1 || middle.len() == 1 && letters(middle[0]).len() != 1 { return .None }
+    .Some((n, if middle.is_empty() { " " } else { middle[0].clone() }, right))
+}
+
+/// Whether `t` is a day or a moment that begins with one.
+fn starts_with_day(t: str) -> bool { t.len() >= 10 && t.is_char_boundary(10) && (t.len() == 10 || t.byte(10) is 84 | 116 | 32) && (try std.time.parse_date(t[0..10])) is .Ok }
+
+fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `2026-12-31` for a number of days since 1970, by the calendar of 400 years.
+fn day_text(n: i64) -> str {
+    let z = n + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = "${yoe + era * 400 + if month <= 2 { 1 } else { 0 }}"
+    "${"0".repeat(4 - std.num.min(year.len(), 4))}$year-${two_digits(month)}-${two_digits(doy - (153 * mp + 2) / 5 + 1)}"
+}
+
+const MOMENT_PARTS: Vec<str> = ["yyyy", "mm", "dd", "hh", "mi", "ss", "zz"]
+
+/// The form alone, and the place where the time is lived, if the last word is one.
+fn form_and_place(arg: str) -> (str, str) {
+    if (try std.text.rfind(arg, " ")) is .Ok(at) {
+        let place = arg[at + 1..arg.len()].clone()
+        if offset(place, 1800000000) is .Some { return (arg[0..at].clone(), place) }
+    }
+    (arg.clone(), "")
+}
+
+/// Whether `arg` says how to write a moment: `dd/mm/yyyy hh:mi:ss`, where `mi` are the minutes and `zz` is the time zone as `+02:00`, and maybe a place after it.
+fn is_moment_form(arg: str) -> bool {
+    let form = form_and_place(arg).0
+    if !form.contains("hh") { return false }
+    let rest = form.clone()
+    for p in MOMENT_PARTS {
+        if form.split(p).len() > 2 { return false }
+        rest = rest.replace(p, "")
+    }
+    for i in 0..rest.len() { if !(rest.byte(i) is '-' | '/' | '.' | ':' | ' ' | ',' | 'T') { return false } }
+    true
+}
+
+/// `t` as `arg` says. Without a place it's the time as `t` has it.
+fn moment_in(arg: str, t: str) -> Option<str> {
+    let (form, place) = form_and_place(arg)
+    if !starts_with_day(t) || t.len() < 16 { return .None }
+    let text = "${t[0..10]}T${t[11..t.len()]}"
+    let zone = ""
+    if (try std.time.parse_rfc3339(text)) is .Ok(at) {
+        zone = if text.ends_with("Z") || text.ends_with("z") { "+00:00" } else { text[text.len() - 6..text.len()].clone() }
+        if !place.is_empty() {
+            let ahead = offset(place, floor_seconds(at.ns))?
+            text = std.time.format_rfc3339(std.time.Timestamp { ns: (floor_seconds(at.ns) + ahead) * 1000000000 })
+            zone = "${if ahead < 0 { "-" } else { "+" }}${two_digits(size(ahead) / 3600)}:${two_digits(size(ahead) % 3600 / 60)}"
+        }
+    } else {
+        // Without a time zone it can still be written as it stands.
+        if !place.is_empty() || form.contains("zz") { return .None }
+        if (try std.time.parse_rfc3339("${text}Z")) is .Err {
+            if text.len() != 16 || (try std.time.parse_rfc3339("$text:00Z")) is .Err { return .None }
+            text.push(":00")
+        }
+    }
+    .Some(form.replace("yyyy", text[0..4]).replace("mm", text[5..7]).replace("dd", text[8..10]).replace("hh", text[11..13]).replace("mi", text[14..16]).replace("ss", text[17..19]).replace("zz", zone))
+}
+
+fn floor_seconds(ns: i64) -> i64 { ns / 1000000000 - (if ns % 1000000000 < 0 { 1 } else { 0 }) }
+
+// Written by people and for them.
+
+/// What a new step does, in words that follow the value.
+fn step_words(s: Step) -> str {
+    match s.op {
+        "split" => "split at \"${s.arg}\""
+        "item" => if s.arg == "-1" { "only the last" } else if s.arg == "1" { "only the first" } else if s.arg.starts_with("-") { "only number ${s.arg[1..s.arg.len()]} from the end" } else { "only number ${s.arg}" }
+        "replace" => std.text.join([if c.then.is_empty() { "without \"${c.is}\"" } else { "\"${c.is}\" replaced by \"${c.then}\"" } for c in s.cases], ", ")
+        "substring" => if s.arg.starts_with("last ") { "only the ${s.arg} characters" } else if s.arg.ends_with("-") { "from character ${s.arg[0..s.arg.len() - 1]} on" } else { "only characters ${s.arg}" }
+        "pad" => {
+            let (n, fill, right) = padding(s.arg) ?? return "padded"
+            "filled up to $n characters with ${if fill == " " { "spaces" } else { "\"$fill\"" }} ${if right { "after" } else { "before" }} it"
+        }
+        "length" => "how many characters it has"
+        "absolute" => "without its minus sign"
+        "divide" => "the first divided by the rest, to ${s.arg} decimals"
+        "divide_by" => "divided by ${s.arg.split(" ")[0]}, to ${s.arg.split(" ")[s.arg.split(" ").len() - 1]} decimals"
+        "add_days" => if s.arg.starts_with("-") { "${s.arg[1..s.arg.len()]} days before" } else { "${s.arg} days later" }
+        "moment" => "written ${form_and_place(s.arg).0}${if form_and_place(s.arg).1.is_empty() { "" } else { " as it's in ${form_and_place(s.arg).1}" }}"
+        "filter" => if s.keeps() is .Some(t) { "only where ${t.plainly()}" } else { "filtered" }
+        "sort" => {
+            let (by, down) = sorting(s.arg) ?? ("it", false)
+            "sorted${if by == "it" { "" } else { " by $by" }}${if down { ", the largest first" } else { "" }}"
+        }
+        "default_when" => std.text.join(["${c.then} when it's empty and ${if said_test(c.is) is .Some(t) { t.plainly() } else { c.is }}" for c in s.cases], ", ")
+        _ => ""
+    }
+}
+
+/// The step that somebody writes after a `|`, as `pad 8 0`, `replace -=` or `default_when country is US = NA`. Every step of the contract
+/// may be written this way.
+fn said_step(said: str) -> Step fails { NotNow } {
+    let text = std.text.trim_start(said)
+    let cut = text.find(" ") ?? text.len()
+    let op = text[0..cut].clone()
+    // What to split at or to put between may be a space.
+    let arg = if cut < text.len() { text[cut + 1..text.len()].clone() } else { "" }
+    if !(op is "split" | "join") { arg = arg.trim() }
+    let s = Step { op, arg: arg.clone() }
+    if s.op is "map" | "replace" | "default_when" {
+        s.arg = ""
+        let pairs: Vec<str> = if s.op == "default_when" { [arg.clone()] } else { arg.split(",") }
+        for p in pairs {
+            let at = std.text.rfind(p, "=") ?? fail NotNow { why: "write what becomes what after ${s.op}, such as ${if s.op == "default_when" { "country is US = NA" } else { "a=b, c=d" }}" }
+            let then = p[at + 1..p.len()].trim()
+            s.cases.push(Case { is: without_quotes(p[0..at].trim()), then: if s.op == "default_when" { as_json(then) } else { without_quotes(then) } })
+        }
+    } else if s.op is "const" | "default" { s.arg = as_json(arg) }
+    if s.problem() is .Some(why) { fail NotNow { why: if why.starts_with("unknown") { "there's no step called ${clean(s.op, 40)}" } else { why } } }
+    s
+}
+
+/// A space, or nothing at all, is written between quotes.
+fn without_quotes(said: str) -> str { if said.starts_with("\"") { std.json.decode<str>(said) ?? said.clone() } else { said.clone() } }
+
+/// What somebody writes for a value, as JSON: a text needs no quotes.
+fn as_json(said: str) -> str { if (try std.json.Value.parse(said)) is .Ok { said.clone() } else { std.json.encode(said) } }
+
+/// The kind of what the steps give, starting from `was`; `None` for a list or where only the record tells.
+fn sort_after(was: Sort, steps: Vec<Step>) -> Option<Sort> {
+    let out: Option<Sort> = if was is .Unknown { .None } else { .Some(was) }
+    for s in steps {
+        out = match s.op {
+            "number" | "scale" | "round" | "multiply" | "add" | "subtract" | "count" | "sum" | "iso_to_unix" | "length" | "absolute" | "divide" | "divide_by" => .Some(.Number)
+            "text" | "map" | "trim" | "lower" | "upper" | "join" | "first_word" | "rest_words" | "date" | "unix_to_iso" | "fixed" | "split" | "replace" | "substring" | "pad" | "add_days" | "moment" => .Some(.Text)
+            "const" => .None
+            _ => out
+        }
+    }
+    out
+}

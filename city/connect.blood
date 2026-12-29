@@ -666,7 +666,7 @@ fn draw_value(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     more(mut v, d, "values", n, some.len())
     space(mut v, "gap 5", 16.0)
     fold(mut v, d, "how", Fold { what: "how rules", show: "What a rule can be", hide: "Less about rules", about: "" })
-    if d.open.contains("how rules") { v.text_box("rules", "a + b, a - b and a * b work on two values. sum list[].x adds up a list, count and first work on one too. upper a and lower a change the letters. a or =text sends the text when a is empty.", .Fill, .Hug, d.body) }
+    if d.open.contains("how rules") { v.text_box("rules", "a + b, a - b and a * b work on two values. sum list[].x adds up a list, count and first work on one too. upper a and lower a change the letters. a or =text sends the text when a is empty. After a | come steps, one after the other: code | split - | item 2, note | substring 1-30, or list[].price | filter kind is gift | sum.", .Fill, .Hug, d.body) }
 }
 
 /// A value to choose, with what it is beside it. The likely ones, and those that the destination names itself, are raised.
