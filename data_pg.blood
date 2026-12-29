@@ -1,5 +1,6 @@
 /// PostgreSQL: the address, with who signs in, comes from the file `key`. The connection is encrypted and the server's certificate checked, but on
-/// this computer; on a private network a server without encryption is accepted, and `connect` says so.
+/// this computer; on a private network it can do without encryption, but only when the address says so with `sslmode=disable`. A server that stops
+/// offering it, or somebody in between who says so in its name, gets nothing.
 namespace bloodline
 
 const DATA_CONNECT_MS: u64 = 10000
@@ -50,15 +51,22 @@ fn data_pg_fault(e: pg.Error) -> (u16, str) {
     }
 }
 
+/// Whether the connection has to be encrypted. `said` holds when the address has a word on it. `prefer` would go on without encryption when the
+/// other side says that there's none, so beyond this computer it counts as `require`.
+fn data_pg_mode(asked: pg.SslMode, reach: DataReach, said: bool) -> pg.SslMode {
+    if asked is .VerifyFull { return .VerifyFull }
+    if reach == .Here { return if said { asked } else { .Disable } }
+    if reach == .Near && asked is .Disable { .Disable } else { .Require }
+}
+
 /// Opens the database. What goes over a public network is always encrypted, whatever the address says.
 fn data_pg_open(address: str) -> pg.Conn needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
     let c = pg.Config.from_url(address)?
-    let said = address.contains("sslmode=")
     let (reach, all) = match data_reach(c.host) {
         .Ok(x) => x
         .Err(why) => fail .Io(why)
     }
-    if reach == .Far { if !(c.sslmode is .VerifyFull) { c.sslmode = .Require } } else if reach == .Here && !said { c.sslmode = .Disable }
+    c.sslmode = data_pg_mode(c.sslmode, reach, address.contains("sslmode="))
     // The address that was looked at is the one that is asked.
     if c.sslmode is .Disable { for a in all { if !a.contains(":") {
         c.host = a.clone()

@@ -74,6 +74,17 @@ test "a line is written in the form of its file, or not at all" {
     assert data_line(f, "{\"Code\":[1]}").starts_with("? Code is a list") && data_line(f, "{\"Kode\":1}") == "? the file has no column Kode"
 }
 
+test "without encryption only on this computer, or where the address says so" {
+    let modes: Vec<(pg.SslMode, DataReach, bool, str)> = [(.Prefer, .Here, false, "Disable"), (.Require, .Here, true, "Require"), (.Prefer, .Near, false, "Require"), (.Prefer, .Near, true, "Require"), (.Disable, .Near, true, "Disable"), (.Disable, .Far, true, "Require"), (.VerifyFull, .Near, true, "VerifyFull")]
+    for m in modes {
+        let got = match data_pg_mode(m.0, m.1, m.2) { .Disable => "Disable", .Prefer => "Prefer", .Require => "Require", .VerifyFull => "VerifyFull" }
+        assert got == m.3
+    }
+    assert DataMailServer.of("smtp://a:b@h") is .Some(s) && !s.bare
+    assert DataMailServer.of("smtp://a:b@h?sslmode=disable") is .Some(t) && t.bare && t.password == "b"
+    for odd in ["smtps://h?sslmode=disable", "smtp://h?sslmode=none", "smtp://h?tls=no"] { assert DataMailServer.of(odd) is .None }
+}
+
 /// The state of a file and of what is remembered of its lines, after something went wrong at some point of adding one.
 fn data_after(there: str, at: i64, text: str) -> str fails { bsqlite.Error, std.sys.IoError, std.Malformed } {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
