@@ -817,12 +817,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
     let source = short_name(if is_remote(from_root) { from_root } else { std.sys.Fs.resolve(from_root) ?? from_root })
     let target = short_name(if is_remote(to_root) { to_root } else { std.sys.Fs.resolve(to_root) ?? to_root })
     let dir = if folder.is_empty() { "$source-to-$target" } else { folder.clone() }
-    let from_app = if is_service(from_root) { read_any(from_root)? } else { read_end(dir, from_root, false)? }
-    let no = cannot_start(from_app, source)
-    if !no.is_empty() {
-        say("? $no $from_root")?
-        return ""
-    }
+    let from_app = first_look(dir, from_root, false)?
     let to_app = first_look(dir, to_root, true)?
     try {
         let by = if o.model.is_empty() || o.model == NO_HELPER { "" } else { some_helper(o.model) }
@@ -843,7 +838,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
                 if !by.is_empty() { offer = t.offered((files_of(dir, from_root, false), source.clone()), mut from_app, (files_of(dir, to_root, true), target.clone()), mut to_app, by, wish)? }
                 if offer is .None {
                     // Without what only the AI read, which nothing would keep.
-                    from_app = read_app(from_root)?
+                    from_app = if is_service(from_root) { read_copy(dir, from_root, false)? } else { read_app(from_root)? }
                     to_app = if is_service(to_root) { read_copy(dir, to_root, true)? } else { read_app(to_root)? }
                 }
             }
@@ -863,8 +858,9 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { from.spec } else { to.spec }}")
             return ""
         }
+        if is_service(from_root) { from.seat = files_of(dir, from_root, false) }
         if is_service(to_root) { to.seat = files_of(dir, to_root, true) }
-        if to_app.service is .Some(s) && !again { for n in s.notes { say("? $n.")? } }
+        if !again { for a in [from_app.service.clone(), to_app.service.clone()] { if a is .Some(s) { for n in s.notes { say("? $n.")? } } } }
         let links = propose(from.leaves, from.spec, to.leaves, to.spec)
         let p = Pair { from, to, links }
         if !again {
@@ -904,6 +900,13 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? } else if c.to.login is .Some(l) && !l.kind.is_empty() && !oauth_lacks(dir, c, l).is_empty() {
             // Tokens that ran out for good, or were never given.
             if t.signed_in(dir, mut c)? { write_contract(dir, c)? }
+        }
+        if c.start_by() != "app" && c.from.login is .Some(l) && !l.kind.is_empty() && !oauth_lacks(start_folder(dir), c.start_side(), l).is_empty() {
+            let own = c.start_side()
+            if t.signed_in(start_folder(dir), mut own)? {
+                c.from.login = own.to.login.clone()
+                write_contract(dir, c)?
+            }
         }
         t.changes(dir, mut c, to_app, p.from)?
         // The answers decide what the source app sends.

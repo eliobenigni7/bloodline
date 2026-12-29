@@ -20,9 +20,10 @@ pub struct ServiceDoor { key: str, scopes: Vec<str> = [] }
 
 /// One request that the service answers. `takes` and `gives` are names of types, `body` how what it takes is written: see `End.body`.
 /// `keys` are the ways in, each all that has to be shown together. `repeats` when it knows a repeated request by its `Idempotency-Key`.
-/// `base` is where it answers, when that isn't where the others do.
+/// `base` is where it answers, when that isn't where the others do. One that gives many records says of which type in `lists`, and in `items` where they
+/// are in the answer; `asks` are the names of what may stand after `?`.
 @derive(Eq)
-pub struct ServiceCall { verb: str, path: str, line: u64, name: str, takes: str = "", gives: str = "", body: str = "", needs: Vec<ServiceNeed> = [], keys: Vec<Vec<ServiceDoor>> = [], repeats: bool = false, old: bool = false, base: str = "" }
+pub struct ServiceCall { verb: str, path: str, line: u64, name: str, takes: str = "", gives: str = "", body: str = "", needs: Vec<ServiceNeed> = [], keys: Vec<Vec<ServiceDoor>> = [], repeats: bool = false, old: bool = false, base: str = "", lists: str = "", items: str = "", asks: Vec<str> = [] }
 
 /// `base` is where it answers, or nothing when it doesn't say. `notes` are what a person should know of what couldn't be read.
 pub struct Service { title: str = "", about: str = "", version: str = "", base: str = "", calls: Vec<ServiceCall> = [], keys: Vec<ServiceKey> = [], notes: Vec<str> = [] }
@@ -428,7 +429,10 @@ fn oas_calls(p: OasPaper, mut m: OasMake, path: u64, from: str, mut s: Service) 
             let name = p.said(x, "name")
             match p.said(x, "in") {
                 "header" => if name.lower() == "idempotency-key" { c.repeats = true } else if p.is_true(x, "required") && !(name.lower() is "accept" | "content-type" | "authorization") { c.needs.push(oas_need(p, mut m, x, "header")) }
-                "query" => if p.is_true(x, "required") { c.needs.push(oas_need(p, mut m, x, "query")) }
+                "query" => {
+                    c.asks.push(name.clone())
+                    if p.is_true(x, "required") { c.needs.push(oas_need(p, mut m, x, "query")) }
+                }
                 "body" => { schema = p.at(x, "schema") }
                 "formData" => form.push(x)
                 _ => ()
@@ -456,7 +460,7 @@ fn oas_calls(p: OasPaper, mut m: OasMake, path: u64, from: str, mut s: Service) 
             }
         }
         if schema != 0 && c.takes.is_empty() { c.takes = oas_one(p, mut m, schema, c.name) }
-        c.gives = oas_answer(p, mut m, op, c.name)
+        oas_answer(p, mut m, op, mut c)
         m.app.routes.push(Route { verb: verb.clone(), path: c.path.clone(), file: m.file.clone(), line: c.line })
         if !c.takes.is_empty() { m.app.uses.push(Use { out: false, ty: c.takes.clone(), file: m.file.clone(), line: c.line }) }
         s.calls.push(c)
@@ -529,8 +533,9 @@ fn oas_form(p: OasPaper, mut m: OasMake, c: ServiceCall, form: Vec<u64>) -> str 
     name
 }
 
-/// The type of the answer when all goes well. The records in a list, or in a page of them, are what the service gives too.
-fn oas_answer(p: OasPaper, mut m: OasMake, op: u64, name: str) -> str {
+/// Notes the type of the answer when all goes well. The records in a list, or in a page of them, are what the service gives too.
+fn oas_answer(p: OasPaper, mut m: OasMake, op: u64, mut c: ServiceCall) {
+    let name = c.name.clone()
     for r in p.kids(p.at(op, "responses")) {
         if !p.nodes[r].key.starts_with("2") { continue }
         let answer = m.whole(p, r)
@@ -541,21 +546,27 @@ fn oas_answer(p: OasPaper, mut m: OasMake, op: u64, name: str) -> str {
         let items = p.at(n, "items")
         if items != 0 {
             let one = oas_one(p, mut m, items, "${name}Item")
-            if !one.is_empty() { m.app.uses.push(Use { out: true, ty: one, file: m.file.clone(), line: p.nodes[op].line }) }
-            return ""
+            if !one.is_empty() { m.app.uses.push(Use { out: true, ty: one.clone(), file: m.file.clone(), line: p.nodes[op].line }) }
+            c.lists = one
+            return
         }
         let one = oas_one(p, mut m, schema, "${name}Response")
-        if one.is_empty() { return "" }
+        if one.is_empty() { return }
         // `{ data: [..], next: .. }`
         let held = ""
         for f in p.kids(p.at(n, "properties")) {
             let list = m.whole(p, f)
-            if p.holds(list, "items") && !p.said(p.at(list, "items"), "$$ref").is_empty() { held = if held.is_empty() { oas_one(p, mut m, p.at(list, "items"), "${name}Item") } else { "?" } }
+            if p.holds(list, "items") && !p.said(p.at(list, "items"), "$$ref").is_empty() {
+                held = if held.is_empty() { oas_one(p, mut m, p.at(list, "items"), "${name}Item") } else { "?" }
+                c.items = p.nodes[f].key.clone()
+            }
         }
-        m.app.uses.push(Use { out: true, ty: if held.is_empty() || held == "?" || p.kids(p.at(n, "properties")).len() > 6 { one.clone() } else { held }, file: m.file.clone(), line: p.nodes[op].line })
-        return one
+        let page = !held.is_empty() && held != "?" && p.kids(p.at(n, "properties")).len() <= 6
+        if page { c.lists = held.clone() } else { c.items = "" }
+        m.app.uses.push(Use { out: true, ty: if page { held } else { one.clone() }, file: m.file.clone(), line: p.nodes[op].line })
+        c.gives = one
+        return
     }
-    ""
 }
 
 fn oas_full(u: str, from: str) -> str { if u.starts_with("/") { "${origin_of(from)}$u" } else { u.clone() } }

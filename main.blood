@@ -75,9 +75,8 @@ fn options(a: Vec<str>, at: u64, with_url: bool) -> Option<Options> {
 fn make_command(a: Vec<str>) -> u8 needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
     let o = options(a, 6, true) ?? return usage()
     let source = read_any(a[2])?
-    let no = cannot_start(source, short_name(a[2]))
-    if !no.is_empty() {
-        std.sys.Stdio.eprintln(shown("$no ${a[2]}"))
+    if source.service is .Some(_) {
+        std.sys.Stdio.eprintln(shown("${short_name(a[2])} is a service, and only `bloodline connect` asks how its records come to Bloodline: connect it with that"))
         return 1
     }
     let from = side_of(source, a[2], a[3])

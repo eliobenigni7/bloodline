@@ -19,8 +19,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | The destination's news back in the source record | first wave | return |
 | Starting from a schedule, from polling an API, from a signed webhook | works | triggers |
 | Conditions, looking values up, one record into many, richer steps | first wave | logic |
-| Services without code at hand, from their OpenAPI description, as destinations; OAuth 2, signed requests, more headers, forms, rate limits | works | services |
-| The same as sources | first wave | triggers |
+| Services without code at hand, from their OpenAPI description, as destinations and as sources; OAuth 2, signed requests, more headers, forms, rate limits | works | services |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | first wave | operations |
 | Chains over more than two apps | second wave | chains |
 | Files (CSV, JSON lines), SQL databases, mail | second wave | data |
@@ -53,7 +52,7 @@ Contract.tell:   Vec<Tell>           operations  who hears of a stopped event
 
 **Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error.
 
-**Services** give the same `App` that reading code gives, so that matching, the wizard and `check` work on them unchanged. `App.service` has what isn't about types: requests, ways in, where it answers. `cannot_start` in `openapi_end.blood` is where a service is refused as a source, until triggers answers there; `read_copy` reads the description that an integration keeps. What `connect` does on the network goes through `Abroad`, which tests replace. An answer that there were too many requests is dealt with in `Rest.after`, before `settle`.
+**Services** give the same `App` that reading code gives, so that matching, the wizard and `check` work on them unchanged. `App.service` has what isn't about types: requests, ways in, where it answers. As a source a service is read through the triggers: `Service.start_ways` finds its lists, and `End.with_more` puts headers and signature into `start_ask` as into `send`. `read_copy` reads the description that an integration keeps. What `connect` does on the network goes through `Abroad`, which tests replace. An answer that there were too many requests is dealt with in `Rest.after`, before `settle`.
 
 ## Who touches what
 

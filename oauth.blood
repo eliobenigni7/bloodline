@@ -113,7 +113,10 @@ fn oauth_lacks(dir: str, c: Contract, l: Login) -> str needs { std.sys.Fs } {
     if kept.of == oauth_of(l, k) && !(kept.refresh.is_empty() && kept.access.is_empty()) { "" } else { oauth_again(dir, c) }
 }
 
-fn oauth_again(dir: str, c: Contract) -> str { "${c.to.app} wants you to sign in, in the browser: run `bloodline connect ${c.from.app} ${c.to.app} $dir`" }
+fn oauth_again(dir: str, c: Contract) -> str {
+    // For the source the contract is turned round: see `start_side`.
+    if c.from.app == c.to.app { "${c.to.app} wants you to sign in, in the browser: run `bloodline connect` again on the same two, for ${std.text.strip_suffix(dir, "/from") ?? dir}" } else { "${c.to.app} wants you to sign in, in the browser: run `bloodline connect ${c.from.app} ${c.to.app} $dir`" }
+}
 
 /// Neither a secret nor a token is told, however the service writes it back.
 fn oauth_hushed(why: str, secrets: Vec<str>) -> str {

@@ -157,11 +157,6 @@ fn service_name(root: str) -> str {
 /// A file name that says nothing of the service.
 fn is_any_name(stem: str) -> bool { stem.lower() is "openapi" | "swagger" | "api" | "spec" | "schema" | "api-docs" | "openapi3" | "index" }
 
-/// Why records can't come from this app yet, or nothing. How events start from a service is for the parts that ask it, or listen to it, to say: they answer here.
-fn cannot_start(app: App, name: str) -> str {
-    if app.service is .None { "" } else { "$name is a service, known only by its description. I can send records to it, but I can't tell yet when it has a new one, so none can come from it. Its records and values can be read all the same: bloodline types" }
-}
-
 // What the parts that know apps by their code ask of a service instead.
 
 /// The requests that make something of the type `spec`, the likeliest first.
@@ -181,6 +176,19 @@ fn Service.left_to_say(s: Service, w: Way) -> Vec<str> {
     let .Some(c) = s.call_at(w.method, w.path) else { return out }
     for n in c.needs { out.push("each request needs ${if n.place == "header" { "the header ${n.name}: add it to to.headers" } else { "${n.name} in its address: add ?${n.name}=.. to to.url" }}${if n.usual.is_empty() { "" } else { ", as ${clean(n.usual, 60)}" }}") }
     if !c.doors().is_empty() { out.push("the service lets one in with ${clean(c.doors(), 200)}: say so in to.auth or to.login, or let `bloodline connect` ask for it") }
+    out
+}
+
+/// The requests that list the records of `from`, those that need nothing filled in first, with what their parameters tell of pages and changes.
+fn Service.start_ways(s: Service, app: App, from: Side) -> Vec<StartWay> {
+    let out: Vec<StartWay> = []
+    for c in s.calls {
+        if c.verb != "get" || c.lists != type_name(from.spec) || c.old { continue }
+        let w = (StartWay { path: c.path.clone(), place: "${app.files[0]}:${c.line}", items: c.items.clone() }).reads(std.text.join(c.asks, " "), from)
+        if w.pages.is_empty() { for a in c.asks { if plain_name(a) is "pagetoken" | "nextpagetoken" | "nexttoken" | "pagecursor" { w.pages = "cursor $a" } } }
+        out.push(w)
+    }
+    out.sort_by { a, b => if holes(a.path).len() != holes(b.path).len() { holes(a.path).len().cmp(holes(b.path).len()) } else { a.path.len().cmp(b.path.len()) } }
     out
 }
 

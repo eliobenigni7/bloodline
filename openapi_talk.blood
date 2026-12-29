@@ -263,6 +263,21 @@ fn lines_to_show(all: Vec<Rule>) -> Vec<u64> { [i for i in 0..all.len() if all.l
 /// The lines of the values that have `word` in their names.
 fn lines_about(all: Vec<Rule>, word: str) -> Vec<u64> { if word.is_empty() { [] } else { [i for i in 0..all.len() if all[i].to.lower().contains(word.lower())] } }
 
+/// How the records of a service come in: Bloodline reads a list of them, or the service posts them.
+fn Talk.service_start(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let source = short_name(c.from.app)
+    let name = type_name(from.spec)
+    let ways = start_ways(app, c.from.app, from)
+    say("")?
+    if !ways.is_empty() { return t.start_with(dir, mut c, app, from, ways, "5m")? }
+    loop {
+        let said = t.put("The description of $source has no request that lists each $name. The path of one, such as /orders, webhook if $source can post them to Bloodline, or Enter to leave it for later >", Form { kind: "one", title: "How does each new $name of $source come to Bloodline?", note: "Its description has no request that lists them.", options: [Pickable { say: "webhook", name: "$source posts them", note: "a webhook, signed with a secret" }, Pickable { say: "", name: "Leave it for later" }], usual: "webhook", free: "The path of a list, such as /orders" })?
+        if said.is_empty() { return false }
+        if said == "webhook" { return t.start_webhook(dir, mut c, from)? }
+        if said.starts_with("/") && !said.contains(" ") && !said.contains("{") && !start_tells(said) { return t.start_polled(dir, mut c, app, from, StartWay { path: said, place: "" }, "")? }
+    }
+}
+
 /// What a person should know of a service that may get the same record twice.
 fn repeats_said(s: Service, to: End) -> str {
     let name = short_name(to.app)

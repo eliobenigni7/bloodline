@@ -2,7 +2,7 @@
 // while tokens run out, there are too many requests, the services forget who is signed in and processes are killed, and that no secret leaks.
 // The services are stand-ins in one process: parcels (OpenAPI 3.0 in YAML, OAuth 2 as an app), notes (3.1 in JSON, OAuth 2 with a person and
 // PKCE) and letters (Swagger 2 in YAML, a form, a key and a signature). It needs Node 22.18 or later, a built `bloodline` and `city-check`,
-// uses ports 8005, 8786 and three from 8787 on, and deletes what it makes.
+// uses ports 8005, 8786 and four from 8787 on, and deletes what it makes.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -221,6 +221,7 @@ createServer(async (req, res) => {
   if (Date.now() < s.until) { s.early++; return send(res, 429, { message: 'too soon' }, { 'retry-after': '1' }); }
   if (s.limit > 0 && --s.limit === 0) { s.tooMany++; s.until = Date.now() + s.rest * 1000; s.limit = s.again ?? 0; return send(res, 429, { message: 'slow down' }, { 'retry-after': String(s.rest) }); }
   if (s.slow) await new Promise((r) => setTimeout(r, s.slow));
+  if (req.method === 'GET') return send(res, 200, { data: Object.entries(s.parcels).map(([id, p]) => ({ ...p, id, status: 'new' })) });
   const data = JSON.parse(body);
   if (url.pathname === '/api/notes') { if (!s.seen[key]) { s.seen[key] = 1; s.notes.push(data); } return send(res, 201, {}); }
   if (req.headers['x-tenant'] !== 'main') s.bad.push('no tenant');
@@ -281,9 +282,7 @@ try {
   assert.match(ask('scan', 'http://example.com/openapi.json'), /only https/);
   writeFileSync(join(work, 'bad.yaml'), 'openapi: 3.0.0\npaths: !!map {}\n');
   assert.match(ask('scan', 'bad.yaml'), /bad\.yaml: line 2: a tag/);
-  assert.match(await connect([AT + '/parcels.yaml', 'shop', 'none'], []), /I can't tell yet when it has a new one/);
-  assert(!existsSync(join(work, 'none')));
-  said('a description is read from a file or an address; one that moved, holds a secret or is no YAML I know is refused, and so is a service as the source');
+  said('a description is read from a file or an address; one that moved, holds a secret or is no YAML I know is refused');
 
   const first = await connect(['shop', AT + '/parcels.yaml', 'parcels'], [['client id', 'shop client'], ['client secret', 'nonsense'], ['Try another', 'y'], ['client id', 'shop client'], ['client secret', 'client s3cret/+&'], ['should it change there', 'y'], ['Start it now', 'n']]);
   assert.match(first, /Order of shop becomes NewParcel of/);
@@ -401,6 +400,21 @@ try {
   await until('the others', async () => (await notes()) && arrived());
   said('Swagger 2: a form, with a key in one header and a signature of the time and the body in another');
 
+  // From one service to another: neither has code here, and nobody puts a line anywhere.
+  const fourth = await connect([AT + '/parcels.yaml', 'letters.yaml', 'stamps'], [['The order number', 'order_number'], ['key for X-Key', 'letters-key'], ['How are requests signed', 'X-Signature: t={time},v1={hex time.body}'], ['sign requests with', 'letters-secret'], ['How often', '1s'], ['client id', 'shop client'], ['client secret', 'client s3cret/+&'], ['already go too', 'n'], ['Start it now', 'n']]);
+  assert.match(fourth, /GET \/parcels {2}\(parcels\.yaml:\d+\): the records are in data, id tells them apart/);
+  c = contract('stamps');
+  assert.deepEqual([c.start.by, c.start.url, c.start.items, c.from.headers, c.from.login.kind], ['poll', AT + '/v2/parcels', 'data', ['X-Tenant: main'], 'client_credentials']);
+  if (!win) for (const f of ['key', 'tokens']) assert.equal(statSync(join(work, 'stamps/from', f)).mode & 0o777, 0o600);
+  await stop(b);
+  b = run(exe, ['run', 'parcels', 'notes', 'letters', 'stamps']);
+  await until('the first look', () => log.includes('were at ' + AT + '/v2/parcels already'));
+  await state({ epoch: 4 });
+  order(2);
+  // Each order is a letter by itself, and one more when it has become a parcel.
+  await until('letters about parcels', async () => { const { letters, bad } = await state(); assert.deepEqual(bad, []); return letters.length === 3 + 4 && letters.filter((l) => l.number === `N-${made}`).length === 2; });
+  said('from a service to a service: its list is read with a token of its own, also after it forgets who is signed in, and what is new there arrives once');
+
   // What the window does with the address of a service, up to the first question.
   const eye = spawn(window, ['--window'], { cwd: work, env: { ...process.env, BLOODLINE_HOME: join(work, 'home'), PATH: '' } });
   running.add(eye);
@@ -423,7 +437,7 @@ try {
   said('the window takes the address of a description where it asks for a folder');
 
   await stop(b);
-  const leaks = ['parcels', 'notes', 'letters'].flatMap((d) => readdirSync(join(work, d)).filter((f) => !['key', 'tokens', 'to'].includes(f)).map((f) => join(d, f))).filter((f) => { const t = readFileSync(join(work, f)); return SECRETS.some((x) => new RegExp(`(^|[^a-z])${x}`).test(t.toString('latin1'))); });
+  const leaks = ['parcels', 'notes', 'letters', 'stamps'].flatMap((d) => readdirSync(join(work, d)).filter((f) => !['key', 'tokens', 'to', 'from'].includes(f)).map((f) => join(d, f))).filter((f) => { const t = readFileSync(join(work, f)); return SECRETS.some((x) => new RegExp(`(^|[^a-z])${x}`).test(t.toString('latin1'))); });
   assert.deepEqual(leaks, []);
   assert(!SECRETS.some((x) => new RegExp(`(^|[^a-z])${x}`).test(log)), log);
   for (const d of ['parcels', 'notes', 'letters']) assert.match(readFileSync(join(work, d, '.gitignore'), 'utf8'), /^key\ntokens\*$/m);

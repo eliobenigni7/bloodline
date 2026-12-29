@@ -161,20 +161,29 @@ fn form_pairs(name: str, v: std.json.Value, brackets: bool, mut out: Vec<str>) {
 
 /// Puts into a request all that the contract says beside where it goes: the key, the other headers, the body as it's to be written, and the
 /// signature of just that. The reason comes back when it can't be.
-fn End.dressed(to: End, move request: http.ClientRequest, id: str, secret: str, body: str) -> Result<http.ClientRequest, str> needs { std.sys.Clock } {
-    let now = now_ms() / 1000
+fn End.dressed(to: End, move request: http.ClientRequest, key: str, secret: str, body: str) -> Result<http.ClientRequest, str> needs { std.sys.Clock } {
     let (one, two) = both_keys(secret)
     if to.wants_two() && two.is_empty() { return .Err("the destination wants two secrets, and the file `key` beside contract.json hasn't got them") }
     if !to.auth.is_empty() || to.login is .None && to.wants_key() { if one.is_empty() { return .Err("the destination wants a key, and there's none in the file `key` beside contract.json") } }
+    let out = if to.body.is_empty() { request.with_json_body(body) } else { request.with_text_body(body).with_header("Content-Type", if to.body is "form" | "brackets" { "application/x-www-form-urlencoded" } else { to.body.clone() }) catch { e => return .Err("to.body can't be used: $e") } }
+    if !to.auth.is_empty() {
+        let h = header_of(to.auth, one) ?? return .Err("to.auth can't be used")
+        out = out.with_header(h.0, h.1) catch { _ => return .Err("the key can't be sent: is there something in the file `key` that doesn't belong there?") }
+    }
+    to.with_more(move out, key, secret, body)
+}
+
+/// Adds the headers beside the key, and the signature: what a request that only asks for something needs too.
+fn End.with_more(to: End, move request: http.ClientRequest, key: str, secret: str, body: str) -> Result<http.ClientRequest, str> needs { std.sys.Clock } {
+    let now = now_ms() / 1000
+    let (one, two) = both_keys(secret)
     let all: Vec<(str, str)> = []
-    if !to.auth.is_empty() { all.push(header_of(to.auth, one) ?? return .Err("to.auth can't be used")) }
     for h in to.headers { all.push(more_header(h, secret, now) ?? return .Err("to.headers can't be used")) }
     if !to.sign.is_empty() {
         let p = sign_plan(to.sign) ?? return .Err("to.sign can't be used")
-        all.push(p.header_for(if to.wants_two() { two } else { one }, SignedPart { now, method: to.method.clone(), url: request.url.clone(), id: id.clone(), body: body.clone() }))
+        all.push(p.header_for(if to.wants_two() { two } else { one }, SignedPart { now, method: to.method.clone(), url: request.url.clone(), id: key.clone(), body: body.clone() }))
     }
-    let out = if to.body.is_empty() { request.with_json_body(body) } else { request.with_text_body(body) }
-    if !to.body.is_empty() { all.push(("Content-Type", if to.body is "form" | "brackets" { "application/x-www-form-urlencoded" } else { to.body.clone() })) }
+    let out = move request
     // What is refused is never told: it may be the key.
     for h in all { out = out.with_header(h.0, h.1) catch { _ => return .Err("the header ${h.0} can't be sent: is there something in the file `key` that doesn't belong there?") } }
     .Ok(out)

@@ -67,6 +67,7 @@ fn StartWay.reads(w: StartWay, code: str, from: Side) -> StartWay {
 
 /// The endpoints of the source that list the records of `from`, the likeliest first.
 fn start_ways(app: App, root: str, from: Side) -> Vec<StartWay> needs { std.sys.Fs } {
+    if app.service is .Some(s) { return s.start_ways(app, from) }
     let name = type_name(from.spec)
     let s = Shelf { root: root.clone(), files: [f.clone() for f in app.files if !"/$f".contains("/test") && !f.contains("e2e") && !f.contains(".spec.") && !f.contains(".test.")], read: Map.new() }
     let sure: Vec<StartWay> = []
@@ -135,10 +136,11 @@ fn StartWay.said(w: StartWay, key: str) -> str {
 }
 
 /// Puts the pieces into the apps, or has Bloodline fetch the records when the source's code has no place for a line, or the person wants none there.
-fn Talk.start_or_install(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App, from: Side, spot: Option<Emit>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+fn Talk.start_or_install(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App, from: Side, spot: Option<Emit>) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     let source = short_name(c.from.app)
     let name = type_name(c.from.type)
     if c.start_by() != "app" { return t.install(c, from_app, to_app, from, spot)? }
+    if from_app.service is .Some(_) { return if t.service_start(dir, mut c, from_app, from)? { t.install(c, from_app, to_app, from, spot)? } else { false } }
     let placed = spot is .Some(_) || places(from_app, from).any({ s => s.bad.is_empty() })
     let ways = if senders_in(c.from.app, from_app.files, c).is_empty() { start_ways(from_app, c.from.app, from) } else { [] }
     if !placed && !ways.is_empty() {
@@ -164,13 +166,13 @@ fn Talk.start_or_install(mut t: Talk, dir: str, mut c: Contract, from_app: App, 
 }
 
 /// The one question that decides: how often, or by webhook, or not at all. `usual` is what Enter stands for: `5m` or `none`.
-fn Talk.start_with(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, ways: Vec<StartWay>, usual: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+fn Talk.start_with(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, ways: Vec<StartWay>, usual: str) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     let source = short_name(c.from.app)
     let name = type_name(c.from.type)
     let way = ways[0].clone()
     loop {
         say("Bloodline can ask $source for them by itself, at ${way.said(start_id(from))}.")?
-        let said = t.put("${if usual == "none" { "How often? Enter for not at all, or 5m" } else { "How often? Enter for every 5 minutes, or 1m" }}, 1h, daily 06:00 Europe/Rome, mon 08:00 Europe/Rome, another path such as /api/orders, webhook if something posts them to Bloodline${if usual == "none" { "" } else { ", or none" }} >", Form { kind: "one", title: "How often should Bloodline ask $source for each new $name?", note: "GET ${way.path}. Nothing goes into the code of $source.", options: [Pickable { say: "5m", name: "Every 5 minutes" }, Pickable { say: "1m", name: "Every minute" }, Pickable { say: "1h", name: "Every hour" }, Pickable { say: "webhook", name: "They are posted to Bloodline", note: "a webhook, signed with a secret" }, Pickable { say: "none", name: "Not at all", note: "a line in the code of $source sends them" }], usual: usual.clone(), free: "Such as daily 06:00 Europe/Rome, mon 08:00 Europe/Rome, or another path such as /api/orders" })?
+        let said = t.put("${if usual == "none" { "How often? Enter for not at all, or 5m" } else { "How often? Enter for every 5 minutes, or 1m" }}, 1h, daily 06:00 Europe/Rome, mon 08:00 Europe/Rome, another path such as /api/orders, webhook if something posts them to Bloodline${if usual == "none" { "" } else { ", or none" }} >", Form { kind: "one", title: "How often should Bloodline ask $source for each new $name?", note: "GET ${way.path}.${if app.service is .Some(_) { "" } else { " Nothing goes into the code of $source." }}", options: [Pickable { say: "5m", name: "Every 5 minutes" }, Pickable { say: "1m", name: "Every minute" }, Pickable { say: "1h", name: "Every hour" }, Pickable { say: "webhook", name: "They are posted to Bloodline", note: "a webhook, signed with a secret" }, Pickable { say: "none", name: "Not at all", note: if app.service is .Some(_) { "leave it for later" } else { "a line in the code of $source sends them" } }], usual: usual.clone(), free: "Such as daily 06:00 Europe/Rome, mon 08:00 Europe/Rome, or another path such as /api/orders" })?
         if said.is_empty() { said = usual.clone() }
         if said == "none" { return false }
         if said == "webhook" { return t.start_webhook(dir, mut c, from)? }
@@ -194,7 +196,7 @@ fn Talk.start_keyed(mut t: Talk, from: Side) -> str needs { std.sys.Stdio } fail
 }
 
 /// Where the source answers, and what it wants to let a request in. The rest is known from its code, or found in its answers.
-fn Talk.start_polled(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, way: StartWay, how_often: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+fn Talk.start_polled(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, way: StartWay, how_often: str) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     let source = short_name(c.from.app)
     let name = type_name(c.from.type)
     let every = how_often.clone()
@@ -212,10 +214,21 @@ fn Talk.start_polled(mut t: Talk, dir: str, mut c: Contract, app: App, from: Sid
     let own = c.start_side()
     own.to.auth = ""
     own.to.login = .None
-    let doors = doors_of(app, own, at)
+    let there = Way { method: "GET", path: way.path.clone() }
+    t.fill_holes(mut there)?
+    own.to.method = "GET"
+    own.to.url = "$at${there.path}"
+    // Its description says what it wants.
+    let settled = false
+    if app.service is .Some(s) {
+        std.sys.Fs.make_dir_all(start_folder(dir))?
+        own.to.headers = []
+        settled = t.service_rest(start_folder(dir), mut own, s, at)?
+    }
+    let doors = if settled { [] } else { doors_of(app, own, at) }
     if !doors.is_empty() { say("  $source lets people in at ${doors[0].said()}")? }
     let folder = start_folder(dir)
-    loop {
+    while !settled {
         let said = t.put("Does $source want a key for that? Enter for no, the header it goes in, such as Authorization: Bearer, or login to sign in with a name and a password >", Form { kind: "one", title: "Does $source want a key for that?", options: [Pickable { say: "", name: "No" }, Pickable { say: "Authorization: Bearer", name: "A key or token", note: "Authorization: Bearer ..." }, Pickable { say: "X-Api-Key", name: "A key in X-Api-Key" }, Pickable { say: "login", name: "A name and a password", note: "Bloodline signs in by itself" }], usual: if doors.is_empty() { "" } else { "login" }, free: "Another header, such as Authorization: Token" })?
         if said.is_empty() { break }
         std.sys.Fs.make_dir_all(folder)?
@@ -235,7 +248,9 @@ fn Talk.start_polled(mut t: Talk, dir: str, mut c: Contract, app: App, from: Sid
     let all = t.yes("Should those that are there already go too? Otherwise only what comes from now on does.", false, "Should each $name that is there already go too?", "Send those too", "Only new ones")?
     c.from.auth = own.to.auth.clone()
     c.from.login = own.to.login.clone()
-    c.start = .Some(Start { by: "poll", every, url: "$at${way.path}", items: way.items.clone(), key, since: way.since.clone(), pages: way.pages.clone(), all })
+    c.from.headers = own.to.headers.clone()
+    c.from.sign = own.to.sign.clone()
+    c.start = .Some(Start { by: "poll", every, url: own.to.url.clone(), items: way.items.clone(), key, since: way.since.clone(), pages: way.pages.clone(), all })
     t.start_written(dir, c)?
 }
 

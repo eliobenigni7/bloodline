@@ -144,3 +144,10 @@ test "a description made to never end is read all the same" {
     let app = oas_app(bomb, "x.yaml", "")?
     assert leaves(app, "A").len() == 1
 }
+
+test "a list of records is found, with where they are and how its pages are turned" {
+    let app = oas_app("openapi: 3.0.0\npaths:\n  /orgs/{org}/orders:\n    get: &list\n      parameters: [{in: query, name: page_token, schema: {type: string}}, {in: query, name: updated_since, schema: {type: string}}]\n      responses: {'200': {content: {application/json: {schema: {type: object, properties: {orders: {type: array, items: {$$ref: '#/components/schemas/Order'}}, more: {type: boolean}}}}}}}\n  /orders: {get: *list}\n  /orders/{id}: {get: {responses: {'200': {content: {application/json: {schema: {$$ref: '#/components/schemas/Order'}}}}}}}\n  /recent: {get: {parameters: [{in: query, name: page, schema: {type: integer}}], responses: {'200': {content: {application/json: {schema: {type: array, items: {$$ref: '#/components/schemas/Order'}}}}}}}}\ncomponents: {schemas: {Order: {type: object, properties: {id: {type: string}, updated_at: {type: string, format: date-time}}}}}\n", "a.yaml", "")?
+    let ways = (app.service ?? Service { }).start_ways(app, side_of(app, "a.yaml", "a.yaml:Order"))
+    assert ["${w.path} ${w.items} ${w.pages} ${w.since}" for w in ways] == ["/orders orders cursor page_token updated_since=updated_at", "/recent  page page ", "/orgs/{org}/orders orders cursor page_token updated_since=updated_at"]
+    assert [e.name.clone() for e in endpoint_types(app) if e.out] == ["Order"]
+}
