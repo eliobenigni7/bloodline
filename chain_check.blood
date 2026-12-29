@@ -112,7 +112,7 @@ fn chain_look(dir: str, c: Contract, i: u64, root: str, accept: bool) -> Option<
     }
     if accept && e.found.fixable == 0 {
         std.sys.Fs.make_dir_all(place)?
-        if is_service(own.to.app) { keep_copy(copy_folder(place, true), own.to.app, description_now(root)?)? }
+        if is_service(own.to.app) { keep_copy(copy_folder(place, true), own.to.app, end_now(place, root, true)?)? }
         write_shapes(place, now, e.to, e.change)?
     }
     .Some(e.found.about("${c.link_said(i)}:"))

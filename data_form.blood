@@ -1,0 +1,522 @@
+/// How a file with a record on each line is written: what stands between the values, the letters, the numbers. It's found out by looking,
+/// told to the person, and kept in the address, so that every later file is read in the same way.
+namespace bloodline
+
+/// `names` are the texts of the first line, or made up when `titled` doesn't hold. `numbers` are the names of the columns that hold numbers
+/// in every row, and `titles` the first line as it stands there. `key` is the column that tells the rows apart, and `fresh` when a new file begins: `day`, or a size such as `10mb`.
+@derive(Eq)
+struct DataForm { separator: str = ",", encoding: str = "utf-8", decimal: str = ".", titled: bool = true, numbers: Vec<str> = [], names: Vec<str> = [], titles: Vec<str> = [], key: str = "", fresh: str = "" }
+
+/// The key of a row that has none of its own: the name of its file and its line there.
+const DATA_LINE: str = "@line"
+
+fn data_byte(separator: str) -> u8 { match separator { "tab" => '\t', "semicolon" => ';', "pipe" => '|', _ => ',' } }
+
+fn data_separator(b: u8) -> str { match b { '\t' => "tab", ';' => "semicolon", '|' => "pipe", _ => "comma" } }
+
+fn data_list(s: str) -> Vec<str> { if s.is_empty() { [] } else { [oas_percent(x) for x in s.split(",")] } }
+
+/// The form that an address tells. What isn't said is as most files have it.
+fn DataForm.of(u: DataUrl) -> DataForm {
+    let out = DataForm { separator: "comma" }
+    for m in u.more {
+        match m.0 {
+            "separator" => { out.separator = m.1.clone() }
+            "encoding" => { out.encoding = m.1.clone() }
+            "decimal" => { out.decimal = if m.1 == "comma" { "," } else { "." } }
+            "names" => { out.titled = m.1 != "no" }
+            "numbers" => { out.numbers = data_list(m.1) }
+            "columns" => { out.titles = data_list(m.1) }
+            "new" => { out.fresh = m.1.clone() }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// The same as it stands in an address, with the names of the columns where a file may have to be begun.
+fn DataForm.text(f: DataForm, takes: bool) -> str {
+    let out: Vec<str> = []
+    if f.separator != "comma" { out.push("separator=${f.separator}") }
+    if f.encoding != "utf-8" { out.push("encoding=${f.encoding}") }
+    if f.decimal == "," { out.push("decimal=comma") }
+    if !f.titled { out.push("names=no") }
+    if !f.numbers.is_empty() && !takes { out.push("numbers=${escaped(std.text.join([escaped(n) for n in f.numbers], ","))}") }
+    if takes && !f.titles.is_empty() { out.push("columns=${escaped(std.text.join([escaped(n) for n in f.titles], ","))}") }
+    if !f.fresh.is_empty() { out.push("new=${f.fresh}") }
+    if out.is_empty() { "" } else { "?${std.text.join(out, "&")}" }
+}
+
+/// The most bytes that a file may get before a new one begins, or 0 when that isn't a size.
+fn data_size(fresh: str) -> u64 {
+    for u in [("kb", 1000u64), ("mb", 1000000u64), ("gb", 1000000000u64)] {
+        if fresh.ends_with(u.0) && all_digits(fresh[0..fresh.len() - 2]) { return (std.num.parse_u64(fresh[0..fresh.len() - 2]) ?? 0) * u.1 }
+    }
+    0
+}
+
+fn data_form_fault(u: DataUrl) -> Option<str> {
+    for m in u.more {
+        let good = match m.0 {
+            "separator" => is_one(m.1, "comma semicolon tab pipe")
+            "encoding" => is_one(m.1, "utf-8 windows-1252 utf-16")
+            "decimal" => is_one(m.1, "comma point")
+            "names" => is_one(m.1, "no yes")
+            "numbers" | "columns" => true
+            "new" => m.1 == "day" || data_size(m.1) > 0 && m.1.len() < 9
+            _ => false
+        }
+        if !good { return .Some("${m.0}=${clean(m.1, 60)} isn't known. separator is comma, semicolon, tab or pipe; encoding utf-8, windows-1252 or utf-16; decimal comma or point; names yes or no; new is day or a size such as 10mb") }
+    }
+    if u.kind == "csv" && DataForm.of(u).separator == "comma" && u.said("decimal") == "comma" && u.said("separator").is_empty() { return .Some("with a comma in the numbers, something else has to stand between the values: say separator=semicolon") }
+    .None
+}
+
+// Letters.
+
+const DATA_BOM: Vec<u8> = [239, 187, 191]
+
+/// The bytes of a file in UTF-8 or in an encoding whose first half is the same: what UTF-16 has is written again, and a mark at the start goes.
+fn data_plain(raw: Vec<u8>, encoding: str) -> Vec<u8> {
+    let b = raw.view_of()
+    if encoding != "utf-16" { return if b.starts_with(DATA_BOM.view_of()) { b[3..b.len()].to_vec() } else { raw.clone() } }
+    let big = b.len() > 1 && b[0] == 254 && b[1] == 255
+    let out = ""
+    let i: u64 = if big || b.len() > 1 && b[0] == 255 && b[1] == 254 { 2 } else { 0 }
+    while i + 1 < b.len() {
+        let one = if big { b[i].to_u32() * 256 + b[i + 1].to_u32() } else { b[i + 1].to_u32() * 256 + b[i].to_u32() }
+        i += 2
+        if one >= 55296 && one < 56320 && i + 1 < b.len() {
+            let two = if big { b[i].to_u32() * 256 + b[i + 1].to_u32() } else { b[i + 1].to_u32() * 256 + b[i].to_u32() }
+            if two >= 56320 && two < 57344 {
+                i += 2
+                std.text.push_scalar(mut out, 65536 + (one - 55296) * 1024 + (two - 56320))
+                continue
+            }
+        }
+        std.text.push_scalar(mut out, if one >= 55296 && one < 57344 { 65533 } else { one })
+    }
+    std.bytes.of_str(out)
+}
+
+/// One value as text, or `None` when its bytes can't be that in this encoding.
+fn data_letters(b: [u8], encoding: str) -> Option<str> {
+    if encoding != "windows-1252" { return (try std.bytes.to_str(b)).ok() }
+    let out = ""
+    std.text.push_windows_1252(mut out, b)
+    .Some(out)
+}
+
+/// A text in the encoding of the file, or the first letter that it doesn't have.
+fn data_bytes(text: str, encoding: str) -> Result<Vec<u8>, str> {
+    if encoding != "windows-1252" { return .Ok(std.bytes.of_str(text)) }
+    let out: Vec<u8> = []
+    for c in text.chars() {
+        if c < 128 || c >= 160 && c < 256 {
+            out.push(c.to_u8())
+            continue
+        }
+        let hit = false
+        for b in 128..160u8 {
+            let one = ""
+            std.text.push_windows_1252(mut one, [b])
+            for x in one.chars() { if x == c { hit = true } }
+            if hit {
+                out.push(b)
+                break
+            }
+        }
+        if !hit {
+            let one = ""
+            std.text.push_scalar(mut one, c)
+            return .Err(one)
+        }
+    }
+    .Ok(out)
+}
+
+/// The name of a column as a rule can have it: one word, without what means something in a path.
+fn data_name(said: str) -> str {
+    let out = ""
+    for c in said.trim().chars() {
+        let odd = c <= 32 || c == '.' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '@' || c == 160
+        if odd { if !out.is_empty() && !out.ends_with("_") { out.push("_") } } else { std.text.push_scalar(mut out, c) }
+    }
+    while out.ends_with("_") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// The names of all columns, each once. One without a name gets its number.
+fn data_names(said: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..said.len() {
+        let name = data_name(said[i])
+        if name.is_empty() { name = "column_${i + 1}" }
+        let own = name.clone()
+        let n: u64 = 2
+        while out.contains(own) {
+            own = "${name}_$n"
+            n += 1
+        }
+        out.push(own)
+    }
+    out
+}
+
+// Rows.
+
+/// One line of a file that holds something: the record, or why it isn't one.
+struct DataRow { line: u64, value: std.json.Value = .Null, cells: Vec<str> = [], wrong: str = "" }
+
+/// Goes through a file row by row. `at` and `line` are where the next one begins.
+struct DataReader { bytes: Vec<u8>, kind: str, form: DataForm, at: u64 = 0, line: u64 = 1, names: Vec<str> = [], titles: Vec<str> = [] }
+
+fn DataReader.new(kind: str, form: DataForm, move bytes: Vec<u8>) -> DataReader { DataReader { bytes: move bytes, kind: kind.clone(), form: form.clone() } }
+
+/// Where the line that begins at `at` ends, with its end.
+fn data_line_end(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && b[i] != '\n' { i += 1 }
+    std.num.min(i + 1, b.len())
+}
+
+/// The next row as texts, or `None` at the end. A quote that never closes would swallow the rest of the file: only its own line is given up.
+fn DataReader.cells(mut r: DataReader) -> Option<DataRow> {
+    let strict = csv.Options { delimiter: data_byte(r.form.separator), strict_quotes: true }
+    let rec = csv.OwnedRecord.new()
+    loop {
+        let (at, line) = (r.at, r.line)
+        if at >= r.bytes.len() { return .None }
+        let bad = ""
+        let got = try csv.parse_record(r.bytes, at, strict, line, mut rec)
+        // `5" pipe` without quotes around it means what it says.
+        if got is .Err(csv.Error.BareQuote { .. }) { got = try csv.parse_record(r.bytes, at, csv.Options { strict_quotes: false, ..strict }, line, mut rec) }
+        match got {
+            .Ok(.Some(row)) => {
+                r.at = row.next
+                r.line = row.line
+                if row.fields == 0 { continue }
+                let out = DataRow { line }
+                for i in 0..rec.len() {
+                    match data_letters(rec.field(i), r.form.encoding) {
+                        .Some(t) => out.cells.push(t)
+                        .None => { bad = "value ${i + 1} has bytes that aren't text in ${r.form.encoding.upper()}" }
+                    }
+                }
+                out.wrong = bad
+                return .Some(out)
+            }
+            .Ok(.None) => return .None
+            .Err(e) => { bad = match e {
+                csv.Error.UnclosedQuote { .. } => "a quote is opened and never closed"
+                csv.Error.TrailingAfterQuote { .. } => "something follows a closing quote"
+                _ => "it's too long, or has too many values"
+            } }
+        }
+        r.at = data_line_end(r.bytes, at)
+        r.line = line + 1
+        return .Some(DataRow { line, wrong: bad })
+    }
+}
+
+/// A number as the file writes it, in the form that JSON has, or `None`. `1.234,5` is one only where the comma is the decimal one. A
+/// `0` in front means that it's a code, and more than 15 digits that it's a number of something.
+fn data_number(text: str, decimal: str) -> Option<str> {
+    let t = text.trim()
+    let minus = t.starts_with("-")
+    let body = if minus || t.starts_with("+") { t[1..t.len()].clone() } else { t }
+    let halves = body.split(decimal)
+    if halves.len() > 2 || halves.len() == 2 && (halves[1].is_empty() || !all_digits(halves[1])) { return .None }
+    let groups = halves[0].split(if decimal == "," { "." } else { "," })
+    for i in 0..groups.len() { if groups[i].is_empty() || !all_digits(groups[i]) || groups.len() > 1 && (if i == 0 { groups[i].len() > 3 } else { groups[i].len() != 3 }) { return .None } }
+    let whole = std.text.join(groups, "")
+    if whole.len() > 1 && whole.starts_with("0") || whole.len() + (if halves.len() == 2 { halves[1].len() } else { 0 }) > 15 { return .None }
+    .Some("${if minus { "-" } else { "" }}$whole${if halves.len() == 2 { ".${halves[1]}" } else { "" }}")
+}
+
+/// Reads the first line, which names the columns.
+fn DataReader.begin(mut r: DataReader) -> str {
+    if r.kind == "lines" { return "" }
+    let first = r.cells() ?? return "it's empty"
+    if !first.wrong.is_empty() { return "line ${first.line}, which should name the columns: ${first.wrong}" }
+    r.titles = if r.form.titled { first.cells.clone() } else { ["" for _ in first.cells] }
+    r.names = data_names(r.titles)
+    if !r.form.titled {
+        r.at = 0
+        r.line = 1
+    }
+    ""
+}
+
+/// The next record. An empty value is none at all, and one that should be a number and isn't stays a text, which the rule for it refuses.
+fn DataReader.next(mut r: DataReader) -> Option<DataRow> {
+    if r.kind == "lines" {
+        loop {
+            if r.at >= r.bytes.len() { return .None }
+            let end = data_line_end(r.bytes, r.at)
+            let raw = r.bytes.view_of()[r.at..end].to_vec()
+            let line = r.line
+            r.at = end
+            r.line += 1
+            let text = data_letters(raw, r.form.encoding) ?? return .Some(DataRow { line, wrong: "it has bytes that aren't text in ${r.form.encoding.upper()}" })
+            if text.trim().is_empty() { continue }
+            let v = std.json.Value.parse(text.trim()) ?? return .Some(DataRow { line, wrong: "it isn't JSON" })
+            return .Some(if v.is_object() { DataRow { line, value: v } } else { DataRow { line, wrong: "it isn't an object, but ${named_kind(v)}" } })
+        }
+    }
+    let row = r.cells() ?? return .None
+    if !row.wrong.is_empty() { return .Some(row) }
+    let n = r.names.len()
+    // Some programs end every line with one more separator.
+    while row.cells.len() > n && row.cells[row.cells.len() - 1].is_empty() { row.cells.truncate(row.cells.len() - 1) }
+    if row.cells.len() != n { return .Some(DataRow { line: row.line, wrong: "it has ${row.cells.len()} value${if row.cells.len() == 1 { "" } else { "s" }}, and ${if r.form.titled { "the first line names $n" } else { "the first line has $n" }}" }) }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for i in 0..n {
+        keys.push(r.names[i].clone())
+        let t = row.cells[i]
+        let number: Option<str> = if r.form.numbers.contains(r.names[i]) { data_number(t, r.form.decimal) } else { .None }
+        values.push(if t.is_empty() { .Null } else if number is .Some(x) { .Number(std.json.Number { text: x.clone() }) } else { .Str(t.clone()) })
+    }
+    .Some(DataRow { line: row.line, cells: row.cells.clone(), value: .Object { keys: move keys.items, values: move values.items } })
+}
+
+// Finding the form out.
+
+/// How many rows are looked at to find out how a file is written.
+const DATA_LOOKS: u64 = 2000
+
+/// What was found, with the first rows, how many there are, and what a person should know of it.
+struct DataSeen { form: DataForm, rows: Vec<Vec<str>> = [], many: u64 = 0, notes: Vec<str> = [], fault: str = "" }
+
+/// Whether the text could as well be data as the name of a column.
+fn data_is_value(t: str) -> bool { t.trim().is_empty() || data_number(t, ".") is .Some(_) || data_number(t, ",") is .Some(_) || all_digits(t.trim()) || t.contains("@") || t.len() > 9 && (try std.time.parse_date(t[0..t.floor_char_boundary(10)])) is .Ok(_) }
+
+fn data_says(has: Vec<(str, str)>, name: str) -> bool { has.any({ m => m.0 == name }) }
+
+/// Finds out how a CSV file is written. What `given` says, as words of a person, isn't guessed.
+fn data_recognised(raw: Vec<u8>, given: str) -> DataSeen {
+    let told = DataForm.of(DataUrl { kind: "csv", place: "x", more: data_told(given) })
+    let has = data_told(given)
+    let f = told.clone()
+    let out = DataSeen { form: f.clone() }
+    let b = raw.view_of()
+    if !data_says(has, "encoding") {
+        f.encoding = if b.len() > 1 && (b[0] == 255 && b[1] == 254 || b[0] == 254 && b[1] == 255) { "utf-16" } else if b.is_valid_utf8() { "utf-8" } else { "windows-1252" }
+        if f.encoding == "windows-1252" { out.notes.push("it isn't UTF-8, so I take it for windows-1252, which old programs and Excel write: look whether letters with accents are right") }
+    }
+    let bytes = data_plain(raw, f.encoding)
+    if !data_says(has, "separator") {
+        // The one that gives the most rows the same number of values, and then the one that gives the most values.
+        let best: u64 = 0
+        for s in [",", ";", "\t", "|"] {
+            let r = DataReader.new("csv", DataForm { separator: data_separator(s.byte(0)), ..f.clone() }, bytes.clone())
+            let widths: Map<u64, u64> = Map.new()
+            for _ in 0..100u64 { if r.cells() is .Some(row) { if row.wrong.is_empty() { widths.insert(row.cells.len(), (widths.lookup(row.cells.len()) ?? 0) + 1) } } else { break } }
+            let score: u64 = 0
+            for w in widths.keys_view() { if w > 1 { score = std.num.max(score, (widths.lookup(w) ?? 0) * 1000 + std.num.min(w, 999)) } }
+            if score > best {
+                best = score
+                f.separator = data_separator(s.byte(0))
+            }
+        }
+        if best == 0 && !bytes.is_empty() { out.notes.push("I see only one value on a line") }
+    }
+    let top = DataReader.new("csv", f, bytes.clone())
+    let first = top.cells() ?? {
+        out.fault = "it's empty: give it a first line that names its columns"
+        return out
+    }
+    if !data_says(has, "names") { f.titled = !first.cells.any({ c => data_is_value(c) }) }
+    if !f.titled { out.notes.push("the first line looks like data and not like names, so the columns are called column_1, column_2 and so on") }
+    let r = DataReader.new("csv", DataForm { numbers: [], ..f.clone() }, bytes)
+    out.fault = r.begin()
+    if !out.fault.is_empty() { return out }
+    let n = r.names.len()
+    let rows: Vec<Vec<str>> = []
+    while r.next() is .Some(row) {
+        out.many += 1
+        if row.wrong.is_empty() { if rows.len() < DATA_LOOKS { rows.push(row.cells.clone()) } } else if out.notes.len() < 4 { out.notes.push("line ${row.line} can't be read: ${row.wrong}") }
+    }
+    f.names = r.names.clone()
+    f.titles = if f.titled { r.titles.clone() } else { r.names.clone() }
+    if !data_says(has, "decimal") {
+        let (comma, point, either) = (0u64, 0u64, 0u64)
+        for row in rows { for c in row {
+            let (a, p) = (data_number(c, ","), data_number(c, "."))
+            if a == p || !c.contains(",") && !c.contains(".") { continue }
+            if a is .Some(_) && p is .Some(_) { either += 1 } else if a is .Some(_) { comma += 1 } else { point += 1 }
+        } }
+        // A comma that separates the values can't be in the numbers unless they are quoted.
+        f.decimal = if comma > point || comma == point && either > 0 && f.separator == "semicolon" { "," } else { "." }
+        if comma > 0 && point > 0 { out.notes.push("some numbers have a comma before the decimals and some a point: I go by the ${if f.decimal == "," { "comma" } else { "point" }}") } else if comma == 0 && point == 0 && either > 0 { out.notes.push("a number such as 1.234 could be more than a thousand or a little more than one: I take the ${if f.decimal == "," { "comma" } else { "point" }} for the decimal one") }
+    }
+    f.numbers = [f.names[i].clone() for i in 0..n if rows.any({ row => !row[i].is_empty() }) && rows.all({ row => row[i].is_empty() || data_number(row[i], f.decimal) is .Some(_) })]
+    if !data_says(has, "key") { f.key = data_key(f.names, rows) } else { for m in has { if m.0 == "key" { f.key = if m.1 == "line" { DATA_LINE.clone() } else { m.1.clone() } } } }
+    if f.key != DATA_LINE && !f.names.contains(f.key) {
+        out.notes.push("there's no column ${clean(f.key, 60)}, so the line of each row tells it apart")
+        f.key = DATA_LINE.clone()
+    }
+    out.form = f
+    out.rows = rows
+    out
+}
+
+/// The column that tells the rows apart: one without repeats or gaps that is called like an id, or else the first one without either.
+fn data_key(names: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let good: Vec<str> = []
+    for i in 0..names.len() {
+        let seen = Set.new<str>()
+        if !rows.is_empty() && rows.all({ row => !row[i].trim().is_empty() }) && [seen.insert(row[i].clone()) for row in rows].all({ x => x }) { good.push(names[i].clone()) }
+    }
+    for g in good { if split_name(g).any({ w => w is "id" | "code" | "number" | "no" | "nr" | "ref" | "reference" | "key" | "uuid" | "sku" }) { return g.clone() } }
+    // Names, moments and amounts are without repeats only by chance.
+    if !good.is_empty() && good[0] == names[0] && rows.len() > 2 && !rows.any({ row => row[0].contains(" ") }) { good[0].clone() } else { DATA_LINE.clone() }
+}
+
+/// What a person says of a file, such as `;`, `tab`, `decimal comma`, `no names`, `key order_no` or `10mb`, as the address has it. Words that mean nothing are given back.
+fn data_told(said: str) -> Vec<(str, str)> { data_words(said).0 }
+
+fn data_words(said: str) -> (Vec<(str, str)>, str) {
+    let out: Vec<(str, str)> = []
+    for whole in said.replace(", ", "\n").split("\n") {
+        let p = whole.trim()
+        let low = p.lower()
+        if low.is_empty() { continue }
+        let one: (str, str) = match low {
+            "," | "comma" => ("separator", "comma")
+            ";" | "semicolon" => ("separator", "semicolon")
+            "tab" => ("separator", "tab")
+            "|" | "pipe" => ("separator", "pipe")
+            "utf-8" | "windows-1252" | "utf-16" => ("encoding", low.clone())
+            "decimal comma" => ("decimal", "comma")
+            "decimal point" => ("decimal", "point")
+            "no names" => ("names", "no")
+            "names" => ("names", "yes")
+            "daily" | "new file every day" => ("new", "day")
+            _ => if low.starts_with("key ") { ("key", p[4..p.len()].trim()) } else if data_size(low) > 0 { ("new", low.clone()) } else { return (out, p) }
+        }
+        out = [o.clone() for o in out if o.0 != one.0]
+        out.push(one)
+    }
+    (out, "")
+}
+
+/// The form in words, for the person to say yes to.
+fn DataForm.plainly(f: DataForm, takes: bool) -> str {
+    let out: Vec<str> = ["${match f.separator { "comma" => "a comma", "semicolon" => "a semicolon", "tab" => "a tab", _ => "a |" }} between the values", f.encoding.upper(), if f.titled { "names in the first line" } else { "no names in the first line" }]
+    if !f.numbers.is_empty() || f.decimal == "," { out.push("numbers like ${if f.decimal == "," { "1234,50" } else { "1234.50" }}${if f.numbers.is_empty() { "" } else { " in ${few(f.numbers)}" }}") }
+    if !takes { out.push(if f.key == DATA_LINE { "each row known by its line" } else { "${f.key} tells the rows apart" }) }
+    if !f.fresh.is_empty() { out.push(if f.fresh == "day" { "a new file every day" } else { "a new file at ${f.fresh}" }) }
+    std.text.join(out, ", ")
+}
+
+// Writing.
+
+/// One record as a line in the order of `titles`, without the end of the line, or why it can't be one.
+fn DataForm.line(f: DataForm, v: std.json.Value) -> Result<Vec<u8>, str> {
+    let out = std.bytes.Bytes.new()
+    let opts = csv.Options { delimiter: data_byte(f.separator) }
+    let own = data_names(f.titles)
+    for i in 0..own.len() {
+        if i > 0 { out.push_byte(opts.delimiter) }
+        let .Some(x) = v.get_view(own[i]) else { continue }
+        let text = match x.to_owned() {
+            .Null => ""
+            .Bool(b) => "$b"
+            .Number(n) => if f.decimal == "," { n.text.replace(".", ",") } else { n.text.clone() }
+            .Str(s) => s.clone()
+            _ => return .Err("${own[i]} is ${named_kind(x)}, and a value of a line can only be a text or a number")
+        }
+        match data_bytes(text, f.encoding) {
+            .Ok(b) => csv.write_field(mut out, b, opts)
+            .Err(c) => return .Err("${own[i]} has the letter $c, which ${f.encoding} hasn't")
+        }
+    }
+    if v is .Object { keys, .. } { for k in keys.view_of() { if !own.contains(k) { return .Err("the file has no column $k") } } }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// The description.
+
+/// The schema of what stands at one place in several records.
+fn data_schema(all: Vec<std.json.Value>) -> str {
+    let some = [v.clone() for v in all if !v.is_null()]
+    if some.is_empty() { return "{}" }
+    if some.all({ v => v.is_object() }) {
+        let names: Vec<str> = []
+        for v in some { if v is .Object { keys, .. } { for k in keys.view_of() { if !names.contains(k) { names.push(k.clone()) } } } }
+        let props = ["${std.json.encode(k)}:${data_schema([v.get(k) ?? std.json.Value.Null for v in some])}" for k in names]
+        let must = [std.json.encode(k) for k in names if some.all({ v => !(v.get(k) ?? std.json.Value.Null).is_null() })]
+        return "{\"type\":\"object\",\"required\":[${std.text.join(must, ",")}],\"properties\":{${std.text.join(props, ",")}}}"
+    }
+    if some.all({ v => v.is_array() }) {
+        let items: Vec<std.json.Value> = []
+        for v in some { if v is .List { items: own } { for x in own.view_of() { items.push(x.clone()) } } }
+        return "{\"type\":\"array\",\"items\":${data_schema(items)}}"
+    }
+    if some.all({ v => v.is_number() }) { return "{\"type\":\"number\"}" }
+    if some.all({ v => v.is_bool() }) { return "{\"type\":\"boolean\"}" }
+    if !some.all({ v => v.is_str() }) { return "{}" }
+    if some.all({ v => data_is_moment(v.as_str() ?? "") }) { return "{\"type\":\"string\",\"format\":\"${if some.all({ v => (v.as_str() ?? "").len() == 10 }) { "date" } else { "date-time" }}\"}" }
+    "{\"type\":\"string\"}"
+}
+
+fn data_is_moment(t: str) -> bool { t.len() >= 10 && (try std.time.parse_date(t[0..t.floor_char_boundary(10)])) is .Ok(_) && (t.len() == 10 || t.byte(10) is 'T' | ' ') }
+
+/// The largest file that is read.
+/// ponytail: a file is held in memory whole. One that is read in parts would have no limit.
+const DATA_LARGEST: u64 = 500000000
+
+/// The files that `path` stands for, the oldest first. Those that are still being written under another name aren't among them.
+fn data_paths(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.path.file_name(path) ?? ""
+    if !name.starts_with("*") { return [path.clone()] }
+    let folder = std.path.parent(path) ?? "."
+    let ending = name[1..name.len()].lower()
+    let out: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(folder)? {
+        if e.name.starts_with(".") || e.name.starts_with("~") || !e.name.lower().ends_with(ending) || e.kind is .Dir { continue }
+        let whole = std.path.join(folder, e.name)
+        // It may be gone by now.
+        if (try std.sys.Fs.stat(whole)) is .Ok(s) { out.push((s.modified.ns, whole)) }
+    }
+    out.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    [o.1.clone() for o in out]
+}
+
+/// Describes a file by what is in it: of a folder, the newest one.
+fn data_file_said(root: str, given: str, takes: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let path = data_file(root)
+    let all = data_paths(path) catch { std.sys.IoError { .. } => return .Err("there's no such file or folder") }
+    if all.is_empty() { return .Err("there's no such file in it yet: put one there as an example, so that I see what is in it") }
+    let one = all[all.len() - 1].clone()
+    let raw = std.sys.Fs.read_regular_bounded(one, DATA_LARGEST) catch { std.sys.IoError { .. } => return .Err(if takes { "there's no such file: make it, with a first line that names its columns${if data_kind(root) == "lines" { ", or for JSON with one line as an example" } else { "" }}" } else { "I can't read $one" }) }
+    let last = std.path.file_name(path) ?? path
+    let table = DataTable { path: "/${data_path_text(last)}", name: oas_name(data_called(root)), ways: if takes { ["post", "put"] } else { ["get"] }, columns: [] }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    if data_kind(root) == "lines" {
+        let r = DataReader.new("lines", DataForm { }, bytes)
+        let rows: Vec<std.json.Value> = []
+        while rows.len() < DATA_LOOKS && r.next() is .Some(row) { if row.wrong.is_empty() { rows.push(row.value.clone()) } }
+        if rows.is_empty() { return .Err("there's no line in it that is a JSON object: put one there as an example") }
+        let v = std.json.Value.parse(data_schema(rows)) ?? .Null
+        let must = v.get("required") ?? .Null
+        if (v.get("properties") ?? .Null) is .Object { keys, values } {
+            for i in 0..keys.len() { table.columns.push(DataColumn { name: keys[i].clone(), ty: values[i].encode(), must: !takes && must.encode().contains(std.json.encode(keys[i])) }) }
+        }
+        let key = data_key(["${c.name}" for c in table.columns], [[start_text((try row.get(c.name)).ok()) for c in table.columns] for row in rows])
+        return .Ok(data_description(last, "", "{\"form\":${std.json.encode(given)},\"key\":${std.json.encode(if data_told(given).any({ m => m.0 == "key" }) { data_told(given)[0].1 } else { key })},\"url\":\"\"}", [table]))
+    }
+    let s = data_recognised(bytes, given)
+    if !s.fault.is_empty() { return .Err(s.fault) }
+    let f = s.form
+    for i in 0..f.names.len() {
+        let some = [std.json.Value.Str(row[i].clone()) for row in s.rows if !row[i].is_empty()]
+        // Of an empty column nobody knows what it takes: a number has to stay one, to be written as the file writes them.
+        // With one row to go by, a value that is always there says little.
+        table.columns.push(DataColumn { name: f.names[i].clone(), ty: if f.numbers.contains(f.names[i]) { "{\"type\":\"number\"}" } else if some.is_empty() { if takes { "{}" } else { "{\"type\":\"string\"}" } } else { data_schema(some) }, must: !takes && s.rows.len() > 1 && some.len() == s.rows.len() })
+    }
+    let f_told = DataForm { fresh: DataForm.of(DataUrl { kind: "csv", place: "x", more: data_told(given) }).fresh, ..f.clone() }
+    .Ok(data_description(last, f_told.plainly(takes), "{\"form\":${std.json.encode(given)},\"notes\":${std.json.encode(s.notes)},\"key\":${std.json.encode(f.key)},\"url\":${std.json.encode(f_told.text(takes))}}", [table]))
+}

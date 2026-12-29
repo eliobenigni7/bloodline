@@ -30,7 +30,7 @@ fn start_problems(c: Contract) -> Vec<str> {
         return out
     }
     if start_next(s.every, START_SOME_DAY) is .None { out.push("start.every must be such as 5m, 1h, daily 06:00 Europe/Rome or mon 08:00 Europe/Rome, not \"${s.every}\"") }
-    if !is_url(s.url) || !holes(s.url).is_empty() { out.push("start.url must be the full address of a list, such as https://shop.example.com/orders") } else if start_tells(s.url) { out.push("start.url has a key in it: say in from.auth in which header it goes, and write it in the file from/key") }
+    if !is_address(s.url) || !holes(s.url).is_empty() { out.push("start.url must be the full address of a list, such as https://shop.example.com/orders") } else if start_tells(s.url) { out.push("start.url has a key in it: say in from.auth in which header it goes, and write it in the file from/key") }
     if !start_pages_known(s.pages) { out.push("start.pages must be link, next, page PARAMETER, offset PARAMETER, cursor PARAMETER or one, not \"${s.pages}\"") }
     if !s.since.is_empty() && start_since(s.since) is .None { out.push("start.since must be a parameter and the value that goes in it, such as updated_since=updatedAt") }
     let own = c.start_side()

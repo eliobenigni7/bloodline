@@ -10,12 +10,18 @@ pub shareable service Abroad {
     fn enter(l: Login, k: OauthKeys) -> OauthGot;
     /// The tokens that a person gives by saying yes in the browser.
     fn consent(l: Login, k: OauthKeys) -> OauthGot;
+    /// The tables of the database at an address, or why they can't be had.
+    fn tables(_address: str) -> Result<Vec<DataSqlTable>, str> { .Err("there's no network here") }
+    /// Whether the database or the mail server at an address lets one in, and what is to be known of the connection.
+    fn knock(_address: str) -> Result<str, str> { .Err("there's no network here") }
 }
 
-pub layer Abroad.Live: Abroad needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub layer Abroad.Live: Abroad needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
     fn text(url: str) -> Result<str, str> { fetched(url) }
     fn enter(l: Login, k: OauthKeys) -> OauthGot { oauth_ask(l, k, if l.kind == "refresh_token" { [("grant_type", "refresh_token"), ("refresh_token", k.refresh.clone())] } else { oauth_first(l) }) }
     fn consent(l: Login, k: OauthKeys) -> OauthGot { oauth_consent(l, k) }
+    fn tables(address: str) -> Result<Vec<DataSqlTable>, str> { data_pg_tables(address) }
+    fn knock(address: str) -> Result<str, str> { if data_kind(address) == "mail" { data_mail_knock(address) } else { data_pg_knock(address) } }
 }
 
 /// Nothing can be reached.
@@ -25,10 +31,11 @@ pub layer Abroad.Nowhere: Abroad {
     fn consent(_l: Login, _k: OauthKeys) -> OauthGot { oauth_no("there's no network here") }
 }
 
-/// Whether `root` is the description of a service and not the folder of an app: a file in JSON or YAML, or an address.
+/// Whether `root` is the description of a service and not the folder of an app: a file in JSON or YAML, or an address. Files of data,
+/// databases and mail get a description of their own: see `data.blood`.
 pub fn is_service(root: str) -> bool {
     let low = root.lower()
-    is_remote(root) || low.ends_with(".json") || low.ends_with(".yaml") || low.ends_with(".yml")
+    is_data(root) || is_remote(root) || low.ends_with(".json") || low.ends_with(".yaml") || low.ends_with(".yml")
 }
 
 /// What's wrong with the address of a description, or nothing. It ends up in the contract, so nothing secret may be in it.
@@ -72,11 +79,14 @@ fn described_as(root: str, src: str) -> str {
 
 /// The app that a description stands for. Why it can't be read is in the path of the error, which is what is said of it.
 fn described(root: str, src: str) -> App fails { std.sys.IoError } {
-    oas_app(src, described_as(root, src), root) catch { OasBad { line, why } => fail std.sys.IoError { path: "$root: ${if line == 0 { "" } else { "line $line: " }}$why", kind: .Invalid } }
+    let app = oas_app(src, described_as(root, src), root) catch { OasBad { line, why } => fail std.sys.IoError { path: "$root: ${if line == 0 { "" } else { "line $line: " }}$why", kind: .Invalid } }
+    if is_data(root) && app.service is .Some(s) { app.service = .Some(Service { base: data_base(root), ..s.clone() }) }
+    app
 }
 
 /// What the description at `root` says now: a file, or an address.
 fn description_now(root: str) -> str needs { Abroad, std.sys.Fs } fails { std.sys.IoError } {
+    if is_data(root) { return data_look(root, "", "", false)? }
     if !is_remote(root) { return description_in(root)? }
     match Abroad.text(root) {
         .Ok(t) => t
@@ -120,7 +130,7 @@ fn read_copy(dir: str, root: str, takes: bool) -> App needs { std.sys.Fs } fails
 
 /// The app at one end while it's being connected. What a service says is fetched once and kept: going on later, or with an AI, everything is about the same text.
 fn first_look(dir: str, root: str, takes: bool) -> App needs { Abroad, std.sys.Fs } fails { std.sys.IoError } {
-    if is_service(root) && !((std.sys.Fs.exists("$dir/contract.json") ?? false) && !copy_in(copy_folder(dir, takes)).is_empty()) {
+    if is_service(root) && !is_data(root) && !((std.sys.Fs.exists("$dir/contract.json") ?? false) && !copy_in(copy_folder(dir, takes)).is_empty()) {
         let src = description_now(root)?
         let app = described(root, src)?
         keep_copy(copy_folder(dir, takes), root, src)?
@@ -134,6 +144,7 @@ fn files_of(dir: str, root: str, takes: bool) -> str { if is_service(root) { cop
 
 /// What a service is called: after its address, `github` for `https://api.github.com/openapi.json`, or after its file.
 fn described_name(root: str) -> str {
+    if is_data(root) { return data_called(root) }
     let plain = root.replace("\\", "/").split("?")[0].clone()
     let steps = [s.clone() for s in plain.split("/") if !s.is_empty()]
     if is_remote(root) && steps.len() > 1 {

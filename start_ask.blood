@@ -140,6 +140,7 @@ fn Talk.start_or_install(mut t: Talk, dir: str, mut c: Contract, from_app: App, 
     let source = short_name(c.from.app)
     let name = type_name(c.from.type)
     if c.start_by() != "app" { return t.install(c, from_app, to_app, from, spot)? }
+    if is_data(c.from.app) { return if t.data_from(dir, mut c, from)? { t.install(c, from_app, to_app, from, spot)? } else { false } }
     if from_app.service is .Some(_) { return if t.service_start(dir, mut c, from_app, from)? { t.install(c, from_app, to_app, from, spot)? } else { false } }
     let placed = spot is .Some(_) || places(from_app, from).any({ s => s.bad.is_empty() })
     let ways = if senders_in(c.from.app, from_app.files, c).is_empty() { start_ways(from_app, c.from.app, from) } else { [] }
@@ -369,6 +370,15 @@ fn start_try(dir: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std
         return 1
     }
     let lost = start_lacks(dir, c)
+    if DataUrl.of(s.url) is .Some(u) && data_is_file(s.url) {
+        match data_first(u) {
+            .Ok(v) => return try_event(dir, c, v)?
+            .Err(why) => {
+                std.sys.Stdio.eprintln(shown("can't read ${u.place}: $why"))
+                return 1
+            }
+        }
+    }
     let pass = Pass { }
     let got = if lost.is_empty() { start_fetch(mut pass, c.start_side(), dir, s.url) } else { StartAnswer { why: lost } }
     if !got.why.is_empty() {

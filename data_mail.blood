@@ -1,0 +1,323 @@
+/// Mail as a destination: one message for each record, over SMTP. The connection is encrypted before anybody signs in, and the server's
+/// certificate checked. Without encryption it's only used on this computer or a private network.
+///
+/// A message can't be taken back, and no mail server recognises one that comes twice. So it's noted here as soon as the server has it, and it keeps
+/// the same `Message-ID` however often it's tried: if this process dies in the moment between, the reader's mail program can still tell.
+namespace bloodline
+
+const DATA_MAIL_MS: u64 = 30000
+/// A longer line isn't an answer of a mail server.
+const DATA_MAIL_LINE: u64 = 4096
+
+fn data_mail_said(root: str) -> str {
+    let text = "{\"type\":\"string\"}"
+    let t = DataTable { path: "/message", name: "Message", about: "a mail message", ways: ["post"], columns: [
+        DataColumn { name: "to", ty: "{\"type\":\"string\",\"format\":\"email\"}", must: true, about: "email address of whoever gets it, or several with commas between" }
+        DataColumn { name: "subject", ty: text.clone(), must: true, about: "the subject of the message" }
+        DataColumn { name: "text", ty: text, must: true, about: "what the message says" }
+        DataColumn { name: "cc", ty: "{\"type\":\"string\",\"format\":\"email\"}", about: "who gets a copy" }
+        DataColumn { name: "reply_to", ty: "{\"type\":\"string\",\"format\":\"email\"}", about: "where answers go" }] }
+    data_description(data_called(root), "", "{}", [t])
+}
+
+/// Why `s` can't be an address to send to, or `None`. Only plain ones are taken: whatever could end a line, or begin something else, isn't one.
+fn data_mail_fault(s: str) -> Option<str> {
+    let cut = std.text.rfind(s, "@") ?? return .Some(if s.is_empty() { "it's empty" } else { "\"${clean(s, 60)}\" is no mail address" })
+    let (local, host) = (s[0..cut].clone(), s[cut + 1..s.len()].clone())
+    let good = !local.is_empty() && local.len() <= 64 && host.len() <= 253 && !local.starts_with(".") && !local.ends_with(".") && !local.contains("..")
+    for i in 0..local.len() { if !std.text.is_ascii_alnum(local.byte(i)) && !(local.byte(i) is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '.') { good = false } }
+    let labels = host.split(".")
+    for l in labels {
+        if l.is_empty() || l.starts_with("-") || l.ends_with("-") { good = false }
+        for i in 0..l.len() { if !std.text.is_ascii_alnum(l.byte(i)) && l.byte(i) != '-' { good = false } }
+    }
+    if good { .None } else { .Some("\"${clean(s, 60)}\" is no mail address") }
+}
+
+/// The addresses in a value: a text with commas or semicolons between them.
+fn data_mail_people(v: str) -> Vec<str> { [p.trim() for p in v.replace(";", ",").split(",") if !p.trim().is_empty()] }
+
+/// A text for a header, on one line. Whatever isn't plain ASCII is written as RFC 2047 says, in pieces of whole letters.
+fn data_mail_header(s: str) -> str {
+    let one = ""
+    for c in s.chars() { if c < 32 || c == 127 || c == 133 || c == 8232 || c == 8233 { one.push(" ") } else { std.text.push_scalar(mut one, c) } }
+    let line = std.text.join(one.split_whitespace(), " ")
+    let plain_text = line.len() <= 900 && !line.contains("=?")
+    for i in 0..line.len() { if line.byte(i) > 126 { plain_text = false } }
+    if plain_text { return line }
+    let out: Vec<str> = []
+    let part = ""
+    for c in line.chars() {
+        let one_char = ""
+        std.text.push_scalar(mut one_char, c)
+        if part.len() + one_char.len() > 42 {
+            out.push("=?utf-8?B?${std.enc.base64_str(std.bytes.of_str(part), .Standard)}?=")
+            part = ""
+        }
+        part.push(one_char)
+    }
+    if !part.is_empty() { out.push("=?utf-8?B?${std.enc.base64_str(std.bytes.of_str(part), .Standard)}?=") }
+    std.text.join(out, "\r\n ")
+}
+
+const DATA_DAYS: Vec<str> = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+const DATA_MONTHS: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `Thu, 31 Dec 2026 08:00:00 +0000`
+fn data_mail_date(now: i64) -> str {
+    let t = start_time(now)
+    let month = std.num.parse_u64(t[5..7]) ?? 1
+    "${DATA_DAYS[(now / DAY_MS).to_u64() % 7]}, ${t[8..10]} ${DATA_MONTHS[month - 1]} ${t[0..4]} ${t[11..19]} +0000"
+}
+
+/// A message ready to go: who gets it, and its whole text.
+@derive(Eq)
+struct DataMail { from: str, people: Vec<str>, text: str }
+
+fn data_mail_value(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { (x.as_str() ?? "").clone() } else { "" } }
+
+/// The message that a record became, or why it can't be one.
+fn data_mail_made(from: str, key: str, v: std.json.Value, now: i64) -> Result<DataMail, str> {
+    let m = DataMail { from: from.clone(), people: [], text: "" }
+    let (to, cc, reply) = (data_mail_people(data_mail_value(v, "to")), data_mail_people(data_mail_value(v, "cc")), data_mail_people(data_mail_value(v, "reply_to")))
+    if to.is_empty() { return .Err("to: there's nobody to send it to") }
+    for a in [("to", to.clone()), ("cc", cc.clone()), ("reply_to", reply.clone()), ("from", [from.clone()])] { for p in a.1 { if data_mail_fault(p) is .Some(why) { return .Err("${a.0}: $why") } } }
+    for p in to { if !m.people.contains(p) { m.people.push(p.clone()) } }
+    for p in cc { if !m.people.contains(p) { m.people.push(p.clone()) } }
+    if m.people.len() > 100 { return .Err("to: more than 100 people") }
+    let host = from[(std.text.rfind(from, "@") ?? 0) + 1..from.len()].clone()
+    let head: Vec<str> = ["Date: ${data_mail_date(now)}", "Message-ID: <${digest(key)[0..40]}@$host>", "From: $from", "To: ${std.text.join(to, ",\r\n ")}"]
+    if !cc.is_empty() { head.push("Cc: ${std.text.join(cc, ",\r\n ")}") }
+    if !reply.is_empty() { head.push("Reply-To: ${std.text.join(reply, ",\r\n ")}") }
+    head.push("Subject: ${data_mail_header(data_mail_value(v, "subject"))}")
+    for h in ["MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "Content-Transfer-Encoding: base64", "Auto-Submitted: auto-generated"] { head.push(h.clone()) }
+    // In base64 no line can begin with a point or be too long, whatever the text is.
+    let coded = std.enc.base64_str(std.bytes.of_str(data_mail_value(v, "text").replace("\r\n", "\n").replace("\n", "\r\n")), .Standard)
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < coded.len() {
+        lines.push(coded[i..std.num.min(i + 76, coded.len())].clone())
+        i += 76
+    }
+    m.text = "${std.text.join(head, "\r\n")}\r\n\r\n${std.text.join(lines, "\r\n")}\r\n"
+    .Ok(m)
+}
+
+/// The mail server's own address, taken apart. `all` holds when it's encrypted from the first byte.
+struct DataMailServer { host: str, port: u16, user: str = "", password: str = "", all: bool = false }
+
+fn DataMailServer.of(address: str) -> Option<DataMailServer> {
+    if data_kind(address) != "mail" || !address.contains("://") { return .None }
+    let v = std.url.parse_view(address) ?? return .None
+    let all = address.lower().starts_with("smtps:")
+    let s = DataMailServer { host: v.host.lower(), port: v.port ?? (if all { 465u16 } else { 587 }), all }
+    if s.host.is_empty() { return .None }
+    // A mail address as the name has an @ of its own.
+    let who = v.userinfo.to_owned()
+    if !who.is_empty() {
+        let cut = who.find(":") ?? who.len()
+        s.user = oas_percent(who[0..cut].clone())
+        if cut < who.len() { s.password = oas_percent(who[cut + 1..who.len()].clone()) }
+    }
+    .Some(s)
+}
+
+/// Why it didn't work: a status as a server on the web would give, and a sentence.
+struct DataMailNo { status: u16, why: str }
+
+/// A connection, before or after it's encrypted.
+struct DataMailTalk { line: http.Socket, until: u64 }
+
+fn data_mail_broken(what: str) -> DataMailNo { DataMailNo { status: 503, why: what.clone() } }
+
+/// An answer of the server, which may have several lines: its number and its words.
+fn DataMailTalk.hear(mut t: DataMailTalk) -> (u64, str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { DataMailNo } {
+    let words: Vec<str> = []
+    for _ in 0..200u64 {
+        let raw = t.line.read_line(DATA_MAIL_LINE, t.until) catch { _ => fail data_mail_broken("no answer from the mail server") }
+        let line = if raw is .Some(l) { std.text.from_utf8_lossy(l.view_of()).trim_end() } else { fail data_mail_broken("the mail server hung up") }
+        if line.len() < 3 || !all_digits(line[0..3]) { fail data_mail_broken("what answers is no mail server") }
+        words.push(if line.len() > 4 { line[4..line.len()].clone() } else { "" })
+        if line.len() == 3 || line.byte(3) != '-' { return (std.num.parse_u64(line[0..3]) ?? 0, std.text.join(words, "\n")) }
+    }
+    fail data_mail_broken("what answers is no mail server")
+}
+
+fn DataMailTalk.tell(mut t: DataMailTalk, what: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { DataMailNo } {
+    t.line.write_all(std.bytes.of_str("$what\r\n"), t.until) catch { _ => fail data_mail_broken("the mail server hung up") }
+}
+
+/// Says something and wants an answer that begins with `good`. A 4 in front means that it may work later, a 5 that it won't.
+fn DataMailTalk.ask(mut t: DataMailTalk, what: str, good: u64, about: str) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { DataMailNo } {
+    t.tell(what)?
+    let (n, words) = t.hear()?
+    if n / 100 == good { return words }
+    fail DataMailNo { status: if n / 100 == 4 { 503 } else { 422 }, why: "$about: $n ${clean(words, 300)}" }
+}
+
+/// What a server answers before the connection is encrypted, read straight from the socket: nothing may be left in between.
+fn data_mail_bare(fd: std.os.Fd, want: str, until: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { DataMailNo } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if text.ends_with("\n") {
+            let lines = text.trim_end().split("\n")
+            let last = lines[lines.len() - 1].clone()
+            if last.len() < 4 || last.byte(3) != '-' {
+                if !last.starts_with(want) { fail DataMailNo { status: if last.starts_with("5") { 422 } else { 503 }, why: "the mail server says ${clean(last, 200)}" } }
+                // More than one answer: somebody put something in between.
+                if lines.any({ l => l.len() < 4 || l.byte(3) != '-' && l != last }) { fail data_mail_broken("the mail server said more than it was asked") }
+                return
+            }
+        }
+        if got.len() > 20000 { fail data_mail_broken("what answers is no mail server") }
+        if !data_mail_ready(fd, until) { fail data_mail_broken("no answer from the mail server") }
+        let n = std.sys.Net.recv_upto(fd, mut got, 4096) catch { _ => fail data_mail_broken("the mail server hung up") }
+        if n == 0 { fail data_mail_broken("the mail server hung up") }
+    }
+}
+
+/// Waits until there's something to read.
+fn data_mail_ready(fd: std.os.Fd, until: u64) -> bool needs { std.sys.Clock, std.sys.Poll } {
+    try {
+        let p = std.sys.Poll.open()?
+        defer data_mail_poll_end(mut p)
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut p, mut events, .Some(until - now))? > 0
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn data_mail_poll_end(mut p: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut p) ?? () }
+
+/// Connects, encrypts and signs in.
+fn data_mail_open(s: DataMailServer) -> DataMailTalk needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { DataMailNo } {
+    let until = std.sys.Clock.now() + DATA_MAIL_MS * 1000000
+    let (reach, all) = match data_reach(s.host) {
+        .Ok(x) => x
+        .Err(why) => fail data_mail_broken(why)
+    }
+    let fd = data_dial(all, s.port)?
+    // On this computer nobody can listen, and such a server has no certificate.
+    if reach == .Here && !s.all { return data_mail_plain(move fd, s, until)? }
+    if !s.all {
+        let ready = try {
+            data_mail_bare(fd, "220", until)?
+            std.sys.Net.send(fd, std.bytes.of_str("EHLO bloodline\r\n")) catch { _ => fail data_mail_broken("the mail server hung up") }
+            data_mail_bare(fd, "250", until)?
+            std.sys.Net.send(fd, std.bytes.of_str("STARTTLS\r\n")) catch { _ => fail data_mail_broken("the mail server hung up") }
+            data_mail_bare(fd, "220", until)?
+            Option<DataMailNo>.None
+        } catch { e => Option.Some(e) }
+        if ready is .Some(e) {
+            std.sys.Net.close_quiet(move fd)
+            if reach == .Near && e.status == 422 { return data_mail_open_near(s, all, until)? }
+            fail DataMailNo { status: e.status, why: if e.status == 422 { "the mail server can't encrypt the connection, so nothing is sent over it: ${e.why}" } else { e.why.clone() } }
+        }
+    }
+    let name = tls.ServerName.parse(s.host.replace("[", "").replace("]", "")) catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail data_mail_broken("the mail server's name can't be in a certificate")
+    } }
+    let roots = tls.TrustStore.system() catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail data_mail_broken("this computer has no list of the certificates to trust")
+    } }
+    let seed = std.crypto.sha256(std.sys.Random.bytes(32) catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail data_mail_broken("this computer gives no random numbers")
+    } })
+    let hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall())
+    let line = http.Socket.handshake(move hs, until) catch { _ => fail data_mail_broken("the connection to the mail server can't be encrypted safely: its certificate isn't one that I trust for ${s.host}, or it has no TLS 1.3") }
+    let t = DataMailTalk { line: move line, until }
+    try {
+        if s.all { let (n, words) = t.hear()?
+            if n != 220 { fail data_mail_broken("the mail server says $n ${clean(words, 200)}") } }
+        t.sign_in(s)?
+    } catch { e => {
+        data_mail_end(move t)
+        fail e
+    } }
+    t
+}
+
+/// A server on a private network that knows no encryption.
+fn data_mail_open_near(s: DataMailServer, all: Vec<str>, until: u64) -> DataMailTalk needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { DataMailNo } {
+    data_mail_plain(data_dial(all, s.port)?, s, until)?
+}
+
+fn data_mail_plain(move fd: std.os.Fd, s: DataMailServer, until: u64) -> DataMailTalk needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { DataMailNo } {
+    let t = DataMailTalk { line: http.Socket.from_fd(move fd) catch { _ => fail data_mail_broken("no mail server answers") }, until }
+    try {
+        let (n, words) = t.hear()?
+        if n != 220 { fail data_mail_broken("the mail server says $n ${clean(words, 200)}") }
+        t.sign_in(s)?
+    } catch { e => {
+        data_mail_end(move t)
+        fail e
+    } }
+    t
+}
+
+/// The first of the addresses that takes a connection.
+fn data_dial(all: Vec<str>, port: u16) -> std.os.Fd needs { std.sys.Net } fails { DataMailNo } {
+    for a in std.sys.SocketAddr.from_dns(all, port) ?? [] {
+        if (try std.sys.Net.connect(a, .Some(std.os.Timespec { sec: (DATA_CONNECT_MS / 1000).to_i64(), nsec: 0 }))) is .Ok(fd) { return move fd }
+    }
+    fail data_mail_broken("no mail server answers")
+}
+
+fn data_mail_end(move t: DataMailTalk) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let DataMailTalk { line, .. } = move t
+    line.close_before(std.sys.Clock.now() + 1000000000)
+}
+
+fn data_code(s: str) -> str { std.enc.base64_str(std.bytes.of_str(s), .Standard) }
+
+fn DataMailTalk.sign_in(mut t: DataMailTalk, s: DataMailServer) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { DataMailNo } {
+    let can = t.ask("EHLO bloodline", 2, "the mail server doesn't want to talk")?.upper()
+    if s.user.is_empty() { return }
+    let ways = std.text.join([l.clone() for l in can.split("\n") if l.starts_with("AUTH")], " ").split_whitespace()
+    if ways.contains("PLAIN") { t.tell("AUTH PLAIN ${data_code("\u{0}${s.user}\u{0}${s.password}")}")? } else if ways.contains("LOGIN") {
+        let _ = t.ask("AUTH LOGIN", 3, "the mail server doesn't let Bloodline sign in")?
+        let _ = t.ask(data_code(s.user), 3, "the mail server doesn't let Bloodline sign in")?
+        t.tell(data_code(s.password))?
+    } else { fail DataMailNo { status: 401, why: "the mail server offers no sign-in with a name and a password${if ways.is_empty() { "" } else { ", only ${clean(std.text.join(ways, " "), 100)}" }}" } }
+    let (n, words) = t.hear()?
+    // Its words may have the name in them.
+    if n != 235 { fail DataMailNo { status: if n / 100 == 4 { 503 } else { 401 }, why: "the mail server doesn't take the name and the password: $n ${clean(words.replace(s.user, "***").replace(s.password, "***"), 200)}" } }
+}
+
+/// Sends one message, to all of its people or to none.
+fn data_mail_send(address: str, m: DataMail) -> (u16, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let s = DataMailServer.of(address) ?? return (401, "the file key has no address of a mail server, such as ${data_wants("mail:x")}")
+    try {
+        let t = data_mail_open(s)?
+        let no = try {
+            let _ = t.ask("MAIL FROM:<${m.from}>", 2, "the mail server doesn't take messages from ${m.from}")?
+            for p in m.people { let _ = t.ask("RCPT TO:<$p>", 2, "the mail server doesn't take messages to $p")? }
+            let _ = t.ask("DATA", 3, "the mail server doesn't take the message")?
+            let _ = t.ask("${m.text}.", 2, "the mail server doesn't take the message")?
+            Option<DataMailNo>.None
+        } catch { e => Option.Some(e) }
+        // Without this a server may think that the connection broke.
+        let _ = (try t.tell("QUIT")).ok()
+        data_mail_end(move t)
+        if no is .Some(e) { fail e }
+        (200, "sent")
+    } catch { DataMailNo { status, why } => (status, why) }
+}
+
+/// Whether the server lets Bloodline in, for `connect`, and what a person should know of the connection.
+fn data_mail_knock(address: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let s = DataMailServer.of(address) ?? return .Err("that isn't the address of a mail server, such as ${data_wants("mail:x")}")
+    try {
+        let t = data_mail_open(s)?
+        let safe = t.line.is_tls()
+        let _ = (try t.tell("QUIT")).ok()
+        data_mail_end(move t)
+        .Ok(if safe { "" } else { "The connection to the mail server isn't encrypted. That's only accepted since it's on this computer or a private network" })
+    } catch { DataMailNo { why, .. } => .Err(why) }
+}

@@ -22,7 +22,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Services without code at hand, from their OpenAPI description, as destinations and as sources; OAuth 2, signed requests, more headers, forms, rate limits | works | services |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | works | operations |
 | Chains over more than two apps | works | chains |
-| Files (CSV, JSON lines), SQL databases, mail | being built | data |
+| Files (CSV, JSON lines) and SQL databases (PostgreSQL, SQLite) as source and destination, mail as destination | works | data |
 | The records that were there before, and lists in bulk | being built | history |
 | People, roles, an audit trail, test and live environments | works | governance |
 | All of the above seen and handled in the city | second wave | city |
@@ -66,11 +66,12 @@ Each part settles its fields and writes them here; these names are the start.
 
 ```
 Contract.then:   Vec<Then>           chains      Then { name, to: End, only: Vec<Test>, fields: Vec<Rule> }     further destinations in order; rules read earlier answers as `@to.path` and `@name.path`
-End.kind:        str                 data        "" for an app or a service, or csv, lines, postgres, sqlite, mail
 End.batch:       Option<Batch>       history     Batch { items, most, wait, results }     many records in one request
 ```
 
 **Chains.** In the code each link is a contract of its own, as if it were the only destination (`Contract.link`), so what works on a contract works on it: rules, problems, sign-in, `attempt`. The first is link 0, called `to`. Its folder is the integration's, that of the others `then/NAME`, laid out the same: `key`, `tokens`, `shapes.txt`, `to/` with the copy of a description. Whoever looks at `c.to` has to ask whether the others matter too: `for i in 1..=c.then.len()`. What arrived is in the table `chain` of `events.db`, one row for each event and link, with only those values of the answer that later rules use (`Contract.link_wanted`). An event is settled once, after its last link. In the run log a link is an `item` that begins with `@`, and its outages are alarms of their own, `down @NAME`: see `CHAIN_ALARMS`. The rest that a link asks for is in `Desk.rests`. `then` doesn't go with `each`.
+
+**Data** needs no field. What kind of end it is stands at the start of its address, in `to.app`, `to.url`, `from.app` and `start.url`: `csv:/data/orders.csv?separator=semicolon`, `postgres:shop/orders?code={code}`, `mail:example?from=..`. `data_kind` tells it, and `End` stays as it is, so a further destination of a chain can be a table, a file or mail like the first. `data_door.blood` is a layer around `http.Client` that answers these addresses as a server would, with a status and JSON: `send`, `start_ask`, retries, lookups and the log don't know the difference. Whoever provides an `http.Client` that is to reach data has to provide `DataEnds(dir)` beside it, as `serve_one` does. A database's address with its password is the whole of the file `key`, goes to that layer in the header `Bloodline-Address`, and is added only for such an address, in `End.with_more`. A data end describes itself in OpenAPI (`data_look`), which is why it counts as a service in `is_service` and `App.service`; the copy that an integration keeps has `x-bloodline` for what the wizard needs afterwards. Files that are watched have a look of their own, `data_files_look`, and what was read or added is in `events.db`, in `data_files` and `data_lines`. A row that can't be read is an event whose body has `@wrong`: it stops at once, with its line.
 
 **Environments** (governance) aren't in the contract. A place is an ordinary integration folder inside the other, `live/` or `test/`, so whatever works on an integration works on it. `live.json`, beside the contract that is worked on, says which address there stands for which one here, and `promote` makes the live contract from that. Whoever adds an address to the contract adds it to `Contract.placed`, or it goes live as it is. The port, the name, the keys and who is told belong to each place.
 

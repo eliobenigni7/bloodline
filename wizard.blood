@@ -513,6 +513,7 @@ fn Talk.fill_holes(mut t: Talk, mut way: Way) needs { std.sys.Stdio } fails { st
 /// Where the destination answers, and what lets a request in. Until that is said, `to.url` holds only the path, if it's known. Without `keep` nothing
 /// is written but the key, which goes into `dir`.
 fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str, keep: bool = true) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    if is_data(c.to.app) { return t.data_to(dir, mut c, keep)? }
     let name = short_name(c.to.app)
     let way = Way { method: c.to.method.clone(), path: c.to.url.clone() }
     say("")?
@@ -621,7 +622,7 @@ fn keep_secret(dir: str, text: str, file: str = "key") needs { std.sys.Fs } fail
 
 /// Asks whether what changes later should change in the destination too, if that has an endpoint for it.
 fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, keep: bool = true) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
-    if c.to.change is .Some(_) || c.to.method != "POST" || !c.to.mutation.is_empty() || !is_url(c.to.url) { return }
+    if c.to.change is .Some(_) || c.to.method != "POST" || !c.to.mutation.is_empty() || is_data(c.to.app) || !is_url(c.to.url) { return }
     let target = short_name(c.to.app)
     let what = type_name(c.from.type)
     let host = c.to.url.split("/").slice(0, 3)
@@ -766,7 +767,7 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         for w in gone { if !at[i].lines.any({ l => (l.contains("fetchGraph(") || l.contains(" include: { ")) && l.contains(w) }) && !lost.contains(w) { lost.push(w.clone()) } }
     }
     if !at.is_empty() { send = sending(from_app, c.from.app, at, c) }
-    let follows = !own && c.to.change is .Some(_) && (sites.is_empty() || !at.is_empty())
+    let follows = !own && (c.to.change is .Some(_) || data_takes_changes(c.to)) && (sites.is_empty() || !at.is_empty())
     let moves: Vec<Site> = if follows { t.where_changed(from_app, from, c)? } else { [] }
     if !moves.is_empty() {
         let both = at.clone()
@@ -808,7 +809,7 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         say("Written.")?
     }
     if send is .None && !own { say("The line that sends is yours to add where a new ${type_name(c.from.type)} is complete and saved: step 3 of the integration's README.md has it.")? }
-    if to_app.service is .Some(s) { say(repeats_said(s, c.to))? }
+    if to_app.service is .Some(s) { say(if is_data(c.to.app) { data_repeats(c.to) } else { repeats_said(s, c.to) })? }
     if guard is .None { say("After a crash Bloodline may repeat a request, with the same Idempotency-Key header: $target should recognise it, see step 4 of the integration's README.md.")? }
     send is .Some(_) || own
 }
@@ -845,15 +846,22 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { Abroad, std.
 /// The folder that an integration of the two gets unless somebody names one.
 fn connect_folder(from: str, to: str) -> str needs { std.sys.Fs } { "${called_app(from)}-to-${called_app(to)}" }
 
-fn called_app(root: str) -> str needs { std.sys.Fs } { short_name(if is_remote(root) { root } else { std.sys.Fs.resolve(root) ?? root }) }
+fn called_app(root: str) -> str needs { std.sys.Fs } { short_name(if is_remote(root) || is_data(root) { root } else { std.sys.Fs.resolve(root) ?? root }) }
 
 /// The same after something was said already: `offer` is what the person took, or else `wish` says it in words.
 fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move offer: Option<Offer>, wish: str) -> str needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
-    let (from_root, to_root) = apps.clone()
+    let (from_root, to_root) = (data_root(apps.0), data_root(apps.1))
     let base = o.base.clone()
     let source = called_app(from_root)
     let target = called_app(to_root)
     let dir = if folder.is_empty() { connect_folder(from_root, to_root) } else { folder.clone() }
+    try {
+        t.data_ready(dir, apps.0, false)?
+        t.data_ready(dir, apps.1, true)?
+    } catch {
+        Gone { } => return ""
+        e => fail e
+    }
     let from_app = first_look(dir, from_root, false)?
     let to_app = first_look(dir, to_root, true)?
     try {
@@ -879,7 +887,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
                     to_app = if is_service(to_root) { read_copy(dir, to_root, true)? } else { read_app(to_root)? }
                 }
             }
-            let a = if offer is .Some(x) { x.from.clone() } else { t.pick("What should $source send to $target?", from_app, records(from_app, to_app, ""), { w => records(from_app, to_app, w) })? }
+            let a = if offer is .Some(x) { x.from.clone() } else if is_data(from_root) && records(from_app, to_app, "").len() == 1 { records(from_app, to_app, "")[0].spec.clone() } else { t.pick("What should $source send to $target?", from_app, records(from_app, to_app, ""), { w => records(from_app, to_app, w) })? }
             from = side_of(from_app, from_root, a)
             if offer is .Some(x) { to = goal_of(to_app, to_root, x.to) } else {
                 let how = missing_schema(to_app, to_root)
@@ -936,7 +944,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         t.mark(step_form("values"))?
         if c.fields.any({ r => r.status == "confirm" || r.required && r.status != "ok" }) || c.only.any({ o => o.status != "ok" }) { t.rules(dir, mut c, p, !by.is_empty())? }
         t.mark(step_form("address"))?
-        if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? } else if c.to.login is .Some(l) && !l.kind.is_empty() && !oauth_lacks(dir, c, l).is_empty() {
+        if !is_address(c.to.url) { t.address(dir, mut c, to_app, base)? } else if c.to.login is .Some(l) && !l.kind.is_empty() && !oauth_lacks(dir, c, l).is_empty() {
             // Tokens that ran out for good, or were never given.
             if t.signed_in(dir, mut c)? { write_contract(dir, c)? }
         }
@@ -978,7 +986,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             say("The integration is in $dir. When that is done${if t.forms { ", start it" } else { ": bloodline run $dir" }}")?
             return t.over(dir, false)?
         }
-        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${c.onward()}${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}${if comes { ". What changes there comes back" } else { "" }}. The integration is in $dir.")?
+        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${c.onward()}${if c.to.change is .Some(_) || data_takes_changes(c.to) { ", and what changes in it later too" } else { "" }}${if comes { ". What changes there comes back" } else { "" }}. The integration is in $dir.")?
         let whom = if !c.then.is_empty() { "the apps, so that they run" } else if to_app.service is .None { "both apps, so that they run" } else { "$source, so that it runs" }
         say("${if c.start_by() == "app" { "Restart $whom the new lines." } else if to_app.service is .None { "Restart $target if lines went into it." } else { "" }} ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
         if t.forms { return t.over(dir, true)? }

@@ -185,7 +185,7 @@ When it finds no place but an endpoint that lists the records, or you'd rather l
 
 **Signing in.** Many apps have no key to give out, only a login. `connect` looks for it in the code: a type with a name and a password at an endpoint such as `/auth/signin`, a GraphQL mutation, the token views of Django REST, FastAPI's form. You confirm the place and give the name and the password once. Bloodline then signs in by itself, keeps the token in memory only, and gets a new one before it runs out, or when the destination stops taking it. The record that was refused for it goes again at once. When signing in itself is refused, `status` says why; that isn't tried again for 5 minutes, or until you change the file `key`, so that the account doesn't get locked. Then `./bloodline retry my-integration` sends what stopped. Give Bloodline an account of its own, with no more rights than it needs.
 
-**A service instead of an app.** Where a folder is asked for, `connect` and the window also take the OpenAPI description of a service, a file or its https address: see [services without code](#services-without-code).
+**A service instead of an app.** Where a folder is asked for, `connect` and the window also take the OpenAPI description of a service, a file or its https address: see [services without code](#services-without-code). They also take [files, databases and mail](#files-databases-and-mail).
 
 **More than one destination.** Run `connect` again, from the same app to another one: each integration gets a free port, a waiting folder and a sender of its own, and its line goes beside the first, as `sendToBloodlineShopToCrm(..)` where the name is taken. Records of one never reach the other, and one destination that is down doesn't hold up the rest. `./bloodline run shop-to-warehouse shop-to-crm` runs both in one process.
 
@@ -232,6 +232,52 @@ These work with an app too: write them by hand.
 **How well it reads.** We ran it on 18 public descriptions of up to 45 MB, among them those of GitHub, Stripe, Square, Xero, Asana, Box, Plaid, Twilio, Discord, Slack, Kubernetes, Docker and Microsoft Graph. It reads each in less than half a second. On 16 of them we compared the values of every request that creates or changes something, 10,671 at the top level, and whether each is required, with a second reader written from the specification. That showed two mistakes; since they are fixed, all agree. DigitalOcean's keeps its requests in other files, which aren't read, and Bloodline says so.
 
 This tells that the descriptions are read right, not that they are right, nor that the matching is. We went through `connect` with the demo shop and those 16, and sent nothing to any of these services. Given a plain word such as `customer`, `invoice` or `message`, the fitting request came first for Stripe, Square, Xero, Asana, Twilio and Discord, and second for Slack and PagerDuty. For `issue`, GitHub's own `issues/create` came only fourth. Large requests leave much to a person: Stripe's for a customer has 41 values.
+
+### Files, databases and mail
+
+Where a folder of code is asked for, `connect` also takes a file with a record on each line, a folder of such files, a database, or a mail server to send with:
+
+```sh
+./bloodline connect path/to/inbox path/to/warehouse
+./bloodline connect path/to/shop postgres://me@db.example.com/shop
+```
+
+```
+inbox: a semicolon between the values, WINDOWS-1252, names in the first line, numbers like 1234,50 in Total, Code tells the rows apart.
+? it isn't UTF-8, so I take it for windows-1252, which old programs and Excel write: look whether letters with accents are right.
+    Code | Customer | City | Total
+    A-1 | Rossi | Forlì | 1.234,50
+Is that right? Enter for yes, or what is different, such as semicolon, tab, windows-1252, decimal comma, no names, key NAME for the column that tells the rows apart, key line >
+```
+
+| What | How to name it | Records come from it | Records go to it |
+|---|---|---|---|
+| CSV | `orders.csv`, or a folder of them | yes | one more line each |
+| JSON lines | `orders.jsonl`, or a folder of them | yes | one more line each |
+| SQLite | `shop.db`, `shop.sqlite` | rows of a table | rows of a table |
+| PostgreSQL | `postgres://NAME@HOST/DATABASE` | rows of a table | rows of a table |
+| Mail | `smtp://NAME@HOST`, or `smtps://` | no | a message each |
+
+All of these can also be a [further destination](#more-than-two-apps). A table counts as a type and a column as a value, so matching, conversions, conditions, the log, alerts and `check` work as with an app.
+
+- **Passwords.** Leave the password out of the address, and `connect` asks for it: what you type in a command stays in your shell's history. The whole address goes into the file `key` of the integration, or `from/key` for the source, which only you can read. `contract.json` only says `postgres:shop`, or `mail:example`.
+- **Encryption.** A database or a mail server is reached over TLS 1.3, and its certificate and name are always checked. Without encryption it's accepted only on this computer or on a private network, and `connect` says so.
+- **Files that come in.** A file is read once it has stayed the same for 2 seconds. Names that begin with a point or `~` don't count, so whoever writes a large one can rename it when it's done. A file seen before isn't read again, nor is one with the same content under another name. When lines are added at the end, only those are read; when other parts change, the rows that differ are changes of their records.
+- **A bad row** stops by itself and the others go on. `status`, the log and the alerts say why and where, as `orders-3.csv, line 5: a quote is opened and never closed`. Put it right in the file: the row goes, and the stopped event is over. The key `line` stands for the file's name and the line, for rows that have nothing of their own to tell them apart.
+- **Lines at the end of a file.** The file has to be there with its first line, which names the columns; for JSON with one line as an example. Each record is added whole or not at all, and once, also when Bloodline is killed halfway. Answer `daily` or `10mb` for a new file every day, by UTC, or at that size.
+- **Reading a table** never writes in it. If a column says when a row last changed, such as `updated_at`, and is never empty, Bloodline asks for what is later. Rows with the same time aren't lost between two pages. A row may appear late, because its transaction took longer than others: so each look goes back over the last 500 rows, and over 5 minutes, and the first look of each day (UTC) reads the whole table. The queue knows what it has, so nothing goes twice. Without such a column but with a number that the database counts up, new rows are seen at once and changes once a day. With neither, the whole table is read each time.
+- **Writing in a table** needs a column that is unique there and that a rule fills, such as the order's own number. A row with the same value is written over, else there's a new one, in one transaction. Only the columns of the rules are named, each looked up in the table first, and values never become part of a command.
+- **Mail** has an address, a subject and a text, which rules fill like any other value; copies and an address for answers too. Several addresses have commas between them. What isn't a plain address stops the record, and nothing in a value can become a header. A message keeps its `Message-ID` however often it's tried. When a record changes later, no second message goes out, unless you say so when asked.
+
+In `contract.json` all of this is in the address, `to.url` or `start.url`:
+
+| Address | What may stand after `?` |
+|---|---|
+| `csv:/data/orders.csv`, `lines:/data/orders.jsonl` | `separator` (`comma`, `semicolon`, `tab`, `pipe`), `encoding` (`utf-8`, `windows-1252`, `utf-16`), `decimal` (`comma`, `point`), `names=no`, `numbers` for the columns that hold them. For a file to write in, `columns` for its first line and `new` (`day`, `10mb`) |
+| `postgres:shop/orders`, `sqlite:/data/shop.db/orders` | `code={code}` for the column that finds a row again. To read from, `by` for the column that grows and `id` for the one that tells the rows apart |
+| `mail:example` | `from` for who sends it |
+
+With `POST` as `to.method` a change of a delivered record adds nothing to a file or a mailbox and is counted as left out; with `PUT` it adds a line or sends a message.
 
 ### In a script, or by hand
 
@@ -740,6 +786,14 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - What a description doesn't say, Bloodline can't know: that a service recognises repeats, takes a signature of something other than the body, or wants more than it declares. A service that says no with status 200 is understood only when its answer has `"ok": false` or `"success": false`.
 - OAuth 2 needs a client id from the service, and the port 8786 free while you say yes. It was tested against a stand-in, not with the real sign-in of any service.
 - Changes go only to destinations with a REST endpoint for them, and one that answers a new record with its id. With GraphQL they stop. Records delivered before you turned changes on have no id kept, so their changes stop too. A value that is left out because it's empty now isn't emptied at a destination that takes `PATCH`, and one that takes `PUT` may empty what the rules don't fill, also when somebody wrote it there by hand: `connect` says so. A deleted record stays there. What changes a record without saving it through your code's models, such as plain SQL, isn't found.
+- With files, PostgreSQL, SQLite and mail:
+  - A row that is deleted is never seen, nor a file that comes and goes between two looks. A file may have 500 MB at most, since it's held in memory whole. The first look keeps a digest of every row that is there, and once a day a table is read whole, so one with many millions of rows takes a while.
+  - Days such as `31/12/2026` in a file stay texts as they are. A number that a rule made into a text, as with `fixed`, keeps its point in a file with decimal commas: add `replace`. A cell that begins with `=` isn't changed, and a spreadsheet may take it for a formula.
+  - Values in bytes (`bytea`, `blob`) are left out. PostgreSQL has to be 12 or later, answer on IPv4, and let one in with SCRAM: the older MD5 passwords don't work. When the server disappears without a word after the sign-in, that one delivery waits until the system gives the connection up.
+  - An SQLite file with something in it that Blood's own SQLite doesn't know, such as an index on an expression, can be read and not written.
+  - Two integrations that go round, from a table to an app and from that app to the table, aren't recognised as a loop: nothing in a table says who wrote a row.
+  - Certificates of an authority of your own have to be among those that this computer trusts. Servers that only know TLS 1.2 don't work.
+  - Mail is plain text without attachments, to addresses in ASCII. The sign-in is a name and a password, not OAuth 2. Receiving mail isn't there. If this computer stops in the moment in which the mail server takes a message, it goes out twice, with the same `Message-ID`. It was tested against a stand-in, not with a real mail provider.
 - It sends JSON or a form over HTTP, one event at a time. It can't sign in with a second step, a cookie or a single sign-on page. `connect` asks for more headers only when a service's description says that they're needed: for an app that wants one besides the token, such as BigCapital with `organization-id`, add it to `headers`. The address of a new record can only use values that the record has.
 - When Bloodline [reads a list or takes messages](#without-touching-the-source-app), nothing in the source marks what came back. Bloodline then knows it by the values that it wrote. If the source changes another value along with them that the rules use, such as a revision, the record goes to the destination once more and ends there, because the destination has its mark. Where the destination takes no changes, that event stops: leave such a value out of the rules.
 - What comes back needs a REST endpoint in the source that knows the record by its id, and a destination that answers a new record with its id; GraphQL has no way back. Records delivered before you turned it on have no id kept, unless changes went there already, so they are left alone. Every change brings back all the values of the rules, so what somebody wrote over them in the source is written over again. The two sides aren't merged: where both change the same value, the last one to arrive stays.
@@ -771,7 +825,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `scan APP` | Counts types and lists routes |
 | `types APP` | Lists the types its endpoints use |
 | `discover [FOLDER...] [--agent [AI]] [--again]` | Finds the apps on this computer, or in these folders, proposes what to connect and connects what you choose. `--again` looks anew instead of showing the ideas that are left. At a terminal, `bloodline` alone does this too |
-| `connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]` | Connects two apps from start to end, asking what it needs. Either may be the [description of a service](#services-without-code), here and in the other commands |
+| `connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]` | Connects two apps from start to end, asking what it needs. Either may be the [description of a service](#services-without-code), here and in the other commands, or [data](#files-databases-and-mail) |
 | `connect FROM_APP TYPE TO_APP TYPE` | Shows proposed matches without writing anything |
 | `make DIR FROM_APP TYPE TO_APP TYPE` | Writes an integration to `DIR` |
 | `approve DIR (--all \| VALUE...)` | Approves rules. Those of a [further destination](#more-than-two-apps) are called `accounts.total` |
@@ -806,6 +860,8 @@ blood lint
 ```
 
 CI runs these and all the demos below. `node demo/test-ai.mjs` plays the three AIs with stand-ins, so it costs nothing; not on Windows. `python demo/test-django.py` connects a small Django app and checks what it sends, changes included (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
+
+`node demo/test-data.mjs` goes through files, SQLite, mail to a stand-in and, with `POSTGRES_URL`, PostgreSQL, while it kills whatever runs; it needs Node 22.18 or later, and with names after it, such as `mail`, goes through only those parts.
 
 `node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-openapi.mjs` connects a shop to three services known only by their descriptions, and one of them to another, with OAuth 2 whose tokens run out, too many requests, a signature, a way back to a service, versions put back, and processes that are killed; it needs `city-check` and uses ports 8005, 8006 and 8786. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-start.mjs` connects a shop that nobody changes: it reads its list page by page while processes are killed and the shop is off, then posts signed, forged and stale messages; it uses ports 8005 and 8006. `node demo/test-logic.mjs` connects a shop to a depot so that every line of a paid order becomes a record, with its customer looked up; the lookup fails for a while, Bloodline is killed halfway through an order and lines are changed, added and taken out; it uses port 8005. `node demo/test-chain.mjs` takes an order through three apps: Bloodline is killed between them, the third is away for a while and refuses an order, and an order changes while it's halfway. Then the third is an online service with OAuth 2 and forms, which asks to wait and takes its yes back, while changes in the depot come back to the shop; it needs only Node and uses ports 8021 to 8024 and 8786. `node demo/test-operations.mjs` turns a destination off, stops, drops and repeats events, puts a rule back under load, ends Bloodline in the middle of its requests, and turns off a source that is read; it needs only Node and takes free ports. `node demo/test-governance.mjs` takes a rule from test to live, lets three people with the three roles use a Bloodline through its control interface, takes a token back, plays an attacker and a web page, and changes the audit trail; it needs Node, `openssl` for the proxy, and takes free ports. `node demo/test-back.mjs` lets shipments leave and checks that each order says so, with the processes killed in between, and that no change goes round, which it does once the senders' mark is taken out, until Bloodline stops it; it uses ports 3001, 8001, 8005 and 8006. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 

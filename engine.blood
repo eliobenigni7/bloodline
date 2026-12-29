@@ -278,7 +278,7 @@ pub fn problems(c: Contract) -> Vec<str> {
     if c.format != 1 { out.push("unknown contract format ${c.format}: this version reads format 1") }
     if c.port == 0 { out.push("port must not be 0") }
     if c.scope != slug(c.scope) && !c.scope.is_empty() { out.push("scope can only have small letters, digits and -") }
-    if !is_url(c.to.url) { out.push("to.url must be a full http:// or https:// address") }
+    if !is_address(c.to.url) { out.push("to.url must be a full http:// or https:// address") }
     if !c.to.auth.is_empty() && header_of(c.to.auth, "x") is .None { out.push("to.auth must be a header with the place of the key, such as \"Authorization: Bearer {key}\"") }
     if c.at_once == 0 || c.at_once > MAX_AT_ONCE { out.push("at_once must be between 1 and $MAX_AT_ONCE") }
     if c.keep_days > MAX_KEEP_DAYS { out.push("keep_days must be $MAX_KEEP_DAYS at most, or 0 to keep everything") }
@@ -298,6 +298,7 @@ pub fn problems(c: Contract) -> Vec<str> {
     for w in chain_problems(c) { out.push(w.clone()) }
     for w in logic_problems(c) { out.push(w.clone()) }
     for w in start_problems(c) { out.push(w.clone()) }
+    for w in data_problems(c) { out.push(w.clone()) }
     let rules = c.active()
     if rules.is_empty() { out.push("no rule is \"ok\", so there is nothing to send") }
     for name in holes(c.to.url) { if !rules.any({ r => r.to == name && depth(name) == 0 }) { out.push("to.url needs $name, but no rule that is \"ok\" makes it a single value") } }
@@ -1241,6 +1242,7 @@ fn attempt(j: Errand, spots: Vec<Spot>, mut looks: Looks, path: str, desk: std.s
     let back = is_back_queue(path)
     let dir = std.text.strip_suffix(path, if back { "/back.db" } else { "/events.db" }) ?? path
     let more = Aside { keep: j.keep.clone(), echo: if !j.link.is_empty() { j.echo.clone() } else if back { slug(std.text.strip_suffix(j.contract.name, BACK) ?? j.contract.name) } else if j.contract.back is .Some(_) { slug("${j.contract.name}$BACK") } else { "" }, id: if j.again && j.contract.to.change is .Some(_) { .None } else { j.contract.id_wanted() } }
+    if data_wrong(j.body) is .Some(bad) { return Attempt { next, tries, log: "a row that can't be read", why: bad.clone(), got: Reached { status: 0, why: bad } } }
     if !j.stop.is_empty() { return Attempt { next, tries, log: GOING_ROUND, why: GOING_ROUND, got: Reached { status: 0, why: j.stop.clone() } } }
     try {
         let changes = j.again && j.contract.to.change is .Some(_)
@@ -1278,6 +1280,9 @@ fn attempt(j: Errand, spots: Vec<Spot>, mut looks: Looks, path: str, desk: std.s
         } else if changes && j.made.is_empty() && (if j.contract.to.change is .Some(l) { l.url.contains(ITS_ID) } else { false }) {
             got.why = "this record changed, but ${c.to.app} never told which id it gave it, so there's no telling which one to change: change it there by hand. If its answer to a new record has the id, say where in to.change.id"
             log = "changed, id unknown"
+        } else if j.again && !changes && !data_stays(to).is_empty() {
+            next = .Left
+            left_why = data_stays(to)
         } else if j.again && !changes && to.method == "POST" {
             got.why = if to.mutation.is_empty() { "this record changed after it was delivered, and POST would make a second one: give contract.json a to.change, which says how to change it there, as `bloodline connect` does by itself" } else { "this record changed after it was delivered, and the mutation would make a second one: change it there by hand" }
             log = "changed after delivery"
@@ -1309,8 +1314,9 @@ fn attempt(j: Errand, spots: Vec<Spot>, mut looks: Looks, path: str, desk: std.s
 fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.Mutex<Pass>, gates: Vec<std.sync.Mutex<Pass>>, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let dir = std.text.strip_suffix(path, if is_back_queue(path) { "/back.db" } else { "/events.db" }) ?? path
     // Also where the further destinations were taken out while it was halfway: what arrived must not go again.
-    let linked = j.contract.each.is_empty() && !is_back_queue(path) && (j.linked || !j.contract.then.is_empty())
-    let a = if linked { attempt_chain(j, path, desk, door, gates, stop) ?? return } else if j.contract.each.is_empty() { attempt(j, [], mut Looks { }, path, desk, door) } else { attempt_each(j, path, desk, door, stop) ?? return }
+    let bad = data_wrong(j.body) is .Some(_)
+    let linked = !bad && j.contract.each.is_empty() && !is_back_queue(path) && (j.linked || !j.contract.then.is_empty())
+    let a = if linked { attempt_chain(j, path, desk, door, gates, stop) ?? return } else if bad || j.contract.each.is_empty() { attempt(j, [], mut Looks { }, path, desk, door) } else { attempt_each(j, path, desk, door, stop) ?? return }
     let (next, got, log, tries) = (a.next, a.got.clone(), a.log.clone(), a.tries)
     let run = RunlogTry { why: a.why.clone(), took_ms: a.took_ms, version: j.version, asked: a.asked, busy: a.busy, whole: linked || !j.contract.each.is_empty(), linked, items: [i.clone() for i in a.items] }
     // Delivery is at least once: if this process dies between the answer and the note below, the event goes out again at the
@@ -1623,7 +1629,7 @@ fn serve_one(dir: str, stop: std.sync.Atomic<bool>) -> u8 needs { std.sys.Clock,
     // The destination is the person's own choice, and may well be on this computer.
     let net = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     let code: u8 = 1
-    provide { http.DnsLookup, http.ClientFetch(net), Intake(c.name, dir, folder, c.port) } {
+    provide { http.DnsLookup, http.ClientFetch(net), DataEnds(dir), Intake(c.name, dir, folder, c.port) } {
         scope {
             let t = fork { deliver(c, dir, c.port, stop) }
             let r = fork { deliver(c, dir, c.port, stop, true) }
