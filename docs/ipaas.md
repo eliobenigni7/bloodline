@@ -1,0 +1,68 @@
+# From one integration to an iPaaS
+
+The plan for covering what an integration platform does, and the seams that let several people build it at once. A row moves to **works** only when a demo in CI goes through it with real processes.
+
+## What stays true
+
+1. **A contract is data.** `contract.json` is all that a running process obeys: closed lists of operations, no code, no free expressions, no template language. A new ability is a new field with a default, so that every contract written so far means what it meant.
+2. **Easy first.** Whatever is added is proposed by `connect` with a usual answer, and is left out in silence when the apps have no use for it. Since the window shows the wizard's forms, a question asked through `Talk` is in the window too. Nobody has to edit JSON.
+3. **Nothing uncertain without a person**, no lost events, at least one delivery with the same `Idempotency-Key`, order within a record, personal data that doesn't pile up. The README's promises hold for the new parts too.
+4. **Secrets never enter the contract, a log, an error or an address.** They're in files beside it that only the owner can read.
+5. **No loops.** What Bloodline writes in an app never comes back as news from it.
+
+## What a platform does, and where Bloodline is
+
+| Ability | State | Part |
+|---|---|---|
+| Record to record, with rules, changes, retries, order, repeats recognised | works | |
+| Finding apps, proposing what to connect, mapping with an AI | works | |
+| The destination's news back in the source record | first wave | return |
+| Starting from a schedule, from polling an API, from a signed webhook | first wave | triggers |
+| Conditions, looking values up, one record into many, richer steps | first wave | logic |
+| Services without code at hand, from their OpenAPI description; OAuth 2, signed requests, more headers | first wave | services |
+| Run log, alerts, versions and rollback, export of metrics, running as a service or container | first wave | operations |
+| Chains over more than two apps | second wave | chains |
+| Files (CSV, JSON lines), SQL databases, mail | second wave | data |
+| The records that were there before, and lists in bulk | second wave | history |
+| People, roles, an audit trail, test and live environments | second wave | governance |
+| All of the above seen and handled in the city | second wave | city |
+
+Not planned: hosting it for others, and a catalogue of hand-made connectors. A service is reached through its own description instead.
+
+## The contract
+
+Each part owns the types below and adds them to `contract.blood` with these names. Fields may be added while building; what is here isn't renamed without telling the others, in the pull request.
+
+```
+Contract.back:   Option<Back>        return      Back { type, method, url, id: str = "", fields: Vec<Rule> }
+Contract.start:  Option<Start>       triggers    Start { by: "app" | "poll" | "webhook", every: str, url, items, key, since, sign }
+Contract.only:   Vec<Test>           logic       Test { value: str, is: str, arg: str }     all must hold
+Contract.lookup: Vec<Lookup>         logic       Lookup { name, url, take, missing: "stop" | "empty" }
+Contract.each:   str                 logic       the source list whose items become a record each
+End.headers:     Vec<str>            services    beside `auth`, with {key} where the secret goes
+End.login.kind:  str                 services    "" as today, or an OAuth 2 grant
+End.sign:        str                 services    how the request is signed
+Contract.tell:   Vec<Tell>           operations  who hears of a stopped event
+```
+
+**Return.** The destination app gets a sender as the source app has one, for changes only. It hands the changed record to the same port, at a path of its own. Bloodline knows which source record it became, since it keeps the id the destination gave, and changes that one at `back.url`, where `{@key}` is the source's key. The way back has a queue of its own, `back.db`, with the same functions as `events.db`.
+
+**Triggers** put events into `events.db` through `store`, as the listener does. Nothing after the queue knows where an event came from.
+
+**Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error.
+
+**Services** give the same `App` that reading code gives, so that matching, the wizard and `check` work on them unchanged.
+
+## Who touches what
+
+Names are global in the namespace, tests included, so new names start from the part's own words. New code goes into new files; what `engine.blood`, `wizard.blood`, `contract.blood` and `main.blood` get is the call.
+
+| Part | New files | Where it hooks in |
+|---|---|---|
+| return | `back*.blood`, `demo/test-back.mjs` | `later.blood`, `saves.blood`, `sender.blood`, `make.blood`, `engine.blood`: `serve`, `receive`, `deliver` |
+| triggers | `start*.blood`, `demo/test-start.mjs` | `engine.blood`: `serve`; the wizard's choice of the source |
+| logic | `logic*.blood`, `demo/test-logic.mjs` | `engine.blood`: `deliver_one`, `Step.apply`, `Step.problem` |
+| services | `openapi*.blood`, `oauth*.blood`, `demo/test-openapi.mjs` | `shape.blood`, `login.blood`, `engine.blood`: `send` |
+| operations | `runlog*.blood`, `alert*.blood`, `versions*.blood`, `demo/test-operations.mjs` | `engine.blood`: `settle`; `main.blood` |
+
+Each part is a branch from this one and a pull request into it. The README section of a part is written with it, and its row above is updated.
