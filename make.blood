@@ -179,7 +179,7 @@ fn is_expr(s: str) -> bool { is_path(s) && !s.contains("[") }
 fn plan(c: Contract, from: Side, to: Side, base: str, by: str) -> Draft needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let (a, b) = (from.settled(), to.settled())
     let as_is = Draft { contract: c.clone() }
-    let said = consult(Job { what: " for the exact steps", task: PLAN.clone(), schema: PLAN_SCHEMA.clone(), brief: plan_brief(a, b, c), without: "the contract keeps the rules' steps" }, a.root, b.root, by) ?? return as_is
+    let said = consult(Job { what: " for the exact steps", task: PLAN.clone(), schema: PLAN_SCHEMA.clone(), brief: plan_brief(a, b, c), without: "the contract keeps the rules' steps" }, both_apps(a.root, b.root), by) ?? return as_is
     let p = std.json.decode<Plan>(said) catch {
         std.json.Bad { .. } => {
             warn("unreadable answer; the contract keeps the rules' steps")

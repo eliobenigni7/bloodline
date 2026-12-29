@@ -37,6 +37,8 @@ struct State {
     /// The page that connects two apps, while it is on show, and whether a process is working for it.
     join: Join = shut()
     busy: bool = false
+    /// When it began to.
+    began: u64 = 0
     /// What `work.blood` is to do after this frame.
     deeds: Vec<Deed> = []
     /// The folders of the integrations, and the one that new ones go into.
@@ -82,7 +84,7 @@ fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
 }
 
 fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
-    if s.demo && m is .Approve { .. } | .ApproveAll { .. } | .SendAgain { .. } | .Connect | .OpenOne | .Do(_) {
+    if s.demo && m is .Approve { .. } | .ApproveAll { .. } | .SendAgain { .. } | .Connect | .Discover | .OpenOne | .Do(_) {
         s.notice = "Showcase is read-only."
         return
     }
@@ -170,7 +172,11 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
         .Approve { line, to } => s.todo.push(.Approve { line, to: move to })
         .ApproveAll { line } => s.todo.push(.ApproveAll { line })
         .SendAgain { line, key } => s.todo.push(.SendAgain { line, key: move key })
-        .Connect => s.page(Join {}, mut c)
+        .Connect => {
+            if s.busy { s.deeds.push(.Quiet) }
+            s.page(Join {}, mut c)
+        }
+        .Discover => s.deeds.push(.Discover)
         .OpenOne => s.page(Join { stage: .Open, title: "Open an integration" }, mut c)
         .TryOne { line } => if line < s.world.lines.len() { s.page(Join { stage: .Record, title: "Try a record", dir: s.world.lines[line].dir.clone() }, mut c) }
         .Leave => s.deeds.push(.Hang)
@@ -191,7 +197,7 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
         }
         .Tick { say } => if s.join.ticked.contains(say) { s.join.ticked = [t.clone() for t in s.join.ticked if t != say] } else { s.join.ticked.push(move say) }
         // With nothing typed, a value stays as it is, as at a terminal.
-        .Send => if !s.join.typed(BOX_ANSWER).is_empty() || s.join.form is .Some(f) && f.kind == "value" && !f.usual.is_empty() { s.deeds.push(.Say { text: s.join.typed(BOX_ANSWER) }) }
+        .Send => if !s.join.typed(BOX_ANSWER).is_empty() || s.join.form is .Some(f) && f.kind == "value" && !f.usual.is_empty() { s.deeds.push(.Say { text: s.join.meant() }) }
         .Asked => c.focus(s.join.first_stop())
         .Do(x) => s.deeds.push(move x)
     }
@@ -393,7 +399,12 @@ fn show(mut s: State, live: std.sync.Mutex<Vec<(str, bool)>>, exe: str) needs { 
         if !s.demo {
             let (news, asked) = s.work(mut hands)
             if asked { let _ = r.send(mut s, .Main, .Asked, { mut s, move m, mut c => on(mut s, move m, mut c) }) }
-            if news || asked { r.invalidate(.Main) }
+            // While it works the page shows for how long.
+            let secs = if s.busy { (now - s.began) / 1000000000 } else { 0u64 }
+            let beat = if s.busy && !s.reduced { (now - s.began) / 90000000 } else { 0u64 }
+            if news || asked || secs != s.join.secs || beat != s.join.beat { r.invalidate(.Main) }
+            s.join.secs = secs
+            s.join.beat = beat
             r.set_idle_wait_ms(if s.busy { 30 } else { LOOK_EVERY_NS / 1000000 })
         }
         if s.section is .Some(a) && a.closing && now >= a.opened + CLOSE_NS { s.section = .None }
@@ -431,12 +442,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
         return 2
     }
     let home = bloodline.home_folder()
-    if dirs.is_empty() && !demo { dirs = known(home) }
+    if dirs.is_empty() && !demo { dirs = bloodline.known(home) }
     let world = if demo { World { demo: true, ..showcase_world() } } else { open_world(dirs) }
     let city = City.new(world)
     let s = State { demo, reduced, world: move world, city: move city, dirs: move dirs, home }
     // With nothing to show there is one thing to do.
-    if !demo && s.world.lines.is_empty() { s.show_page(Join {}) }
+    if !demo { s.begin() }
     let live = std.sync.Mutex.new([(l.dir.clone(), false) for l in s.world.lines if !demo])
     let exe = std.sys.Process.self_path() ?? "bloodline-city"
     provide { ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks } {

@@ -7,7 +7,7 @@ pub const MARK: str = "\u{1e}"
 
 /// One question. `usual` is the `say` of the option to stress, or the text to begin with. `free` says what may also be typed.
 /// The kinds: `one` or `many` of the options; `text`; `secret`, which must not show; `value`, for where a value comes from; `rules`, to say
-/// yes to or to change one of; and `done`, which asks nothing: with the usual `start` the integration can run.
+/// yes to or to change one of, where `usual` is the name of the app they come from and `free` lists its values that go nowhere; `apps`, where those that are `near` are ticked and `usual` says how many at most; `ideas`, each a card; and `done`, which asks nothing: with the usual `start` the integration can run.
 @derive(std.Json, Eq)
 pub struct Form { kind: str, title: str, note: str = "", options: Vec<Pickable> = [], usual: str = "", free: str = "" }
 
@@ -29,10 +29,20 @@ fn text_form(title: str, usual: str = "", note: str = "") -> Form { Form { kind:
 /// Asks in the window or at the terminal, whichever there is.
 fn Talk.put(mut t: Talk, typed: str, f: Form) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     if !t.forms { return t.ask(typed)? }
-    let clean_form = Form { title: shown(f.title), note: shown(f.note), options: [Pickable { name: shown(o.name), note: shown(o.note), place: shown(o.place), ..o.clone() } for o in f.options], ..f.clone() }
+    let clean_form = Form { title: shown(f.title), note: shown(f.note), options: [Pickable { name: shown(o.name), note: lines_shown(o.note), place: shown(o.place), ..o.clone() } for o in f.options], ..f.clone() }
     std.sys.Stdio.write_out("$MARK${std.json.encode(clean_form)}\n")?
     t.answer()?
 }
+
+/// Something for the window to show, which isn't a question: `step`, which part has begun; `found`, one more app; `into`, the folder of the integration.
+fn Talk.mark(t: Talk, f: Form) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !t.forms { return }
+    let safe = Form { options: [Pickable { name: shown(o.name), note: lines_shown(o.note), place: shown(o.place), ..o.clone() } for o in f.options], ..f.clone() }
+    std.sys.Stdio.write_out("$MARK${std.json.encode(safe)}\n")?
+}
+
+/// A note may have more than one line.
+fn lines_shown(s: str) -> str { std.text.join([shown(l) for l in s.split("\n")], "\n") }
 
 /// What only a terminal needs, as the window has it in the question.
 fn Talk.list(t: Talk, s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { if !t.forms { say(s)? } }

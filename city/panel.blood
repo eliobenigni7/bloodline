@@ -541,16 +541,17 @@ fn draw_all(w: World, d: Desk, mut v: ui.View<Msg>) {
     v.col("head", ui.Box { gap: 18.0, pad: ui.Insets { left: SIDE, top: 16.0, right: SIDE, bottom: 20.0 } }) { mut v =>
         if w.lines.is_empty() {
             heading(mut v, "title", "No integrations", d.title)
-            v.text_box("make", "Connect two apps: new records of one then reach the other by themselves.", .Fill, .Hug, d.body)
+            v.text_box("make", "Let me find your apps and what connecting them could do for you, or connect two yourself.", .Fill, .Hug, d.body)
         } else {
             heading(mut v, "title", "01   STATUS", d.label)
             counts(mut v, d, ["Running", "Offline", "Attention"], [running, w.lines.len().to_i64() - running, waiting.len().to_i64()])
         }
         if !w.demo {
             v.row("do", ui.Box { gap: 12.0 }) { mut v =>
-                press(mut v, d, "connect", "Connect two apps", "", d.works, .Connect)
-                press(mut v, d, "open", "Open one", "an integration that is already there", d.act, .OpenOne)
+                press(mut v, d, "discover", if w.ideas > 0 { "See ${many(w.ideas.to_i64(), "idea", "ideas")}" } else { "Find connections" }, "what your apps could do together", d.works, .Discover)
+                press(mut v, d, "connect", "Connect two apps", "", d.act, .Connect)
             }
+            link(mut v, d, "open", "Open an integration from a folder", "", 0u8, .OpenOne)
         }
     }
     if !w.lines.is_empty() {

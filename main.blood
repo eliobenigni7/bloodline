@@ -7,7 +7,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio
 const DEFAULT_BASE: str = "http://127.0.0.1:8000"
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [AI]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [AI]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR RECORD.json\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP]\n       bloodline run DIR... | status DIR | retry DIR\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets an AI read both apps, which costs money: claude (your Claude Code), codex (your Codex) or api (Claude with a key of yours), each with :MODEL if you like. Without a name it is the one you chose last, or the first that is there")
+    std.sys.Stdio.eprintln("usage: bloodline discover [FOLDER...] [--agent [AI]] [--again]\n       bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [AI]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [AI]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR RECORD.json\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP]\n       bloodline run DIR... | status DIR | retry DIR\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets an AI read both apps, which costs money: claude (your Claude Code), codex (your Codex) or api (Claude with a key of yours), each with :MODEL if you like. Without a name it is the one you chose last, or the first that is there")
     2
 }
 
@@ -156,6 +156,14 @@ pub fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env
         } else if a.len() == 2 && a[0] == "types" {
             types(a[1])?
             0
+        } else if a.is_empty() && std.sys.Stdio.is_tty(0) || a.len() > 0 && a[0] == "discover" {
+            // Alone it's for somebody who has just got it.
+            let b = [x.clone() for x in a if x != "--again"]
+            if b.is_empty() { b.push("discover") }
+            let o = options(b, 1 + named_args(b), true) ?? return usage()
+            o.busy = busy_ports()
+            let dir = discover(b.slice(1, 1 + named_args(b)), a.contains("--again"), o)?
+            if dir.is_empty() { 0 } else { serve(dir) }
         } else if a.len() >= 3 && a[0] == "connect" && named_args(a) <= 3 {
             let o = options(a, 1 + named_args(a), true) ?? return usage()
             o.busy = busy_ports()

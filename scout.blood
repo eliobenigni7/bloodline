@@ -99,7 +99,7 @@ fn scout_brief(from: str, a: App, to: str, b: App, wish: str) -> str {
 fn scout(from: str, mut a: App, to: str, mut b: App, wish: str, by: str) -> Option<Offer> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let one = std.sys.Fs.resolve(from) ?? from.clone()
     let two = std.sys.Fs.resolve(to) ?? to.clone()
-    let said = consult(Job { what: " what goes where", task: SCOUT.clone(), schema: SCOUT_SCHEMA.replace("%TYPE%", SCOUT_TYPE), brief: scout_brief(one, a, two, b, wish), without: "going on without a proposal" }, one, two, by) ?? return .None
+    let said = consult(Job { what: " what goes where", task: SCOUT.clone(), schema: SCOUT_SCHEMA.replace("%TYPE%", SCOUT_TYPE), brief: scout_brief(one, a, two, b, wish), without: "going on without a proposal" }, both_apps(one, two), by) ?? return .None
     let s = std.json.decode<Scouted>(said) catch {
         std.json.Bad { .. } => {
             warn("unreadable answer; going on without a proposal")
@@ -118,19 +118,16 @@ fn scout(from: str, mut a: App, to: str, mut b: App, wish: str, by: str) -> Opti
         warn("it proposed ${clean(if record.is_empty() { s.from.name } else { s.to.name }, 80)}, which the code doesn't show; going on without a proposal")
         return .None
     }
-    let way = Way { method: std.text.upper(s.route.method), path: s.route.path.clone() }
+    let way = said_way(s.route)
     let at = cite(two, Evidence { side: "to", file: s.route.file.clone(), line: s.route.line, quote: s.route.quote.clone() })
     let place = if at is .Some(c) { "${c.file}:${c.line}" } else { "" }
-    if !(way.method is "POST" | "PUT" | "PATCH") || !way.path.starts_with("/") || !is_route(way.path.replace("{", "").replace("}", "")) { way = Way { method: "", path: "" } }
     .Some(Offer { from: record, to: body, way, place, why, found })
 }
 
 /// How the app calls the type that the AI means, or nothing. One that the reader doesn't know goes into `found`.
 fn known_type(mut app: App, root: str, s: SeenType, takes: bool, mut found: SeenType) -> str needs { std.sys.Fs } {
-    let spec = "${s.file}:${s.name}"
-    if app.find(s.name, s.file) is .Some(k) && app.decls[k].file == s.file || app.mutation(spec) is .Some(_) {
-        if !(if takes { taken(app, spec) } else { leaves(app, spec) }).is_empty() { return spec }
-    }
+    let spec = as_read(app, s, takes)
+    if !spec.is_empty() { return spec }
     if s.fields.is_empty() { return "" }
     // A name that nothing in the app has.
     let name = word_of(s.name)

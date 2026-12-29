@@ -1,0 +1,69 @@
+namespace bloodline
+
+/// A computer with two apps that can be read, one of them only a folder of scripts, and much that isn't one.
+fn small_computer() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in ["/me/work/shop/src", "/me/work/shop/packages/inner", "/me/work/depot", "/me/work/node_modules/lib", "/me/Library/thing", "/me/.cache/tool", "/me/empty", "/me/Bloodline/ai"] { std.sys.Fs.make_dir_all(d)? }
+    std.sys.write_text("/me/package.json", "{}")?
+    std.sys.write_text("/me/work/shop/package.json", "{\"name\":\"shop\",\"description\":\"Sells coffee to people online\",\"dependencies\":{\"express\":\"5\"}}")?
+    std.sys.write_text("/me/work/shop/packages/inner/package.json", "{}")?
+    std.sys.write_text("/me/work/shop/src/sales.ts", SHOP_TS)?
+    std.sys.write_text("/me/work/depot/main.py", DEPOT_PY)?
+    std.sys.write_text("/me/work/depot/README.md", "# depot\n\n![x](y.png)\n\nThe **stock** of the [Rossi](https://example.com) firm,\nkept in one place.\n\nMore.\n")?
+    for p in ["/me/work/node_modules/lib", "/me/Library/thing", "/me/.cache/tool", "/me/empty", "/me/Bloodline/ai"] { std.sys.write_text("$p/package.json", "{}")? }
+}
+
+test "the apps are found, and nothing inside them, beside them or of the system" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/me")
+        small_computer()?
+        let (found, all) = app_folders(["/me"], "/me/Bloodline")
+        assert all && found == ["/me/empty", "/me/work/shop", "/me/work/depot"]
+        // One that somebody names is an app even if it's all there is.
+        assert app_folders(["/me/work/shop"], "/me/Bloodline").0 == ["/me/work/shop"]
+    }
+}
+
+test "an app is told in a person's words" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/me")
+        small_computer()?
+        let (shop, _a) = look_at("/me/work/shop", "shop")?
+        assert shop.about == "Sells coffee to people online" && shop.made_of == "TypeScript, Express" && !shop.records.is_empty()
+        let (depot, _b) = look_at("/me/work/depot", "depot")?
+        assert depot.about == "The stock of the Rossi firm, kept in one place." && depot.takes && depot.endpoints > 0
+        let c = shop.card("1", true)
+        assert c.place == "~/work/shop" && c.note.contains("TypeScript, Express")
+    }
+}
+
+test "names tell the apps apart" {
+    let known: Vec<Known> = [Known { root: "/a/shop", name: "shop" }]
+    assert name_for("/b/shop", known) == "b-shop" && name_for("/b/till", known) == "till"
+    assert name_for("/crm/backend", known) == "crm-backend" && name_for("/my apps/due e tre", known) == "due-e-tre"
+}
+
+test "an idea counts only if the code shows it, and is gone once it's taken" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/me")
+        small_computer()?
+        let a = look_at("/me/work/shop", "shop")?
+        let b = look_at("/me/work/depot", "depot")?
+        let from = SeenType { name: "Sale", file: "src/sales.ts", line: 1, quote: "" }
+        let nothing = SeenType { name: "Nope", file: "main.py", line: 1, quote: "nothing like this" }
+        let way = SeenRoute { method: "post", path: "/x/{id}", file: "main.py", line: 1, quote: "nothing like this" }
+        assert idea_of(Thought { title: "t", why: "w", from: nothing.clone(), to: from.clone(), route: way.clone() }, a, b) is .None
+        assert idea_of(Thought { title: "t", why: "w", from: from.clone(), to: nothing.clone(), route: way.clone() }, a, b) is .None
+        let body = candidates(b.1, false, "")[0].spec.clone()
+        let to = SeenType { name: type_name(body), file: body[0..body.len() - type_name(body).len() - 1].clone(), line: 1, quote: "" }
+        let seen = idea_of(Thought { title: "t", why: "w", from: from.clone(), to: to.clone(), route: way.clone() }, a, b)
+        assert seen is .Some(_)
+        let i = seen ?? Idea { title: "", why: "", from: "", to: "" }
+        assert i.body == body && i.method == "POST" && i.path == "/x/{id}" && i.place.is_empty()
+        assert offer_of(i) is .Some(_)
+
+        keep_discovery("/me/Bloodline", Discovery { apps: [a.0.clone(), b.0.clone()], ideas: [i.clone(), Idea { from: "/me/gone", ..i.clone() }] })?
+        assert ideas_left("/me/Bloodline") == [i.clone()]
+        let brief = ideas_brief([a, b], "", [("/me/work/shop", "x:Sale", "/me/work/depot", "y:In")])
+        assert brief.contains("shop x:Sale to depot y:In") && brief.contains("They leave it to you.") && brief.contains("# App depot")
+    }
+}

@@ -267,7 +267,7 @@ fn value_form(p: Pair, old: Rule, to: Leaf, near: Vec<str>, unsure: bool) -> For
 fn about_leaf(l: Leaf) -> str { "${clean(kind_of(l), 80)}${if l.doc.is_empty() { "" } else { "  ${clean(l.doc, 160)}" }}" }
 
 /// Asks where one value comes from. Enter leaves the rule as it is. With `unsure` it's only a guess, that doesn't stay by itself.
-fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>, unsure: bool = false) -> Rule needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>, unsure: bool = false, which: str = "") -> Rule needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let to = p.to_leaf(old)
     let near: Vec<str> = []
     for l in p.links { if l.to == old.to { for g in l.guesses { if near.len() < 4 { near.push(g.from.clone()) } } } }
@@ -279,6 +279,7 @@ fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>, unsure: bool =
     if !t.forms && (!to.doc.is_empty() || !to.example.is_empty()) { say("  ${clean(to.doc, 200)}${if to.example.is_empty() { "" } else { "${if to.doc.is_empty() { "" } else { ", " }}such as ${clean(to.example, 60)}" }}")? }
     for i in 0..near.len() { t.list("    ${i + 1}  ${near[i]}")? }
     let form = if t.forms { value_form(p, old, to, near, unsure) } else { Form { kind: "", title: "" } }
+    form.note = "${form.note}$which"
     loop {
         let said = t.put("  >", form)?
         if said.is_empty() { return old.clone() }
@@ -303,7 +304,7 @@ fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>, unsure: bool =
             say("  ${done.to}  <-  ${done.plainly()}")?
             return done
         } catch {
-            NotNow { why } => say("  $why")?
+            NotNow { why } => if t.forms { say("? ${why.replace(": ? lists them all", " in ${p.from.name()}. If it should be that text every time, press Always").replace("there's no", "There's no")}.")? } else { say("  $why")? }
             _ => ?
         }
     }
@@ -381,15 +382,23 @@ fn help() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 /// What a value gets, on one line.
 fn rule_line(r: Rule, p: Pair, by_agent: bool) -> str {
-    if r.status == "empty" { return "${if r.required { "MISSING" } else { "left out" }}${if r.why.is_empty() { "" } else { "  (${clean(r.why, 120)})" }}" }
-    "${r.plainly()}${if by_agent && r.status == "confirm" { "  (${clean(r.why, 160)})" } else { "" }}${if may_stop(r, p.from.leaves) { "  (when it's empty, nothing is sent: see a or =text)" } else { "" }}"
+    let why = rule_reason(r, by_agent)
+    if r.status == "empty" { return "${if r.required { "MISSING" } else { "left out" }}${if why.is_empty() { "" } else { "  ($why)" }}" }
+    "${r.plainly()}${if why.is_empty() { "" } else { "  ($why)" }}${if may_stop(r, p.from.leaves) { "  (when it's empty, nothing is sent: see a or =text)" } else { "" }}"
 }
+
+/// The same in two parts, for a window.
+fn rule_words(r: Rule, p: Pair) -> str { if r.status == "empty" { if r.required { "Missing" } else { "Left out" } } else { "${r.plainly()}${if may_stop(r, p.from.leaves) { ". When it's empty, nothing is sent" } else { "" }}" } }
+
+fn rule_reason(r: Rule, by_agent: bool) -> str { if r.why.contains("related: ") || r.why.contains("only in source: ") { "guessed from the names, so look at it" } else if r.status == "empty" { clean(r.why, 120) } else if by_agent && r.status == "confirm" { clean(r.why, 160) } else { "" } }
 
 /// The rules after the questions: first what is required and open, then everything on one page to say yes to. Without a `dir` nothing is
 /// written down on the way.
 fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, when: str = "") needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
-    let told = false
+    let told: u64 = 0
     let astray = strays(c.fields)
+    let open: u64 = 0
+    for r in c.fields { if r.required && r.status != "ok" && (r.status == "empty" || !works(r) || astray.contains(r.to) || !by_agent && is_weak(r)) { open += 1 } }
     for i in 0..c.fields.len() {
         let r = c.fields[i].clone()
         if r.status == "ok" { continue }
@@ -403,13 +412,13 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, w
             if !by_agent { c.fields[i] = Rule { status: "confirm", ..t.cents(t.cases(r, p.to_leaf(r), p.from.leaves)?, p)? } }
             continue
         }
-        if !told {
-            told = true
+        told += 1
+        if told == 1 {
             say("")?
             say("${p.to.name()} requires some values that I can't be sure of.")?
             if !t.forms { help()? }
         }
-        let a = t.value(p, r, c.fields, true)?
+        let a = t.value(p, r, c.fields, true, if open > 1 { "  ·  $told of $open" } else { "" })?
         c.fields[i] = if a == r { Rule { status: "empty", from: [], steps: [], why: if r.from.is_empty() { r.why.clone() } else { "perhaps ${r.plainly()}" }, ..r.clone() } } else { a }
         // Each answer is kept, so that nobody has to give it twice.
         if !dir.is_empty() { write_contract(dir, c)? }
@@ -420,25 +429,25 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, w
     for r in c.fields { wide = std.num.min(std.num.max(wide, r.to.len()), 40) }
     for i in 0..c.fields.len() { t.list("${if i < 9 { "  " } else { " " }}${i + 1}  ${c.fields[i].to}${" ".repeat(wide - std.num.min(c.fields[i].to.len(), wide))}  ${rule_line(c.fields[i], p, by_agent)}")? }
     let idle = [l.path.clone() for l in p.from.leaves if !c.fields.any({ r => r.from.contains(l.path) })]
-    if !idle.is_empty() { say("Not sent: ${clean(std.text.join(idle, ", "), 600)}")? }
+    if !idle.is_empty() { t.list("Not sent: ${clean(std.text.join(idle, ", "), 600)}")? }
     let warned = false
     loop {
         let form = Form { kind: "", title: "" }
         if t.forms {
-            form = Form { kind: "rules", title: "What ${p.to.name()} will get$when", options: [Pickable { say: "${i + 1}", name: c.fields[i].to.clone(), note: rule_line(c.fields[i], p, by_agent), near: c.fields[i].status != "empty", alert: c.fields[i].required && c.fields[i].status == "empty" } for i in 0..c.fields.len()] }
+            form = Form { kind: "rules", title: "What ${p.to.name()} will get$when", usual: p.from.name(), free: clean(std.text.join(idle, ", "), 2000), options: [Pickable { say: "${i + 1}", name: c.fields[i].to.clone(), note: rule_words(c.fields[i], p), place: rule_reason(c.fields[i], by_agent), near: c.fields[i].status != "empty", alert: c.fields[i].required && c.fields[i].status == "empty" } for i in 0..c.fields.len()] }
         }
         let said = t.put("Enter if it's right, or the number of a line to change >", form)?
         if said.is_empty() {
             let open = [r.to.clone() for r in c.fields if r.required && r.status == "empty"]
             if warned || open.is_empty() { break }
             warned = true
-            say("  Nothing can be sent without ${std.text.join(open, ", ")}: ${if t.forms { "choose it, or go on to leave it for later" } else { "give its number, or Enter again to leave it for later" }}")?
+            say("${if t.forms { "?" } else { " " }} Nothing can be sent without ${std.text.join(open, ", ")}: ${if t.forms { "choose it, or go on to leave it for later" } else { "give its number, or Enter again to leave it for later" }}")?
             continue
         }
         let k = std.num.parse_u64(said) ?? 0
         if k == 0 || k > c.fields.len() { continue }
-        if !told {
-            told = true
+        if told == 0 {
+            told = 1
             if !t.forms { help()? }
         }
         c.fields[k - 1] = t.value(p, c.fields[k - 1], c.fields)?
@@ -502,7 +511,7 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
         let likely = base_of(c.to.app, app)
         let said = t.put("Where does $name answer? Enter for $likely >", text_form("Where does $name answer?", likely, "Its address, without a path."))?
         let u = if said.is_empty() { likely } else if said.ends_with("/") { said[0..said.len() - 1].clone() } else { said }
-        if is_base(u) { at = u } else { say("  a full address, such as https://warehouse.example.com")? }
+        if is_base(u) && u.split("://").len() == 2 { at = u } else { say(if t.forms { "? That isn't one address: write it like https://warehouse.example.com" } else { "  a full address, such as https://warehouse.example.com" })? }
     }
     c.to.method = way.method.clone()
     c.to.url = "$at${way.path}"
@@ -752,8 +761,8 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
 }
 
 /// What the AI proposes to connect, if the person says yes to it. The types that only it could read are then part of the apps.
-fn Talk.offered(mut t: Talk, from: (str, str), mut a: App, to: (str, str), mut b: App, by: str) -> Option<Offer> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Gone } {
-    let wish = t.put("What should happen, in your own words? Enter to let it propose something >", text_form("What should happen?", "", "In your own words, such as: when an order is paid, the warehouse should ship it. Leave it empty and it proposes something."))?
+fn Talk.offered(mut t: Talk, from: (str, str), mut a: App, to: (str, str), mut b: App, by: str, given: str) -> Option<Offer> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let wish = if !given.is_empty() { given.clone() } else { t.put("What should happen, in your own words? Enter to let it propose something >", text_form("What should happen?", "", "In your own words, such as: when an order is paid, the warehouse should ship it. Leave it empty and it proposes something."))? }
     say("It reads both apps now. That usually takes a minute or two.")?
     let o = scout(from.0, mut a, to.0, mut b, wish, by) ?? return .None
     say("")?
@@ -768,13 +777,18 @@ fn Talk.offered(mut t: Talk, from: (str, str), mut a: App, to: (str, str), mut b
 
 /// Tells the window that nothing is left to ask. It starts the integration itself.
 fn Talk.over(t: Talk, dir: str, ready: bool) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if ready { t.mark(step_form("start"))? }
     if t.forms { std.sys.Stdio.write_out("$MARK${std.json.encode(Form { kind: "done", title: dir.clone(), usual: if ready { "start" } else { "" } })}\n")? }
     ""
 }
 
 /// Goes through all of it. Gives back the folder of the integration to run, or nothing when it isn't to be run now.
 fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
-    let t = Talk { forms: o.forms }
+    guided_from(Talk { forms: o.forms }, apps, folder, o, .None, "")?
+}
+
+/// The same after something was said already: `offer` is what the person took, or else `wish` says it in words.
+fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move offer: Option<Offer>, wish: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let (from_root, to_root) = apps.clone()
     let base = o.base.clone()
     let source = short_name(std.sys.Fs.resolve(from_root) ?? from_root)
@@ -783,8 +797,7 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
     let from_app = read_end(dir, from_root, false)?
     let to_app = read_end(dir, to_root, true)?
     try {
-        let by = if o.model.is_empty() { "" } else { some_helper(o.model) }
-        let offer: Option<Offer> = .None
+        let by = if o.model.is_empty() || o.model == NO_HELPER { "" } else { some_helper(o.model) }
         let spot: Option<Emit> = .None
         let again = std.sys.Fs.exists("$dir/contract.json")?
         let from = Side { root: from_root.clone(), spec: "", place: "", leaves: [] }
@@ -796,8 +809,10 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
             from = side_of(from_app, from_root, c.from.type)
             to = goal_of(to_app, to_root, c.to.type)
         } else {
-            if by.is_empty() { by = t.helper()? }
-            if !by.is_empty() { offer = t.offered((from_root.clone(), source.clone()), mut from_app, (to_root.clone(), target.clone()), mut to_app, by)?
+            t.mark(step_form("ideas"))?
+            if offer is .Some(x) { say("${type_name(x.from)} of $source becomes ${type_name(x.to)} of $target.")? } else {
+                if by.is_empty() && o.model != NO_HELPER { by = t.helper()? }
+                if !by.is_empty() { offer = t.offered((from_root.clone(), source.clone()), mut from_app, (to_root.clone(), target.clone()), mut to_app, by, wish)? }
                 if offer is .None {
                     // Without what only the AI read, which nothing would keep.
                     from_app = read_app(from_root)?
@@ -829,6 +844,7 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
                 way = x.way.clone()
                 t.fill_holes(mut way)?
             }
+            t.mark(step_form("values"))?
             let d = drafted(p.from, p.to, way, dir, if base.is_empty() { DEFAULT_BASE } else { base }, by)
             // The two apps' own ports are taken too, also while they are off.
             let busy = o.busy.clone()
@@ -852,12 +868,15 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
             let _ = renew_senders(dir, "", t.forms)?
             return t.over(dir, false)?
         }
+        t.mark(step_form("values"))?
         if c.fields.any({ r => r.status == "confirm" || r.required && r.status != "ok" }) { t.rules(dir, mut c, p, !by.is_empty())? }
+        t.mark(step_form("address"))?
         if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? }
         t.changes(dir, mut c, to_app, p.from)?
         // The answers decide what the source app sends.
         let own = sender(is_py(p.from.place), c)
         std.sys.write_text("$dir/${own.0}", own.1)?
+        t.mark(step_form("code"))?
         let ready = t.install(c, from_app, to_app, p.from, spot)?
         say("")?
         let wrong = problems(c)
@@ -876,7 +895,7 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
         if t.yes("Start it now?", true)? { dir } else { "" }
     } catch {
         Gone { } => {
-            if std.sys.Fs.exists("$dir/contract.json")? { say("Stopped. What you said is kept: the same command goes on from here.")? }
+            if std.sys.Fs.exists("$dir/contract.json")? { say("Stopped. What you said is kept. To go on from here: bloodline connect $from_root $to_root $dir")? }
             ""
         }
         _ => ?

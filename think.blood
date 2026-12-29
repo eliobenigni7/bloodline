@@ -15,7 +15,7 @@ const MOST_FOUND: u64 = 120
 const MOST_NAMES: u64 = 400
 const MOST_TEXT: u64 = 60000
 
-const TOOLS: str = r#"[{"name":"read_file","description":"Reads part of a file, with the number of each line before it. At most 600 lines at a time.","input_schema":{"type":"object","additionalProperties":false,"required":["app","file"],"properties":{"app":{"type":"string","enum":["from","to"],"description":"Which of the two apps."},"file":{"type":"string","description":"Relative to the folder of that app."},"line":{"type":"integer","description":"The first line to read, 1 unless given."}}}},{"name":"search","description":"Finds the lines that have a text in the source files of an app, as file:line: text. Capitals count as small letters. It isn't a regular expression, but | separates several texts of which one is enough.","input_schema":{"type":"object","additionalProperties":false,"required":["app","text"],"properties":{"app":{"type":"string","enum":["from","to"]},"text":{"type":"string"},"under":{"type":"string","description":"Only in files whose name starts with this, such as src/api/."}}}},{"name":"list_files","description":"Lists the source files of an app.","input_schema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":{"type":"string","enum":["from","to"]},"under":{"type":"string","description":"Only those whose name starts with this."}}}}]"#
+const TOOLS: str = r#"[{"name":"read_file","description":"Reads part of a file, with the number of each line before it. At most 600 lines at a time.","input_schema":{"type":"object","additionalProperties":false,"required":["app","file"],"properties":{"app":{"type":"string","enum":[%APPS%],"description":"Which of the two apps."},"file":{"type":"string","description":"Relative to the folder of that app."},"line":{"type":"integer","description":"The first line to read, 1 unless given."}}}},{"name":"search","description":"Finds the lines that have a text in the source files of an app, as file:line: text. Capitals count as small letters. It isn't a regular expression, but | separates several texts of which one is enough.","input_schema":{"type":"object","additionalProperties":false,"required":["app","text"],"properties":{"app":{"type":"string","enum":[%APPS%]},"text":{"type":"string"},"under":{"type":"string","description":"Only in files whose name starts with this, such as src/api/."}}}},{"name":"list_files","description":"Lists the source files of an app.","input_schema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":{"type":"string","enum":[%APPS%]},"under":{"type":"string","description":"Only those whose name starts with this."}}}}]"#
 
 @derive(std.Json, Copy)
 struct Spent { input_tokens: u64 = 0, output_tokens: u64 = 0, cache_creation_input_tokens: Option<u64> = .None, cache_read_input_tokens: Option<u64> = .None }
@@ -81,7 +81,7 @@ fn why_not(status: u16, body: str) -> str {
     }
 }
 
-/// `think --key MODEL`: whether the key is taken, which costs nothing. `think FOLDER MODEL FROM TO`: the job in that folder.
+/// `think --key MODEL`: whether the key is taken, which costs nothing. `think FOLDER MODEL NAME=APP..`: the job in that folder, about these apps.
 fn think(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let key = claude_key()
     if a.len() == 2 && a[0] == "--key" {
@@ -93,11 +93,12 @@ fn think(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std
             return 1
         } }
     }
-    if a.len() != 4 { return usage() }
+    let apps = [(x.split("=")[0].clone(), x[x.split("=")[0].len() + 1..x.len()].clone()) for x in a.slice(std.num.min(2, a.len()), a.len()) if x.contains("=")]
+    if a.len() < 4 || apps.len() + 2 != a.len() { return usage() }
     let spent = 0.0
     let end = try {
         if key.is_empty() { fail Stopped { why: "there is no key: choose Claude in the window, or set ANTHROPIC_API_KEY" } }
-        work(a[0], a[1], (a[2].clone(), a[3].clone()), key, mut spent)?
+        work(a[0], a[1], apps, key, mut spent)?
     }
     let cost = std.text.fmt_f64_fixed(spent, 4)
     let line = match end {
@@ -110,13 +111,14 @@ fn think(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std
 }
 
 /// Asks, does what it wants looked up, and asks again until it answers.
-fn work(dir: str, model: str, roots: (str, str), key: str, mut spent: f64) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+fn work(dir: str, model: str, apps: Vec<(str, str)>, key: str, mut spent: f64) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
     let url = "${claude_url()?}/v1/messages"
     let texts: Vec<str> = []
     for f in ["task.md", "schema.json", "brief.md"] { texts.push(std.sys.Fs.read_text("$dir/$f") catch { _e => fail Stopped { why: "the brief can't be read" } }) }
-    let files = (source_files(roots.0), source_files(roots.1))
+    let files = [source_files(x.1) for x in apps]
+    let names = std.text.join([std.json.encode(x.0) for x in apps], ",")
     let budget = std.num.parse_f64(BUDGET_USD) ?? 1.0
-    let system = "${texts[0]}\nYou have no brief.md to open: it is the first message. You read the apps with read_file, search and list_files, where `from` and `to` name the two of them. Ask for several things at once whenever you can."
+    let system = "${texts[0]}\nYou have no brief.md to open: it is the first message. You read the apps with read_file, search and list_files, where `app` is one of $names. Ask for several things at once whenever you can."
     // What was said is only ever added to, word for word, so that the service still has it at hand.
     let talk: Vec<str> = ["{\"role\":\"user\",\"content\":${std.json.encode(texts[2])}}"]
     let last = 0.0
@@ -125,7 +127,7 @@ fn work(dir: str, model: str, roots: (str, str), key: str, mut spent: f64) -> st
         let left = budget - spent - last
         let room = if left > 0.0 { (left * 1000000.0 / price(model).1).to_u64() } else { 0 }
         if room < FEWEST_OUT { fail Stopped { why: "it reached the limit of $BUDGET_USD USD" } }
-        let body = "{\"model\":${std.json.encode(model)},\"max_tokens\":${std.num.min(room, MOST_OUT)},\"cache_control\":{\"type\":\"ephemeral\"},\"fallbacks\":\"default\",\"output_config\":{\"effort\":\"medium\",\"format\":{\"type\":\"json_schema\",\"schema\":${texts[1]}}},\"system\":${std.json.encode(system)},\"tools\":$TOOLS,\"messages\":[${std.text.join(talk, ",")}]}"
+        let body = "{\"model\":${std.json.encode(model)},\"max_tokens\":${std.num.min(room, MOST_OUT)},\"cache_control\":{\"type\":\"ephemeral\"},\"fallbacks\":\"default\",\"output_config\":{\"effort\":\"medium\",\"format\":{\"type\":\"json_schema\",\"schema\":${texts[1]}}},\"system\":${std.json.encode(system)},\"tools\":${TOOLS.replace("%APPS%", names)},\"messages\":[${std.text.join(talk, ",")}]}"
         let said = answer_to(url, key, body)?
         let t = std.json.decode<Turn>(said) catch { std.json.Bad { .. } => fail Stopped { why: "Claude's answer can't be read" } }
         let cost = t.usage.usd(model)
@@ -152,7 +154,7 @@ fn work(dir: str, model: str, roots: (str, str), key: str, mut spent: f64) -> st
         for b in t.content {
             if b.type != "tool_use" { continue }
             let w = b.input ?? Wanted { }
-            let (text, good) = look_up(b.name, w, if w.app == "to" { roots.1 } else { roots.0 }, if w.app == "to" { files.1 } else { files.0 })
+            let (text, good) = if apps.find_index({ x => x.0 == w.app }) is .Some(k) { look_up(b.name, w, apps[k].1, files[k]) } else { ("app must be one of $names", false) }
             back.push("{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(b.id)},\"is_error\":${!good},\"content\":${std.json.encode(text)}}")
         }
         if back.is_empty() { fail Stopped { why: "Claude's answer can't be read" } }
@@ -207,7 +209,6 @@ fn is_source(name: str) -> bool {
 
 /// What a tool gives back, and whether that is what was asked. Only files on the list are opened.
 fn look_up(tool: str, w: Wanted, root: str, files: Vec<str>) -> (str, bool) needs { std.sys.Fs, std.sys.Stdio } {
-    if !(w.app is "from" | "to") { return ("app must be from or to", false) }
     let some = [f.clone() for f in files if f.starts_with(w.under)]
     match tool {
         "list_files" => {

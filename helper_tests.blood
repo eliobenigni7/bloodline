@@ -73,7 +73,7 @@ test "what an AI looks up stays inside the two apps and out of hidden files" {
         assert look_up("search", Wanted { text: "nothing| two ", ..w.clone() }, "/shop", files) == ("src/a.ts:2: Two words\n", true)
         assert look_up("read_file", Wanted { file: "src/a.ts", line: 3, ..w.clone() }, "/shop", files) == ("3\tthree\n", true)
         for bad in [".env", "../other.ts", "/other.ts", "node_modules/x/a.ts", ""] { assert !look_up("read_file", Wanted { file: bad.clone(), ..w.clone() }, "/shop", files).1 }
-        assert !look_up("write_file", w, "/shop", files).1 && !look_up("list_files", Wanted { }, "/shop", files).1
+        assert !look_up("write_file", w, "/shop", files).1
     }
 }
 

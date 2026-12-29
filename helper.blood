@@ -10,6 +10,8 @@ const DEFAULT_CLAUDE: str = "sonnet"
 const DEFAULT_API: str = "claude-opus-5-6"
 /// `--agent` alone: the one chosen the last time, or else the first that is there.
 pub const ANY_HELPER: str = "any"
+/// The person said no to all of them, and isn't asked again.
+const NO_HELPER: str = "none"
 
 /// What the agent is asked, the form of its answer, and what holds `without` one. `what` ends the line that says so.
 struct Job { what: str, task: str, schema: str, brief: str, without: str }
@@ -114,16 +116,21 @@ fn not_ready(way: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 }
 
 /// The command for `job`, whose files are in `cwd`. Nothing here is free for the apps to change, and for the person only the model is.
-fn command(job: Job, apps: (str, str), by: str, cwd: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn command(job: Job, apps: Vec<(str, str)>, by: str, cwd: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let (way, model) = helper_of(by)
-    let (from, to) = apps.clone()
     let c = std.sys.command(way)
     c.args = match way {
-        "claude" => ["-p", job.task.clone(), "--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob", "--disable-slash-commands", "--no-session-persistence",
-            "--model", model, "--max-budget-usd", BUDGET_USD.clone(), "--output-format", "json", "--json-schema", job.schema.clone(), "--add-dir", from.clone(), to.clone()]
+        "claude" => {
+            let args: Vec<str> = ["-p", job.task.clone(), "--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob", "--disable-slash-commands", "--no-session-persistence",
+            "--model", model, "--max-budget-usd", BUDGET_USD.clone(), "--output-format", "json", "--json-schema", job.schema.clone(), "--add-dir"]
+            for a in apps { args.push(a.1.clone()) }
+            args
+        }
         "codex" => {
             // It can read these folders and what a program needs to run, change nothing and reach no network. Its settings and rules stay out.
-            let folders = [cwd.clone(), from.clone(), to.clone(), codex_folder(std.sys.Fs.resolve(program("codex")) ?? "codex")]
+            let folders = [a.1.clone() for a in apps]
+            folders.push(cwd.clone())
+            folders.push(codex_folder(std.sys.Fs.resolve(program("codex")) ?? "codex"))
             let reads = "{\":minimal\"=\"read\"${std.text.join([",${std.json.encode(f)}=\"read\"" for f in folders if f.contains("/") || f.contains("\\")], "")}}"
             let args: Vec<str> = ["exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--web-search", "disabled", "--no-subagents", "--output-schema", "$cwd/schema.json", "-o", "$cwd/answer.json", "-C", cwd.clone()
                 "-c", "default_permissions=\"bloodline\"", "-c", "permissions.bloodline.filesystem=$reads", "-c", "permissions.bloodline.network={enabled=false}", "-c", "shell_environment_policy.inherit=\"core\""]
@@ -138,7 +145,9 @@ fn command(job: Job, apps: (str, str), by: str, cwd: str) -> std.sys.Command nee
             // This program itself, in a process of its own like the others.
             c.program = std.sys.Process.self_path()?
             c.stderr = .Inherit
-            ["--helper", "think", cwd.clone(), model, from.clone(), to.clone()]
+            let args: Vec<str> = ["--helper", "think", cwd.clone(), model]
+            for a in apps { args.push("${a.0}=${a.1}") }
+            args
         }
     }
     c.cwd = cwd.clone()
@@ -153,9 +162,9 @@ fn codex_folder(program: str) -> str {
     p[0..i + 8].clone()
 }
 
-/// Asks the helper, in a folder of its own that holds the brief and is gone afterwards. Gives back the JSON of the answer; whatever goes
+/// Asks the helper, which may read `apps`, each with the name that it goes by, in a folder of its own that holds the brief and is gone afterwards. Gives back the JSON of the answer; whatever goes
 /// wrong is said, and then there is none.
-fn consult(job: Job, from: str, to: str, by: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn consult(job: Job, apps: Vec<(str, str)>, by: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let label = helper_label(by)
     warn("asking $label${job.what}")
     try {
@@ -164,7 +173,7 @@ fn consult(job: Job, from: str, to: str, by: str) -> Option<str> needs { std.sys
             // The full name of the folder: a fence goes by that.
             let cwd = std.sys.Fs.resolve(dir.path())?
             for f in [("brief.md", job.brief.clone()), ("task.md", job.task.clone()), ("schema.json", job.schema.clone())] { std.sys.write_text("$cwd/${f.0}", f.1)? }
-            let o = std.sys.Process.run_status(command(job, (from.clone(), to.clone()), by, cwd)?)?
+            let o = std.sys.Process.run_status(command(job, apps, by, cwd)?)?
             let said = if helper_of(by).0 == "codex" { std.sys.Fs.read_text("$cwd/answer.json") ?? "" } else { "" }
             (o, said)
         }
@@ -216,21 +225,23 @@ fn codex_said(out: str) -> (u64, str) {
 }
 
 /// Asks which AI should help, if any. At a terminal only when there is one to choose.
-fn Talk.helper(mut t: Talk) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+fn Talk.helper(mut t: Talk, eager: bool = false) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let there = [w.clone() for w in ["claude", "codex"] if is_there(w)]
     if !t.forms && there.is_empty() && claude_key().is_empty() { return "" }
     let ways = there.clone()
     ways.push("api")
     let last = last_helper()
+    // Where all depends on it, one that can be asked at once is the usual one.
     let usual = ways.find_index { w => w == helper_of(last).0 && !last.is_empty() }
+    if eager && usual is .None { usual = ways.find_index { w => is_there(w) && not_ready(w).is_empty() } }
     loop {
         let todo = [not_ready(w) for w in ways]
         let notes: Vec<str> = []
         for i in 0..ways.len() {
             let what = match ways[i] {
-                "claude" => "With your own account. Usually less than 1 USD for an integration, never more than 1 USD for each of three requests. What it reads goes to Anthropic."
-                "codex" => "With your own account. It has no limit in USD, only one of ${TIME_LIMIT_NS / 60000000000} minutes for each of three requests. What it reads goes to OpenAI."
-                _ => "Built in: nothing to install. Never much more than 1 USD for each of three requests. What it reads goes to Anthropic."
+                "claude" => "With your own account. Usually less than 1 USD for an integration, never more than 1 USD for each of two to four requests. What it reads goes to Anthropic."
+                "codex" => "With your own account. It has no limit in USD, only one of ${TIME_LIMIT_NS / 60000000000} minutes for each of two to four requests. What it reads goes to OpenAI."
+                _ => "Built in: nothing to install. Never much more than 1 USD for each of two to four requests. What it reads goes to Anthropic."
             }
             notes.push(if todo[i].is_empty() { what.clone() } else { "${todo[i]} $what" })
         }
@@ -240,7 +251,7 @@ fn Talk.helper(mut t: Talk) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         for i in 0..ways.len() { t.list("  ${i + 1}  ${names[i]}. ${notes[i]}")? }
         let options = [Pickable { say: "${i + 1}", name: names[i].clone(), note: notes[i].clone(), alert: ways[i] != "api" && !todo[i].is_empty() } for i in 0..ways.len()]
         options.push(Pickable { say: "none", name: "No AI", note: "Bloodline reads the code by itself, and asks you more." })
-        let said = t.put(if usual is .Some(i) { "Enter for ${names[i]}, a number, or none >" } else { "Enter to go on without, or a number >" }, Form { kind: "one", title: "Which AI should help?", note: "It reads both apps and answers most questions for you. It only reads, and you check what it proposes.", options, usual: if usual is .Some(i) { "${i + 1}" } else { "none" } })?
+        let said = t.put(if usual is .Some(i) { "Enter for ${names[i]}, a number, or none >" } else { "Enter to go on without, or a number >" }, Form { kind: "one", title: "Which AI should help?", note: if eager { "It reads the apps you chose, proposes what to connect, and then fills in most of the values. It only reads, and you check what it proposes." } else { "It reads both apps and answers most questions for you. It only reads, and you check what it proposes." }, options, usual: if usual is .Some(i) { "${i + 1}" } else { "none" } })?
         let k = if said.is_empty() { if usual is .Some(i) { i + 1 } else { 0 } } else { std.num.parse_u64(said) ?? 0 }
         if k == 0 {
             if said.is_empty() || said == "none" { return "" }

@@ -90,11 +90,19 @@ Add `--reduced-motion` to either launch command to open floors instantly and tur
 
 ## Connect your own apps
 
-In the window: open `./bloodline-city` without a folder, choose the two apps and answer what it asks.
+Open `./bloodline-city` without a folder. The first time, it looks around by itself:
 
-[![The window asks what goes into client_reference and lists the values of the order, the likeliest first.](docs/connect.png)](docs/connect.png)
+1. **Your apps.** It finds the apps in your home folder and says what each one is, what it holds and how many endpoints it has. This happens on your computer, and nothing leaves it. You untick those that don't matter, and can add a folder.
+2. **Ideas.** The AI that you choose reads those apps together and proposes up to six connections, the most useful first: what happens, what it saves you, what to look out for. One whose record or endpoint isn't in the code is left out. Say what you want in your own words and it looks for that instead.
+3. **Values, address, code, start.** Press an idea, and only what the AI couldn't settle is asked. Nothing in your apps changes before you have seen the lines and said yes.
 
-It asks the same questions as the command below and writes the same files, into `~/Bloodline`. An integration then has its own buttons: **Start** and **Stop**, **Change rules**, **Check the apps**, **Try a record** to see what the destination would get without sending it, and **Bring the sender up to date**. Close the window halfway and **Go on connecting** picks up from there. **Open one** adds an integration made elsewhere.
+[![Two proposals for the apps that were found: every paid order becomes a shipment, every order gets an invoice draft.](docs/discover.png)](docs/discover.png)
+
+The ideas that you didn't take wait under **See ideas**, at no further cost. Without an AI you pick two of the apps that it found and answer more questions. `./bloodline discover` does the same at a terminal, and `./bloodline discover FOLDER` looks only there. To choose two folders yourself, press **Connect two apps**.
+
+[![What the warehouse will get, one line per value: its name, where it comes from in the shop, and why.](docs/connect.png)](docs/connect.png)
+
+The window asks the same questions as the command below and writes the same files, into `~/Bloodline`. An integration then has its own buttons: **Start** and **Stop**, **Change rules**, **Check the apps**, **Try a record** to see what the destination would get without sending it, and **Bring the sender up to date**. Close the window halfway and **Go on connecting** picks up from there. **Open an integration from a folder** adds one made elsewhere.
 
 What you start in the window runs while the window is open.
 
@@ -140,7 +148,7 @@ Then it starts. Restart the two apps, and the next order arrives. Stop halfway a
 | Codex | [Codex](https://developers.openai.com/codex/cli), signed in | `codex`, or `codex:MODEL` |
 | Built in | Nothing to install, only an API key from platform.claude.com. `connect` asks for it and keeps it in `~/Bloodline/ai/key`, or set `ANTHROPIC_API_KEY` | `api`, or `api:MODEL` |
 
-With `--agent` alone it takes the one used last. All three only read: Claude Code and the built-in one get tools for nothing else, and Codex runs in its own sandbox, without a network and with only the two apps to read. What they read goes to Anthropic, or to OpenAI with Codex, under your account. There are at most three requests for an integration. Claude Code and the built-in one stop at about 1 USD each, Codex only at 10 minutes. The demo above cost 0.40 USD and 80 seconds with Claude Code. The built-in one uses Claude Opus 5.6, which needs an account that lets Anthropic keep data for 30 days, and lets another Claude model answer if that one declines a request; `api:claude-sonnet-5-6` costs less.
+With `--agent` alone it takes the one used last. All three only read: Claude Code and the built-in one get tools for nothing else, and Codex runs in its own sandbox, without a network and with only the apps that you chose to read. What they read goes to Anthropic, or to OpenAI with Codex, under your account. There are at most three requests for an integration, and one each time that it looks for ideas. Claude Code and the built-in one stop at about 1 USD each, Codex only at 10 minutes. The demo above cost 0.40 USD and 80 seconds with Claude Code. The built-in one uses Claude Opus 5.6, which needs an account that lets Anthropic keep data for 30 days, and lets another Claude model answer if that one declines a request; `api:claude-sonnet-5-6` costs less.
 
 A type that Bloodline can't read by itself, such as a body checked by hand, the AI can describe. Each value counts only if the line it quotes is really there; they are kept in `found.json`, and `check` looks those lines up again.
 
@@ -317,6 +325,8 @@ Two of the 8 were run for real, with both apps up. The first is Django-CRM with 
 
 The second is the way back: new items of BigCapital become products of Django-CRM, with 8 answers and no value to look up. In the last run 335 items were created, 200 of them in one import, while the processes were being killed; all 335 arrived, each once. An import cut off halfway sent nothing, and neither did a preview, which BigCapital saves and then undoes. When the CRM is killed in the middle of a request, Bloodline can't tell whether the record was made: it stops that event with a 409 and says how to go on. That was 3 of 476 deliveries, and one of them needed sending again.
 
+**Ideas from an AI.** Given 8 open-source apps at once and nothing else, Claude Code took 58 seconds and 0.46 USD for 5 ideas, among them every new incident of Dispatch as a ticket in Peppermint. Each named a record and an endpoint that are in the code. That was one run, and none of the five was carried through.
+
 **Finding what to connect with an AI.** On 8 integrations between apps that the rules read badly, Claude Code was told only the name of each, such as "a new ticket of peppermint becomes a new case of dispatch". It proposed an accepted endpoint for 7 of 8, and for the eighth after we changed how it has to quote code; the rules alone had found 2 of 8. For 2 of the 8 the record to send was another type than the one in the key. It cost 0.20 USD and 37 seconds on average. This was one run, and the values weren't measured. We had already studied these apps, so they are no blind test. `measurements/unseen/scout.py` runs it again.
 
 **A blind test on two more apps.** Vendure and InvenTree had never been opened before, the version was frozen, and an answer key was written from their code alone by an agent that hadn't seen Bloodline. We tried customer to company, product variant to part, order to sales order, and company to customer.
@@ -382,6 +392,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 |---|---|
 | `scan APP` | Counts types and lists routes |
 | `types APP` | Lists the types its endpoints use |
+| `discover [FOLDER...] [--agent [AI]] [--again]` | Finds the apps on this computer, or in these folders, proposes what to connect and connects what you choose. `--again` looks anew instead of showing the ideas that are left. At a terminal, `bloodline` alone does this too |
 | `connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]` | Connects two apps from start to end, asking what it needs |
 | `connect FROM_APP TYPE TO_APP TYPE` | Shows proposed matches without writing anything |
 | `make DIR FROM_APP TYPE TO_APP TYPE` | Writes an integration to `DIR` |
@@ -404,7 +415,7 @@ blood lint
 
 CI runs these and all the demos below. `node demo/test-ai.mjs` plays the three AIs with stand-ins, so it costs nothing; not on Windows. `python demo/test-django.py` connects a small Django app and checks what it sends, changes included (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 

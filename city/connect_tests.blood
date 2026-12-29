@@ -87,6 +87,27 @@ test "each kind of question can be answered with the keyboard alone" {
         assert press_on(mut rules, ask_id().child("list").index(0)) == [.Say { text: "2" }]
         assert press_on(mut rules, ask_id().child("right")) == [.Say { text: "" }]
 
+        // The apps begin ticked as the form says, and it takes two.
+        let apps = asks(bloodline.Form { kind: "apps", title: "Which?", options: [bloodline.Pickable { say: "1", name: "shop", near: true }, bloodline.Pickable { say: "2", name: "crm", near: true }, bloodline.Pickable { say: "3", name: "old" }], usual: "2", free: "Add another folder" })
+        assert press_on(mut apps, ask_id().child("list").index(2)).is_empty() && apps.s.join.ticked.len() == 3
+        assert press_on(mut apps, ask_id().child("list").index(0)).is_empty()
+        assert press_on(mut apps, ask_id().child("go")) == [.Say { text: "2 3" }]
+
+        let ideas = asks(bloodline.Form { kind: "ideas", title: "What I would connect", options: [bloodline.Pickable { say: "1", name: "a to b", note: "An order becomes a parcel\nNobody types it twice." }], free: "Or say" })
+        assert press_on(mut ideas, ideas.s.join.first_stop()) == [.Say { text: "1" }]
+        assert press_on(mut ideas, ask_id().child("do").child("two link").child("two")) == [.Say { text: "two" }]
+
+        // What is typed names an option, or goes out as it is; what didn't do comes back.
+        let named = asks(bloodline.Form { kind: "value", title: "What goes into x?", options: [bloodline.Pickable { say: "=ECO", name: "Always ECO" }, bloodline.Pickable { say: "paidAt", name: "paidAt" }] })
+        assert named.reach(box_id(BOX_ANSWER))
+        typed_into(mut named, "eco")
+        named.key(.Enter)
+        assert deeds(mut named) == [.Say { text: "=ECO" }]
+        named.s.join.answered()
+        assert named.s.join.typed(BOX_ANSWER).is_empty()
+        named.s.join.hear(["? There's no value named eco.", "${bloodline.MARK}${std.json.encode(bloodline.Form { kind: "value", title: "What goes into x?" })}"])
+        assert named.s.join.typed(BOX_ANSWER) == "eco"
+
         let done = asks(bloodline.Form { kind: "done", title: "x", usual: "start" })
         assert press_on(mut done, done.s.join.first_stop()) == [.Start { line: line_none() }]
     }
@@ -113,14 +134,23 @@ test "folders are found while one types, and a new integration never takes one t
             assert folders_like("$root/sh") == ["$root/Shelf", "$root/shop"] && folders_like("$root/shop/") == ["$root/shop/src"]
             assert folders_like("shop").is_empty() && is_folder("$root/crm") && !is_folder("$root/shut.txt") && !is_folder("")
             assert neat("  \"C:\\apps\\shop\\\" ") == "C:/apps/shop" && neat("/") == "/"
-            assert free_folder("$root/home", "$root/shop/", "$root/crm") == "$root/home/shop-to-crm-2"
+            assert bloodline.free_folder("$root/home", "$root/shop/", "$root/crm") == "$root/home/shop-to-crm-2"
             // Integrations elsewhere are remembered once.
             std.sys.Fs.make_dir_all("$root/old")?
             std.sys.write_text("$root/old/contract.json", "{}")?
-            assert known("$root/home").is_empty()
+            assert bloodline.known("$root/home").is_empty()
             remember("$root/home", "$root/old")
             remember("$root/home", "$root/old")
-            assert known("$root/home") == ["$root/old"]
+            assert bloodline.known("$root/home") == ["$root/old"]
         }?
     }
+}
+
+priv fn says(f: bloodline.Form) -> str { "${bloodline.MARK}${std.json.encode(f)}" }
+
+test "what is only told moves the page on and asks nothing" {
+    let j = Join { stage: .Talk }
+    assert !j.hear([says(bloodline.Form { kind: "step", title: "apps" }), says(bloodline.Form { kind: "found", title: "", options: [bloodline.Pickable { say: "", name: "shop" }] }), says(bloodline.Form { kind: "into", title: "/home/x" })])
+    assert j.step == "apps" && j.found.len() == 1 && j.dir == "/home/x" && j.form is .None && j.said.is_empty()
+    assert time_said(59) == "59 s" && time_said(125) == "2 min 5 s"
 }

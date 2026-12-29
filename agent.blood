@@ -110,6 +110,9 @@ fn brief(from: Side, to: Side, links: Vec<Link>) -> str {
     "Each value: path | kind | file:line | comment. `[]` marks a list. A line number without a file is in the file above it.\n\n# FROM ${from.spec}, declared at ${from.place}\nApp folder: ${from.root}\n${listed(from.leaves, [])}\n\n# TO ${to.spec}, declared at ${to.place}\nApp folder: ${to.root}\n${listed(to.leaves, links)}\n\nAnswers due: ${due(links)}\n"
 }
 
+/// How two apps are called.
+fn both_apps(from: str, to: str) -> Vec<(str, str)> { [("from", from.clone()), ("to", to.clone())] }
+
 /// How many links the rules leave open.
 fn due(links: Vec<Link>) -> u64 { links.count { l => l.verdict != "Verdict.Sure" } }
 
@@ -118,7 +121,7 @@ fn warn(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("agent: $s") }
 /// The links with the agent's proposals that hold. Whatever goes wrong, the rules' links stay and a warning says why.
 pub fn ask_agent(from: Side, to: Side, links: Vec<Link>, by: str) -> Vec<Link> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let (a, b) = (from.settled(), to.settled())
-    let said = consult(Job { what: "", task: TASK.clone(), schema: SCHEMA.clone(), brief: brief(a, b, links), without: "keeping the rules' links" }, a.root, b.root, by) ?? return links.clone()
+    let said = consult(Job { what: "", task: TASK.clone(), schema: SCHEMA.clone(), brief: brief(a, b, links), without: "keeping the rules' links" }, both_apps(a.root, b.root), by) ?? return links.clone()
     let answers = (std.json.decode<Answers>(said) catch {
         std.json.Bad { .. } => {
             warn("unreadable answer; keeping the rules' links")
