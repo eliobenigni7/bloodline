@@ -56,11 +56,14 @@ priv fn put_events(path: str, n: i64, state: str) needs { std.sys.Clock, std.sys
     let _ = db.exec("commit")?
 }
 
+priv fn stretch(link: u64, back: bool) -> str { if back { "b" } else if link > 0 { ".$link" } else { "" } }
+
 priv fn told_news(news: Vec<News>) -> str {
     std.text.join([match n {
-        .Arrived { line, key } => "$line+$key"
-        .Delivered { line, key } => "$line>$key"
-        .Refused { line, key } => "$line!$key"
+        .Arrived { line, key, link, back } => "$line${stretch(link, back)}+$key"
+        .Delivered { line, key, link, back } => "$line${stretch(link, back)}>$key"
+        .Refused { line, key, link, back } => "$line${stretch(link, back)}!$key"
+        .Lost { line, key, link, back } => "$line${stretch(link, back)}~$key"
     } for n in news], " ")
 }
 

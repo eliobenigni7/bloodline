@@ -5,19 +5,19 @@ namespace city
 @derive(Eq, Copy)
 pub struct Camera { x: f32 = 0.0, y: f32 = 0.0, zoom: f32 = 1.0 }
 
-/// An artery as it lies: `far[i]` is how far along it the point `path[i]` is, `gate` how far its gate. `ends` are its two buildings.
-pub struct Tube { line: u64, path: Vec<P3>, far: Vec<f32>, gate: f32, gate_at: P3, gate_down: bool, ends: (u64, u64) }
+/// A stretch of an artery as it lies, `link` being which one it is: `far[i]` is how far along it the point `path[i]` is, `gate` how far its gate. `ends` are its two buildings.
+pub struct Tube { line: u64, link: u64 = 0, path: Vec<P3>, far: Vec<f32>, gate: f32, gate_at: P3, gate_down: bool, ends: (u64, u64) }
 
 @derive(Copy, Eq) pub enum Part { Building(u64), Pipe { tube: u64, piece: u64 }, Gate(u64), Pier(u64) }
 
 /// Something to draw in its turn: the triangles `from..fine` always, `fine..to` when seen from close.
 pub struct Thing { part: Part, body: Solid, from: u64, fine: u64, to: u64 }
 
-/// An observed leg of an event. `kind` is 0 arrived, 1 delivered, 2 refused.
-@derive(Eq) pub struct Flight { tube: u64, kind: u8, key: str, start: u64 }
+/// An observed leg of an event. `kind` is 0 arrived, 1 delivered, 2 refused, 4 left out or given up; `back` is for what comes back.
+@derive(Eq) pub struct Flight { tube: u64, kind: u8, key: str, start: u64, back: bool = false }
 
-/// What to say beside a gate while more events move than there are drops: how many arrived, were delivered, were refused.
-@derive(Copy, Eq) pub struct Crowd { tube: u64, until: u64, counts: [u64; 3] }
+/// What to say beside a gate while more events move than there are drops: how many arrived, were delivered, were refused, went nowhere.
+@derive(Copy, Eq) pub struct Crowd { tube: u64, until: u64, counts: [u64; 3], lost: u64 = 0, back: bool = false }
 
 /// The layout of a `World`, and the events on their way. The triangles are made once: a camera only moves and scales them.
 pub struct City {
@@ -44,9 +44,9 @@ const VERGE: f32 = 2.12
 fn City.new(w: World) -> City {
     let c = City {}
     if w.towns.is_empty() { return c }
-    let lines = [i for i in 0..w.lines.len() if w.lines[i].from.town < w.towns.len() && w.lines[i].to.town < w.towns.len()]
+    let lines = w.legs()
     let n = w.towns.len()
-    let all = seatings(n, [(w.lines[i].from.town, w.lines[i].to.town) for i in lines])
+    let all = seatings(n, [(l.from.town, l.to.town) for l in lines])
     let best = Seating { seat: [0], cols: 1 }
     let cost: f32 = 1000000.0
     for s in move all {
@@ -71,8 +71,8 @@ fn City.new(w: World) -> City {
     let cells = best.cells(n)
     let (c, roads) = sketch(w, lines, cells)
     roads.share_lanes()
-    c.settle(w, cells, mut roads)
-    build(mut c, w, roads)
+    c.settle(lines, cells, mut roads)
+    build(mut c, w, lines, roads)
     let some: Vec<P2> = []
     for t in c.near.tubes { for k in 0..t.far[t.far.len() - 1].to_u64() { some.push(t.point(k.to_f32()).0.seen()) } }
     for i in 0..c.plots.len() {
@@ -84,7 +84,7 @@ fn City.new(w: World) -> City {
 }
 
 /// The city with these seats and its roads, but for the last touch to the lanes.
-priv fn sketch(w: World, lines: Vec<u64>, cells: Vec<Cell>) -> (City, Roads) {
+priv fn sketch(w: World, lines: Vec<Leg>, cells: Vec<Cell>) -> (City, Roads) {
     let c = City {}
     let cols: u64 = 1
     let rows: u64 = 1
@@ -92,8 +92,8 @@ priv fn sketch(w: World, lines: Vec<u64>, cells: Vec<Cell>) -> (City, Roads) {
     // A building has all its arteries on one side, the one that suits the first.
     let sides: Vec<(Place, Side)> = []
     let routes: Vec<Route> = []
-    for i in lines {
-        let l = w.lines[i]
+    for i in 0..lines.len() {
+        let l = lines[i]
         let r = choose_route(i, cells[l.from.town], cells[l.to.town], side_of(sides, l.from), side_of(sides, l.to), cols, rows)
         if side_of(sides, l.from) is .None { sides.push((l.from, r.from)) }
         if side_of(sides, l.to) is .None { sides.push((l.to, r.to)) }
@@ -102,16 +102,16 @@ priv fn sketch(w: World, lines: Vec<u64>, cells: Vec<Cell>) -> (City, Roads) {
     for t in 0..w.towns.len() {
         let rights = [s.0.house for s in sides if s.0.town == t && s.1 == .Right]
         let fronts = [s.0.house for s in sides if s.0.town == t && s.1 == .Front]
-        rights.sort_by_key({ h => pull(w, routes, cells, Place { town: t, house: h }) })
-        fronts.sort_by_key({ h => pull(w, routes, cells, Place { town: t, house: h }) })
+        rights.sort_by_key({ h => pull(lines, routes, cells, Place { town: t, house: h }) })
+        fronts.sort_by_key({ h => pull(lines, routes, cells, Place { town: t, house: h }) })
         c.plots.push(plot_of(t, w.towns[t], rights, fronts, std.num.min(MOST_HOUSES, MOST_IN_CITY / w.towns.len())))
     }
     let roads = Roads { routes: move routes, ports: [], down: Vec.filled<f32>(cols, 0.0), across: Vec.filled<f32>(rows, 0.0), lanes: [] }
     for r in roads.routes { roads.lanes.push(Vec.filled<u64>(r.ways.len(), 0)) }
     // Avenues of a single lane first, only to know who is beside whom.
-    c.settle(w, cells, mut roads)
+    c.settle(lines, cells, mut roads)
     let _ = roads.take_lanes()
-    c.settle(w, cells, mut roads)
+    c.settle(lines, cells, mut roads)
     (move c, move roads)
 }
 
@@ -119,7 +119,7 @@ priv fn sketch(w: World, lines: Vec<u64>, cells: Vec<Cell>) -> (City, Roads) {
 const USUAL: ui.Size = ui.Size { w: 940.0, h: 820.0 }
 
 /// How bad a city looks: small in its view, or with names, connected buildings and arteries hidden behind other buildings.
-priv fn seen_cost(w: World, lines: Vec<u64>, cells: Vec<Cell>) -> f32 {
+priv fn seen_cost(w: World, lines: Vec<Leg>, cells: Vec<Cell>) -> f32 {
     let (c, roads) = sketch(w, lines, cells)
     c.measure([])
     let cost = 130.0 * std.f32.ln(100.0 / c.fit(USUAL).zoom)
@@ -181,11 +181,11 @@ priv fn side_of(sides: Vec<(Place, Side)>, p: Place) -> Option<Side> {
 }
 
 /// Where along its side a building is drawn by its arteries: the average of where they go.
-priv fn pull(w: World, routes: Vec<Route>, cells: Vec<Cell>, p: Place) -> i64 {
+priv fn pull(lines: Vec<Leg>, routes: Vec<Route>, cells: Vec<Cell>, p: Place) -> i64 {
     let sum: i64 = 0
     let n: i64 = 0
     for r in routes {
-        let l = w.lines[r.line]
+        let l = lines[r.line]
         for end in 0..2 {
             if (if end == 0 { l.from } else { l.to }) != p { continue }
             let far = if end == 0 { l.to } else { l.from }
@@ -199,7 +199,7 @@ priv fn pull(w: World, routes: Vec<Route>, cells: Vec<Cell>, p: Place) -> i64 {
 }
 
 /// Gives every plot its corner and every artery its ends, with the avenues as wide as their lanes ask.
-priv fn City.settle(mut c: City, w: World, cells: Vec<Cell>, mut r: Roads) {
+priv fn City.settle(mut c: City, lines: Vec<Leg>, cells: Vec<Cell>, mut r: Roads) {
     c.at = Vec.filled(cells.len(), P2 { x: 0.0, y: 0.0 })
     let x: f32 = 0.0
     for col in 0..r.down.len() {
@@ -229,10 +229,10 @@ priv fn City.settle(mut c: City, w: World, cells: Vec<Cell>, mut r: Roads) {
     let origin = P2 { x: 0.0, y: 0.0 }
     r.ports = Vec.filled(r.routes.len(), (origin, origin))
     for e in ends {
-        let mine = [o for o in ends if r.end_place(w, o) == r.end_place(w, e)]
-        mine.sort_by_key({ o => turn_key(r, cells, w, o) })
+        let mine = [o for o in ends if r.end_place(lines, o) == r.end_place(lines, e)]
+        mine.sort_by_key({ o => turn_key(r, cells, lines, o) })
         let n = mine.find_index({ o => o == e }) ?? 0
-        let .Some(b) = c.block_of(r.end_place(w, e)) else { continue }
+        let .Some(b) = c.block_of(r.end_place(lines, e)) else { continue }
         let s = c.blocks[b].body
         let side = if e.1 == 0 { r.routes[e.0].from } else { r.routes[e.0].to }
         let room = if side == .Right { s.y1 - s.y0 } else { s.x1 - s.x0 }
@@ -256,11 +256,11 @@ priv fn City.clearance(c: City, next: Vec<u64>, across: bool) -> f32 {
     extra
 }
 
-priv fn Roads.end_place(r: Roads, w: World, e: (u64, u64)) -> Place { let l = w.lines[r.routes[e.0].line]; if e.1 == 0 { l.from } else { l.to } }
+priv fn Roads.end_place(r: Roads, lines: Vec<Leg>, e: (u64, u64)) -> Place { let l = lines[r.routes[e.0].line]; if e.1 == 0 { l.from } else { l.to } }
 
-priv fn turn_key(r: Roads, cells: Vec<Cell>, w: World, e: (u64, u64)) -> i64 {
+priv fn turn_key(r: Roads, cells: Vec<Cell>, lines: Vec<Leg>, e: (u64, u64)) -> i64 {
     let route = r.routes[e.0]
-    let l = w.lines[route.line]
+    let l = lines[route.line]
     let far = cells[(if e.1 == 0 { l.to } else { l.from }).town]
     let down = route.ways[if e.1 == 0 { 0 } else { route.ways.len() - 1 }].down
     let goal = if route.ways.len() > 1 { route.ways[if e.1 == 0 { 1 } else { route.ways.len() - 2 }].at.to_i64() * 1000 + 500 } else { (if down { far.row } else { far.col }).to_i64() * 1000 }
@@ -382,6 +382,9 @@ priv fn off_segment(p: P2, a: P2, b: P2) -> f32 {
 
 /// How far along the tube event number `k` of those held before the gate stands: at rest, one behind the other.
 fn Tube.queued(t: Tube, k: u64, zoom: f32) -> f32 { let r = drop_size(zoom); t.gate - 0.35 - r - k.to_f32() * r * 2.3 }
+
+/// The same for what comes back, which stands behind the gate as that way sees it.
+fn Tube.queued_back(t: Tube, k: u64, zoom: f32) -> f32 { 2.0 * t.gate - t.queued(k, zoom) }
 
 /// The point of a tube this far along, and the piece it is on.
 fn Tube.point(t: Tube, far: f32) -> (P3, u64) {

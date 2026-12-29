@@ -26,7 +26,7 @@ pub struct Model {
     troughs: Vec<(u64, u64)> = []
 }
 
-fn build(mut c: City, w: World, r: Roads) {
+fn build(mut c: City, w: World, lines: Vec<Leg>, r: Roads) {
     let paths = [r.path(i) for i in 0..r.routes.len()]
     let humps = [Vec.new<P2>() for _i in 0..paths.len()]
     for i in 0..paths.len() {
@@ -39,8 +39,8 @@ fn build(mut c: City, w: World, r: Roads) {
     }
     let gates: Vec<(P2, bool)> = []
     for i in 0..paths.len() { gates.push(gate_spot(c, paths, gates, i)) }
-    c.near = c.model(w, r, paths, humps, gates, true)
-    c.far = c.model(w, r, paths, humps, gates, false)
+    c.near = c.model(w, lines, r, paths, humps, gates, true)
+    c.far = c.model(w, lines, r, paths, humps, gates, false)
 
     c.axes = move paths
     c.measure([g.body for g in c.near.things])
@@ -67,7 +67,7 @@ fn City.measure(mut c: City, others: Vec<Solid>) {
     }
 }
 
-priv fn City.model(mut c: City, w: World, r: Roads, paths: Vec<Vec<P2>>, humps: Vec<Vec<P2>>, gates: Vec<(P2, bool)>, near: bool) -> Model {
+priv fn City.model(mut c: City, w: World, lines: Vec<Leg>, r: Roads, paths: Vec<Vec<P2>>, humps: Vec<Vec<P2>>, gates: Vec<(P2, bool)>, near: bool) -> Model {
     let m = Model { base: foundation(c, paths, near) }
     for i in 0..c.plots.len() {
         c.plots[i].named = build_plot(mut m, c, i, w.towns[i], paths, near)
@@ -96,13 +96,13 @@ priv fn City.model(mut c: City, w: World, r: Roads, paths: Vec<Vec<P2>>, humps: 
         things.push(Thing { part: .Building(i), body: s, from, fine, to: m.tris.len() })
     }
     for i in 0..paths.len() {
-        let l = w.lines[r.routes[i].line]
+        let l = lines[r.routes[i].line]
         let path = lay(paths[i], humps[i], near)
         let far: Vec<f32> = [0.0]
         for k in 1..path.len() { far.push(far[k - 1] + std.f32.hypot(path[k].x - path[k - 1].x, path[k].y - path[k - 1].y)) }
         let (g, down) = gates[i]
         let t = Tube {
-            line: r.routes[i].line, path: move path, far: move far, gate: 0.0, gate_at: P3 { x: g.x, y: g.y, z: TUBE_Z }, gate_down: down
+            line: l.line, link: l.link, path: move path, far: move far, gate: 0.0, gate_at: P3 { x: g.x, y: g.y, z: TUBE_Z }, gate_down: down
             ends: (c.block_of(l.from) ?? 0, c.block_of(l.to) ?? 0)
         }
         t.gate = t.nearest(g)
@@ -148,9 +148,12 @@ priv fn City.faces_seen(c: City, i: u64) -> [bool; 3] {
     out
 }
 
+/// What stands there, when it isn't an app.
+fn Sort.said(s: Sort) -> str { match s { .App => "", .Service => "service", .Table => "database", .File => "file", .Folder => "files", .Mail => "mail" } }
+
 /// The words after the name of a plot, painted smaller.
 fn plot_note(t: Town, hidden: u64) -> str {
-    if !t.issue.is_empty() { "can't be read" } else if t.houses.is_empty() { "no types found" } else if hidden > 0 { "and $hidden more" } else { "" }
+    if !t.issue.is_empty() { "can't be read" } else if t.houses.is_empty() { "no types found" } else if hidden > 0 { "and $hidden more" } else { t.sort.said() }
 }
 
 /// The name of an app on its plot: `under` are points of the ground it covers.

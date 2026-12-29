@@ -2,7 +2,7 @@
 /// screen, so that they never cover each other, and painted and clicked in the same place.
 namespace city
 
-@derive(Copy, Eq) pub enum Board { Name, Waits, Plot, Count }
+@derive(Copy, Eq) pub enum Board { Name, Waits, Plot, Count, Seat }
 
 /// A board in the view, with its pole ending in `foot`.
 pub struct Sign { x: f32, y: f32, w: f32, h: f32, foot: P2, text: str, board: Board, pick: Pick }
@@ -19,15 +19,36 @@ fn ground_names(c: City, cam: Camera) -> bool {
     c.far.names.len() + std.num.max(paths, hardware) <= 3200
 }
 
-/// How many things wait for a person at the gate of a line: refused events, rules to confirm, required values without a rule.
+/// How many things wait for a person at the gates of a line: refused events, rules to confirm, required values without a rule.
 fn gate_count(l: Line) -> u64 {
     let n = std.num.max(l.failed, 0).to_u64()
-    for r in l.contract.fields { if r.status == "confirm" || r.status == "empty" && r.required { n += 1 } }
+    n += open_rules(l.contract.fields)
+    for t in l.contract.then { n += open_rules(t.fields) }
     n
 }
 
+/// How much of that stands at one gate of a chain: the first has what nobody knows a better place for.
+fn Line.asks(l: Line, link: u64) -> u64 {
+    if link > 0 {
+        if link > l.contract.then.len() { return 0 }
+        return l.stuck.count({ s => !s.waiting && s.link == link }) + open_rules(l.contract.then[link - 1].fields)
+    }
+    let elsewhere = l.stuck.count({ s => !s.waiting && s.link > 0 })
+    std.num.max(l.failed - elsewhere.to_i64(), 0).to_u64() + open_rules(l.contract.fields)
+}
+
+priv fn open_rules(rules: Vec<bloodline.Rule>) -> u64 { rules.count({ r => r.status == "confirm" || r.status == "empty" && r.required }) }
+
+/// What waits for a person on the way back.
+fn Line.back_asks(l: Line) -> u64 { if l.back.is_empty() { 0 } else { std.num.max(l.back[0].failed, 0).to_u64() } }
+
+/// Whether a gate is shut until a person does something.
+fn Line.shut(l: Line, link: u64) -> bool { l.asks(link) > 0 || link == 0 && !l.issue.is_empty() || l.trouble_at(link) }
+
 /// How many events were sent without luck and are tried again by themselves: they need nobody, but somebody should see them.
 fn Line.held(l: Line) -> u64 { if l.live { l.stuck.count({ s => s.waiting }) } else { 0 } }
+
+fn Line.held_at(l: Line, link: u64) -> u64 { if l.live { l.stuck.count({ s => s.waiting && s.link == link }) } else { 0 } }
 
 fn shortened(text: str, most: u64) -> str {
     let out = ""
@@ -50,22 +71,40 @@ fn signs(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick,
     let gates = [i for i in 0..c.near.tubes.len()]
     gates.sort_by_key({ i => {
         let line = c.near.tubes[i].line
-        if pick == .Line(line) { 0u64 } else if w.lines[line].failed > 0 || !w.lines[line].issue.is_empty() { 1 } else { 2 }
+        if pick == .Line(line) { 0u64 } else if w.lines[line].failed > 0 || !w.lines[line].issue.is_empty() || w.lines[line].back_asks() > 0 { 1 } else { 2 }
     } })
     for i in gates {
         let t = c.near.tubes[i]
         let l = w.lines[t.line]
-        let n = gate_count(l)
-        let text = if !l.issue.is_empty() { "!" } else if n == 0 { continue }
-            else if l.failed > 0 && n > l.failed.to_u64() { "${l.failed} + ${n-l.failed.to_u64()}" }
-            else if cam.zoom > 12.0 && c.near.tubes.len() <= 6 && l.failed == 0 {
+        let top = cam.show(size, seen(t.gate_at.x, t.gate_at.y, GATE_TOP))
+        if t.link == 0 && l.back_asks() > 0 {
+            // What stopped on its way back stands on the far side.
+            let far = t.point(t.queued_back(1, cam.zoom)).0
+            put(mut out, busy, cam.show(size, seen(far.x, far.y, far.z + TUBE_R)), "‹ ${l.back_asks()}", .Waits, .Line(t.line), size, true)
+        }
+        if t.link == 0 && l.source_trouble() {
+            let port = t.point(0.7).0
+            put(mut out, busy, cam.show(size, seen(port.x, port.y, port.z + 0.9)), "!", .Waits, .Line(t.line), size, true)
+        }
+        let n = l.asks(t.link)
+        let refused = if t.link == 0 { std.num.min(std.num.max(l.failed, 0).to_u64(), n) } else { l.stuck.count({ s => !s.waiting && s.link == t.link }) }
+        let text = if t.link == 0 && !l.issue.is_empty() || n == 0 && l.trouble_at(t.link) { "!" } else if n == 0 { continue }
+            else if refused > 0 && n > refused { "$refused + ${n-refused}" }
+            else if cam.zoom > 12.0 && c.near.tubes.len() <= 6 && t.link == 0 && l.failed == 0 {
                 let need = l.contract.fields.count({ r => r.status == "empty" && r.required })
                 if need > 0 && n > need { "${n - need} + $need" } else { "$n" }
             } else { "$n" }
-        put(mut out, busy, cam.show(size, seen(t.gate_at.x, t.gate_at.y, GATE_TOP)), text, .Waits, .Line(t.line), size, true)
+        put(mut out, busy, top, text, .Waits, .Line(t.line), size, true)
     }
     // What is held stays for a while, so its number has a place of its own; the one of a crowd comes and goes.
-    for i in gates { if w.lines[c.near.tubes[i].line].held() > 0 { c.put_count(mut out, busy, w, i, cam, size, now_ns) } }
+    for i in gates { if w.lines[c.near.tubes[i].line].held_at(c.near.tubes[i].link) > 0 { c.put_count(mut out, busy, w, i, cam, size, now_ns) } }
+    // Two places of one integration look alike but for what runs through them, so each says which one it is.
+    for i in gates {
+        let t = c.near.tubes[i]
+        if t.link > 0 || w.lines[t.line].more.seat == .Alone { continue }
+        let at = t.point(std.num.min(t.gate + 2.0, t.far[t.far.len() - 1] * 0.8)).0
+        put(mut out, busy, cam.show(size, seen(at.x, at.y, at.z + TUBE_R)), if w.lines[t.line].more.seat == .Test { "TEST" } else { "LIVE" }, .Seat, .Line(t.line), size, true)
+    }
     // The projected stencil identifies the type. Only active inspections
     // need a floating board with the exact spelling from the source code.
     if pick != .Nothing {
@@ -83,7 +122,7 @@ fn signs(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick,
         put(mut out, busy, cam.show(size, c.plots[p].post), label, .Plot, .Nothing, size, cam.zoom > 8.0)
     }
     for x in c.crowds {
-        if now_ns < x.until && w.lines[c.near.tubes[x.tube].line].held() == 0 { c.put_count(mut out, busy, w, x.tube, cam, size, now_ns) }
+        if now_ns < x.until && w.lines[c.near.tubes[x.tube].line].held_at(c.near.tubes[x.tube].link) == 0 { c.put_count(mut out, busy, w, x.tube, cam, size, now_ns) }
     }
     // Hover comes last so nothing already on screen moves under the pointer.
     if hover is .House(place) && c.block_of(place) is .Some(i) && !c.lit_by(i, pick) {
@@ -115,12 +154,18 @@ priv fn City.put_count(c: City, mut out: Vec<Sign>, busy: Vec<(P2, f32)>, w: Wor
     let said: Vec<str> = []
     for x in c.crowds {
         if x.tube != tube || now_ns >= x.until { continue }
+        if x.back {
+            if x.counts[1] > 0 { said.push("${x.counts[1]} came back") }
+            continue
+        }
         if x.counts[0] > 0 { said.push("${x.counts[0]} arrived") }
         if x.counts[1] > 0 { said.push("${x.counts[1]} delivered") }
         if x.counts[2] > 0 { said.push("${x.counts[2]} refused") }
+        if x.lost > 0 { said.push("${x.lost} left out") }
     }
     // Only the latest events are read: with that list full there may be more.
-    if l.held() > 0 { said.push("${l.held()}${if l.stuck.len() >= MAX_STUCK { "+" } else { "" }} retrying") }
+    if l.held_at(t.link) > 0 { said.push("${l.held_at(t.link)}${if l.stuck.len() >= MAX_STUCK { "+" } else { "" }} retrying") }
+    if said.is_empty() { return }
     let p = t.point(std.num.max(t.queued(1, cam.zoom), 0.3)).0
     put(mut out, busy, cam.show(size, seen(p.x, p.y, p.z + TUBE_R)), std.text.join(said, ", "), .Count, .Line(t.line), size, true)
 }

@@ -1,0 +1,211 @@
+/// Tests for what the feed reads besides the events, and for arteries that go on or carry something back.
+namespace city
+
+priv fn far_end(app: str) -> bloodline.End { bloodline.End { app: app.clone(), type: "T", method: "POST", url: "http://127.0.0.1:1/x" } }
+
+/// An order that becomes a parcel and then an invoice, and whose parcel says when it has left.
+fn made_chain() -> World {
+    let l = made_line(0, 0, 1, 1)
+    l.ends = [Place { town: 2, house: 0 }]
+    l.contract.then = [bloodline.Then { name: "accounts", to: far_end("accounts"), fields: [] }]
+    l.back = [Line { live: true, ..made_line(1, 1, 0, 0) }]
+    World { towns: [made_town("shop", [5, 3, 9]), made_town("depot", [4, 2]), made_town("accounts", [6])], lines: [move l] }
+}
+
+test "an artery goes on from the second building, with a gate for each stretch" {
+    let w = made_chain()
+    let c = City.new(w)
+    assert c.near.tubes.len() == 2 && [t.link for t in c.near.tubes] == [0, 1] && [t.line for t in c.near.tubes] == [0, 0]
+    let (a, b) = (c.near.tubes[0].clone(), c.near.tubes[1].clone())
+    // The second one leaves the building where the first arrives.
+    assert a.ends.1 == b.ends.0 && c.blocks[b.ends.1].place == Place { town: 2, house: 0 }
+    assert a.gate_at != b.gate_at
+    for t in c.near.tubes { assert t.gate > 0.0 && t.gate < t.far[t.far.len() - 1] }
+    // A line picks all of it.
+    for i in [a.ends.0, a.ends.1, b.ends.1] { assert c.lit_by(i, .Line(0)) }
+    // One that ends where it began is another stretch into the same building.
+    w.lines[0].ends = [w.lines[0].from]
+    let round = City.new(w)
+    assert round.near.tubes.len() == 2 && round.blocks[round.near.tubes[1].ends.1].place == w.lines[0].from
+    // From a building to itself there is nothing to draw.
+    w.lines[0].ends = [w.lines[0].to]
+    assert City.new(w).near.tubes.len() == 1
+}
+
+test "a drop crosses a chain one stretch after the other, and stops at the gate that stopped it" {
+    let w = made_chain()
+    let c = City.new(w)
+    c.tell([.Arrived { line: 0, key: "a" }, .Delivered { line: 0, key: "a" }, .Arrived { line: 0, key: "a", link: 1 }, .Refused { line: 0, key: "a", link: 1 }], 0)
+    assert [(f.tube, f.kind, f.start / FLIGHT_NS) for f in c.flights] == [(0u64, 0u8, 0u64), (0, 1, 1), (1, 0, 2), (1, 2, 3)]
+    let halted = drops_now(c, c.near, 3 * FLIGHT_NS + 5, 20.0)
+    assert halted.len() == 1 && halted[0].tube == 1 && halted[0].far < c.near.tubes[1].gate
+    // While it's tried again it stands before that gate, not before the first.
+    w.lines[0].stuck = [Stuck { link: 1, ..made_held(1)[0].clone() }]
+    let still = held_drops(w, c.near, 20.0)
+    assert still.len() == 1 && still[0].tube == 1
+}
+
+test "what comes back runs the other way and stops on the far side of the gate" {
+    let w = made_chain()
+    let c = City.new(w)
+    let t = c.near.tubes[0]
+    let end = t.far[t.far.len() - 1]
+    c.tell([.Arrived { line: 0, key: "p", back: true }, .Delivered { line: 0, key: "p", back: true }], 0)
+    let first = drops_now(c, c.near, 1, 20.0)
+    assert first.len() == 1 && first[0].back && first[0].tube == 0 && first[0].far > end - 0.05
+    let half = drops_now(c, c.near, FLIGHT_NS - 1, 20.0)
+    assert half[0].far > t.gate && half[0].far < end
+    let last = drops_now(c, c.near, 2 * FLIGHT_NS - 1, 20.0)
+    assert last[0].far < 0.05
+    w.lines[0].back[0].stuck = made_held(1)
+    let still = held_drops(w, c.near, 20.0)
+    assert still.len() == 1 && still[0].back && still[0].far > t.gate
+}
+
+test "one that is left out goes no further than the gate" {
+    let c = City.new(made_pair())
+    c.tell([.Arrived { line: 0, key: "a" }, .Lost { line: 0, key: "a" }], 0)
+    let gone = drops_now(c, c.near, 2 * FLIGHT_NS - 1, 20.0)
+    assert gone.len() == 1 && gone[0].kind == 4 && gone[0].far < c.near.tubes[0].gate
+    c.tell([.Lost { line: 0, key: "$i" } for i in 0..40], 3 * FLIGHT_NS)
+    assert c.crowds.len() == 1 && c.crowds[0].lost == 40 && c.crowds[0].counts == [0, 0, 0]
+}
+
+/// The folder of an integration with a queue, and nothing of its apps.
+priv fn lay_queue(dir: str, c: bloodline.Contract) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, bsqlite.Error } {
+    std.sys.Fs.make_dir_all(dir)?
+    bloodline.write_contract(dir, c)?
+    bloodline.set_up("$dir/events.db")?
+}
+
+priv fn chained() -> bloodline.Contract {
+    let c = made_line(0, 0, 1, 1).contract
+    c.to = far_end("depot")
+    c.from = far_end("shop")
+    c.then = [bloodline.Then { name: "accounts", to: far_end("accounts"), fields: [] }]
+    c
+}
+
+priv fn linked(who: str, next: bloodline.Next) -> bloodline.RunlogItem { bloodline.RunlogItem { item: "@$who", next, try: 1, status: 200, took_ms: 3, asked: true, why: "" } }
+
+priv fn news_said(news: Vec<News>) -> str {
+    std.text.join(["${t.link}${if t.back { "b" } else { "" }}:${t.kind}" for t in [n.tale() for n in news]], " ")
+}
+
+test "each destination of a chain is told by itself" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/link"
+        let q = "$dir/events.db"
+        lay_queue(dir, chained())?
+        let w = open_world([dir.clone()])
+        assert w.towns.len() == 3 && w.lines[0].ends.len() == 1
+        let _ = bloodline.store(q, "a", "{\"id\":1}", 0)?
+        assert news_said(refresh(mut w)) == "0:0"
+        let _ = bloodline.chain_note(q, "a", bloodline.ChainRow { event: "a", link: "to", state: "sent" }, .Some(linked("depot", .Sent)), 1)?
+        assert news_said(refresh(mut w)) == "0:1 1:0"
+        let why = "accounts: the destination answered 422: total: Input should be greater than 0"
+        bloodline.settle(q, "a", .Failed, 1, bloodline.Reached { status: 422, why }, bloodline.RunlogTry { linked: true, whole: true, items: [linked("accounts", .Failed)] })?
+        assert news_said(refresh(mut w)) == "1:2"
+        // It stands at the second gate, and the reason is about the record and not about the chain.
+        assert w.lines[0].stuck[0].link == 1 && reason(w.lines[0].stuck[0].why).starts_with("The destination refused total: Input")
+        // One that never left stops at the first.
+        let _ = bloodline.store(q, "b", "{\"id\":2}", 0)?
+        bloodline.settle(q, "b", .Failed, 1, bloodline.Reached { status: 0, why: "site: no case for 1" })?
+        assert news_said(refresh(mut w)) == "0:0 0:2" && w.lines[0].stuck[0].link == 0
+    }
+}
+
+test "what was left out, dropped, comes back or waits for a key is known" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/link"
+        let q = "$dir/events.db"
+        let c = made_line(0, 0, 1, 1).contract
+        c.from = far_end("shop")
+        c.to = bloodline.End { auth: "X-Api-Key: {key}", ..far_end("depot") }
+        c.back = .Some(bloodline.Back { from: "Parcel", type: "OrderChange", method: "PATCH", url: "http://127.0.0.1:1/orders/{@key}", fields: [] })
+        lay_queue(dir, c)?
+        let w = open_world([dir.clone()])
+        assert w.lines[0].back.len() == 1 && w.lines[0].more.lacks_of == "to" && w.lines[0].more.lacks.contains("key")
+        for k in ["a", "b"] { let _ = bloodline.store(q, k, "{\"id\":1}", 0)? }
+        bloodline.settle(q, "a", .Left, 1, bloodline.Reached { status: 0, why: "" })?
+        bloodline.settle(q, "b", .Failed, 1, bloodline.Reached { status: 0, why: "x" })?
+        assert bloodline.drop_event(q, "b", "made by hand")?
+        assert news_said(refresh(mut w)) == "0:0 0:0 0:4 0:2 0:4"
+        assert (w.lines[0].more.left, w.lines[0].more.dropped, w.lines[0].failed) == (1, 1, 0)
+
+        bloodline.set_up_back(dir)?
+        let _ = refresh(mut w)
+        let _ = bloodline.store("$dir/back.db", "P-1", "{\"status\":\"gone\"}", 0)?
+        assert news_said(refresh(mut w)) == "0b:0" && w.lines[0].back[0].pending == 1 && w.lines[0].pending == 0
+        // The key is noticed by itself.
+        bloodline.keep_secret(dir, "s3cr3t\n")?
+        w.lines[0].look.around_ms = 0
+        let changes = w.changes
+        let _ = refresh(mut w)
+        assert w.lines[0].more.lacks.is_empty() && w.changes > changes
+    }
+}
+
+test "the old records, an outage and a list that can't be read are known, and a quiet source" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/link"
+        let q = "$dir/events.db"
+        let c = made_line(0, 0, 1, 1).contract
+        c.from = far_end("shop")
+        c.to = far_end("depot")
+        c.start = .Some(bloodline.Start { by: "poll", every: "5m", url: "http://127.0.0.1:1/orders", key: "id" })
+        c.tell = [bloodline.Tell { quiet: "1s" }]
+        lay_queue(dir, c)?
+        let w = open_world([dir.clone()])
+        w.lines[0].live = true
+        assert w.lines[0].more.old == Old {} && w.lines[0].more.blind.is_empty()
+        bloodline.history_begin(q, bloodline.HistoryAsk { }, 3013)?
+        let _ = refresh(mut w)
+        assert w.lines[0].more.old == Old { state: .Reading, all: 3013 }
+        bloodline.history_hold(q, true)?
+        let _ = refresh(mut w)
+        assert w.lines[0].more.old.held
+        // Reading can't get further, and the last try got no answer.
+        bloodline.start_keep(q, bloodline.StartState { tries: 2, error: "no answer: ConnectionRefused" }, [], "")?
+        let _ = bloodline.store(q, "a", "{\"id\":1}", 0)?
+        bloodline.settle(q, "a", .Again { wait_ms: 60000 }, 1, bloodline.Reached { status: 0, why: "no answer" }, bloodline.RunlogTry { took_ms: 1 })?
+        let _ = refresh(mut w)
+        assert w.lines[0].more.blind.starts_with("no answer") && w.lines[0].more.blind_ms > 0
+        assert w.lines[0].more.away.len() == 1 && w.lines[0].more.away[0].link == 0 && !w.lines[0].more.away[0].busy
+        // Quiet counts only while the list can be read.
+        w.lines[0].more.came_ms = bloodline.now_ms() - 5000
+        assert !w.lines[0].is_quiet(bloodline.now_ms())
+        w.lines[0].more.blind_ms = 0
+        assert w.lines[0].is_quiet(bloodline.now_ms())
+    }
+}
+
+test "the test and the live one of a pair stand beside each other and know which is which" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/link"
+        let c = made_line(0, 0, 1, 1).contract
+        c.from = far_end("shop")
+        c.to = far_end("depot")
+        lay_queue(dir, c)?
+        assert with_places([dir.clone()]) == [dir.clone()]
+        lay_queue("$dir/live", bloodline.Contract { name: "c-live", port: 9001, to: bloodline.End { url: "https://depot.example.com/x", ..c.to.clone() }, ..c.clone() })?
+        // A folder that is only called so isn't a place.
+        assert with_places([dir.clone()]) == [dir.clone()]
+        bloodline.place_keep(dir, bloodline.Place { folder: "live", addresses: [bloodline.PlaceWay { here: "http://127.0.0.1:1", live: "https://depot.example.com" }] })?
+        let w = open_world(with_places([dir.clone()]))
+        assert w.lines.len() == 2 && w.lines[0].more.seat == .Test && w.lines[1].more.seat == .Live && w.lines[0].more.ahead == 0
+        c.at_once = 2
+        bloodline.write_contract(dir, c)?
+        w.lines[0].look.around_ms = 0
+        let _ = refresh(mut w)
+        assert w.lines[0].more.ahead == 1
+    }
+}

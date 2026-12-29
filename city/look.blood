@@ -23,6 +23,8 @@ const TRACE: u32 = 0xFFF3D9
 const CORE: u32 = 0xFFF0E1
 const WORKS: u32 = 0xFFB32C
 const BRIGHT: u32 = 0xFFDA74
+/// What is a test, wherever it stands in words.
+const WATER: u32 = 0xCFE2E8
 const SIGN: u8 = 16
 const SIGN_BOLD: u8 = 17
 const MONO: u8 = 18
@@ -59,7 +61,10 @@ const BACKLIGHT: u64 = 58
 const LOUVRE: u64 = 59
 const AIR: u64 = 60
 const VERMILION: u64 = 61
-const INKS: u64 = 64
+/// Clear water runs through a test, and blood through what is live. Then the same while it's off.
+const INK_WATER: u64 = 64
+const INK_STILL: u64 = 69
+const INKS: u64 = 74
 
 fn colours() -> Vec<ui.Color> {
     [
@@ -77,6 +82,8 @@ fn colours() -> Vec<ui.Color> {
         hex(0x191B1C), hex(0x2D3435), hex(0x090D0F),
         hex(0xECEADE), hex(0x101212), hex(0xFFF8DE), hex(0x434744),
         rgba(0x030404, 0.60), rgba(0x020303, 0.81), rgba(0xFF1821, 0.115), hex(TRACE), hex(0xA29F92), hex(0x62645E),
-        ui.Color.clear(), hex(0xFF3639), hex(0xC4071C), hex(0x680717)
+        ui.Color.clear(), hex(0xFF3639), hex(0xC4071C), hex(0x680717),
+        hex(0x101416), hex(0x4C6068), hex(0x8FAEB9), hex(0xCFE2E8), hex(0xFFFFFF),
+        hex(0x0E1011), hex(0x5A5F61), hex(0x2A3439), hex(0x4F626A), hex(0xAFC0C6)
     ]
 }

@@ -2,8 +2,12 @@
 /// `feed.blood` fills it in, `plan.blood` and `paint.blood` draw it as a city, `panel.blood` puts it in words.
 namespace city
 
-/// An app, drawn as a district.
-pub struct Town { name: str, root: str, houses: Vec<House>, issue: str = "" }
+/// What stands at an end: an app with its code, a service known by its description, a database, a file, a folder of files, or a mail server.
+@derive(Copy, Eq)
+pub enum Sort { App, Service, Table, File, Folder, Mail }
+
+/// An app, drawn as a district. One that isn't an app with code looks like what it is.
+pub struct Town { name: str, root: str, houses: Vec<House>, issue: str = "", sort: Sort = .App }
 
 /// A data type that the app takes in or gives back, drawn as a building with a floor for each value.
 pub struct House { name: str, file: str, line: u64, floors: Vec<Floor> }
@@ -30,14 +34,94 @@ pub struct Line {
     stuck: Vec<Stuck> = []
     samples: Vec<Sample> = []
     issue: str = ""
+    /// Where the further destinations of the contract are, in order. The artery goes on from `to` to them.
+    ends: Vec<Place> = []
+    /// What comes back, if anything does: a line of its own, with the ends the other way round and a queue of its own.
+    back: Vec<Line> = []
+    more: More = More {}
     look: Look = Look {}
 }
+
+/// One stretch of an artery: `link` is 0 up to the first destination, 1 on to the next, and so on.
+@derive(Copy, Eq)
+pub struct Leg { line: u64, link: u64, from: Place, to: Place }
+
+/// What else is known of an integration. `left` and `dropped` count the events that the conditions left out and that a person gave up.
+@derive(Eq)
+pub struct More {
+    left: i64 = 0
+    dropped: i64 = 0
+    /// Changes of records that Bloodline never delivered, which were left alone.
+    alone: i64 = 0
+    /// How the records come when no line in the source sends them: when the list is read next, and why it can't be, since when.
+    next_ms: i64 = 0
+    blind: str = ""
+    blind_ms: i64 = 0
+    /// When the last record came, and whether that is longer ago than whoever is told wants it to be.
+    came_ms: i64 = 0
+    quiet: bool = false
+    /// The destinations that take nothing now.
+    away: Vec<Away> = []
+    old: Old = Old {}
+    /// What a person still has to write, such as a key, and which file `bloodline key --of` calls it.
+    lacks: str = ""
+    lacks_of: str = ""
+    /// Why nothing can come back yet.
+    back_lacks: str = ""
+    /// Whether it's the test or the live one of two places, and how many changes of the test aren't in live yet.
+    seat: Seat = .Alone
+    ahead: u64 = 0
+    /// Read only while they're on show.
+    log: Log = Log {}
+    past: Past = Past {}
+}
+
+@derive(Copy, Eq)
+pub enum Seat { Alone, Test, Live }
+
+/// A destination that takes nothing since `since_ms`. `busy` holds when it only asked to wait.
+@derive(Copy, Eq)
+pub struct Away { link: u64, since_ms: i64, busy: bool }
+
+/// The records that were there before the integration: see `history.blood` of the engine. `unsure` may be new, and nobody can tell.
+@derive(Copy, Eq)
+pub struct Old { state: OldState = .None, held: bool = false, all: i64 = 0, sent: i64 = 0, pending: i64 = 0, failed: i64 = 0, unsure: i64 = 0, stuck: bool = false }
+
+@derive(Copy, Eq)
+pub enum OldState { None, Reading, Sending, Done, Off }
+
+/// How many events of the log are read at first, and added each time the person asks for more.
+const LOG_ROWS: u64 = 12
+
+/// What happened lately, while it's `open`: `rows` are the latest `most` events of one state as the queue calls it, or of all, and `more` says that
+/// there are others. `key` is the one whose tries are on show.
+@derive(Eq)
+pub struct Log { open: bool = false, state: str = "", key: str = "", most: u64 = LOG_ROWS, rows: Vec<Logged> = [], tries: Vec<Tried> = [], more: bool = false }
+
+@derive(Eq)
+pub struct Logged { key: str, name: str, state: str, came_ms: i64, at_ms: i64, tries: i64, why: str }
+
+/// One thing that happened to an event. `who` is the destination, where there are several, or the item of a list.
+@derive(Eq)
+pub struct Tried { at_ms: i64, what: str, who: str, try: i64, took_ms: i64, version: i64, why: str }
+
+/// The contracts that were in force, the latest first, and what else people did. `wrong` is what is wrong with the trail.
+@derive(Eq)
+pub struct Past { open: bool = false, versions: Vec<Seen> = [], deeds: Vec<Did> = [], wrong: str = "" }
+
+@derive(Eq)
+pub struct Seen { n: i64, at: str, who: str, what: str, changes: Vec<str> }
+
+@derive(Eq)
+pub struct Did { at: str, who: str, what: str }
 
 /// What `feed.blood` remembers of an integration's folder between one look and the next. For it alone.
 /// `contract` and `queue` tell when the files were last written, `origin` which queue it is, `seen` is the last piece of news told and `event` the event the samples
 /// come from. `again` asks for another look even if nothing changes, `since` is the time of the last one, `busy_ms` when the queue
 /// began to be locked and `back_until` up to when refused events still have to go back. `wrong` and `off` make up `issue`, and with
 /// `lost` the contract on show isn't on disk, or can't be read. `done` events were answered by `moved_ms`, when the last one was.
+/// `file` is the queue: what comes back has one of its own. `links` is the last row of the run log that was told of a further destination, and
+/// `around_ms` when the files beside the contract were last looked at; `sender_ms` when the code was that the way back needs a line in.
 pub struct Look {
     contract: Option<bloodline.Stamp> = .None
     queue: Option<bloodline.Stamp> = .None
@@ -54,12 +138,18 @@ pub struct Look {
     lost: bool = false
     done: i64 = 0
     moved_ms: i64 = 0
+    file: str = "events.db"
+    links: i64 = 0
+    around_ms: i64 = 0
+    sender_ms: i64 = 0
+    /// What has been wrong for so long that a person should look, as it was at the last look.
+    loud: Vec<bool> = []
 }
 
 /// An event that was refused, or that is being tried again. `body` is what the source app sent, and `name` what people call it,
-/// such as `orderNumber BL-2026-000042`, when it has something like that.
+/// such as `orderNumber BL-2026-000042`, when it has something like that. `link` is the destination where it stopped.
 @derive(Eq)
-pub struct Stuck { key: str, why: str, tries: i64, waiting: bool, received_ms: i64, body: str, id: i64 = 0, name: str = "" }
+pub struct Stuck { key: str, why: str, tries: i64, waiting: bool, received_ms: i64, body: str, id: i64 = 0, name: str = "", link: u64 = 0 }
 
 /// What a rule makes of the last real record: `was` and `becomes` are JSON, `why` says what went wrong instead.
 @derive(Eq)
@@ -72,9 +162,38 @@ pub struct World { towns: Vec<Town> = [], lines: Vec<Line> = [], changes: u64 = 
 /// Something that really happened since the last look. The city moves for these and for nothing else.
 @derive(Eq)
 pub enum News {
-    Arrived { line: u64, key: str }
-    Delivered { line: u64, key: str }
-    Refused { line: u64, key: str }
+    Arrived { line: u64, key: str, link: u64 = 0, back: bool = false }
+    Delivered { line: u64, key: str, link: u64 = 0, back: bool = false }
+    Refused { line: u64, key: str, link: u64 = 0, back: bool = false }
+    /// Left out by the conditions, or given up by a person: it goes nowhere.
+    Lost { line: u64, key: str, link: u64 = 0, back: bool = false }
+}
+
+/// The same in one form: which line and link, which way, and which leg of its journey, as `Flight.kind` has it.
+pub struct Tale { line: u64, link: u64, back: bool, kind: u8, key: str }
+
+fn News.tale(n: News) -> Tale {
+    match n {
+        .Arrived { line, key, link, back } => Tale { line, link, back, kind: 0, key: key.clone() }
+        .Delivered { line, key, link, back } => Tale { line, link, back, kind: 1, key: key.clone() }
+        .Refused { line, key, link, back } => Tale { line, link, back, kind: 2, key: key.clone() }
+        .Lost { line, key, link, back } => Tale { line, link, back, kind: 4, key: key.clone() }
+    }
+}
+
+/// The stretches of all arteries whose ends are there. One that would lead from a building to itself isn't drawn.
+fn World.legs(w: World) -> Vec<Leg> {
+    let out: Vec<Leg> = []
+    for i in 0..w.lines.len() {
+        let l = w.lines[i]
+        let from = l.from
+        for k in 0..=l.ends.len() {
+            let to = if k == 0 { l.to } else { l.ends[k - 1] }
+            if from.town < w.towns.len() && to.town < w.towns.len() && (k == 0 || from != to) { out.push(Leg { line: i, link: k, from, to }) }
+            from = to
+        }
+    }
+    out
 }
 
 /// What the person picked.
@@ -99,7 +218,16 @@ pub enum Msg {
     Mapping { line: u64, to: str }
     Approve { line: u64, to: str }
     ApproveAll { line: u64 }
-    SendAgain { line: u64, key: str }
+    SendAgain { line: u64, key: str, back: bool = false }
+    /// Shows the latest events of a state, or puts them away.
+    Log { line: u64, state: str, back: bool = false }
+    MoreLog { line: u64, back: bool = false }
+    /// Shows all that happened to one event.
+    Tries { line: u64, key: str, back: bool = false }
+    /// Shows the contracts that were in force and what people did.
+    Past { line: u64 }
+    /// Holds the old records back, or lets them go on.
+    Hold { line: u64, on: bool }
     Unfold { what: str }
     Copy { text: str }
     /// Like `Choose`, from the keyboard: the focus follows.

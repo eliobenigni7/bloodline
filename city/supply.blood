@@ -1,0 +1,147 @@
+/// What stands on an artery besides its gate: the lane of what comes back, how the records get in at the source, the tank of those that were
+/// there before, and the drain for what the conditions leave out. All of it is strokes and quads, so that it takes no triangle from a building.
+namespace city
+
+/// How far beside the middle of the artery the way back runs, in units of the model.
+const LANE_OFF: f32 = 0.56
+
+/// How many rules of one gate still need a person.
+fn open_rules_at(l: Line, link: u64) -> u64 { if link == 0 { open_rules(l.contract.fields) } else if link <= l.contract.then.len() { open_rules(l.contract.then[link - 1].fields) } else { 0 } }
+
+/// The lane beside a path, on the side that faces the eye all along.
+fn beside(path: Vec<P2>, by: f32) -> Vec<P2> {
+    let side = sideways(path)
+    let down: f32 = 0.0
+    for s in side { down += s.y }
+    let sign: f32 = if down >= 0.0 { by } else { -by }
+    [path[i].off(side[i], sign) for i in 0..path.len()]
+}
+
+/// The way back: a pale lane along the first stretch with its arrows the other way, dashed while nothing can come back yet.
+fn lanes(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick, mut v: ui.View<Msg>) {
+    for i in 0..c.far.tubes.len() {
+        let t = c.far.tubes[i]
+        let l = w.lines[t.line]
+        if t.link > 0 || l.back.is_empty() { continue }
+        let lit = pick == .Nothing || t.linked(c, pick) || t.linked(c, hover)
+        let on = l.live && l.more.back_lacks.is_empty()
+        let path = beside([p.seen() for p in t.path], LANE_OFF)
+        let r = TUBE_R * cam.zoom
+        v.canvas_static("lane$i", size) { mut x =>
+            if !lit { x.set_alpha(0.52) }
+            let wide = std.num.max(1.6, r * 0.34)
+            let points = [cam.show(size, p) for p in path]
+            for pass in 0..2 {
+                let style = ui.canvas.StrokeStyle { width: if pass == 0 { wide + 2.4 } else { wide }, ink: hex(if pass == 0 { GROUND } else if on { INK } else { MUTED }), caps: 1, dash_period: if on || pass == 0 { 0.0 } else { 7.0 }, dash_duty: if on || pass == 0 { 1.0 } else { 0.55 } }
+                for k in 1..points.len() { x.line(ui.canvas.Pt.new(points[k - 1].x, points[k - 1].y), ui.canvas.Pt.new(points[k].x, points[k].y), style) }
+            }
+            // Its arrows, against the run of the artery, one for every few units.
+            let along: f32 = 0.0
+            let next: f32 = 1.0
+            for k in 1..points.len() {
+                let (a, b) = (points[k - 1], points[k])
+                let long = flat_distance(a, b) / cam.zoom
+                while next < along + long {
+                    let u = (next - along) / long
+                    let p = P2 { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u }
+                    let d = std.num.max(r * 0.62, 3.4) / std.num.max(flat_distance(a, b), 0.01)
+                    let (dx, dy) = ((a.x - b.x) * d, (a.y - b.y) * d)
+                    for dir in [-1.0f32, 1.0] {
+                        for pass in 0..2 { x.line(ui.canvas.Pt.new(p.x - dx * 0.6 - dy * 0.8 * dir, p.y - dy * 0.6 + dx * 0.8 * dir), ui.canvas.Pt.new(p.x + dx * 0.6, p.y + dy * 0.6), ui.canvas.StrokeStyle { width: std.num.max(1.5, r * 0.22) + (if pass == 0 { 2.0 } else { 0.0 }), ink: hex(if pass == 0 { GROUND } else if on { INK } else { MUTED }), caps: 1 }) }
+                    }
+                    next += 2.4
+                }
+                along += long
+            }
+        }
+    }
+}
+
+/// How the records get in, and what else stands at the source.
+fn supplies(c: City, w: World, cam: Camera, size: ui.Size, mut v: ui.View<Msg>) {
+    if cam.zoom < 9.0 { return }
+    let z = cam.zoom
+    for i in 0..c.near.tubes.len() {
+        let t = c.near.tubes[i]
+        let l = w.lines[t.line]
+        let conditions = if t.link == 0 { l.contract.only.len() } else if t.link <= l.contract.then.len() { l.contract.then[t.link - 1].only.len() } else { 0 }
+        if conditions > 0 { drain(t, cam, size, i, mut v) }
+        if t.link > 0 { continue }
+        let by = l.contract.start_by()
+        if by != "app" {
+            let p = t.point(std.num.min(1.15, t.gate * 0.4)).0
+            let q = cam.show(size, seen(p.x, p.y, p.z + TUBE_R + 0.42))
+            let r = 0.40 * z
+            v.canvas_static("intake$i", size) { mut x =>
+                let foot = cam.show(size, p.seen())
+                x.line(ui.canvas.Pt.new(q.x, q.y), ui.canvas.Pt.new(foot.x, foot.y), ui.canvas.StrokeStyle { width: std.num.max(2.0, 0.16 * z), ink: hex(SHADE) })
+                let face = ui.canvas.Pt.new(q.x, q.y)
+                if by == "poll" {
+                    // A dial: it looks every so often.
+                    x.arc(face, r * 0.5, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: r, ink: hex(PANEL) })
+                    x.arc(face, r, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: std.num.max(1.6, 0.085 * z), ink: hex(if l.live { INK } else { MUTED }) })
+                    let hand = ui.canvas.StrokeStyle { width: std.num.max(1.5, 0.075 * z), ink: hex(if l.live { INK } else { MUTED }), caps: 1 }
+                    x.line(face, ui.canvas.Pt.new(q.x, q.y - r * 0.62), hand)
+                    x.line(face, ui.canvas.Pt.new(q.x + r * 0.46, q.y + r * 0.10), hand)
+                } else {
+                    // An open hatch with something falling in: it's posted from outside.
+                    let edge = ui.canvas.StrokeStyle { width: std.num.max(1.8, 0.10 * z), ink: hex(if l.live { INK } else { MUTED }), caps: 1 }
+                    x.line(ui.canvas.Pt.new(q.x - r, q.y + r * 0.45), ui.canvas.Pt.new(q.x + r, q.y + r * 0.45), ui.canvas.StrokeStyle { width: r * 0.62, ink: hex(PANEL) })
+                    x.line(ui.canvas.Pt.new(q.x - r, q.y + r * 0.20), ui.canvas.Pt.new(q.x - r * 0.34, q.y + r * 0.20), edge)
+                    x.line(ui.canvas.Pt.new(q.x + r * 0.34, q.y + r * 0.20), ui.canvas.Pt.new(q.x + r, q.y + r * 0.20), edge)
+                    x.line(ui.canvas.Pt.new(q.x, q.y - r * 1.05), ui.canvas.Pt.new(q.x, q.y + r * 0.42), edge)
+                    for dir in [-1.0f32, 1.0] { x.line(ui.canvas.Pt.new(q.x + dir * r * 0.34, q.y + r * 0.02), ui.canvas.Pt.new(q.x, q.y + r * 0.42), edge) }
+                }
+            }
+        }
+        if l.more.old.goes() { tank(l.more.old, t, cam, size, mut v) }
+    }
+}
+
+/// Whether old records are on their way, if only paused.
+fn Old.goes(o: Old) -> bool { o.state is .Reading | .Sending }
+
+/// How much of them is still there, from 0 to 1.
+fn Old.left(o: Old) -> f32 { if o.all <= 0 { 1.0 } else { std.f32.clamp(1.0 - (o.sent + o.failed).to_f32() / o.all.to_f32(), 0.0, 1.0) } }
+
+/// The records that were there before stand in a tank beside the port. It empties as they go, and is barred while they're paused.
+priv fn tank(o: Old, t: Tube, cam: Camera, size: ui.Size, mut v: ui.View<Msg>) {
+    let z = cam.zoom
+    let p = t.point(std.num.min(2.5, t.gate * 0.7)).0
+    let foot = cam.show(size, seen(p.x, p.y, p.z + TUBE_R))
+    let (w, h) = (0.92 * z, 1.55 * z)
+    let (x, y) = (foot.x - w * 0.5, foot.y - h - 0.28 * z)
+    v.stack("tank ${t.line}", ui.Box.fill()) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(foot.x - 0.10 * z, y + h - 1.0, 0.20 * z, 0.30 * z + 1.0), fill: hex(SHADE) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: hex(PANEL), radius: 0.20 * z, border_w: std.num.max(1.5, 0.08 * z), border_color: hex(WALL) })
+        let edge = std.num.max(3.0, 0.15 * z)
+        let full = (h - 2.0 * edge) * o.left()
+        if full > 1.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + edge, y + h - edge - full, w - 2.0 * edge, full), fill: hex(if o.held { SHADE } else { BLOOD }), radius: 0.07 * z }) }
+        if o.held { for k in [0.30f32, 0.56] { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + w * k, y + h * 0.34, w * 0.14, h * 0.32), fill: hex(INK) }) } }
+    }
+}
+
+/// Where the drain in front of a gate lies: straight below the drop that stands there.
+fn Tube.drain_at(t: Tube, zoom: f32) -> P3 { let p = t.point(std.num.max(t.queued(0, zoom), 0.0)).0; P3 { x: p.x + 0.42, y: p.y + 0.42, z: 0.02 } }
+
+priv fn drain(t: Tube, cam: Camera, size: ui.Size, i: u64, mut v: ui.View<Msg>) {
+    let z = cam.zoom
+    let p = t.drain_at(z)
+    v.canvas_static("drain$i", size) { mut x =>
+        for k in 0..4 {
+            let u = -0.33 + k.to_f32() * 0.22
+            let a = cam.show(size, seen(p.x + u, p.y - 0.36, p.z))
+            let b = cam.show(size, seen(p.x + u, p.y + 0.36, p.z))
+            for pass in 0..2 { x.line(ui.canvas.Pt.new(a.x, a.y), ui.canvas.Pt.new(b.x, b.y), ui.canvas.StrokeStyle { width: std.num.max(1.2, 0.075 * z) + (if pass == 0 { 0.13 * z } else { 0.0 }), ink: hex(if pass == 0 { MUTED } else { GROUND }) }) }
+        }
+    }
+}
+
+/// The point of the way back this far along, measured from the source as everything on the artery is.
+fn Tube.lane_point(t: Tube, far: f32) -> P2 {
+    let near = [p.seen() for p in t.path]
+    let lane = beside(near, LANE_OFF)
+    let (_, k) = t.point(far)
+    let u = std.f32.clamp((far - t.far[k]) / std.num.max(t.far[k + 1] - t.far[k], 0.0001), 0.0, 1.0)
+    P2 { x: lane[k].x + (lane[k + 1].x - lane[k].x) * u, y: lane[k].y + (lane[k + 1].y - lane[k].y) * u }
+}
