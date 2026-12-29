@@ -469,18 +469,24 @@ fn samples(c: bloodline.Contract, body: str) -> Vec<Sample> {
         if r.status != "ok" && r.status != "confirm" { continue }
         let s = Sample { to: r.to.clone(), was: "", becomes: "" }
         if body.len() > MAX_SAMPLED { s.why = "The last event is too big to be tried here." } else {
-            try { try_rule(r, event, mut s)? } catch { bloodline.Unfit { why, .. } => { s.why = why.clone() } }
+            try { try_rule(r, event, mut s, c)? } catch { bloodline.Unfit { why, .. } => { s.why = why.clone() } }
         }
         out.push(move s)
     }
     out
 }
 
-fn try_rule(r: bloodline.Rule, event: std.json.Value, mut s: Sample) fails { bloodline.Unfit } {
+fn try_rule(r: bloodline.Rule, event: std.json.Value, mut s: Sample, c: bloodline.Contract) fails { bloodline.Unfit } {
     for step in r.steps { if step.problem() is .Some(why) { fail bloodline.Unfit { to: r.to.clone(), why } } }
     // The lists that this rule goes through one item at a time, as `bloodline.build_list` does; the others it takes whole.
-    let spots: Vec<bloodline.Spot> = []
     let empty = ""
+    // Where each item of a list is a record, this is the first one.
+    let spots: Vec<bloodline.Spot> = []
+    for list in c.own_lists() {
+        if first_items(event, bloodline.stops(list), 0) == 0 && empty.is_empty() { empty = list.clone() }
+        spots.push(bloodline.Spot { list: list.clone(), at: 0 })
+    }
+    if r.sources().any({ p => bloodline.looked_up(p) is .Some(_) }) { fail bloodline.Unfit { to: r.to.clone(), why: "it's made of what is looked up when the record goes" } }
     for p in r.sources() {
         if bloodline.depth(r.to) == 0 { break }
         let inner = bloodline.lists(p)

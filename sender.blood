@@ -8,7 +8,7 @@ struct Want { stops: Vec<str>, whole: bool }
 /// The rules that send something, or will when a person says yes.
 fn Contract.wants(c: Contract, waiting: bool) -> Vec<(str, Want)> {
     let out: Vec<(str, Want)> = []
-    for r in c.every() {
+    for r in c.readers() {
         if !(r.status == "ok" || waiting && r.status == "confirm") { continue }
         let counts = !r.steps.is_empty() && r.steps[0].op == "count"
         for p in r.sources() { out.push((r.to.clone(), Want { stops: stops(if counts && !is_list(p) { "$p[]" } else { p }), whole: !counts })) }

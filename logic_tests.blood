@@ -1,0 +1,183 @@
+namespace bloodline
+
+priv fn asks(value: str, is: str, arg: str) -> Test { Test { value: value.clone(), is: is.clone(), arg: arg.clone() } }
+
+/// Whether the condition lets `v` through, or why that can't be told.
+priv fn lets(t: Test, v: str) -> str fails { std.json.Bad } { try { "${t.holds(std.json.Value.parse(v)?)?}" } catch { Unfit { to, why } => "$to: $why", _ => ? } }
+
+/// What `said_test` reads.
+priv fn said_back(t: Test) -> str { "${t.value} ${t.is}${if t.arg.is_empty() { "" } else { " ${t.arg}" }}" }
+
+test "conditions compare numbers exactly and texts as they are written" {
+    for c in [("is", "paid", "\"paid\"", "true"), ("is", "paid", "\"Paid\"", "false"), ("is", "19.9", "19.90", "true"), ("is", "19.9", "1.99e1", "true"), ("is", "19.9", "\"19.90\"", "false"), ("is", "x", "1", "false"), ("is", "x", "null", "false"),
+        ("is", "true", "true", "true"), ("is", "true", "1", "true"), ("is", "false", "0", "true"), ("is", "true", "2", "false"), ("is_not", "x", "null", "true"), ("is_not", "x", "\"x\"", "false"), ("is_not", "x", "\"y\"", "true"),
+        ("one_of", "paid, shipped", "\"shipped\"", "true"), ("one_of", "paid, shipped", "\"open\"", "false"), ("one_of", "[\"a, b\", \"c\"]", "\"a, b\"", "true"), ("one_of", "1,2", "2.0", "true"), ("one_of", "a", "null", "false"),
+        ("has_value", "", "\"\"", "false"), ("has_value", "", "0", "true"), ("has_value", "", "false", "true"), ("has_value", "", "[]", "false"), ("is_empty", "", "null", "true"), ("is_empty", "", "0", "false"),
+        ("greater", "100", "100.01", "true"), ("greater", "100", "100", "false"), ("greater", "0.1", "\"0.10\"", "false"), ("greater", "-1.5", "-1.2", "true"), ("less", "0", "-0.5", "true"), ("less", "9223372036854775807", "9223372036854775806", "true"),
+        ("greater", "9223372036854775806", "9223372036854775807", "true"), ("less", "0.000000000000000002", "0.000000000000000001", "true"), ("greater", "1", "null", "false"),
+        ("contains", "ell", "\"hello\"", "true"), ("contains", "b", "[\"a\",\"b\"]", "true"), ("contains", "b", "[\"abc\"]", "false"), ("contains", "2", "[1,2.0]", "true"), ("starts_with", "IT", "\"IT123\"", "true"), ("starts_with", "12", "123", "true"), ("starts_with", "it", "\"IT\"", "false")] {
+        assert lets(asks("v", c.0, c.1), c.2)? == c.3
+    }
+    assert lets(asks("v", "greater", "1"), "\"many\"")?.starts_with("v: it isn't a number")
+    assert lets(asks("v", "greater", "1"), "99999999999999999999")?.contains("too many digits")
+    assert lets(asks("v", "is", "x"), "[\"x\"]")?.contains("a list can't be held against")
+}
+
+test "a condition is read as people write it, and only if it can be used" {
+    for c in [("status is paid", "status is paid"), ("status is not paid", "status is_not paid"), ("status = paid", "status is paid"), ("status is one of paid, shipped", "status one_of paid, shipped"), ("total > 100", "total greater 100"),
+        ("total is less than 1.5", "total less 1.5"), ("note is empty", "note is_empty"), ("buyer.email has a value", "buyer.email has_value"), ("sku starts with IT 1", "sku starts_with IT 1"), ("status is island", "status is island"), ("tags contains new", "tags contains new")] {
+        let .Some(t) = said_test(c.0) else { fail NotNow { why: c.0.clone() } }
+        assert said_back(t) == c.1 && said_test(said_back(t)) == .Some(t)
+    }
+    for bad in ["status", "status paid", "status is", "total > many", "note is empty now", "", "status one of ,"] { assert said_test(bad) is .None }
+}
+
+/// A contract with one plain rule and the logic to try.
+priv fn logic_of(only: Vec<Test>, look: Vec<Lookup>, each: str, key: str) -> Contract {
+    let from = if each.is_empty() { "id" } else { "$each.sku" }
+    Contract { name: "t", from: End { app: "a", type: "A" }, to: End { app: "b", type: "B", method: "POST", url: "http://127.0.0.1/b" }, only: only.clone(), lookup: look.clone(), each: each.clone(), each_key: key.clone(), fields: [Rule { to: "sku", status: "ok", required: true, kind: "unknown", from: [from.clone()] }] }
+}
+
+priv fn found_at(name: str, url: str) -> Lookup { Lookup { name: name.clone(), url: url.clone() } }
+
+test "problems refuses logic that can't be carried out" {
+    assert problems(logic_of([asks("status", "is", "paid"), asks("lines[]", "has_value", ""), asks("tags[]", "contains", "x"), asks("@who.tier", "is", "gold")], [found_at("who", "http://h/c?email={buyer.email}"), found_at("two", "http://h/c/{@who.id}")], "lines[]", "lines[].id")).is_empty()
+    for c in [(asks("status", "matches", ".*"), "no condition \"matches\""), (asks("total", "greater", "much"), "can't use \"much\""), (asks("a..b", "is", "x"), "not a path"), (asks("lines[].sku", "is", "x"), "is a list"), (asks("@who.tier", "is", "x"), "no lookup called who"),
+        (asks("status", "has_value", "x"), "can't use"), (Test { status: "confirm", ..asks("status", "is", "paid") }, "waits for your yes")] {
+        let all = problems(logic_of([c.0.clone()], [], "", ""))
+        assert all.len() == 1 && all[0].contains(c.1)
+    }
+    for c in [(found_at("a b", "http://h/x"), "name"), (found_at("id", "http://h/x"), "name"), (found_at("w", "http://{host}/x"), "only after its host"), (found_at("w", "/x"), "full http"), (found_at("w", "http://h/{lines[].sku}"), "is a list"), (found_at("w", "http://h/{@later.id}"), "come before it"),
+        (Lookup { take: "a..b", ..found_at("w", "http://h/x") }, "not a path"), (Lookup { missing: "guess", ..found_at("w", "http://h/x") }, "stop or empty")] {
+        let all = problems(logic_of([], [c.0.clone()], "", ""))
+        assert all.len() == 1 && all[0].contains(c.1)
+    }
+    assert problems(logic_of([], [found_at("w", "http://h/x"), found_at("w", "http://h/y")], "", ""))[0].contains("two lookups")
+    for c in [("lines", ""), ("lines[].sku", ""), ("@w[]", "")] { assert problems(logic_of([], [], c.0, c.1))[0].starts_with("each must be a list") }
+    for k in ["id", "lines[].tags[]", "lines[]", "other[].id"] { assert problems(logic_of([], [], "lines[]", k))[0].starts_with("each_key must be") }
+    assert problems(logic_of([], [], "", "lines[].id"))[0].starts_with("each_key must be")
+    let c = logic_of([], [], "", "")
+    c.fields[0].from = ["@who.id"]
+    assert problems(c) == ["sku: there is no lookup called who"]
+}
+
+test "contracts from before there was any logic are read and written as they were" {
+    let c = logic_of([], [], "", "")
+    let text = std.json.encode(c)
+    for word in ["only", "lookup", "each"] { assert !text.contains("\"$word") }
+    let all = logic_of([asks("status", "is", "paid")], [found_at("who", "http://h/x")], "lines[]", "")
+    assert std.json.decode<Contract>(std.json.encode(all))? == all
+}
+
+test "the source app sends what conditions, lookups, each and the steps read" {
+    let c = logic_of([asks("status", "is", "paid"), asks("@who.tier", "is", "gold")], [found_at("who", "http://h/c?email={buyer.email}&t={@first.id}")], "lines[]", "lines[].id")
+    c.fields.push(Rule { to: "city", status: "ok", required: false, kind: "text", from: ["places[].city"], steps: [Step { op: "filter", arg: "kind is billing" }, Step { op: "first" }, Step { op: "default_when", cases: [Case { is: "country is IT", then: "\"Roma\"" }] }] })
+    c.fields.push(Rule { to: "tier", status: "ok", required: false, kind: "text", from: ["@who.tier"] })
+    assert c.used().encode() == r#"{"lines":[{"sku":true,"id":true}],"places":[{"city":true,"kind":true}],"country":true,"status":true,"buyer":{"email":true}}"#
+    let lost = c.lacks(std.json.Value.parse(r#"{"lines":[{"sku":true,"id":true}],"places":true,"country":true}"#)?, false)
+    assert lost == [("a condition", "status"), ("the lookup who", "buyer.email")]
+    // Only how many there are, where nothing in them is read.
+    let n = logic_of([asks("lines[]", "has_value", "")], [], "", "")
+    assert n.used().encode() == r#"{"id":true,"lines":[{}]}"#
+}
+
+test "check looks at what the conditions read, and at a choice that is gone" {
+    let leaf = Leaf { path: "status", sort: .Choice, file: "a.ts", line: 3, choices: ["open", "settled"] }
+    let id = Leaf { path: "id", sort: .Text, file: "a.ts", line: 1 }
+    let c = logic_of([asks("status", "is", "paid")], [found_at("who", "http://h/{buyer}")], "", "")
+    let f = check_only(c, [id.clone(), leaf.clone()])
+    assert f.breaks.len() == 1 && f.fixable == 1 && f.breaks[0].contains("status can't be paid any more") && f.breaks[0].contains("open, settled")
+    c.only[0].is = "is_not"
+    assert check_only(c, [id.clone(), leaf.clone()]).unsure.len() == 1
+    c.only[0] = asks("status", "one_of", "open, settled")
+    assert check_only(c, [id.clone(), leaf]).breaks.is_empty()
+    let gone = check_from(c, [], [id])
+    assert gone.breaks.len() == 2 && gone.breaks.any({ b => b.contains("status is gone") && b.contains("a condition") }) && gone.breaks.any({ b => b.contains("buyer is gone") && b.contains("the lookup who") })
+}
+
+priv fn taking(how: str) -> Lookup { Lookup { take: how.clone(), ..found_at("w", "http://h/x") } }
+
+test "a lookup's address and what is taken from the answer" {
+    let v = std.json.Value.parse(r#"{"mail":"a/b@x.it","odd":"{mail}","no":"","up":"..","n":4}"#)?
+    assert look_address(found_at("w", "http://h/c?e={mail}&n={n}"), v, [])? == "http://h/c?e=a%2Fb%40x.it&n=4"
+    // What a value holds is never read as a place itself.
+    assert look_address(found_at("w", "http://h/{odd}/{mail}"), v, [])? == "http://h/%7Bmail%7D/a%2Fb%40x.it"
+    assert look_address(found_at("w", "http://h/{no}"), v, [])? == "" && look_address(found_at("w", "http://h/{gone}"), v, [])? == "" && (try look_address(found_at("w", "http://h/{up}/x"), v, [])) is .Err
+    let one = std.json.Value.parse(r#"{"data":[{"id":7}],"none":[],"two":[1,2]}"#)?
+    assert taken_from(one, taking("data[]"))?.encode() == r#"{"id":7}"# && taken_from(one, taking("data[].id"))?.encode() == "7" && taken_from(one, taking("none[]"))? is .Null && taken_from(one, taking("data.id"))? is .Null
+    assert try { taken_from(one, taking("two[]"))?.encode() } catch { Unfit { why, .. } => why } == "2 were found at http://h/x, and only one can be meant"
+    assert same_server("https://h:1/a?x={y}", "https://H:1/b") && !same_server("http://h:1/a", "https://h:1/a") && !same_server("http://h:1/a", "http://h:2/a") && !same_server("http://h.evil/a", "http://h/a")
+}
+
+priv fn steps_in(rules: Vec<Rule>, each: str, event: str) -> Vec<str> fails { std.json.Bad, Unfit } {
+    let c = Contract { each: each.clone(), fields: rules.clone(), ..logic_of([], [], each, "") }
+    let v = std.json.Value.parse(event)?
+    [transform(c, v, p.spots)?.encode() for p in items_of(c, v)?]
+}
+
+priv fn copied(to: str, from: str) -> Rule { Rule { to: to.clone(), status: "ok", required: true, kind: "unknown", from: [from.clone()] } }
+
+priv fn keys_of(c: Contract, event: str) -> str fails { std.json.Bad } {
+    try { std.text.join([p.key.clone() for p in items_of(c, std.json.Value.parse(event)?)?], " ") } catch {
+        Unfit { why, .. } => why
+        _ => ?
+    }
+}
+
+test "each item of a list becomes a record, beside the values of the whole" {
+    let event = r#"{"id":"o1","lines":[{"id":"a/1","sku":"A","tags":["x","y"]},{"id":"b","sku":"B","tags":[]}]}"#
+    let count = Rule { steps: [Step { op: "count" }], ..copied("of", "lines[].sku") }
+    assert steps_in([copied("sku", "lines[].sku"), copied("order", "id"), count.clone(), copied("tags[]", "lines[].tags[]"), copied("rows[].sku", "lines[].sku")], "lines[]", event)? == [r#"{"sku":"A","order":"o1","of":2,"tags":["x","y"],"rows":[{"sku":"A"}]}"#, r#"{"sku":"B","order":"o1","of":2,"tags":[],"rows":[{"sku":"B"}]}"#]
+    assert problems(Contract { fields: [copied("sku", "lines[].sku"), count], ..logic_of([], [], "lines[]", "") }).is_empty()
+    let c = logic_of([], [], "lines[]", "lines[].id")
+    assert keys_of(c, event)? == "a%2F1 b" && keys_of(c, r#"{"lines":[]}"#)? == ""
+    assert keys_of(c, r#"{"id":1}"#)? == "lines[] is missing in the event" && keys_of(c, r#"{"lines":[{"id":1},{"id":1}]}"#)? == "two of lines[] have the same lines[].id: 1" && keys_of(c, r#"{"lines":[{"id":1},{}]}"#)?.starts_with("number 2 of lines[] has no")
+    c.each = "lines[].tags[]"
+    c.each_key = ""
+    assert keys_of(c, event)? == "1.1 1.2"
+}
+
+test "a record left out isn't an error, comes back when it passes, and is forgotten like one that arrived" {
+    let path = "events.db"
+    let ok = Reached { status: 200, why: "" }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        let _ = store(path, "o", "[1]", 1)?
+        settle(path, "o", .Left, 1, ok)?
+        assert queue(path, "'failed'")?.counts.left == .Some(1) && left_said(path, 1)? == "\n1 left out by the conditions"
+        // Nothing went yet, so what passes now is new.
+        assert store(path, "o", "[1]", 2)? is .Same && store(path, "o", "[2]", 3)? is .New
+        assert next_due(path, logic_of([], [], "", ""), [])? is .Some(e) && !e.again
+        settle(path, "o#2", .Sent, 1, ok)?
+        assert queue(path, "'failed'")?.counts.left is .None
+        let _ = store(path, "o", "[3]", 4)?
+        settle(path, "o#3", .Left, 1, ok)?
+        assert left_said(path, 1)?.contains("1 of them after an earlier version was delivered")
+        // And back again: a change of what is there.
+        let _ = store(path, "o", "[4]", 5)?
+        assert next_due(path, logic_of([], [], "", ""), [])? is .Some(e) && e.again
+        settle(path, "o#4", .Left, 1, ok)?
+        std.sys.Clock.Test.advance(std.time.seconds(31 * 86400))
+        for _ in 0..3 { let _ = sweep(path, 30, now_ms())? }
+        let db = open(path, 1)?
+        defer bsqlite.Database.close(move db)
+        assert db.query("select 1 from events where body <> ''")?.is_empty()
+    }
+}
+
+test "the items that arrived are known, and those that are gone" {
+    let path = "events.db"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        let a = Item { made: "7", print: "p", event: "o", sure: true, gone: false }
+        keep_item(path, "o", "a", a)?
+        keep_item(path, "o", "b", Item { sure: false, ..a.clone() })?
+        keep_item(path, "z", "a", a)?
+        let known = known_items(path, "o")?
+        assert known.len() == 2 && known.get("a")?.sure && !known.get("b")?.sure && known.get("a")?.made == "7"
+        note_gone(path, "o", known, ["a", "c"])?
+        assert known_items(path, "o")?.get("b")?.gone && left_said(path, 0)?.contains("1 item is no longer")
+        note_gone(path, "o", known_items(path, "o")?, ["a", "b"])?
+        assert !known_items(path, "o")?.get("b")?.gone && left_said(path, 0)? == ""
+    }
+}

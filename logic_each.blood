@@ -1,0 +1,179 @@
+/// One event that becomes a record for every item of a list, as an order whose lines are shipped one by one.
+/// The first request for an item has the key `ORDER/ITEM`, whatever the version of the order in which the item turned up, so that a repeat
+/// is recognised. A later change of the item has the version in its key, `ORDER#2/ITEM`: under the first key the destination would take it
+/// for a repeat. What arrived is noted item by item, at once, so that after a crash only the rest goes. An item that is as it was isn't sent
+/// again. What an item became that is no longer in the list stays in the destination, as a deleted record does, and `status` counts it.
+namespace bloodline
+
+/// What arrived of each item: `print` is the digest of what it was like, `event` the version that brought it. Without `sure` the
+/// destination never gave a clear answer. `gone` holds when the item is no longer in the list.
+const ITEMS: str = """
+create table if not exists items(record text not null, item text not null, made text not null, print text not null, event text not null, sure integer not null, gone integer not null default 0, primary key(record, item)) without rowid;
+create index if not exists items_gone on items(gone) where gone = 1;
+create index if not exists events_left on events(due) where state = 'left' and body <> '';
+"""
+
+const AS_BEFORE: str = "as it was"
+
+/// What came of sending one record.
+struct Attempt { next: Next, got: Reached, log: str, tries: i64, print: str = "" }
+
+/// What is known of an item.
+struct Item { made: str, print: str, event: str, sure: bool, gone: bool }
+
+/// An item of the event: where it is, and what tells it from the others.
+struct Piecemeal { spots: Vec<Spot>, key: str }
+
+/// The items of `each`, in their order.
+fn items_of(c: Contract, event: std.json.Value) -> Vec<Piecemeal> fails { Unfit } {
+    let all: Vec<Piecemeal> = [Piecemeal { spots: [], key: "" }]
+    for list in lists(c.each) {
+        let next: Vec<Piecemeal> = []
+        for p in all {
+            match look(event, stops(list[0..list.len() - 2]), 0, p.spots, c.each)? {
+                .List { items } => for at in 0..items.len() {
+                    let spots = p.spots.clone()
+                    spots.push(Spot { list: list.clone(), at })
+                    next.push(Piecemeal { spots, key: "${p.key}${if p.key.is_empty() { "" } else { "." }}${at + 1}" })
+                }
+                .Null => fail Unfit { to: "each", why: "$list is missing in the event" }
+                _ => fail Unfit { to: "each", why: "$list isn't a list in the event" }
+            }
+        }
+        all = move next
+    }
+    if c.each_key.is_empty() { return all }
+    let seen = Set.new<str>()
+    for p in mut all {
+        let v = look(event, stops(c.each_key), 0, p.spots, "each_key")?
+        let key = if v is .Null { "" } else { escaped(text_of(v, "each_key")?) }
+        if key.is_empty() || key.len() > MAX_KEY { fail Unfit { to: "each_key", why: "number ${p.key} of ${c.each} has no ${c.each_key} that can tell it from the others" } }
+        if !seen.insert(key.clone()) { fail Unfit { to: "each_key", why: "two of ${c.each} have the same ${c.each_key}: $key" } }
+        p.key = key
+    }
+    all
+}
+
+/// Tells what a record was like, by what a change of it would send: only when that is another one there's something to change.
+fn footprint(whole: Contract, changes: bool, event: std.json.Value, spots: Vec<Spot>, body: std.json.Value) -> str {
+    if changes || whole.to.change is .None { return digest(body.encode()) }
+    digest((transform(whole.for_change(""), event, spots) catch { Unfit { .. } => return "" }).encode())
+}
+
+/// Sends the items that haven't arrived. One that is refused doesn't hold up the others, but the event then stops with the reason; when
+/// there's no answer, the rest waits with it. `None` when the process is ending.
+fn attempt_each(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.Mutex<Pass>) -> Option<Attempt> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let dir = std.text.strip_suffix(path, "/events.db") ?? path
+    let stopped = Attempt { next: .Failed, got: Reached { status: 0, why: "" }, log: "", tries: j.tries + 1 }
+    let all = try {
+        unsent(j.contract.for_new(), j.used, dir)?
+        items_of(j.contract, std.json.Value.parse(j.body)?)?
+    } catch {
+        Unfit { to, why } => return .Some(Attempt { log: "can't fill $to", got: Reached { status: 0, why: "$to: $why" }, ..stopped })
+        std.json.Bad { .. } => return .Some(Attempt { log: "no JSON", got: Reached { status: 0, why: "the body isn't valid JSON" }, ..stopped })
+    }
+    let known = persisted(desk, path, j.record, .Look) ?? return .None
+    let looks = Looks { }
+    // Whoever got something through starts to count the tries again.
+    let tries = j.tries
+    let arrived: u64 = 0
+    let left: u64 = 0
+    let refused: Vec<(str, Reached)> = []
+    for p in all {
+        let old = known.lookup(p.key)
+        let here = if old is .Some(o) { o.event == j.key } else { false }
+        if here && old is .Some(o) && o.sure {
+            arrived += 1
+            continue
+        }
+        let before = old is .Some(_) && !here
+        let was = old.clone() ?? Item { made: "", print: "", event: "", sure: false, gone: false }
+        let a = attempt(Errand { key: "${if before { j.key } else { j.record }}/${p.key}", again: before, made: was.made.clone(), print: if before && was.sure { was.print.clone() } else { "" }, tries, ..j.clone() }, p.spots, mut looks, path, door)
+        let now = Item { made: if a.got.made.is_empty() { was.made.clone() } else { a.got.made.clone() }, print: a.print.clone(), event: j.key.clone(), sure: a.next is .Sent, gone: false }
+        match a.next {
+            .Left => { left += 1 }
+            .Sent => {
+                let _ = persisted(desk, path, j.record, .Keep(p.key.clone(), now)) ?? return .None
+                arrived += 1
+                if a.log != AS_BEFORE { tries = 0 }
+            }
+            .Again { .. } => return .Some(Attempt { got: about(j.contract, p.key, a.got, 0), log: "${p.key}: ${a.log}", ..a })
+            .Failed => {
+                // Given up without a clear answer, it may be there all the same.
+                let given_up = a.tries >= MAX_TRIES
+                if given_up && old is .None { let _ = persisted(desk, path, j.record, .Keep(p.key.clone(), now)) ?? return .None }
+                refused.push((p.key.clone(), a.got.clone()))
+                stopped.log = "${p.key}: ${a.log}"
+                stopped.tries = a.tries
+                // Nor would the others be let in.
+                if given_up || a.got.who || a.log == "not signed in" { break }
+            }
+        }
+    }
+    if !refused.is_empty() { return .Some(Attempt { got: about(j.contract, refused[0].0, refused[0].1, refused.len() - 1), ..stopped }) }
+    let keys = [p.key.clone() for p in all]
+    let _ = persisted(desk, path, j.record, .Gone(known.clone(), keys)) ?? return .None
+    .Some(Attempt { next: if arrived == 0 { .Left } else { .Sent }, log: "${many_items(arrived)}${if left > 0 { ", $left left out" } else { "" }}", tries: tries + 1, ..stopped })
+}
+
+fn many_items(n: u64) -> str { if n == 1 { "1 item" } else { "$n items" } }
+
+/// Which item an answer is about, and how many more stopped.
+fn about(c: Contract, key: str, got: Reached, more: u64) -> Reached {
+    let said = got.why.split("\n")
+    said[0] = "${c.each} $key: ${said[0]}${if more == 0 { "" } else { " (and $more more of its items stopped)" }}"
+    Reached { why: std.text.join(said, "\n"), ..got.clone() }
+}
+
+/// One job in the queue for the items of a record.
+enum Noting { Look, Keep(str, Item), Gone(Map<str, Item>, Vec<str>) }
+
+/// Does the job, again and again until it's done: going on without it would send an item twice. Gives back what is known of the items when
+/// that was the job, and `None` when the process is ending. One at a time, so that the tasks of this process don't wait for each other's locks.
+fn persisted(desk: std.sync.Mutex<Desk>, path: str, record: str, job: Noting) -> Option<Map<str, Item>> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        let got = desk.with { mut _d => try noted(path, record, job) }
+        if got is .Ok(all) { return .Some(all.clone()) }
+        if got is .Err(e) { note("can't note what happened to $record, trying again: ${bsqlite.error_text(e)}") }
+        std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return .None }
+    }
+}
+
+fn noted(path: str, record: str, job: Noting) -> Map<str, Item> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    match job {
+        .Look => return known_items(path, record)?
+        .Keep(key, i) => keep_item(path, record, key, i)?
+        .Gone(known, keys) => note_gone(path, record, known, keys)?
+    }
+    Map.new()
+}
+
+fn known_items(path: str, record: str) -> Map<str, Item> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("select item, made, print, event, sure, gone from items where record = ?", [bsqlite.OwnedVal.text(record)])?
+    let out: Map<str, Item> = Map.new()
+    for i in 0..rows.len() { out.insert(text_at(rows, i, 0), Item { made: text_at(rows, i, 1), print: text_at(rows, i, 2), event: text_at(rows, i, 3), sure: number_at(rows, i, 4) == 1, gone: number_at(rows, i, 5) == 1 }) }
+    out
+}
+
+fn keep_item(path: str, record: str, key: str, i: Item) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("insert or replace into items(record, item, made, print, event, sure) values (?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(record), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(i.made), bsqlite.OwnedVal.text(i.print), bsqlite.OwnedVal.text(i.event), bsqlite.OwnedVal.Int(if i.sure { 1 } else { 0 })])?
+}
+
+/// Notes which items are no longer among `keys`, and which are back.
+fn note_gone(path: str, record: str, known: Map<str, Item>, keys: Vec<str>) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let there = Set.new<str>()
+    for k in keys { let _ = there.insert(k.clone()) }
+    let moved: Vec<(str, bool)> = []
+    for k in known.keys_view() { if known.get_view(k) is .Some(i) { if i.gone == there.contains(k) { moved.push((k.clone(), !i.gone)) } } }
+    if moved.is_empty() { return }
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("begin immediate")?
+    for m in moved { let _ = db.exec_params("update items set gone = ? where record = ? and item = ?", [bsqlite.OwnedVal.Int(if m.1 { 1 } else { 0 }), bsqlite.OwnedVal.text(record), bsqlite.OwnedVal.text(m.0)])? }
+    let _ = db.exec("commit")?
+}
