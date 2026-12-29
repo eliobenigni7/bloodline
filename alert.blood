@@ -93,7 +93,8 @@ fn alerts_due(mut db: bsqlite.Database, t: Tell, now: i64, started: i64) -> Vec<
         }
         if due { out.push(Alert { what: "stopped", over: false, since: alert_since(mut db, "stopped", now)?, n: tally.failed, why: text_at(last, 0, 1) }) }
     } else {
-        let _ = db.exec("delete from alarm where kind = 'stopped'")?
+        // Only if it's there: this is looked at every second, and a write makes others wait.
+        if !db.query("select 1 from alarm where kind = 'stopped'")?.is_empty() { let _ = db.exec("delete from alarm where kind = 'stopped'")? }
         if alert_told(told, "stopped") is .Some(i) { out.push(Alert { what: "stopped", over: true, since: number_at(told, i, 2) }) }
     }
 

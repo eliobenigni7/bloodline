@@ -74,7 +74,7 @@ fn again(dir: str, path: str, ask: AgainAsk) -> u8 needs { std.sys.Clock, std.sy
 fn again_warning(n: i64, c: Option<Contract>) -> str {
     let many = "$n ${if n == 1 { "event that was delivered goes" } else { "events that were delivered go" }} out again, with the same Idempotency-Key as before."
     if c is .Some(x) && x.to.method != "POST" { return "$many The destination writes the same record again at its address, over what somebody may have changed there since." }
-    "$many A destination with the guard that `connect` adds knows the key, answers as it did then and makes nothing: to have a record made anew, take it out of the guard's memory first. ONE WITHOUT A GUARD MAKES A SECOND RECORD."
+    "$many A destination with the guard that `connect` adds knows the key, answers as it did then and makes nothing. ONE WITHOUT A GUARD MAKES A SECOND RECORD."
 }
 
 /// A queue made by an older Bloodline has no run log until it's set up once more.

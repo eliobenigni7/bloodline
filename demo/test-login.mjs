@@ -206,7 +206,7 @@ try {
   said('a form as OAuth wants it, taken from a changed contract, and Bloodline killed');
 
   await stop(b);
-  const found = readdirSync(join(work, 'link')).filter((f) => f !== 'key').filter((f) => { const t = readFileSync(join(work, 'link', f)); return ['wrong one', SECRET, 'caffè', 'e30.'].some((s) => t.includes(s)); });
+  const found = readdirSync(join(work, 'link'), { recursive: true }).filter((f) => f !== 'key' && statSync(join(work, 'link', f)).isFile()).filter((f) => { const t = readFileSync(join(work, 'link', f)); return ['wrong one', SECRET, 'caffè', 'e30.'].some((s) => t.includes(s)); });
   assert.deepEqual(found, []);
   assert(!['wrong one', 'caffè', 'e30.'].some((s) => log.includes(s)), log);
   said(`${guests.length} guests, each once; neither a password nor a token in the queue, the contract or the log`);

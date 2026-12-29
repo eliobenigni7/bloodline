@@ -47,6 +47,7 @@ jobs:
       - run: node demo/test-graphql.mjs
       - run: node demo/test-login.mjs
       - run: node demo/test-changes.mjs
+      - run: node demo/test-operations.mjs
       - name: A database for the transactions
         run: |
           sudo systemctl start postgresql.service
@@ -56,3 +57,17 @@ jobs:
       - run: node demo/test-typeorm.mjs
       - run: node demo/test-knex.mjs
       - run: python -m pip install django==6.1.4 djangorestframework==3.18.3 gunicorn==27.0.1 && python demo/test-django.py && python demo/test-django-guard.py
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t bloodline .
+      - name: The demo's integration in a container, until it's told to stop
+        run: |
+          docker run -d --name demo --stop-timeout 90 --network host --user "$(id -u):$(id -g)" -v "$PWD/demo/integration:/data" bloodline
+          for i in $(seq 50); do docker exec demo bloodline health /data && break; sleep 0.2; done
+          curl -fsS http://127.0.0.1:8787/health
+          docker stop demo
+          docker logs demo
+          test "$(docker inspect -f '{{.State.ExitCode}}' demo)" = 0

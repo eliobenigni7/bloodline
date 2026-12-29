@@ -162,6 +162,7 @@ A type that Bloodline can't read by itself, such as a body checked by hand, the 
 | `shapes.txt` | What both apps looked like when the rules were made, for [`check`](#when-the-apps-change) |
 | `README.md` | Where each piece goes, for when you'd rather do it by hand |
 | `key` | The destination's key, or the name and the password to sign in with, if it wants them. Git leaves it out |
+| `tell` | The address that hears of it when [something needs you](#leave-it-running), if you gave one. Git leaves it out |
 
 **Where it sends from.** It looks for the places where your code saves a new record and puts the line there, after what belongs to the record and before the function returns. If there are several, such as a web page and an API, you choose which ones.
 
@@ -272,6 +273,67 @@ Some destinations know a record by a value of yours, and make or change it at th
 
 `{client_reference}` is a value that the rules fill. Values may stand only after the host, so a record never decides where it's sent.
 
+### Leave it running
+
+**As a service.** On Linux with systemd, one command makes the integration start with your session and again after a failure. It shows the unit first and asks:
+
+```sh
+./bloodline service my-integration
+```
+
+`--system` prints a unit for the whole computer instead, for its administrator to put in place. In a container, with the [Dockerfile](Dockerfile):
+
+```sh
+docker build -t bloodline . && docker run -d --name my-integration --restart unless-stopped --stop-timeout 90 --network host --user "$(id -u):$(id -g)" -v "$PWD/my-integration:/data" bloodline
+```
+
+Bloodline listens on `127.0.0.1` only, in a container too. So it shares the network of the computer, as here, or that of the source app's own container with `--network container:shop`.
+
+Told to stop (SIGTERM, or Ctrl+C), it takes no more events, finishes the requests that are under way, at most 30 seconds for each, and ends. The rest goes at the next start. Killed outright, it sends again what it can't know about, with the same `Idempotency-Key`.
+
+**What happened.** `log` shows the latest events, each with its last try. With a key it shows all that happened to that one:
+
+```
+$ ./bloodline log my-integration --state stopped --since 2h
+2026-12-29T08:44:03Z  order-17  stopped, 1 try, 2026-12-29T08:44:03Z, version 3: the destination answered 422, about service
+```
+
+`--json` gives a line of JSON for each, for other programs. The log is kept for `log_days` and has no values of a record. Of a refusal it says the status and which of the rules' values the answer names; the destination's own words are in `status`, as long as the event is stopped. A key is what the source app calls the record, usually its id.
+
+**Sending again.** All with the same `Idempotency-Key` as the first time:
+
+| | |
+|---|---|
+| `retry my-integration` | Everything that stopped |
+| `retry my-integration order-17` | That one |
+| `retry my-integration --since 2026-12-29 --until 2026-12-30` | What came in that time and stopped |
+| `retry my-integration order-17 --delivered` | Also one that was delivered. It says what the destination will do with a repeat and asks first: with the guard nothing, without one it makes a second record |
+| `drop my-integration order-17 --why "made by hand"` | Never: the event is given up, its values are erased and the log keeps the reason |
+
+Of a record that was delivered in several versions only the latest goes again. One whose body was forgotten after `keep_days` can't.
+
+**Being told.** `connect` asks for the address of a webhook, and `./bloodline tell my-integration` changes it and sends a first message there. Slack and Teams get the form that they want, any other address gets JSON with `integration`, `what`, `state`, `since`, `count` and `text`. You hear when events have stopped, when the destination has taken nothing for 10 minutes, if you like when nothing has come for longer than you expect, and once more when it's well again. A broken destination makes one message, not one for each event; while more events go on stopping there's one an hour at most. A message has no key and no value of a record. The address is a secret, so it's in the file `tell`, which git leaves out.
+
+**Going back.** Each contract that comes into force is kept in the folder `versions`. `versions` lists them with what changed, and `restore` puts one in force again after your yes, while events go through:
+
+```
+$ ./bloodline versions my-integration
+1  2026-12-29T08:12:40Z
+2  2026-12-29T09:30:02Z  the latest in force
+     service: deliveryMethod: standard is ECO, it was deliveryMethod: standard is ECO, express is PRI
+$ ./bloodline restore my-integration 1
+```
+
+`name`, `port` and `scope` stay as they are, since the source app and the keys depend on them.
+
+**Watching it.** On the port of the integration, for programs on the same computer:
+
+| | |
+|---|---|
+| `/health` | 200 while the process answers. `able` in it says whether events get through, and `why` what is in the way. `./bloodline health my-integration` asks it |
+| `/ready` | The same, with 503 while the destination takes nothing |
+| `/metrics` | For Prometheus: events by state, the age of the oldest that waits, tries by result and how long they took |
+
 ### Settings
 
 These go at the top of `contract.json`. The running process picks them up by itself, except `port`.
@@ -281,6 +343,8 @@ These go at the top of `contract.json`. The running process picks them up by its
 | `port` | Where Bloodline listens. `connect` takes the first free one from 8787 on. After changing it, run `./bloodline sender my-integration` and start both again |
 | `at_once` | How many events may be on their way together: 8, at most 16. With 1 they go one by one. One that has to be tried again still lets the others pass |
 | `keep_days` | How long the bodies of delivered events are kept: 30, or 0 for ever |
+| `log_days` | How long the [log](#leave-it-running) is kept: 30, or 0 for ever |
+| `tell` | Who hears of it when something needs you: a list of `{"form": "json", "file": "tell", "down": "10m", "quiet": "24h"}`. `form` is `json`, `slack` or `teams`; `file` holds the address, and is `tell` or begins with `tell-`; `down` is how long the destination may stay away first and `quiet` how long nothing may come, each empty for never |
 | `scope` | Goes before each record's key in `Idempotency-Key`, so that a destination fed by two integrations doesn't take one's record 1 for the other's. Contracts made before it have none and go on as they were; add one, such as the folder's name, only when nothing waits to be delivered |
 
 Leave `name` as it is: the sender in the source app belongs to the integration with that name.
@@ -303,7 +367,7 @@ Then restart the source app and Bloodline.
 - **The latest version wins.** The versions of one record go in order, one at a time, and one that was refused is dropped when a later one arrives. A change goes to the record that was made for it and never makes a second one: without an endpoint for it, or without the id, it stops and waits for you. See [records that change](#records-that-change).
 - **At least one delivery.** After a crash an event may go out twice, always with the same `Idempotency-Key`. The destination has to recognise it, and the guard that `connect` adds does that for FastAPI, Starlette, Django, NestJS, Express and Fastify: a repeat gets the first answer again, one that is still running gets 425, and one that stopped halfway gets 409 for a person to look at. With Django it keeps a table `bloodline_done` in the app's database, with Node.js a folder `bloodline-keys`, which has to outlive a restart.
 - **Errors you can act on.** When the destination is down, Bloodline tries again for about a day. When it refuses an event, the event stops, and the window says which value was wrong and lets you send it again.
-- **Personal data doesn't pile up.** Only what the rules use leaves the source app. The body of a delivered event is erased from `events.db` after 30 days, at the daily clean-up of a running process. Its key and a digest stay, to recognise a repeat. Events that need a decision keep theirs.
+- **Personal data doesn't pile up.** Only what the rules use leaves the source app. The body of a delivered event is erased from `events.db` after 30 days, at the daily clean-up of a running process. Its key and a digest stay, to recognise a repeat. The log, the messages and the numbers have none of it. Events that need a decision keep theirs.
 
 A contract holds no code: rules can only use the operations above, and their arithmetic is exact. The running process picks up a changed `contract.json` by itself. If the file breaks or disappears, it goes on with the last rules it could use, so stop the process to stop deliveries.
 
@@ -383,7 +447,10 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
 - An endpoint isn't found when its handler doesn't declare what it takes in, when the body is written inside the call (`body: z.object({ .. })`), or with oRPC. You can always type it.
-- Integrations that the window started stop when it closes. Records wait in the source app until it's open again. For a server, use `bloodline run`.
+- Integrations that the window started stop when it closes. Records wait in the source app until it's open again. For a server, see [leave it running](#leave-it-running).
+- The window shows neither the log, the messages nor the versions yet, and calls an event that you dropped neither delivered nor stopped.
+- Messages go to addresses only, not to a command. Slack and Teams were tested only for the form of what they get, not with a real account.
+- `service` was tested with a stand-in for `systemctl`, and the unit with systemd's own check.
 - The window has been used on Windows 11 and, on a virtual display only, on Ubuntu 24.04. The page that connects two apps has been clicked through only on the second, where **Browse folders...** has no system dialog to open: type the path or press one of the folders shown. On Ubuntu every pull request and every push to `main` also runs all the tests and the demos below, with real processes.
 
 ## Commands
@@ -401,7 +468,14 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `check DIR [--from APP] [--to APP] [--accept]` | Says which rules no longer fit the apps' code |
 | `sender DIR [--from APP]` | Brings the sender in the source app up to date with the rules |
 | `run DIR...` | Receives and delivers events until you stop it, for one integration or several |
-| `status DIR`, `retry DIR` | Counts events, with the changed records that were left alone, and sends the stopped ones again |
+| `status DIR` | Counts events, with the changed records that were left alone, and says why the latest stopped |
+| `log DIR [KEY] [--state STATE] [--since WHEN] [--until WHEN] [--last N] [--json]` | Shows [what happened](#leave-it-running) to the events, or to one. The states are `waiting`, `delivered`, `stopped`, `dropped` and `replaced`, for those that a later version of the record overtook; `WHEN` is `2h` ago, a day or a moment |
+| `retry DIR [KEY \| --since WHEN --until WHEN] [--delivered] [--yes]` | Sends stopped events again, or also delivered ones |
+| `drop DIR KEY --why REASON [--yes]` | Gives up on a stopped event |
+| `tell DIR` | Asks who should hear when something needs a person, and tries the address |
+| `versions DIR`, `restore DIR N [--yes]` | Lists the contracts that were in force, and puts one in force again |
+| `health DIR [--ready]` | Says whether the process is alive and able to deliver. It ends with 1 when it isn't alive or, with `--ready`, not able |
+| `service DIR... [--print \| --system] [--yes]` | Has systemd run the integration for good |
 
 `bloodline-city [--reduced-motion] [DIR... | --showcase]` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation. Without a folder it opens those in `~/Bloodline`, or in `BLOODLINE_HOME` if that is set, and those opened before with **Open one**.
 
@@ -415,7 +489,7 @@ blood lint
 
 CI runs these and all the demos below. `node demo/test-ai.mjs` plays the three AIs with stand-ins, so it costs nothing; not on Windows. `python demo/test-django.py` connects a small Django app and checks what it sends, changes included (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-operations.mjs` turns a destination off, stops, drops and repeats events, puts a rule back under load and ends Bloodline in the middle of its requests; it needs only Node and takes free ports. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 
