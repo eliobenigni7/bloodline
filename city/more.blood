@@ -124,7 +124,7 @@ fn Line.tell_links(mut l: Line, mut db: bsqlite.Database, at: u64, mut news: Vec
 // What lies beside the contract.
 
 /// Looks at the keys, the way back and the other place, now and then; whether that changed something.
-fn Line.look_around(mut l: Line, now: i64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+fn Line.look_around(mut l: Line, now: i64) -> bool needs { std.sys.Fs } {
     let quiet = l.is_quiet(now)
     let loud = [l.long_away(i) for i in 0..=l.contract.then.len()]
     loud.push(l.is_blind())

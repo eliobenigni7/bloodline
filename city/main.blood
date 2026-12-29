@@ -30,6 +30,8 @@ struct State {
     clip: str = ""
     /// What the person decided, to be carried out after this frame: that touches the disk.
     todo: Vec<Msg> = []
+    /// How often it was tried while the queue was in use.
+    tries: u64 = 0
     /// The event just sent again, to say how it ends: its line and its key, empty for all of them.
     again: Option<(u64, str)> = .None
     /// Where the button went down and where the pointer was last, while it is down.
@@ -191,8 +193,8 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
         .SendAgain { line, key, back } => s.todo.push(.SendAgain { line, key: move key, back })
         .Log { line, state, back } => if s.desk_line(line, back) is .Some(l) {
             // The same number again puts it away.
-            let shut = l.more.log.open && l.more.log.state == state
-            s.set_log(line, back, Log { open: !shut, state: move state })
+            let shut = l.more.log.list && l.more.log.state == state
+            s.set_log(line, back, Log { open: !shut, list: !shut, state: move state })
         }
         .MoreLog { line, back } => if s.desk_line(line, back) is .Some(l) { s.set_log(line, back, Log { most: l.more.log.most + LOG_ROWS, ..l.more.log.clone() }) }
         .Tries { line, key, back } => if s.desk_line(line, back) is .Some(l) { s.set_log(line, back, Log { open: true, key: if l.more.log.key == key { "" } else { move key }, tries: [], ..l.more.log.clone() }) }
@@ -330,16 +332,28 @@ fn State.carry_out(mut s: State) -> bool needs { std.sys.Clock, std.sys.Fs } {
             }
             .Hold { line, on } => {
                 let wrong = hold_old(mut s.world, line, on)
+                if wrong == IN_USE && s.once_more(m) { continue }
+                s.tries = 0
                 s.notice = if !wrong.is_empty() { bloodline.shown(wrong) } else if on { "Paused. What is new goes on." } else { "They go on, behind what is new." }
             }
             .SendAgain { line, key, back } => if line < s.world.lines.len() {
                 let wrong = send_again(mut s.world, line, key, back)
+                if wrong == IN_USE && s.once_more(m) { continue }
+                s.tries = 0
                 if wrong.is_empty() { s.again = .Some((line, key.clone())) }
                 s.notice = if !wrong.is_empty() { bloodline.shown(wrong) } else if s.world.lines[line].live { "Back in the queue." } else { "Back in the queue. It goes out when the integration runs." }
             }
             _ => {}
         }
     }
+    true
+}
+
+/// A process that has thousands to deliver writes nearly all the time. A click waits for its turn, and only says so when none comes.
+fn State.once_more(mut s: State, m: Msg) -> bool {
+    if s.tries >= CLICK_TURNS { return false }
+    s.tries += 1
+    s.todo.push(m.clone())
     true
 }
 
@@ -384,6 +398,8 @@ fn State.at(s: State, x: f32, y: f32) -> Pick {
     sign_at(signs(s.city, s.world, cam, s.size, s.pick, s.hover, 18446744073709551615), x, y) ?? s.city.under(cam, s.size, x, y)
 }
 
+/// How many frames a click tries in: each waits for up to a third of a second.
+const CLICK_TURNS: u64 = 10
 const LOOK_EVERY_NS: u64 = 250000000
 
 /// Looks at the folders; whether there is something new to draw. What the person decided goes first: it was about what was on show.

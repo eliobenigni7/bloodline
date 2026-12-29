@@ -21,6 +21,8 @@ const BODIES_NS: u64 = 20000000
 
 const LOCKED_MS: i64 = 5000
 
+const IN_USE: str = "The queue is in use right now. Try again in a moment."
+
 /// A destination that takes longer than this to answer is said not to have answered yet.
 const SLOW_MS: i64 = 1000
 
@@ -400,6 +402,8 @@ fn look_at_queue(mut l: Line, at: u64, first: bool, mut news: Vec<News>) -> bool
 fn read_queue(mut l: Line, path: str, file: bloodline.Stamp, at: u64, first: bool, mut news: Vec<News>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
+    // While thousands go through, there is hardly a moment when nobody writes. A look that came at the wrong one waits a little the next time.
+    if l.look.busy_ms != 0 { db.set_busy_timeout(std.time.millis(20)) }
     let _ = db.exec("begin")?
     let tally = db.query("select state, n from tally")?
     let counts = bloodline.counts_in(tally)
@@ -622,7 +626,7 @@ fn send_again(mut w: World, line: u64, key: str, back: bool = false) -> str need
 fn put_again(mut w: World, line: u64, path: str, key: str, back: bool) -> str needs { std.sys.Clock, std.sys.Fs } {
     let until = bloodline.now_ms()
     let n = try { bloodline.put_back(path, key, until, CLICK_TRIES)? } catch {
-        bsqlite.Error.Busy => return "The queue is in use right now. Try again in a moment."
+        bsqlite.Error.Busy => return IN_USE.clone()
         e => return "The queue can't be changed: ${bsqlite.error_text(e)}."
     }
     if n == 0 {

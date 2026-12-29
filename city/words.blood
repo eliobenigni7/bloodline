@@ -378,6 +378,12 @@ fn Tried.said(t: Tried) -> str {
     if t.who.is_empty() { what } else { "${bloodline.shown(t.who)}: ${if t.what == "sent" { "delivered" } else { "${std.text.lower(what[0..1])}${what[1..what.len()]}" }}" }
 }
 
+/// What the log says of an event. One that was left out has the condition that doesn't hold, which alone would read as if it did.
+fn Line.why_said(l: Line, why: str) -> str {
+    for k in 0..=l.contract.then.len() { if l.contract.link(k).only.any({ t => t.plainly() == why }) { return "it goes only when ${bloodline.shown(why)}" } }
+    bloodline.shown(why)
+}
+
 /// The states as the page calls them.
 fn state_said(state: str) -> str { match state { "sent" => "Delivered", "pending" => "Pending", "failed" => "Stopped", "left" => "Left out", "dropped" => "Given up", _ => "What happened" } }
 

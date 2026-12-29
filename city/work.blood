@@ -167,14 +167,21 @@ fn State.do_it(mut s: State, x: Deed, mut h: Hands) needs { std.sys.Clock, std.s
             }
             // The name that the list has it by.
             let full = std.sys.Fs.resolve(dir) ?? dir.clone()
-            s.notice = if h.start(full) { "Started. Restart both apps if they don't run the new lines yet." } else { "It couldn't be started." }
+            let by = if s.world.lines.find_index({ l => l.dir == dir || l.dir == full }) is .Some(k) { s.world.lines[k].contract.start_by() } else { "app" }
+            s.notice = if !h.start(full) { "It couldn't be started." } else if by == "app" { "Started. Restart both apps if they don't run the new lines yet." } else { "Started." }
         }
         .Stop { line } => if line < n {
             h.stop(s.world.lines[line].dir)
-            s.notice = "Stopped. New records wait in the source app until it runs again."
+            s.notice = match s.world.lines[line].contract.start_by() {
+                "poll" => "Stopped. It reads on from here when it runs again."
+                "webhook" => "Stopped. Nobody takes what is posted meanwhile: most services try again for a while."
+                _ => "Stopped. New records wait in the source app until it runs again."
+            }
         }
     }
 }
+
+const GIVE_UP: str = "Give an event up"
 
 /// The commands that ask or tell something about one integration, each with the words that it takes. False when it isn't one of them.
 fn State.ask_about(mut s: State, mut h: Hands, dir: str, what: str) -> bool needs { std.sys.Process } {
@@ -183,7 +190,7 @@ fn State.ask_about(mut s: State, mut h: Hands, dir: str, what: str) -> bool need
         "history" => ("Records from before", words.len() > 1 && words[1] == "--cancel")
         "restore" => ("Go back to a version", false)
         "promote" => ("Test and live", false)
-        "drop" => ("Give an event up", true)
+        "drop" => (GIVE_UP, true)
         "key" => ("A key", true)
         "tell" => ("Who is told", false)
         "retry" => ("Hold them against the conditions", true)
@@ -209,7 +216,7 @@ fn State.ask_about(mut s: State, mut h: Hands, dir: str, what: str) -> bool need
 fn State.hurry_back(mut s: State) {
     let last = if s.join.said.is_empty() { "" } else { s.join.said[s.join.said.len() - 1].clone() }
     if last.starts_with("! ") || last.starts_with("? ") { return }
-    s.join.farewell = capital(last)
+    s.join.farewell = if s.join.title == GIVE_UP { "It's given up. The log keeps the reason." } else { capital(last) }
     s.deeds.push(.Hang)
 }
 

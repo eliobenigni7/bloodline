@@ -72,7 +72,7 @@ fn Line.show_past(mut l: Line) needs { std.sys.Fs } {
         }
         // The first line that has the number is about the change; later ones only ran with it.
         let by = lines.find_index({ x => x.version == v.n && !x.contract.is_empty() })
-        out.versions.push(Seen { n: v.n, at: v.at.clone(), who: if by is .Some(k) { who_did(lines[k]) } else { "" }, what: if by is .Some(k) { did(lines[k]) } else { "" }, changes })
+        out.versions.push(Seen { n: v.n, at: v.at.clone(), who: if by is .Some(k) { who_did(lines[k]) } else { "" }, what: if by is .Some(k) { if was is .Some(_) && lines[k].what is "connect" | "make" | "discover" { "changed it" } else { did(lines[k]) } } else { "" }, changes })
         if c is .Some(_) { was = c.clone() }
     }
     out.versions.reverse()
@@ -105,7 +105,7 @@ priv fn did(l: bloodline.AuditLine) -> str {
         "contract" => "gave it another contract"
         "running" => "started it"
         "stopped" => "stopped it"
-        w => w
+        w => if w == bloodline.AUDIT_BY_HAND { "changed the contract by hand" } else { w }
     }
     bloodline.shown(what)
 }
@@ -122,7 +122,7 @@ fn hold_old(mut w: World, line: u64, on: bool) -> str needs { std.sys.Clock, std
                 let _ = db.exec("update history set held = ${if on { "1" } else { "0" }}, tries = 0, again = 0")?
                 ""
             } catch {
-                bsqlite.Error.Busy => "The queue is in use right now. Try again in a moment."
+                bsqlite.Error.Busy => IN_USE.clone()
                 e => "The queue can't be changed: ${bsqlite.error_text(e)}."
             }
         }

@@ -337,20 +337,24 @@ fn more(mut v: ui.View<Msg>, d: Desk, what: str, drawn: u64, all: u64) {
     link(mut v, d, "$what more", "Show ${std.num.min(BATCH, all - drawn)} more of ${grouped((all - drawn).to_i64())}", what, 0u8, .Unfold { what: "$what $drawn" })
 }
 
+/// What runs through it, as its colour in the city: blood, or water through a test. None when it doesn't run.
+fn Line.runs_with(l: Line) -> Option<u32> { if !l.live { .None } else if l.more.seat == .Test { .Some(WATER) } else { .Some(BLOOD) } }
+
 /// The same section of pipe joins the terminals in the list and the detail view.
-fn pipe(mut v: ui.View<Msg>, key: str, live: bool, h: ui.Sizing) {
-    let edge = filled(mut v, if live { BLOOD } else { MUTED })
-    let core = filled(mut v, if live { HOT } else { GROUND })
+fn pipe(mut v: ui.View<Msg>, key: str, live: Option<u32>, h: ui.Sizing) {
+    let edge = filled(mut v, if live is .Some(c) { c } else { MUTED })
+    let core = filled(mut v, if live is .Some(c) { if c == BLOOD { HOT } else { INK } } else { GROUND })
     v.row(key, ui.Box { w: .Fixed(5.0), h, justify: .Center, style: edge }) { mut v =>
-        v.rect("core", ui.Box { w: .Fixed(if live { 1.0 } else { 3.0 }), h: .Fill, style: core })
+        v.rect("core", ui.Box { w: .Fixed(if live is .Some(_) { 1.0 } else { 3.0 }), h: .Fill, style: core })
     }
 }
 
 /// A pair of sockets and a crossbar. The inlet lines up with the name, even if it wraps.
-/// The inlet and the outlet are there when the route comes from above and goes on below.
-fn terminal(mut v: ui.View<Msg>, l: Line, inlet: bool, outlet: bool) {
-    let live = l.live
-    let socket = v.style(ui.Style { bg: .Some(hex(if live { BLOOD } else { PANEL })), border_w: 2.0, border: .Some(hex(INK)), radius: 0.0 })
+/// Stop `k` has an inlet when the route comes from above, and an outlet when it goes on below.
+fn terminal(mut v: ui.View<Msg>, l: Line, k: u64) {
+    let (inlet, outlet) = (k > 0, k <= l.contract.then.len())
+    let live = l.runs_with()
+    let socket = v.style(ui.Style { bg: .Some(hex(live ?? PANEL)), border_w: 2.0, border: .Some(hex(INK)), radius: 0.0 })
     v.col("rail", ui.Box { w: .Fixed(18.0), h: .Fill, align: .Center }) { mut v =>
         if inlet { pipe(mut v, "in", live, .Fixed(4.0)) } else { space(mut v, "top", 4.0) }
         v.rect("socket", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: socket })
@@ -361,7 +365,7 @@ fn terminal(mut v: ui.View<Msg>, l: Line, inlet: bool, outlet: bool) {
 fn Line.intervention(l: Line) -> bool { !l.issue.is_empty() || gate_count(l) > 0 || l.back_asks() > 0 || !l.troubles().is_empty() || l.more.old.unsure > 0 }
 
 fn checkpoint(mut v: ui.View<Msg>, l: Line, link: u64) {
-    let live = l.live
+    let live = l.runs_with()
     let blocked = l.shut(link) || link == 0 && l.back_asks() > 0
     let plate = filled(mut v, if blocked { WORKS } else { QUIET })
     let notch = filled(mut v, GROUND)
@@ -408,7 +412,7 @@ fn draw_row(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
                 if k > 0 { v.row("cross $k", ui.Box {}) { mut v => checkpoint(mut v, l, k - 1) } }
                 let end = if k == 0 { l.contract.from } else { l.contract.link(k - 1).to }
                 v.row("stop $k", ui.Box { gap: 10.0 }) { mut v =>
-                    terminal(mut v, l, k > 0, k <= links)
+                    terminal(mut v, l, k)
                     v.row("port", ui.Box { gap: 6.0, align: .Baseline }) { mut v =>
                         v.text_box("app", app_name(end.app), .Fill, .Hug, d.name)
                         v.text_box("type", type_said(end.type), .Fill, .Hug, tech)
@@ -597,7 +601,7 @@ fn draw_house(w: World, p: Place, d: Desk, mut v: ui.View<Msg>) {
             let l = w.lines[i]
             let style = v.style(edged(ui.Style { hover_bg: .Some(hex(RAISED)), pad: ui.Insets.xy(0.0, 7.0) }))
             v.row_ix(i, ui.Box { gap: 10.0, style }) { mut v =>
-                pipe(mut v, "pipe", l.live, .Fill)
+                pipe(mut v, "pipe", l.runs_with(), .Fill)
                 v.text("ref", "#${serial(i)}", d.meta)
                 v.text_box("name", l.title(), .Fill, .Hug, d.strong)
                 v.text("open", "View  ›", d.body)

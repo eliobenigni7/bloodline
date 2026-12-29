@@ -4,18 +4,20 @@ namespace city
 fn draw_line(w: World, i: u64, d: Desk, mut v: ui.View<Msg>) {
     let l = w.lines[i]
     let named = !l.contract.from.app.is_empty()
-    let lead = l.lead()
+    // One that was just started is on its way: there is nothing to press.
+    let lead = if l.lead() == .Start && w.mine.contains(l.dir) { Lead.Calm } else { l.lead() }
     let real = !l.replay() && !w.demo
     draw_head(w, l, i, lead, d, mut v)
     // What matters now comes first, with the one button that stands out. The rest of the page has quiet ones.
     draw_lead(w, l, i, lead, d, mut v)
     if named { draw_route(l, i, d, mut v) }
     if named || l.pending > 0 || l.sent > 0 || l.failed > 0 { draw_numbers(l, i, d, mut v) }
+    // Right under the numbers it was asked at. The one of everything stands where its line is, behind More.
+    if !l.more.log.state.is_empty() { draw_log(l, i, false, d, mut v) }
+    if !l.back.is_empty() && !l.back[0].more.log.state.is_empty() { draw_log(l.back[0], i, true, d, mut v) }
     if real { draw_old(l, i, lead, d, mut v) }
     if lead != .Stopped { draw_stopped(l, i, false, false, d, mut v) }
     if !l.back.is_empty() && lead != .Returned { draw_stopped(l.back[0], i, true, false, d, mut v) }
-    draw_log(l, i, false, d, mut v)
-    if !l.back.is_empty() { draw_log(l.back[0], i, true, d, mut v) }
     // Nobody can say what the rules are now, nor approve them.
     if l.look.lost { return }
     let pending = l.all_rules().count({ r => r.rule.status == "confirm" }).to_i64()
@@ -42,7 +44,7 @@ priv fn draw_head(w: World, l: Line, i: u64, lead: Lead, d: Desk, mut v: ui.View
     v.col("head", ui.Box { gap: 6.0, pad: ui.Insets { left: SIDE, top: 12.0, right: SIDE, bottom: 0.0 } }) { mut v =>
         heading(mut v, "title", l.route_name(), d.title)
         if l.contract.from.app.is_empty() { return }
-        let status = if !l.live { "Not running" } else if l.slow { "Running   /   Waiting for an answer" } else { "Running" }
+        let status = if !l.live { if w.mine.contains(l.dir) { "Starting" } else { "Not running" } } else if l.slow { "Running   /   Waiting for an answer" } else { "Running" }
         v.row("run", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             seat_plate(mut v, l.more.seat)
             v.text_box("state", std.text.upper(status), .Fill, .Hug, if l.live { d.code } else { d.meta })
@@ -141,7 +143,7 @@ fn draw_route(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
             let end = if k == 0 { l.contract.from } else { l.contract.link(k - 1).to }
             let place = if k == 0 { l.from } else if k == 1 { l.to } else { l.ends[k - 2] }
             v.row(if k == 0 { "from" } else if k == 1 { "to" } else { "to $k" }, ui.Box { gap: 12.0 }) { mut v =>
-                terminal(mut v, l, k > 0, k <= links)
+                terminal(mut v, l, k)
                 v.col("stop", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: if k <= links { 8.0 } else { 0.0 } } }) { mut v =>
                     v.row("words", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                         v.col("port", ui.Box { gap: 2.0 }) { mut v =>
@@ -191,7 +193,8 @@ priv fn draw_numbers(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
         space(mut v, "gap", 14.0)
         tallies(mut v, d, l, i, false)
         lost_line(mut v, d, l, i, false)
-        if !l.blocked().is_empty() {
+        // The part above says it too, once it has lasted.
+        if !l.blocked().is_empty() && !l.troubles().any({ t => t.kind == .Away }) {
             space(mut v, "wait gap", 10.0)
             v.text_box("wait", l.blocked(), .Fill, .Hug, d.quiet)
         }
@@ -225,7 +228,7 @@ priv fn tallies(mut v: ui.View<Msg>, d: Desk, l: Line, i: u64, back: bool) {
     let held = v.style(edged(ui.Style { bg: .Some(hex(RAISED)), hover_bg: .Some(hex(RAISED)), pressed_bg: .Some(hex(RULE)), pad: ui.Insets.xy(4.0, 3.0) }))
     let key = if back { "back counts" } else { "counts" }
     if wide {
-        v.col(key, ui.Box { gap: 2.0 }) { mut v => for k in 0..3 { v.row_ix(k, ui.Box { gap: 12.0, align: .Baseline, style: if l.more.log.open && l.more.log.state == TALLIES[k].1 { held } else { face } }) { mut v =>
+        v.col(key, ui.Box { gap: 2.0 }) { mut v => for k in 0..3 { v.row_ix(k, ui.Box { gap: 12.0, align: .Baseline, style: if l.more.log.list && l.more.log.state == TALLIES[k].1 { held } else { face } }) { mut v =>
             v.text_box("label", TALLIES[k].0, .Fixed(94.0), .Hug, d.quiet)
             v.text_box("count", grouped(values[k]), .Fill, .Hug, if k == 2 && values[k] > 0 { d.amber } else { d.code })
         }; tally_press(mut v, d, i, k, values[k], back) } }
@@ -233,7 +236,7 @@ priv fn tallies(mut v: ui.View<Msg>, d: Desk, l: Line, i: u64, back: bool) {
     }
     v.row(key, ui.Box { gap: 6.0 }) { mut v =>
         for k in 0..3 {
-            v.col_ix(k, ui.Box { gap: 3.0, style: if l.more.log.open && l.more.log.state == TALLIES[k].1 { held } else { face } }) { mut v =>
+            v.col_ix(k, ui.Box { gap: 3.0, style: if l.more.log.list && l.more.log.state == TALLIES[k].1 { held } else { face } }) { mut v =>
                 v.text_box("count", grouped(values[k]), .Fill, .Hug, if k == 2 && values[k] > 0 { amber } else { plain })
                 v.text_box("label", std.text.upper(TALLIES[k].0), .Fill, .Hug, d.meta)
                 if values[k] > 0 { v.rect("under", ui.Box { h: .Fixed(1.0), style: d.under }) }
@@ -301,22 +304,14 @@ priv fn draw_old(l: Line, i: u64, lead: Lead, d: Desk, mut v: ui.View<Msg>) {
 /// The latest events of one state, and the tries of the one that is unfolded.
 priv fn draw_log(l: Line, i: u64, back: bool, d: Desk, mut v: ui.View<Msg>) {
     let log = l.more.log
-    if !log.open { return }
+    if !log.list { return }
     part(mut v, if back { "back log" } else { "log" }, false) { mut v =>
         v.row("head", ui.Box { gap: 12.0, align: .Baseline }) { mut v =>
-            heading(mut v, "title", if log.state.is_empty() { "What happened lately" } else { "${state_said(log.state)} lately" }, d.section)
+            heading(mut v, "title", "${state_said(log.state)} lately", d.section)
             link(mut v, d, "shut", "Close", state_said(log.state), 0u8, .Log { line: i, state: log.state.clone(), back })
         }
         if back { v.text_box("way", "On the way back", .Fill, .Hug, d.quiet) }
-        if log.rows.is_empty() {
-            space(mut v, "none gap", 6.0)
-            v.text_box("none", "Nothing yet.", .Fill, .Hug, d.quiet)
-        }
-        for n in 0..log.rows.len() { draw_logged(i, n, log.rows[n], log, back, d, mut v) }
-        if log.more {
-            space(mut v, "more gap", 14.0)
-            link(mut v, d, "more", "Show older ones", state_said(log.state), 0u8, .MoreLog { line: i, back })
-        }
+        draw_rows(l, i, back, d, mut v)
         if log.state == "left" && !back && !l.contract.only.is_empty() {
             space(mut v, "again gap", 14.0)
             link(mut v, d, "again", "Hold them against the conditions again", "those left out", 0u8, .Do(.Tool { line: i, what: "retry --left" }))
@@ -324,7 +319,21 @@ priv fn draw_log(l: Line, i: u64, back: bool, d: Desk, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_logged(i: u64, n: u64, r: Logged, log: Log, back: bool, d: Desk, mut v: ui.View<Msg>) {
+priv fn draw_rows(l: Line, i: u64, back: bool, d: Desk, mut v: ui.View<Msg>) {
+    let log = l.more.log
+    if log.rows.is_empty() {
+        space(mut v, "none gap", 6.0)
+        v.text_box("none", "Nothing yet.", .Fill, .Hug, d.quiet)
+    }
+    for n in 0..log.rows.len() { draw_logged(l, i, n, log.rows[n], back, d, mut v) }
+    if log.more {
+        space(mut v, "more gap", 14.0)
+        link(mut v, d, "more", "Show older ones", state_said(log.state), 0u8, .MoreLog { line: i, back })
+    }
+}
+
+priv fn draw_logged(l: Line, i: u64, n: u64, r: Logged, back: bool, d: Desk, mut v: ui.View<Msg>) {
+    let log = l.more.log
     let shut = log.key != r.key
     let key = bloodline.shown(r.key)
     v.col_ix(n, ui.Box { pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
@@ -335,15 +344,16 @@ priv fn draw_logged(i: u64, n: u64, r: Logged, log: Log, back: bool, d: Desk, mu
         let when = if r.at_ms > 0 { r.at_ms } else { r.came_ms }
         let how = if r.state == "sent" && r.tries > 1 { ", after ${r.tries} tries" } else { "" }
         v.text_box("when", "${if log.state.is_empty() { "${state_said(r.state)}, " } else { "" }}${moment(when)}$how", .Fill, .Hug, d.quiet)
-        if !r.why.is_empty() && r.state != "sent" { v.text_box("why", capital(bloodline.shown(r.why)), .Fill, .Hug, d.body) }
+        if !r.why.is_empty() && r.state != "sent" { v.text_box("why", capital(l.why_said(r.why)), .Fill, .Hug, d.body) }
         space(mut v, "gap 3", 6.0)
         link(mut v, d, "tries", if shut { "What happened to it" } else { "Hide what happened" }, key, if shut { 0u8 } else { ui.EXPANDED }, .Tries { line: i, key: r.key.clone(), back })
-        if !shut { draw_tries(log.tries, d, mut v) }
+        if !shut { draw_tries(l, d, mut v) }
     }
 }
 
 /// All that happened to one event, in order.
-priv fn draw_tries(tries: Vec<Tried>, d: Desk, mut v: ui.View<Msg>) {
+priv fn draw_tries(l: Line, d: Desk, mut v: ui.View<Msg>) {
+    let tries = l.more.log.tries
     let slab = v.style(ui.Style { bg: .Some(hex(GROUND)), pad: ui.Insets.xy(12.0, 10.0) })
     space(mut v, "tries gap", 10.0)
     v.col("story", ui.Box { gap: 10.0, style: slab }) { mut v =>
@@ -352,8 +362,8 @@ priv fn draw_tries(tries: Vec<Tried>, d: Desk, mut v: ui.View<Msg>) {
             let t = tries[k]
             v.col_ix(k, ui.Box { gap: 2.0 }) { mut v =>
                 v.text_box("what", t.said(), .Fill, .Hug, if t.what == "stopped" { d.amber } else { d.strong })
-                if !t.why.is_empty() { v.text_box("why", capital(bloodline.shown(t.why)), .Fill, .Hug, d.body) }
-                v.text_box("when", "${moment(t.at_ms)}${if t.took_ms > 0 { ", took ${bloodline.span_text(t.took_ms)}" } else { "" }}${if t.version > 0 { ", rules of version ${t.version}" } else { "" }}", .Fill, .Hug, d.meta)
+                if !t.why.is_empty() { v.text_box("why", capital(l.why_said(t.why)), .Fill, .Hug, d.body) }
+                v.text_box("when", "${moment(t.at_ms)}${if t.took_ms >= 100 { ", took ${bloodline.span_text(t.took_ms)}" } else { "" }}${if t.version > 0 { ", rules of version ${t.version}" } else { "" }}", .Fill, .Hug, d.meta)
             }
         }
     }
@@ -384,7 +394,8 @@ priv fn draw_more(w: World, l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
         space(mut v, "gap", 14.0)
         v.text_box("look", "LOOK", .Fill, .Hug, d.label)
         space(mut v, "gap 2", 6.0)
-        door(mut v, d, "log", "What happened lately", "all events, with their tries", .Log { line: i, state: "" })
+        door(mut v, d, "log", "What happened lately", "all events, with their tries", .Log { line: i, state: "" }, l.more.log.list && l.more.log.state.is_empty())
+        if l.more.log.list && l.more.log.state.is_empty() { v.col("lately", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v => draw_rows(l, i, false, d, mut v) } }
         door(mut v, d, "try", "Try a record", "see what comes of it, and send nothing", .TryOne { line: i })
         door(mut v, d, "check", "Check the apps", "whether the rules still fit them", .Do(.Tool { line: i, what: "check" }))
         door(mut v, d, "past", "Versions", "what changed when, by whom, and the way back to it", .Past { line: i }, l.more.past.open)
@@ -402,7 +413,7 @@ priv fn draw_more(w: World, l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
         space(mut v, "gap 6", 6.0)
         if l.contract.start_by() == "poll" && !l.more.old.goes() { door(mut v, d, "history", "Records from before", "count them first, then decide", .Do(.Tool { line: i, what: "history" })) }
         if l.more.seat == .Alone { door(mut v, d, "promote", "A test and a live one", "try changes before real records go through them", .Do(.Tool { line: i, what: "promote" })) }
-        if l.more.seat == .Test { door(mut v, d, "promote", "Put in force in live", if l.more.ahead == 0 { "nothing is different there" } else { many(l.more.ahead.to_i64(), "change", "changes") }, .Do(.Tool { line: i, what: "promote" })) }
+        if l.more.seat == .Test && l.more.ahead > 0 && l.lead() != .PutLive { door(mut v, d, "promote", "Put in force in live", many(l.more.ahead.to_i64(), "change", "changes"), .Do(.Tool { line: i, what: "promote" })) }
         door(mut v, d, "service", "Without this window", "copy the command that runs it", .Copy { text: l.command() })
     }
 }
@@ -454,7 +465,7 @@ fn draw_start(l: Line, d: Desk, mut v: ui.View<Msg>) {
 }
 
 /// The events that stopped, on the way there or `back`. `first` holds when that is what matters most.
-fn draw_stopped(l: Line, i: u64, back: bool, first: bool, d: Desk, mut v: ui.View<Msg>) {
+priv fn draw_stopped(l: Line, i: u64, back: bool, first: bool, d: Desk, mut v: ui.View<Msg>) {
     let stopped = l.stuck.count({ s => !s.waiting })
     let again = l.stuck.len() - stopped
     if l.failed > 0 {
@@ -486,7 +497,7 @@ fn draw_stopped(l: Line, i: u64, back: bool, first: bool, d: Desk, mut v: ui.Vie
 }
 
 /// Each reason once, and under it the events that it stops.
-fn draw_reasons(l: Line, i: u64, waiting: bool, back: bool, first: bool, what: str, d: Desk, mut v: ui.View<Msg>) {
+priv fn draw_reasons(l: Line, i: u64, waiting: bool, back: bool, first: bool, what: str, d: Desk, mut v: ui.View<Msg>) {
     let groups = l.by_reason(waiting)
     let all: u64 = 0
     for g in groups { all += g.len() }
@@ -530,7 +541,7 @@ fn draw_reasons(l: Line, i: u64, waiting: bool, back: bool, first: bool, what: s
 }
 
 /// Keyed by place, so that the keyboard stays on the list when an event leaves it.
-fn draw_event(l: Line, i: u64, s: Stuck, n: u64, back: bool, first: bool, d: Desk, mut v: ui.View<Msg>) {
+priv fn draw_event(l: Line, i: u64, s: Stuck, n: u64, back: bool, first: bool, d: Desk, mut v: ui.View<Msg>) {
     let slab = v.style(ui.Style { bg: .Some(hex(GROUND)), pad: ui.Insets.xy(12.0, 10.0) })
     let key = bloodline.shown(s.key)
     v.col_ix(n, ui.Box { pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
@@ -555,7 +566,7 @@ fn draw_event(l: Line, i: u64, s: Stuck, n: u64, back: bool, first: bool, d: Des
                 link(mut v, d, "tries", if shut { "What happened to it" } else { "Hide what happened" }, key, if shut { 0u8 } else { ui.EXPANDED }, .Tries { line: i, key: s.key.clone(), back })
                 if !s.waiting { link(mut v, d, "drop", "Give it up", key, 0u8, .Do(.Tool { line: i, what: "drop ${if back { "back" } else { "there" }} ${s.key}" })) }
             }
-            if !shut { draw_tries(l.more.log.tries, d, mut v) }
+            if !shut { draw_tries(l, d, mut v) }
         }
         if d.open.contains(what) {
             space(mut v, "gap 4", 12.0)
@@ -574,8 +585,9 @@ fn draw_event(l: Line, i: u64, s: Stuck, n: u64, back: bool, first: bool, d: Des
 priv fn stopped_at(l: Line, s: Stuck) -> str {
     let c = l.contract
     let at = app_name(c.link(std.num.min(s.link, c.then.len())).to.app)
-    if s.link == 0 { return "Stopped before $at, so nobody has it." }
-    "Stopped before $at. ${listing([app_name(c.link(k).to.app) for k in 0..s.link])} ${if s.link == 1 { "has" } else { "have" }} it, and it goes on from here."
+    let how = if s.waiting { "Waits" } else { "Stopped" }
+    if s.link == 0 { return "$how before $at, so nobody has it${if s.waiting { " yet" } else { "" }}." }
+    "$how before $at. ${listing([app_name(c.link(k).to.app) for k in 0..s.link])} ${if s.link == 1 { "has" } else { "have" }} it, and it goes on from here."
 }
 
 /// One of a list, set apart by a thin line.

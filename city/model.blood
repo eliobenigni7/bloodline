@@ -93,10 +93,10 @@ pub enum OldState { None, Reading, Sending, Done, Off }
 /// How many events of the log are read at first, and added each time the person asks for more.
 const LOG_ROWS: u64 = 12
 
-/// What happened lately, while it's `open`: `rows` are the latest `most` events of one state as the queue calls it, or of all, and `more` says that
-/// there are others. `key` is the one whose tries are on show.
+/// What happened lately, while it's `open`: `rows` are the latest `most` events of one state as the queue calls it, or of all, and `more` says
+/// that there are others. `key` is the one whose tries are on show, which may stand elsewhere on the page: the `list` is there when asked for.
 @derive(Eq)
-pub struct Log { open: bool = false, state: str = "", key: str = "", most: u64 = LOG_ROWS, rows: Vec<Logged> = [], tries: Vec<Tried> = [], more: bool = false }
+pub struct Log { open: bool = false, list: bool = false, state: str = "", key: str = "", most: u64 = LOG_ROWS, rows: Vec<Logged> = [], tries: Vec<Tried> = [], more: bool = false }
 
 @derive(Eq)
 pub struct Logged { key: str, name: str, state: str, came_ms: i64, at_ms: i64, tries: i64, why: str }
