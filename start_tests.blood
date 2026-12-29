@@ -248,3 +248,43 @@ test "messages are asked for by how they're signed" {
         assert start_record(c, start_json("{\"type\": \"sale.paid\", \"data\": {\"object\": {\"id\": 3}}}")).encode() == "{\"id\":3}"
     }
 }
+
+/// The lists of `Order` that the code in `files` has, each as `path pages since`.
+fn start_found(files: Vec<(str, str)>, spec: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app/src")?
+    for f in files { std.sys.write_text("/app/${f.0}", f.1)? }
+    let app = read_app("/app")?
+    [std.text.join([p.clone() for p in [w.path.clone(), w.items.clone(), w.pages.clone(), w.since.clone()] if !p.is_empty()], " ") for w in start_ways(app, "/app", side_of(app, "/app", spec))]
+}
+
+test "the list is found in NestJS, Django REST and Express" {
+    provide { std.sys.MemFs } {
+        assert start_found([("src/main.ts", "const app = await NestFactory.create(AppModule);\napp.setGlobalPrefix('api');\n"), ("src/order.dto.ts", "export class Order {\n  id: number;\n  code: string;\n  updatedAt: string;\n}\n")
+            ("src/orders.controller.ts", "import { Order } from './order.dto';\n\n@Controller('orders')\nexport class OrdersController {\n  @Get()\n  list(@Query('offset') offset: number, @Query('updatedAfter') updatedAfter: string): Promise<Order[]> {\n    return this.orders.list(offset);\n  }\n\n  @Get(':id')\n  one(@Param('id') id: string): Promise<Order> {\n    return this.orders.one(id);\n  }\n}\n")], "Order")? == ["/api/orders offset offset updatedAfter=updatedAt"]
+    }
+    provide { std.sys.MemFs } {
+        assert start_found([("urls.py", "from rest_framework.routers import DefaultRouter\nfrom views import OrderViewSet\n\nrouter = DefaultRouter()\nrouter.register(r\"orders\", OrderViewSet)\nurlpatterns = [path(\"api/\", include(router.urls))]\n"), ("serializers.py", "from rest_framework import serializers\n\n\nclass OrderSerializer(serializers.Serializer):\n    id = serializers.IntegerField()\n    code = serializers.CharField()\n")
+            ("views.py", "from rest_framework import viewsets\nfrom serializers import OrderSerializer\n\n\nclass OrderViewSet(viewsets.ModelViewSet):\n    serializer_class = OrderSerializer\n")], "OrderSerializer")? == ["/api/orders/"]
+    }
+    provide { std.sys.MemFs } {
+        assert start_found([("src/order.ts", "export interface Order {\n  id: number;\n  code: string;\n}\n"), ("src/server.ts", "import type { Order } from './order.ts';\napp.get('/health', (req, res) => res.end());\napp.get('/orders', (req, res) => {\n  res.json(find(req.query.page));\n});\napp.get('/orders/:id', (req, res) => {\n  res.json(one(req.params.id));\n});\n")], "Order")? == ["/orders page page"]
+    }
+}
+
+test "whoever turns the lines down is asked whether Bloodline should read the list" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        start_apps()?
+        let placed = "$START_SHOP\n\ndef create_sale(db, code: str) -> Sale:\n    sale = Sale(code=code)\n    db.add(sale)\n    db.commit()\n    db.refresh(sale)\n    return sale\n"
+        std.sys.write_text("/shop/main.py", placed)?
+        typed(["", "", "", "", "n", "1h", "", "", "y", "", "n"])
+        let _ = guided(("/shop", "/depot"), "/link", Options { })?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("The code of shop can stay as it is.")
+        let .Some(s) = load("/link")?.start else {
+            assert false
+            return
+        }
+        assert s.by == "poll" && s.every == "1h" && s.all
+        assert std.sys.Fs.read("/shop/main.py")?.to_str()? == placed && std.sys.Fs.read("/depot/main.py")?.to_str()?.contains("OncePerKey")
+    }
+}
