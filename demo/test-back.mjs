@@ -76,7 +76,7 @@ export interface OrderPatch {
 }
 `,
   'shop/server.ts': `import type { Order, OrderPatch } from './order.ts';
-import { app, listen, repository, type Request } from './web.ts';
+import { app, listen, repository, state, type Request } from './web.ts';
 
 const ordersRepository = repository<Order>();
 
@@ -94,6 +94,7 @@ export async function changeOrder(id: string, change: OrderPatch): Promise<Order
 }
 
 app.post('/orders', async (req: Request<{}, Order, Order>) => createOrder(req.body));
+app.get('/orders', async () => state.rows);
 app.patch('/orders/:id', async (req: Request<{ id: string }, Order, OrderPatch>) => changeOrder(req.params.id, req.body));
 const PORT = 8005;
 listen(PORT);
@@ -381,6 +382,23 @@ try {
   said('with a job that keeps the mark the same apps are quiet, and `retry` lets the order go on');
   await Promise.all([s, d, b].map(stop));
 
+
+  // Bloodline reads the shop's list instead, so nothing in the shop marks what came back: the depot's mark ends it.
+  servers.forEach(([a], i) => writeFileSync(join(work, a, 'server.ts'), a === 'shop' ? plain[i].replace(/^.*sendToBloodline.*\n/gm, '') : plain[i]));
+  mkdirSync(join(work, 'read/back'), { recursive: true });
+  cpSync(join(work, 'link/back/key'), join(work, 'read/back/key'));
+  writeFileSync(join(work, 'read/contract.json'), JSON.stringify({ ...contract(), start: { by: 'poll', every: '1s', url: SHOP + '/orders', key: 'id' } }));
+  [s, d, b] = [await start('shop'), await start('depot'), await bloodline('read')];
+  await wait(1500);
+  const looked = await asked();
+  await buy('10');
+  await leaves('10');
+  await shipped('10');
+  await wait(4000);
+  assert.equal(await asked(), looked + 3);
+  assert.deepEqual([(await status('read')).counts, (await status('read')).back.counts], [{ pending: 0, sent: 2, failed: 0 }, { pending: 0, sent: 1, failed: 0 }]);
+  said('with a shop whose list is read, what came back goes to the depot once more and ends there');
+  await Promise.all([s, d, b].map(stop));
   assert(!(log + readFileSync(join(work, 'link/contract.json')) + says('status', 'link')).includes(KEY));
 
   // The demo apps, whose code `connect` can't read all of: `back` is written by hand, and so are the lines that send.

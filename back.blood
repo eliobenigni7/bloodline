@@ -27,7 +27,7 @@ const ROUND: str = "going round: "
 fn Contract.returning(c: Contract) -> Option<Contract> {
     let .Some(b) = c.back else { return .None }
     .Some(Contract {
-        name: "${c.name}$BACK", scope: slug("${c.name}$BACK"), back: .None, fields: [r.clone() for r in b.fields], from: End { app: c.to.app.clone(), type: b.from.clone() }
+        name: "${c.name}$BACK", scope: slug("${c.name}$BACK"), start: .None, back: .None, fields: [r.clone() for r in b.fields], from: End { app: c.to.app.clone(), type: b.from.clone() }
         to: End { app: c.from.app.clone(), type: b.type.clone(), method: b.method.clone(), url: b.url.clone(), auth: b.auth.clone(), login: b.login.clone() }, ..c.clone()
     })
 }

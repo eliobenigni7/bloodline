@@ -17,7 +17,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Record to record, with rules, changes, retries, order, repeats recognised | works | |
 | Finding apps, proposing what to connect, mapping with an AI | works | |
 | The destination's news back in the source record | works | return |
-| Starting from a schedule, from polling an API, from a signed webhook | first wave | triggers |
+| Starting from a schedule, from polling an API, from a signed webhook | works | triggers |
 | Conditions, looking values up, one record into many, richer steps | first wave | logic |
 | Services without code at hand, from their OpenAPI description; OAuth 2, signed requests, more headers | first wave | services |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | first wave | operations |
@@ -35,7 +35,7 @@ Each part owns the types below and adds them to `contract.blood` with these name
 
 ```
 Contract.back:   Option<Back>        return      Back { from, type, method, url, auth, login, id: str = "", fields: Vec<Rule> }
-Contract.start:  Option<Start>       triggers    Start { by: "app" | "poll" | "webhook", every: str, url, items, key, since, sign }
+Contract.start:  Option<Start>       triggers    Start { by: "app" | "poll" | "webhook", every: str, url, items, key, since, pages, all: bool, sign, type, types: Vec<str> }
 Contract.only:   Vec<Test>           logic       Test { value: str, is: str, arg: str }     all must hold
 Contract.lookup: Vec<Lookup>         logic       Lookup { name, url, take, missing: "stop" | "empty" }
 Contract.each:   str                 logic       the source list whose items become a record each
@@ -49,7 +49,7 @@ Contract.tell:   Vec<Tell>           operations  who hears of a stopped event
 
 It can't go round: a request of Bloodline carries `Bloodline-Echo`, the name of the sender that must not take it for news. The sender marks what the app saves while it answers that request, and Bloodline notes it without sending it on. Nothing has to be remembered for it, so a crash changes nothing. Two apps that save after they have answered lose the mark: a record that went back and forth 20 times within an hour, going by the times in both queues, is stopped. Whoever writes another sender or another way to send has to keep both halves.
 
-**Triggers** put events into `events.db` through `store`, as the listener does. Nothing after the queue knows where an event came from.
+**Triggers** put events into `events.db` through `store`, as the listener does. Nothing after the queue knows where an event came from. What lets Bloodline into the source is in `Contract.from`, an `End` like the destination, with its key in `from/key`: `Contract.start_side` turns the contract round, so that `login.blood` works for both. `start_ask` is the source's counterpart of `send`, and what `End` gets for signing and headers has to go in there too.
 
 **Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error.
 

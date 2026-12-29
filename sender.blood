@@ -246,7 +246,7 @@ fn renew_senders(dir: str, from: str, forms: bool = false, to: str = "") -> u8 n
     let c = load(dir)?
     let t = Talk { forms }
     let out: u8 = 0
-    if to.is_empty() { out = t.renew(dir, c, if from.is_empty() { c.from.app } else { from })? }
+    if to.is_empty() { out = if c.start_by() != "app" { start_no_sender(c)? } else { t.renew(dir, c, if from.is_empty() { c.from.app } else { from })? } }
     if !from.is_empty() { return out }
     if c.returning() is .Some(r) { return std.num.max(out, t.renew(back_dir(dir), r, if to.is_empty() { r.from.app } else { to })?) }
     if !to.is_empty() {

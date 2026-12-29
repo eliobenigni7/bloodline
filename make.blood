@@ -1006,14 +1006,20 @@ fn approve(dir: str, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, st
 /// What a record would become if every rule that waits were approved, or with `back` what one of the destination brings back. Nothing is sent.
 fn try_out(dir: str, file: str, back: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let c = load(dir)?
+    let event = std.json.Value.parse(std.sys.Fs.read_regular_bounded(file, MAX_FILE)?.to_str()?)?
     if back {
         c = c.returning() ?? {
             std.sys.Stdio.eprintln("$dir/contract.json has no way back")
             return 1
         }
+        return try_event(c, event)
     }
+    try_event(c, start_record(c, event))
+}
+
+fn try_event(from: Contract, event: std.json.Value) -> u8 needs { std.sys.Stdio } {
+    let c = from.clone()
     for i in 0..c.fields.len() { if c.fields[i].status == "confirm" { c.fields[i].status = "ok" } }
-    let event = std.json.Value.parse(std.sys.Fs.read_regular_bounded(file, MAX_FILE)?.to_str()?)?
     try {
         std.sys.Stdio.write_out("${pretty(transform(c, event)?, "")}\n")?
         0
