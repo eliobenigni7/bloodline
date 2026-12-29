@@ -146,7 +146,9 @@ async def change_pick(pick_id: str, change: PickPatch) -> dict:
 
 @app.post("/test")
 async def test(request: Request) -> dict:
-    s = {**state(), **await request.json()}
+    # Waited for first: a pick that is kept in between would be written over.
+    change = await request.json()
+    s = {**state(), **change}
     keep(s)
     return s
 
