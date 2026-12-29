@@ -71,6 +71,10 @@ fn history_look(path: str, s: Start, first: bool) -> HistoryLook needs { std.sys
     HistoryLook { how: .First, began }
 }
 
+/// How long a first look may still take once the process is told to stop. With the request under way that's less than what `service` and the
+/// Dockerfile's README ask the system to wait.
+const HISTORY_STOP_MS: i64 = 20000
+
 /// How far two clocks may be apart and still count as one: an answer tells the source's time only in whole seconds.
 const HISTORY_SAME_MS: i64 = 2000
 

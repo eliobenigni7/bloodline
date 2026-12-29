@@ -214,9 +214,14 @@ try {
   await post(SHOP, { sales: [{ id: 3, town: 'Milan', updated_at: iso(Date.now()) }], pages: 0 });
   b = bloodline('link');
   await until('ten more', async () => (await pages()) >= 10);
-  const asked = Date.now();
-  await stop(b, 'SIGTERM');
-  assert(Date.now() - asked < 3000 && !log.includes('records were at'), log);
+  // Told to stop, it would finish the look, but the system doesn't wait that long.
+  await post(SHOP, { slow: 1 });
+  b.kill('SIGTERM');
+  await wait(1500);
+  assert(b.exitCode === null && log.includes('stopping: '), log);
+  await stop(b);
+  assert(!log.includes('records were at'), log);
+  await post(SHOP, { slow: 0.12 });
   news.push(...await fresh(3));
   b = bloodline('link');
   await until('the first look', () => log.includes('3000 records were at'));
@@ -225,7 +230,7 @@ try {
   news.push(...await fresh(1));
   await until('one more', async () => (await once('link')).length === news.length);
   assert.deepEqual((await once('link')).sort(), [...news].sort());
-  said('the first look at 3000 orders is killed halfway, then stopped halfway in no time; the 8 orders that came meanwhile arrive, and no old one does');
+  said('the first look at 3000 orders is killed halfway, then stopped halfway by a system that lost patience; the 8 orders that came meanwhile arrive, and no old one does');
 
   // A list that doesn't tell when its records were made.
   const copy = (dir, port, more = {}) => { cpSync(join(work, 'link'), join(work, dir), { recursive: true, filter: (f) => !/events\.db|running\.lock|versions/.test(f) }); const c = contract(dir); writeFileSync(join(work, dir, 'contract.json'), JSON.stringify({ ...c, name: dir, scope: dir, port, ...more, to: { ...c.to, ...more.to } })); };

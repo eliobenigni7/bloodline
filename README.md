@@ -509,7 +509,7 @@ docker build -t bloodline . && docker run -d --name my-integration --restart unl
 
 Bloodline listens on `127.0.0.1` only, in a container too. So it shares the network of the computer, as here, or that of the source app's own container with `--network container:shop`.
 
-Told to stop (SIGTERM, or Ctrl+C), it takes no more events, finishes the requests that are under way, at most 30 seconds for each, and ends. The rest goes at the next start: of an order whose lines are records of their own, the lines that are left. A first look at a [list that it reads](#without-touching-the-source-app) goes on there too, [without losing what came meanwhile](#what-was-there-before). Killed outright, it sends again what it can't know about, with the same `Idempotency-Key`.
+Told to stop (SIGTERM, or Ctrl+C), it takes no more events, finishes the requests that are under way, at most 30 seconds for each, and ends. The rest goes at the next start: of an order whose lines are records of their own, the lines that are left. A first look at a [list that it reads](#without-touching-the-source-app) is finished too if that takes less than 20 seconds, and goes on at the next start otherwise, [without losing what came meanwhile](#what-was-there-before). Killed outright, it sends again what it can't know about, with the same `Idempotency-Key`.
 
 **What happened.** `log` shows the latest events, each with its last try. With a key it shows all that happened to that one:
 

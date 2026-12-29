@@ -203,9 +203,13 @@ fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str
     let moment = if start_since(s.since) is .Some(x) { x.1 } else { "" }
     let at = first.clone()
     let last = ""
+    // When it was told to stop.
+    let told: i64 = 0
     while !at.is_empty() {
-        // The next start does this look again, and the queue knows what it has. So it does of a first look, page by page.
-        if stop.load(.Acquire) || !look.goes_on(path, dir)? {
+        // The next start does this look again, and the queue knows what it has. A first look is finished if it can be: from a list that says
+        // nothing of times, only one that wasn't cut can tell what was there. What it saw is noted page by page all the same.
+        if stop.load(.Acquire) && told == 0 { told = now_ms() }
+        if told > 0 && (look.how != .First || now_ms() - told > HISTORY_STOP_MS) || !look.goes_on(path, dir)? {
             out.cut = true
             return out
         }
