@@ -13,9 +13,15 @@ fn State.work(mut s: State, mut h: Hands) -> (bool, bool) needs { std.sys.Clock,
     if !h.talk.is_empty() {
         let (lines, ended) = h.hear()
         if !lines.is_empty() { asked = s.join.hear(lines) }
-        if ended is .Some(good) && s.join.over is .None {
+        if ended is .Some(well) && s.join.over is .None {
+            // Whoever said no got what they wanted, though a command ends as if it had failed.
+            let no = s.join.said.any({ l => l.starts_with("Nothing was changed") })
+            let good = well || no
             s.join.over = .Some(good)
             news = true
+            // It ended before there was an integration, so there is none to go back to.
+            if !good && !(std.sys.Fs.exists("${s.join.dir}/contract.json") ?? false) { s.join.dir = "" }
+            if good && (s.join.brief || no) { s.hurry_back() }
         }
         if !lines.is_empty() { news = true }
         if ended is .Some(_) { h.hang() }
@@ -50,7 +56,7 @@ fn State.folders_for(s: State, box: u8, other: u8) -> Vec<str> needs { std.sys.E
 /// The integrations as they are on disk now, with `dir` on show if it is one.
 fn State.reopen(mut s: State, dir: str) needs { std.sys.Clock, std.sys.Fs } {
     if !dir.is_empty() && !s.dirs.contains(dir) && (std.sys.Fs.exists("$dir/contract.json") ?? false) { s.dirs.push(dir.clone()) }
-    s.world = World { mine: s.world.mine.clone(), ideas: bloodline.ideas_left(s.home).len(), ..open_world(s.dirs) }
+    s.world = World { mine: s.world.mine.clone(), ideas: bloodline.ideas_left(s.home).len(), ..open_world(with_places(s.dirs)) }
     s.city = City.new(s.world)
     s.section = .None
     s.pan = .None
@@ -117,9 +123,11 @@ fn State.do_it(mut s: State, x: Deed, mut h: Hands) needs { std.sys.Clock, std.s
             s.busy = false
             let dir = s.join.dir.clone()
             let talked = s.join.stage == .Talk
-            let asked = s.join.steps > 0
+            let asked = s.join.steps > 0 && s.join.renews
+            let farewell = s.join.farewell.clone()
             s.join = shut()
             if talked { s.reopen(dir) }
+            if !farewell.is_empty() { s.notice = if farewell.ends_with(".") { farewell } else { "$farewell." } }
             let full = std.sys.Fs.resolve(dir) ?? dir.clone()
             // It took in its contract when it began.
             if talked && asked && h.runs_it(full) {
@@ -132,6 +140,7 @@ fn State.do_it(mut s: State, x: Deed, mut h: Hands) needs { std.sys.Clock, std.s
             let l = s.world.lines[line]
             let dir = l.dir.clone()
             s.ask(mut h, "Connect two apps", dir, ["connect", s.world.towns[l.from.town].root.clone(), s.world.towns[l.to.town].root.clone(), dir.clone(), "--forms"])
+            s.join.renews = true
         }
         .Tool { line, what } => {
             let dir = if line < n { s.world.lines[line].dir.clone() } else { s.join.dir.clone() }
@@ -139,8 +148,12 @@ fn State.do_it(mut s: State, x: Deed, mut h: Hands) needs { std.sys.Clock, std.s
             let l = s.world.lines.find_index({ l => l.dir == full }) ?? return
             let from = s.world.towns[s.world.lines[l].from.town].root.clone()
             let to = s.world.towns[s.world.lines[l].to.town].root.clone()
+            if s.ask_about(mut h, dir, what) { return }
             match what {
-                "rules" => s.ask(mut h, "Rules", dir, ["connect", from, to, dir.clone(), "--forms", "--rules"])
+                "rules" => {
+                    s.ask(mut h, "Rules", dir, ["connect", from, to, dir.clone(), "--forms", "--rules"])
+                    s.join.renews = true
+                }
                 "sender" => s.ask(mut h, "Sender", dir, ["sender", dir.clone(), "--forms"])
                 "accept" => s.ask(mut h, "Check", dir, ["check", dir.clone(), "--from", from, "--to", to, "--accept"])
                 _ => {
@@ -159,13 +172,57 @@ fn State.do_it(mut s: State, x: Deed, mut h: Hands) needs { std.sys.Clock, std.s
             }
             // The name that the list has it by.
             let full = std.sys.Fs.resolve(dir) ?? dir.clone()
-            s.notice = if h.start(full) { "Started. Restart both apps if they don't run the new lines yet." } else { "It couldn't be started." }
+            let by = if s.world.lines.find_index({ l => l.dir == dir || l.dir == full }) is .Some(k) { s.world.lines[k].contract.start_by() } else { "app" }
+            s.notice = if !h.start(full) { "It couldn't be started." } else if by == "app" { "Started. Restart both apps if they don't run the new lines yet." } else { "Started." }
         }
         .Stop { line } => if line < n {
             h.stop(s.world.lines[line].dir)
-            s.notice = "Stopped. New records wait in the source app until it runs again."
+            s.notice = match s.world.lines[line].contract.start_by() {
+                "poll" => "Stopped. It reads on from here when it runs again."
+                "webhook" => "Stopped. Nobody takes what is posted meanwhile: most services try again for a while."
+                _ => "Stopped. New records wait in the source app until it runs again."
+            }
         }
     }
+}
+
+const GIVE_UP: str = "Give an event up"
+
+/// The commands that ask or tell something about one integration, each with the words that it takes. False when it isn't one of them.
+fn State.ask_about(mut s: State, mut h: Hands, dir: str, what: str) -> bool needs { std.sys.Process } {
+    let words = what.split(" ")
+    let (title, brief) = match words[0] {
+        "history" => ("Records from before", words.len() > 1 && words[1] == "--cancel")
+        "restore" => ("Go back to a version", false)
+        "promote" => ("Test and live", false)
+        "drop" => (GIVE_UP, true)
+        "key" => ("A key", true)
+        "tell" => ("Who is told", false)
+        "retry" => ("Hold them against the conditions", true)
+        _ => return false
+    }
+    let args: Vec<str> = [words[0].clone(), dir.clone()]
+    match words[0] {
+        // The key of an event may have spaces in it.
+        "drop" => {
+            args.push(what[words[0].len() + words[1].len() + 2..what.len()].clone())
+            if words[1] == "back" { args.push("--back") }
+        }
+        "key" => { args.push("--of"); args.push(words[1].clone()) }
+        _ => for w in words.slice(1, words.len()) { args.push(w.clone()) }
+    }
+    if words[0] != "retry" { args.push("--forms") }
+    s.ask(mut h, title, dir, args)
+    s.join.brief = brief
+    true
+}
+
+/// Nothing is left to read on the page but one line: that goes along to the city, where the change can be seen.
+fn State.hurry_back(mut s: State) {
+    let last = if s.join.said.is_empty() { "" } else { s.join.said[s.join.said.len() - 1].clone() }
+    if last.starts_with("! ") || last.starts_with("? ") { return }
+    s.join.farewell = if s.join.title == GIVE_UP { "It's given up. The log keeps the reason." } else { capital(last) }
+    s.deeds.push(.Hang)
 }
 
 fn Join.path_in(j: Join, box: u8) -> str needs { std.sys.Env } {
@@ -193,7 +250,7 @@ fn State.go(mut s: State, mut h: Hands) needs { std.sys.Clock, std.sys.Env, std.
     match j.stage {
         .Folders => {
             let odd = [bloodline.address_fault(p) for p in [from.clone(), to.clone()] if bloodline.is_remote(p) && !bloodline.address_fault(p).is_empty()]
-            if !odd.is_empty() { hint = "I can't take that address: ${odd[0]}." } else if !no_app(from).is_empty() || !no_app(to).is_empty() { hint = "Choose two folders that exist." } else if (std.sys.Fs.resolve(from) ?? from.clone()) == (std.sys.Fs.resolve(to) ?? to.clone()) { hint = "Both are the same folder: choose the two apps." } else {
+            if [from.clone(), to.clone()].any({ a => tells_password(a) }) { hint = "Leave the password out of the address: it's asked for next, in a field that hides it." } else if !odd.is_empty() { hint = "I can't take that address: ${odd[0]}." } else if !no_app(from).is_empty() || !no_app(to).is_empty() { hint = "Choose two folders that exist." } else if (std.sys.Fs.resolve(from) ?? from.clone()) == (std.sys.Fs.resolve(to) ?? to.clone()) { hint = "Both are the same folder: choose the two apps." } else {
                 // `connect` says it when the folder can't be made.
                 let _ = (try std.sys.Fs.make_dir_all(s.home)).ok()
                 let dir = bloodline.free_folder(s.home, neat(from), neat(to))

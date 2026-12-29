@@ -387,11 +387,12 @@ fn Talk.back(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App)
     for r in rules { if r.required && !is_good(r) { wanted.push("what goes into ${r.to}") } }
     let trial = Contract { to: End { url: ITS_KEY, ..own.to.clone() }, ..own.clone() }
     let places = [s.clone() for s in changes_of(to_app, from) if s.bad.is_empty() && sending(to_app, c.to.app, [s.clone()], trial) is .Some(_)]
-    if places.is_empty() { wanted.push("the line of $target where a $news changes, which its code doesn't tell me") }
-    let ask = "When a $news of $target changes, should its $what in $source change too?${if wanted.is_empty() { "" } else { " You'd have to say ${std.text.join(wanted, " and ")}." }}"
-    if !t.yes(ask, wanted.is_empty())? { return }
+    if places.is_empty() { wanted.push("the line of $target where ${with_a(news)} changes, which its code doesn't tell me") }
+    let ask = "When ${with_a(news)} of $target changes, should its $what in $source change too?"
+    let more = if wanted.is_empty() { "" } else { "You'd have to say ${std.text.join(wanted, " and ")}." }
+    if !t.yes_to(if more.is_empty() { ask } else { "$ask $more" }, yes_form(ask, wanted.is_empty(), "Yes", "No", more))? { return }
     t.back = true
-    t.rules("", mut own, p, false, " when a $news changes")?
+    t.rules("", mut own, p, false, " when ${with_a(news)} changes")?
     t.back = false
     if !own.only.is_empty() || !own.lookup.is_empty() || !own.each.is_empty() {
         say("? Conditions, looked up values and a record per item don't work on the way back, so those are left out.")?
@@ -435,7 +436,7 @@ fn Talk.changed_at(mut t: Talk, app: App, from: Side, r: Contract) -> Option<Sit
     let what = type_name(from.spec)
     let such = if is_py(from.place) { "main.py:62 shipment" } else { "src/orders.ts:62 order" }
     loop {
-        let said = t.put("The line, and what holds it there, such as $such, or Enter to do it yourself >", text_form("After which line has a $what changed, and what holds it there?", "", "Such as $such. Before a return, name the line of the return. Leave it empty to add the line yourself."))?
+        let said = t.put("The line, and what holds it there, such as $such, or Enter to do it yourself >", text_form("After which line has ${with_a(what)} changed, and what holds it there?", "", "Such as $such. Before a return, name the line of the return. Leave it empty to add the line yourself."))?
         if said.is_empty() { return .None }
         let two = said.split_whitespace()
         let k = std.text.rfind(two[0], ":") ?? 0

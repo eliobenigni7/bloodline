@@ -8,7 +8,7 @@ namespace city
 /// An avenue: `down` ones run along `y` at the right of column `at`, the others along `x` in front of row `at`.
 @derive(Copy, Eq) pub struct Way { down: bool, at: u64 }
 
-/// The way of an artery through the city, before anything has a measure.
+/// The way of a stretch of an artery through the city, before anything has a measure. `line` is its place among the legs.
 pub struct Route { line: u64, from: Side, to: Side, ways: Vec<Way> }
 
 /// Where a town stands: column and row.

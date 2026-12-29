@@ -15,49 +15,58 @@ fn City.tell(mut c: City, news: Vec<News>, now_ns: u64) {
     c.crowds.retain({ x => now_ns < x.until })
     // Bound the number in flight across polls, not just the size of one batch.
     let limit = std.f32.clamp(60.0 / std.num.max(c.near.tubes.len(), 1).to_f32(), 1.0, MOST_DROPS.to_f32()).to_u64()
+    let tales = [n.tale() for n in news]
     for t in 0..c.near.tubes.len() {
         let line = c.near.tubes[t].line
-        let counts: [u64; 3] = [0, 0, 0]
-        let active: [u64; 3] = [0, 0, 0]
-        let last = now_ns
-        for f in c.flights {
-            if f.tube != t { continue }
-            active[f.kind.to_u64()] += 1
-            last = std.num.max(last, f.start + FLIGHT_NS)
-        }
-        let grouped = false
-        for n in news {
-            let (l, kind) = match n {
-                .Arrived { line, .. } => (line, 0u64)
-                .Delivered { line, .. } => (line, 1u64)
-                .Refused { line, .. } => (line, 2u64)
-            }
-            if l != line { continue }
-            counts[kind] += 1
-            if counts[kind] + active[kind] > limit { grouped = true; continue }
-            let key = match n { .Arrived { key, .. } | .Delivered { key, .. } | .Refused { key, .. } => key.clone() }
-            let start = now_ns + (counts[kind] - 1) * 145000000
-            // A retry can recover while its refusal is still animating. Finish
-            // earlier observations of this key before showing the next outcome.
-            for f in c.flights {
-                if f.tube == t && f.key == key { start = std.num.max(start, f.start + FLIGHT_NS) }
-            }
-            last = std.num.max(last, start + FLIGHT_NS)
-            c.flights.push(Flight { tube: t, kind: kind.to_u8(), start, key: move key })
-        }
-        if counts == [0, 0, 0] { continue }
-        if c.crowds.find_index({ x => x.tube == t }) is .Some(k) {
-            for i in 0u64..3 { c.crowds[k].counts[i] += counts[i] }
-            c.crowds[k].until = std.num.max(c.crowds[k].until, last + 600000000)
-        } else if grouped {
-            for i in 0u64..3 { counts[i] += active[i] }
-            c.crowds.push(Crowd { tube: t, until: last + 600000000, counts })
+        for back in [false, true] {
+            // The way back leads over the first stretch, which is the one that knows the record.
+            let mine = [n.clone() for n in tales if n.line == line && n.link == c.near.tubes[t].link && n.back == back]
+            if mine.is_empty() { continue }
+            c.set_out(t, back, mine, limit, now_ns)
         }
     }
 }
 
+/// Puts what happened on one stretch, one way, on its road.
+priv fn City.set_out(mut c: City, t: u64, back: bool, mine: Vec<Tale>, limit: u64, now_ns: u64) {
+    let counts: [u64; 4] = [0, 0, 0, 0]
+    let active: [u64; 4] = [0, 0, 0, 0]
+    let last = now_ns
+    let line = c.near.tubes[t].line
+    for f in c.flights {
+        if f.tube != t || f.back != back { continue }
+        active[slot(f.kind)] += 1
+        last = std.num.max(last, f.start + FLIGHT_NS)
+    }
+    let grouped = false
+    for n in mine {
+        let kind = slot(n.kind)
+        counts[kind] += 1
+        if counts[kind] + active[kind] > limit { grouped = true; continue }
+        let start = now_ns + (counts[kind] - 1) * 145000000
+        // A retry can recover while its refusal is still animating, and a chain goes on while its last stretch is. Finish
+        // earlier observations of this key before showing the next outcome.
+        for f in c.flights {
+            if c.near.tubes[f.tube].line == line && f.back == back && f.key == n.key { start = std.num.max(start, f.start + FLIGHT_NS) }
+        }
+        last = std.num.max(last, start + FLIGHT_NS)
+        c.flights.push(Flight { tube: t, kind: n.kind, start, key: n.key.clone(), back })
+    }
+    let three = [counts[0], counts[1], counts[2]]
+    if c.crowds.find_index({ x => x.tube == t && x.back == back }) is .Some(k) {
+        for i in 0u64..3 { c.crowds[k].counts[i] += counts[i] }
+        c.crowds[k].lost += counts[3]
+        c.crowds[k].until = std.num.max(c.crowds[k].until, last + 600000000)
+    } else if grouped {
+        for i in 0u64..3 { three[i] += active[i] }
+        c.crowds.push(Crowd { tube: t, until: last + 600000000, counts: three, lost: counts[3] + active[3], back })
+    }
+}
+
+priv fn slot(kind: u8) -> u64 { std.num.min(kind.to_u64(), 3) }
+
 /// 0 is the source, 1 the gate, 2 the destination. Reserve the last part of
-/// a delivery for a response at the port. A refusal stays at the stop line.
+/// a delivery for a response at the port. A refusal stays at the stop line, and so does what goes down the drain there.
 fn Flight.now(f: Flight, now_ns: u64) -> Option<f32> {
     if now_ns < f.start || now_ns >= f.start + FLIGHT_NS { return .None }
     let u = (now_ns - f.start).to_f32() / FLIGHT_NS.to_f32()
@@ -67,7 +76,7 @@ fn Flight.now(f: Flight, now_ns: u64) -> Option<f32> {
 }
 
 @derive(Copy)
-struct Falling { tube: u64, far: f32, kind: u8, phase: f32 }
+struct Falling { tube: u64, far: f32, kind: u8, phase: f32, back: bool = false }
 
 fn drop_size(zoom: f32) -> f32 { std.f32.clamp(zoom * 0.38, 5.0, 19.0) / zoom }
 
@@ -78,9 +87,18 @@ fn drops_now(c: City, m: Model, now_ns: u64, zoom: f32 = 20.0) -> Vec<Falling> {
         let t = m.tubes[f.tube]
         let stop = std.num.max(t.queued(0, zoom), 0.0)
         let far = if stage <= 0.95 { stop * (stage / 0.95) } else { stop + (t.far[t.far.len() - 1] - stop) * ((stage - 0.95) / 1.05) }
-        out.push(Falling { tube: f.tube, far, kind: f.kind, phase: (now_ns - f.start).to_f32() / FLIGHT_NS.to_f32() })
+        // What comes back starts at the other end and stops on the other side of the gate.
+        let at = if f.back { returned(t, far, stop, zoom) } else { far }
+        out.push(Falling { tube: f.tube, far: at, kind: f.kind, phase: (now_ns - f.start).to_f32() / FLIGHT_NS.to_f32(), back: f.back })
     }
     out
+}
+
+/// Where a drop on its way back is that would be this far on its way there. `stop` is where one stands before the gate.
+fn returned(t: Tube, far: f32, stop: f32, zoom: f32) -> f32 {
+    let length = t.far[t.far.len() - 1]
+    let halt = std.num.min(t.queued_back(0, zoom), length)
+    if far <= stop { length - (length - halt) * (far / std.num.max(stop, 0.001)) } else { halt * (1.0 - (far - stop) / std.num.max(length - stop, 0.001)) }
 }
 
 /// The queue may already report the first failed attempt while a drop is
@@ -91,13 +109,16 @@ fn held_drops(w: World, m: Model, zoom: f32, flights: Vec<Flight> = [], now_ns: 
         let t = m.tubes[i]
         let l = w.lines[t.line]
         if !l.live { continue }
-        let k: u64 = 0
-        for s in l.stuck {
-            if !s.waiting || flights.any({ f => f.tube == i && f.key == s.key && now_ns < f.start + FLIGHT_NS }) { continue }
-            let far = t.queued(k, zoom)
-            if far < 0.3 || k == MOST_HELD { break }
-            out.push(Falling { tube: i, far, kind: 3, phase: 0.0 })
-            k += 1
+        for back in [false, true] {
+            if back && (l.back.is_empty() || t.link != 0) { continue }
+            let k: u64 = 0
+            for s in if back { l.back[0].stuck } else { l.stuck } {
+                if !s.waiting || s.link != t.link || flights.any({ f => f.tube == i && f.back == back && f.key == s.key && now_ns < f.start + FLIGHT_NS }) { continue }
+                let far = if back { t.queued_back(k, zoom) } else { t.queued(k, zoom) }
+                if far < 0.3 || far > t.far[t.far.len() - 1] - 0.3 || k == MOST_HELD { break }
+                out.push(Falling { tube: i, far, kind: 3, phase: 0.0, back })
+                k += 1
+            }
         }
     }
     out
@@ -113,10 +134,13 @@ fn draw_motion(c: City, w: World, cam: Camera, size: ui.Size, now_ns: u64, mut v
         let r = drop_size(cam.zoom) * cam.zoom
         for d in drops {
             let t = c.near.tubes[d.tube]
-            let p = cam.show(size, t.point(d.far).0.seen())
+            let at = t.point(d.far)
+            // What comes back keeps to its own lane.
+            let p = cam.show(size, if d.back { t.lane_point(d.far) } else { at.0.seen() })
             let margin = 4.0 * r
             if p.x < -margin || p.y < -margin || p.x > size.w + margin || p.y > size.h + margin { continue }
-            let ink = if d.kind == 2 { BRIGHT } else if d.kind == 3 { QUIET } else { CORE }
+            let calm = d.back || w.lines[t.line].more.seat == .Test
+            let ink = if d.kind == 2 { BRIGHT } else if d.kind == 3 || d.kind == 4 { QUIET } else { CORE }
             if drops.len() > 80 { bead(mut v, p, r, hex(ink)); continue }
             if d.kind == 3 {
                 // A quiet pause mark means automatic retry, never human intervention.
@@ -128,10 +152,19 @@ fn draw_motion(c: City, w: World, cam: Camera, size: ui.Size, now_ns: u64, mut v
                 continue
             }
             let u = d.phase
-            if d.kind == 0 { pulse(mut v, cam.show(size, t.path[0].seen()), r, u * 3.6, HOT) }
+            if d.kind == 4 {
+                // It sinks into the drain in front of the gate, smaller and paler until it's gone.
+                let left = 1.0 - ramp(u, 0.0, 0.9)
+                let to = cam.show(size, t.drain_at(cam.zoom).seen())
+                let fall = std.num.min((1.0 - left) * 1.6, 1.0)
+                bead(mut v, P2 { x: p.x + (to.x - p.x) * fall, y: p.y + (to.y - p.y) * fall }, r * (0.35 + 0.65 * left), hex(QUIET).with_alpha(std.num.min(left * 2.0, 1.0)))
+                continue
+            }
+            let (start, end) = if d.back { (t.path.len() - 1, 0u64) } else { (0u64, t.path.len() - 1) }
+            if d.kind == 0 { pulse(mut v, cam.show(size, t.path[start].seen()), r, u * 3.6, if calm { WALL } else { HOT }) }
             if d.kind == 1 {
                 pulse(mut v, cam.show(size, t.gate_at.seen()), r, u * 3.0, CORE)
-                pulse(mut v, cam.show(size, t.path[t.path.len() - 1].seen()), r, (u - 0.8) * 5.0, CORE)
+                pulse(mut v, cam.show(size, t.path[end].seen()), r, (u - 0.8) * 5.0, CORE)
             }
             if d.kind == 2 { pulse(mut v, cam.show(size, seen(t.gate_at.x, t.gate_at.y, GATE_TOP)), r, u * 1.6, WORKS) }
             let strength = if d.kind == 0 { std.num.min(u * 7.0, 1.0) } else { std.num.min((1.0 - u) * 5.0, 1.0) }
@@ -141,12 +174,12 @@ fn draw_motion(c: City, w: World, cam: Camera, size: ui.Size, now_ns: u64, mut v
                 if speed > 0.0 {
                     for k in 0u64..4 {
                         let f = k.to_f32() * 0.25
-                        let tail = t.point(d.far - (1.0 - f) * 2.8 * r * speed / cam.zoom).0
+                        let tail = t.point(d.far - (if d.back { -1.0 } else { 1.0 }) * (1.0 - f) * 2.8 * r * speed / cam.zoom).0
                         bead(mut v, cam.show(size, tail.seen()), (0.32 + f * 0.5) * r, hex(CORE).with_alpha(0.18 + 0.64 * f))
                     }
                 }
             }
-            let body = if d.kind == 2 { WORKS } else { HOT }
+            let body = if d.kind == 2 { WORKS } else if calm { WALL } else { HOT }
             bead(mut v, p, r * 1.72, hex(body).with_alpha(0.17 * strength))
             bead(mut v, p, r, hex(body).with_alpha(strength))
             bead(mut v, p, r * 0.65, hex(ink).with_alpha(strength))

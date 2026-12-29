@@ -54,7 +54,7 @@ fn Talk.data_shape(mut t: Talk, root: str, takes: bool) -> str needs { Abroad, s
         let rows = data_preview(root, given)
         for r in rows { say("    $r")? }
         let such = if takes { "semicolon, tab, windows-1252, decimal comma, daily for a new file every day, 10mb for one at that size" } else { "semicolon, tab, windows-1252, decimal comma, no names, key NAME for the column that tells the rows apart, key line" }
-        let said = t.put("Is that right? Enter for yes, or what is different, such as $such >", Form { kind: "one", title: "Is $name written like this?", note: "$about.\n${std.text.join(rows, "\n")}", options: [Pickable { say: "", name: "Yes" }], free: "What is different, such as $such" })?
+        let said = t.put("Is that right? Enter for yes, or what is different, such as $such >", Form { kind: "one", title: "Is $name written like this?", options: [Pickable { say: "", name: "Yes" }], free: "What is different, such as $such" })?
         if said.is_empty() { return src }
         let (_, odd) = data_words(said)
         if !odd.is_empty() {
@@ -101,7 +101,7 @@ fn Talk.data_to(mut t: Talk, dir: str, mut c: Contract, keep: bool) needs { std.
             let by = good[0].clone()
             if good.len() > 1 {
                 loop {
-                    let said = t.put("By which column does Bloodline find the row of a $what again? Enter for $by, or ${std.text.join(good.slice(1, good.len()), ", ")} >", Form { kind: "one", title: "By which column does Bloodline find the row of a $what again?", options: [Pickable { say: k.clone(), name: k.clone() } for k in good], usual: by.clone() })?
+                    let said = t.put("By which column does Bloodline find the row of ${with_a(what)} again? Enter for $by, or ${std.text.join(good.slice(1, good.len()), ", ")} >", Form { kind: "one", title: "By which column does Bloodline find the row of ${with_a(what)} again?", options: [Pickable { say: k.clone(), name: k.clone() } for k in good], usual: by.clone() })?
                     if said.is_empty() { break }
                     if good.contains(said) {
                         by = said
@@ -120,11 +120,11 @@ fn Talk.data_to(mut t: Talk, dir: str, mut c: Contract, keep: bool) needs { std.
                 if said.is_empty() { said = usual.clone() }
                 if data_mail_fault(said) is .Some(why) { say("? $why.")? } else { from = said }
             }
-            c.to.method = if t.yes("When a $what changes later, should another message go out?", false, "", "Another message", "Only one for each")? { "PUT" } else { "POST" }
+            c.to.method = if t.yes("When ${with_a(what)} changes later, should another message go out?", false, "", "Another message", "Only one for each")? { "PUT" } else { "POST" }
             c.to.url = "$base?from=${escaped(from)}"
         }
         _ => {
-            c.to.method = if t.yes("When a $what changes later, should $name get another line with it?", false, "", "Another line", "Only one for each")? { "PUT" } else { "POST" }
+            c.to.method = if t.yes("When ${with_a(what)} changes later, should $name get another line with it?", false, "", "Another line", "Only one for each")? { "PUT" } else { "POST" }
             c.to.url = "$base/${data_path_text(std.path.file_name(data_file(c.to.app)) ?? "")}${start_text((try noted.get("url")).ok())}"
             say("Each $what becomes a line at the end of $name.")?
         }

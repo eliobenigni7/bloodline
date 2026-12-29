@@ -1,0 +1,260 @@
+/// What the feed reads besides the events: how the records come, who takes nothing, the old records, the further destinations, the keys that are
+/// missing, and the other place of a pair. Like all of the feed it only reads, and it never waits.
+namespace city
+
+/// How often the files beside a contract are looked at: keys, the app of the way back, the other place.
+const AROUND_MS: i64 = 2000
+/// The same for the code of the destination, which may be large.
+const SENDER_MS: i64 = 15000
+
+fn News.turned(n: News) -> News {
+    match n {
+        .Arrived { line, key, link, .. } => .Arrived { line, key: key.clone(), link, back: true }
+        .Delivered { line, key, link, .. } => .Delivered { line, key: key.clone(), link, back: true }
+        .Refused { line, key, link, .. } => .Refused { line, key: key.clone(), link, back: true }
+        .Lost { line, key, link, .. } => .Lost { line, key: key.clone(), link, back: true }
+    }
+}
+
+/// The rows of `sql`, or none when the queue was made by a Bloodline that had no such table.
+priv fn rows_if(mut db: bsqlite.Database, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query(sql) catch {
+        bsqlite.Error.NotFound => db.query("select 1 where 0")?
+        e => fail e
+    }
+}
+
+/// Whether there is something new to show.
+fn Line.read_more(mut l: Line, mut db: bsqlite.Database, tally: bsqlite.RowSet) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let m = l.more.clone()
+    m.left = 0
+    m.dropped = 0
+    for i in 0..tally.len() {
+        let n = bloodline.number_at(tally, i, 1)
+        match bloodline.text_at(tally, i, 0) { "left" => { m.left = n }, "dropped" => { m.dropped = n }, _ => {} }
+    }
+    m.alone = bloodline.number_at(rows_if(mut db, "select count(*) from alone")?, 0, 0)
+    m.away = []
+    m.blind_ms = 0
+    let alarms = rows_if(mut db, "select kind, since from alarm where over = 0 or kind = 'came'")?
+    for i in 0..alarms.len() {
+        let kind = bloodline.text_at(alarms, i, 0)
+        let since = bloodline.number_at(alarms, i, 1)
+        if kind == "came" { m.came_ms = since } else if kind == "source" { m.blind_ms = since } else if kind.starts_with("down") || kind.starts_with("busy") {
+            let who = bloodline.chain_who(kind)
+            // One that was taken out of the contract since takes nothing, and nobody minds.
+            let link = if who.is_empty() { 0u64 } else { l.link_called(who) ?? continue }
+            m.away.push(Away { link, since_ms: since, busy: kind.starts_with("busy") })
+        }
+    }
+    m.next_ms = 0
+    m.blind = ""
+    if l.contract.start is .Some(s) && s.by != "app" {
+        let r = rows_if(mut db, "select begun, seen, tries, again, error from start")?
+        if !r.is_empty() {
+            let st = bloodline.StartState { of: s.key.clone(), begun: bloodline.number_at(r, 0, 0), seen: bloodline.number_at(r, 0, 1) == 1, tries: bloodline.number_at(r, 0, 2), again: bloodline.number_at(r, 0, 3), error: bloodline.text_at(r, 0, 4) }
+            m.blind = bloodline.clean(st.error, 400)
+            if s.by == "poll" && st.seen { m.next_ms = st.due(s, bloodline.now_ms()) }
+            // A message has come, whether it held something new or not.
+            if s.by == "webhook" && st.seen { m.came_ms = std.num.max(m.came_ms, st.begun) }
+        }
+    }
+    if m.came_ms == 0 { m.came_ms = bloodline.number_at(rows_if(mut db, "select id from origin limit 1")?, 0, 0) / 1000000 }
+    m.old = read_old(mut db)?
+    if m == l.more { return false }
+    l.more = move m
+    true
+}
+
+priv fn read_old(mut db: bsqlite.Database) -> Old needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = rows_if(mut db, "select state, held, began, total, tries from history")?
+    let unsure = bloodline.number_at(rows_if(mut db, "select count(*) from history_unsure where record not in (select record from events)")?, 0, 0)
+    if r.is_empty() { return Old { unsure } }
+    let state = match bloodline.text_at(r, 0, 0) { "reading" => OldState.Reading, "sending" => OldState.Sending, "off" => OldState.Off, _ => OldState.Done }
+    let n = bloodline.history_count(mut db, bloodline.number_at(r, 0, 2))?
+    Old { state, unsure, held: bloodline.number_at(r, 0, 1) == 1, all: std.num.max(bloodline.number_at(r, 0, 3), n.all), sent: n.sent, pending: n.pending, failed: n.failed, stuck: bloodline.number_at(r, 0, 4) > 0 }
+}
+
+// The further destinations.
+
+/// The place in the chain of the destination that people call `who`.
+fn Line.link_called(l: Line, who: str) -> Option<u64> {
+    for i in 0..=l.contract.then.len() { if l.contract.link_said(i) == who { return .Some(i) } }
+    .None
+}
+
+/// Where an event stopped, and why, without the name that the engine puts before it.
+fn Line.stopped_where(l: Line, why: str) -> (u64, str) {
+    if l.contract.then.is_empty() { return (0, why.clone()) }
+    for i in 0..=l.contract.then.len() {
+        let front = "${l.contract.link_said(i)}: "
+        if why.starts_with(front) { return (i, why[front.len()..why.len()].clone()) }
+    }
+    (0, why.clone())
+}
+
+fn Line.last_link(l: Line, mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } { bloodline.number_at(rows_if(mut db, "select id from runlog order by id desc limit 1")?, 0, 0) }
+
+fn Line.stopped_at_link(l: Line, mut db: bsqlite.Database, key: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query_params("select item from runlog where key = ? and what = 'stopped' order by id desc limit 2", [bsqlite.OwnedVal.text(key)])?
+    for i in 0..r.len() { if bloodline.text_at(r, i, 0).starts_with("@") { return true } }
+    false
+}
+
+/// What each destination of a chain did, from the run log: the queue only says how it ended.
+fn Line.tell_links(mut l: Line, mut db: bsqlite.Database, at: u64, mut news: Vec<News>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("select id, key, what, item from runlog where id > ${l.look.links} order by id limit $MAX_NEWS")?
+    for i in 0..rows.len() {
+        l.look.links = bloodline.number_at(rows, i, 0)
+        let item = bloodline.text_at(rows, i, 3)
+        if !item.starts_with("@") { continue }
+        let link = l.link_called(item[1..item.len()]) ?? continue
+        let key = bloodline.text_at(rows, i, 1)
+        match bloodline.text_at(rows, i, 2) {
+            "sent" => news.push(.Delivered { line: at, key: key.clone(), link })
+            "stopped" => news.push(.Refused { line: at, key: key.clone(), link })
+            "left" => news.push(.Lost { line: at, key: key.clone(), link })
+            _ => continue
+        }
+        // It goes on to the next one, whatever becomes of it there.
+        if bloodline.text_at(rows, i, 2) != "stopped" && link < l.contract.then.len() { news.push(.Arrived { line: at, key, link: link + 1 }) }
+    }
+}
+
+// What lies beside the contract.
+
+/// Looks at the keys, the way back and the other place, now and then; whether that changed something.
+fn Line.look_around(mut l: Line, now: i64) -> bool needs { std.sys.Fs } {
+    let quiet = l.is_quiet(now)
+    let loud = [l.long_away(i) for i in 0..=l.contract.then.len()]
+    loud.push(l.is_blind())
+    let changed = quiet != l.more.quiet || loud != l.look.loud
+    l.more.quiet = quiet
+    l.look.loud = move loud
+    if l.look.lost || l.contract.from.app.is_empty() || now - l.look.around_ms < AROUND_MS && now >= l.look.around_ms { return changed }
+    l.look.around_ms = now
+    let (of, lacks) = missing_key(l.dir, l.contract)
+    let back_lacks = l.more.back_lacks.clone()
+    if l.contract.back is .None { back_lacks = "" } else if now - l.look.sender_ms >= SENDER_MS || now < l.look.sender_ms {
+        l.look.sender_ms = now
+        back_lacks = l.back_missing()
+    }
+    let (seat, ahead) = seat_of(l.dir, l.contract)
+    if of != l.more.lacks_of || lacks != l.more.lacks || back_lacks != l.more.back_lacks || seat != l.more.seat || ahead != l.more.ahead { changed = true }
+    l.more.lacks_of = move of
+    l.more.lacks = move lacks
+    l.more.back_lacks = move back_lacks
+    l.more.seat = seat
+    l.more.ahead = ahead
+    changed
+}
+
+/// Why nothing can come back yet, or nothing: as `back_missing` of the engine tells it, which would wait for the queue.
+fn Line.back_missing(l: Line) -> str needs { std.sys.Fs } {
+    if l.back.is_empty() { return "" }
+    let r = l.back[0].contract
+    let key = bloodline.lacks(bloodline.back_dir(l.dir), r)
+    if !key.is_empty() { return key }
+    let b = l.back[0]
+    if b.sent + b.pending + b.failed + b.more.left + b.more.alone > 0 { return "" }
+    let root = l.contract.to.app
+    if !((try std.sys.Fs.list(root)) is .Ok) || !bloodline.senders_in(root, bloodline.sender_names(root), r).is_empty() { return "" }
+    r.sender_wanted(l.dir)
+}
+
+/// Whether nothing has come for longer than whoever is told expects.
+fn Line.is_quiet(l: Line, now: i64) -> bool {
+    if !l.live || l.more.came_ms == 0 || l.more.blind_ms > 0 { return false }
+    l.contract.tell.any { t => !t.quiet.is_empty() && now - l.more.came_ms >= (bloodline.span_ms(t.quiet) ?? std.i64.MAX) }
+}
+
+/// Which key is missing, as `bloodline key --of` calls it, and what is said about it.
+priv fn missing_key(dir: str, c: bloodline.Contract) -> (str, str) needs { std.sys.Fs } {
+    let first = bloodline.lacks(dir, c)
+    if !first.is_empty() { return ("to", first) }
+    for i in 1..=c.then.len() {
+        let name = c.link_name(i)
+        let why = bloodline.lacks(bloodline.chain_dir(dir, name), c.link(i))
+        if !why.is_empty() { return (name, why) }
+    }
+    let source = bloodline.start_lacks(dir, c)
+    if source.is_empty() { ("", "") } else { ("from", source) }
+}
+
+/// Which of two places this is, and by how many changes the test is ahead of the live one.
+priv fn seat_of(dir: str, c: bloodline.Contract) -> (Seat, u64) needs { std.sys.Fs } {
+    let p: Option<bloodline.Place> = (try bloodline.place_of(dir)).ok() ?? .None
+    if p is .Some(x) {
+        let live: Option<bloodline.Contract> = try bloodline.load("$dir/${x.folder}")
+        let ahead = if live is .Some(there) {
+            let next = c.placed(x.addresses).0
+            // What belongs to each place is no difference.
+            bloodline.version_changes(there, bloodline.Contract { name: there.name.clone(), scope: there.scope.clone(), port: there.port, tell: there.tell.clone(), ..next }).len()
+        } else { 0 }
+        return (.Test, ahead)
+    }
+    let inside = (std.sys.Fs.exists("$dir/${bloodline.PLACE_TEST}/${bloodline.PLACE_FILE}") ?? false) || last_part(dir) == bloodline.PLACE_LIVE && (std.sys.Fs.exists("$dir/../${bloodline.PLACE_FILE}") ?? false)
+    (if inside { .Live } else { .Alone }, 0)
+}
+
+/// The folders with the other place of each, where there is one, right after it.
+fn with_places(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for d in dirs {
+        if !out.contains(d) { out.push(d.clone()) }
+        for p in [bloodline.PLACE_LIVE, bloodline.PLACE_TEST] {
+            let there = "$d/$p"
+            if !out.contains(there) && (std.sys.Fs.exists("$there/contract.json") ?? false) && ((std.sys.Fs.exists("$d/${bloodline.PLACE_FILE}") ?? false) || (std.sys.Fs.exists("$there/${bloodline.PLACE_FILE}") ?? false)) { out.push(there) }
+        }
+    }
+    out
+}
+
+// What stopped an event, and whether that was put right.
+
+/// The rules that a record goes through on the way to a destination.
+priv fn rules_at(c: bloodline.Contract, link: u64) -> Vec<bloodline.Rule> {
+    let to = c.link(std.num.min(link, c.then.len()))
+    let out = to.fields.clone()
+    if to.to.change is .Some(x) { for r in x.fields { out.push(r.clone()) } }
+    out
+}
+
+/// Notes on each event that stopped at a rule whether that rule has changed since. Then sending it again is what helps, and before that it
+/// would only stop again.
+fn Line.mend(l: Line, mut some: Vec<Stuck>) needs { std.sys.Fs } {
+    let back = l.look.file == "back.db"
+    let kept: Vec<(i64, Option<bloodline.Contract>)> = []
+    for s in mut some {
+        s.mended = false
+        if s.waiting || !is_rule_fault(s.why) { continue }
+        if !kept.any({ k => k.0 == s.version }) {
+            let was: Option<bloodline.Contract> = .None
+            for v in bloodline.versions_in(l.dir) { if v.n == s.version { was = (try std.json.decode<bloodline.Contract>((try v.read()).ok() ?? "")).ok() } }
+            kept.push((s.version, was))
+        }
+        let k = kept.find_index({ k => k.0 == s.version }) ?? continue
+        let .Some(old) = kept[k].1 else {
+            // Of an older Bloodline, or a version that isn't kept any more, only the time tells.
+            s.mended = if bloodline.stamp("${l.dir}/contract.json") is .Some(f) { s.stopped_ms > 0 && f.modified_ns / 1000000 > s.stopped_ms } else { false }
+            continue
+        }
+        // A line that carries something back has the rules for that as its own.
+        let then = if back { if old.back is .Some(b) { b.fields.clone() } else { [] } } else { rules_at(old, s.link) }
+        let today = rules_at(l.contract, s.link)
+        let name = blamed(s.why)
+        let before = [r.clone() for r in then if r.to == name]
+        let now = [r.clone() for r in today if r.to == name]
+        // Where no rule goes by the name that was refused, any of them may be the one.
+        s.mended = if before.is_empty() && now.is_empty() { rules_differ(then, today) } else { rules_differ(before, now) }
+    }
+}
+
+/// What a rule does, without the notes beside it.
+priv fn rules_differ(a: Vec<bloodline.Rule>, b: Vec<bloodline.Rule>) -> bool { [(r.to.clone(), r.from.clone(), r.steps.clone(), r.status == "ok") for r in a] != [(r.to.clone(), r.from.clone(), r.steps.clone(), r.status == "ok") for r in b] }
+
+fn Line.look_mended(mut l: Line) needs { std.sys.Fs } {
+    let some = l.stuck.clone()
+    l.mend(mut some)
+    l.stuck = move some
+}

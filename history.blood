@@ -211,10 +211,17 @@ fn history_unsure_said(n: i64, c: Contract, dir: str) -> str {
 @derive(Copy, Eq, Show)
 enum HistoryVerdict { Goes, Known, Out, Elsewhen, News, Renew, Revive }
 
+/// When a value says that something was, for a person who chooses by day. One that is only a day belongs to it wherever it was written.
+fn history_on(text: str) -> Option<i64> {
+    if text.len() == 10 && (try std.time.parse_date(text)) is .Ok(_) { return history_on("${text}T00:00:00Z") }
+    let (from, _) = history_moment(text) ?? return .None
+    .Some(from)
+}
+
 /// Whether the record lies in the time that was asked for. One that doesn't say when it was isn't in it.
 fn HistoryAsk.has(a: HistoryAsk, v: std.json.Value) -> bool {
     if !a.ranged() { return true }
-    let (from, _) = history_moment(start_text(start_at(v, a.by))) ?? return false
+    let from = history_on(start_text(start_at(v, a.by))) ?? return false
     from >= a.since && (a.until == 0 || from < a.until)
 }
 

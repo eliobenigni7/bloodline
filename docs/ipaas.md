@@ -25,7 +25,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Files (CSV, JSON lines) and SQL databases (PostgreSQL, SQLite) as source and destination, mail as destination | works | data |
 | The records that were there before, and lists in bulk | works | history |
 | People, roles, an audit trail, test and live environments | works | governance |
-| All of the above seen and handled in the city | second wave | city |
+| All of the above seen and handled in the city | works | city |
 
 Not planned: hosting it for others, and a catalogue of hand-made connectors. A service is reached through its own description instead.
 
@@ -85,6 +85,8 @@ End.batch:       Option<Batch>       history     Batch { url, items, most, wait,
 
 **One key per delivery.** For a list it's the key of the list, which is never used for another one. A link of a chain (`KEY/NAME`), a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
 
+**The city.** The window calls what the commands call. What asks something (`history`, `restore`, `promote`, `drop`, `key`, `tell`) takes `--forms` and writes its question as a `Form`, so a new question belongs in the engine and shows in both. What a button does goes through `noted`, or through a helper process that is started as the window, so that the trail says so. The feed only reads: what is new in the queue goes into `Line.more` (`city/more.blood`), what needs a person into `Line.troubles` and `Line.lead` (`city/trouble.blood`), which decides the one thing that the page opens with. `Line.back` is the way back as a line of its own. A chain is several `Leg`s of one line, each with a `Tube` and a gate.
+
 ## Who touches what
 
 Names are global in the namespace, tests included, so new names start from the part's own words. New code goes into new files; what `engine.blood`, `wizard.blood`, `contract.blood` and `main.blood` get is the call.
@@ -100,6 +102,6 @@ Names are global in the namespace, tests included, so new names start from the p
 | data | `data*.blood`, `demo/test-data.mjs` | `read.blood`: `App`; `start_poll.blood`; `engine.blood`: `send` |
 | history | `history*.blood`, `batch*.blood`, `demo/test-history.mjs` | `start_poll.blood`: the first look; `engine.blood`: `Desk.take`, `send` |
 | governance | `people*.blood`, `audit*.blood`, `places*.blood`, `demo/test-governance.mjs` | `main.blood`; `engine.blood`: `serve`, `load`; `versions.blood` |
-| city | `city/` | after the other four |
+| city | `city/`, `demo/test-desk.mjs` | after the other four |
 
 Each part is a branch from this one and a pull request into it. The README section of a part is written with it, and its row above is updated.

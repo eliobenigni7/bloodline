@@ -152,6 +152,7 @@ priv fn replay_step(mut w: World, beat: u64) -> Vec<News> {
                 w.lines[line].pending -= 1
                 w.lines[line].failed += 1
             }
+            .Lost { line, .. } => { w.lines[line].pending -= 1 }
         }
     }
     news

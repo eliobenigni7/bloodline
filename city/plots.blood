@@ -108,12 +108,14 @@ priv fn centre_distance(l: Lot, w: f32, d: f32) -> f32 {
 /// Puts a building on a lot: as deep as its row allows if an artery leaves from it, otherwise a bit less, against its street.
 priv fn Plot.build(mut p: Plot, t: Town, house: u64, l: Lot, side: Option<Side>) {
     let floors = if house < t.houses.len() { t.houses[house].floors.len() } else { 0 }
+    // What isn't an app has to be tall enough to show what it is.
+    let rise = if t.sort == .App { height_of(floors) } else { std.num.max(height_of(floors), 2.35) }
     let n = p.town * 1009 + house
     let deep = if side is .Some(_) { ROW_D } else { ROW_D * (0.72 + 0.28 * chance(n)) }
     let trim = if side is .Some(_) || l.right { 0.0 } else { (l.x1 - l.x0) * 0.12 * chance(n + 5) }
     let y0 = if l.back && !(side is .Some(_)) { l.y } else { l.y + ROW_D - deep }
     p.blocks.push(Block {
         place: Place { town: p.town, house }, floors, fixed: side is .Some(_), ahead: side is .Some(.Front)
-        body: Solid { x0: l.x0, x1: l.x1 - trim, y0, y1: y0 + deep, z0: PLOT_Z, z1: PLOT_Z + height_of(floors) }
+        body: Solid { x0: l.x0, x1: l.x1 - trim, y0, y1: y0 + deep, z0: PLOT_Z, z1: PLOT_Z + rise }
     })
 }

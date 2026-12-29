@@ -88,11 +88,11 @@ fn Talk.show_logic(t: Talk, c: Contract, p: Pair) needs { std.sys.Stdio } fails 
 fn logic_rows(c: Contract, p: Pair) -> Vec<Pickable> {
     let what = type_name(c.from.type)
     let out: Vec<Pickable> = []
-    for i in 0..c.only.len() { out.push(Pickable { say: "only ${i + 1}", name: "Only when", note: c.only[i].plainly(), near: true }) }
-    out.push(Pickable { say: "only", name: if c.only.is_empty() { "Which ones" } else { "And only" }, note: if c.only.is_empty() { "every $what goes, unless you say which" } else { "one more condition" }, near: true })
-    for l in c.lookup { if !is_answer(l) { out.push(Pickable { say: "lookup ${l.name}", name: "@${l.name}", note: "looked up at ${l.url}${if l.take.is_empty() { "" } else { ", in ${l.take}" }}${if l.missing == "empty" { ", or nothing" } else { "" }}", near: true }) } }
-    if !c.is_further() && (!c.each.is_empty() || p.from.leaves.any({ l => depth(l.path) > 0 })) { out.push(Pickable { say: "each", name: "Records", note: if c.each.is_empty() { "one for each $what" } else { "one for each item of ${c.each}, told apart by ${if c.each_key.is_empty() { "their place in it" } else { c.each_key }}" }, near: true }) }
-    out.push(Pickable { say: "lookup", name: "Look up", note: "get ${if c.lookup.all({ l => is_answer(l) }) { "a" } else { "another" }} value from an endpoint first", near: true })
+    for i in 0..c.only.len() { out.push(Pickable { say: "only ${i + 1}", name: "Only when", note: c.only[i].plainly(), near: true, whole: true }) }
+    out.push(Pickable { say: "only", name: if c.only.is_empty() { "Which ones" } else { "And only" }, note: if c.only.is_empty() { "every $what goes, unless you say which" } else { "one more condition" }, whole: true })
+    for l in c.lookup { if !is_answer(l) { out.push(Pickable { say: "lookup ${l.name}", name: "@${l.name}", note: "looked up at ${l.url}${if l.take.is_empty() { "" } else { ", in ${l.take}" }}${if l.missing == "empty" { ", or nothing" } else { "" }}", near: true, whole: true }) } }
+    if !c.is_further() && (!c.each.is_empty() || p.from.leaves.any({ l => depth(l.path) > 0 })) { out.push(Pickable { say: "each", name: "Records", note: if c.each.is_empty() { "one for each $what" } else { "one for each item of ${c.each}, told apart by ${if c.each_key.is_empty() { "their place in it" } else { c.each_key }}" }, near: !c.each.is_empty(), whole: true }) }
+    out.push(Pickable { say: "lookup", name: "Look up", note: "get ${if c.lookup.all({ l => is_answer(l) }) { "a" } else { "another" }} value from an endpoint first", whole: true })
     out
 }
 
@@ -151,7 +151,7 @@ fn Talk.ask_condition(mut t: Talk, c: Contract, p: Pair, old: bool) -> str needs
     let options: Vec<Pickable> = if old { [Pickable { say: "-", name: "Take this condition away" }] } else { [] }
     for l in some { options.push(Pickable { say: l.path.clone(), name: l.path.clone(), note: about_leaf(l) }) }
     for l in some.slice(0, std.num.min(some.len(), SCREEN)) { t.list("    ${l.path}  ${clean(kind_of(l), 80)}")? }
-    let said = t.put("  Only when? Such as status is paid${if old { ", or - for no condition" } else { "" }} >", Form { kind: "one", title: "Which value says whether a $what goes?", options, free: "Another value, or all of it, such as status is paid" })?
+    let said = t.put("  Only when? Such as status is paid${if old { ", or - for no condition" } else { "" }} >", Form { kind: "one", title: "Which value says whether ${with_a(what)} goes?", options, free: "Another value, or all of it, such as status is paid" })?
     if said.is_empty() || said == "-" || said_test(said) is .Some(_) { return said }
     let l = value_named(said, p.from.leaves, [], c.lookup)?
     let ways: Vec<str> = if depth(l.path) > 0 && c.depth_of(l.path) > 0 { ["contains", "has a value", "is empty"] } else if l.sort == .Flag { ["is"] } else if !l.choices.is_empty() { ["is", "is not", "is one of"] } else if l.sort == .Number { ["is", "is not", "is more than", "is less than"] } else { ["is", "is not", "contains", "starts with", "has a value", "is empty"] }
@@ -200,7 +200,7 @@ fn Talk.offer_each(mut t: Talk, mut c: Contract, p: Pair) needs { std.sys.Stdio 
     if list.is_empty() { return }
     let (from, to) = (type_name(c.from.type), type_name(c.to.type))
     say("")?
-    if !t.yes("$to is about one thing at a time, and $from has a list of them in $list. Should every item become a $to of its own?", true)? { return }
+    if !t.yes("$to is about one thing at a time, and $from has a list of them in $list. Should every item become ${with_a(to)} of its own?", true)? { return }
     t.change_each(mut c, p, list) catch {
         NotNow { why } => say("  $why")?
         _ => ?

@@ -120,8 +120,9 @@ fn chain_look(dir: str, c: Contract, i: u64, root: str, accept: bool) -> Option<
 
 // A yes, and two versions side by side.
 
-/// Says yes to what waits in the further destinations: all of it, or the values in `names`, written as `accounts.amount`. Gives back those it knew.
-fn chain_confirm(mut c: Contract, names: Vec<str>) -> Vec<str> {
+/// Says yes to what waits in the further destinations: all of it, or the values in `names`, written as `accounts.amount`. Gives back those it knew. With
+/// `rules_only` the conditions still wait.
+fn chain_confirm(mut c: Contract, names: Vec<str>, rules_only: bool = false) -> Vec<str> {
     let known: Vec<str> = []
     for t in mut c.then {
         for r in mut t.fields {
@@ -130,6 +131,7 @@ fn chain_confirm(mut c: Contract, names: Vec<str>) -> Vec<str> {
             r.status = "ok"
             known.push(name)
         }
+        if rules_only { continue }
         for o in mut t.only {
             let name = "${t.name}.only"
             if o.status == "ok" || !names.is_empty() && !names.contains(name) { continue }

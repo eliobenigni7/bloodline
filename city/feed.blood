@@ -21,6 +21,8 @@ const BODIES_NS: u64 = 20000000
 
 const LOCKED_MS: i64 = 5000
 
+const IN_USE: str = "The queue is in use right now. Try again in a moment."
+
 /// A destination that takes longer than this to answer is said not to have answered yet.
 const SLOW_MS: i64 = 1000
 
@@ -39,6 +41,8 @@ fn open_world(dirs: Vec<str>) -> World needs { std.sys.Clock, std.sys.Fs } {
         if done.contains(full) { continue }
         let l = open_line(mut w, mut apps, dir, full)
         let _ = look_at_queue(mut l, 0, true, mut [])
+        for b in mut l.back { let _ = look_at_queue(mut b, 0, true, mut []) }
+        let _ = l.look_around(bloodline.now_ms())
         l.tell_issue()
         w.lines.push(move l)
         done.push(move full)
@@ -66,8 +70,12 @@ fn open_line(mut w: World, mut apps: Vec<bloodline.App>, dir: str, full: str) ->
     k.wrong = trouble(c)
     let from = settle_end(mut w, mut apps, full, c.from, c, true)
     let to = settle_end(mut w, mut apps, full, c.to, c, false)
+    let ends: Vec<Place> = []
+    for i in 1..=c.then.len() { ends.push(settle_end(mut w, mut apps, bloodline.chain_dir(full, c.link_name(i)), c.link(i).to, c.link(i), false)) }
     // Whole, so that what the panel says of it holds wherever the person is.
-    Line { dir: full.clone(), contract: move c, from, to, look: move k }
+    let l = Line { dir: full.clone(), contract: move c, from, to, ends, look: move k }
+    l.turn_round()
+    l
 }
 
 /// Why there is no contract to show.
@@ -109,6 +117,25 @@ fn trouble(c: bloodline.Contract) -> str {
     "contract.json can't be used as it is: ${std.text.join(first, "; ")}${if all.len() > 3 { "; and ${all.len() - 3} more" } else { "" }}."
 }
 
+/// The way back as the contract has it now, with what was seen of it.
+fn Line.turn_round(mut l: Line) {
+    let .Some(c) = l.contract.returning() else {
+        l.back.clear()
+        return
+    }
+    if l.back.is_empty() { l.back = [Line { dir: l.dir.clone(), contract: move c, from: l.to, to: l.from, live: l.live, look: Look { file: "back.db" } }] } else { l.back[0].take(move c) }
+}
+
+/// What kind of district stands for this end.
+fn sort_of(root: str) -> Sort {
+    match bloodline.data_kind(root) {
+        "mail" => .Mail
+        "postgres" | "sqlite" => .Table
+        "csv" | "lines" => if root.contains("*") { .Folder } else { .File }
+        _ => if bloodline.is_service(root) { .Service } else { .App }
+    }
+}
+
 fn last_part(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() }
 
 /// The place of one end of a contract. Its town is there already, or is built.
@@ -119,7 +146,7 @@ fn settle_end(mut w: World, mut apps: Vec<bloodline.App>, dir: str, end: bloodli
     let root = found.clone() ?? end.app.clone()
     let town = w.towns.find_index({ t => t.root == root }) ?? w.towns.len()
     if town == w.towns.len() {
-        let t = Town { name: if service { bloodline.short_name(root) } else { last_part(root) }, root: root.clone(), houses: [] }
+        let t = Town { name: if service { bloodline.short_name(root) } else { last_part(root) }, root: root.clone(), houses: [], sort: sort_of(root) }
         let app = bloodline.App.new()
         if found is .None { t.issue = "The folder ${bloodline.clean(end.app, 200)} can't be found. This shows only what the contract says of it." } else {
             try {
@@ -220,10 +247,21 @@ fn refresh(mut w: World) -> Vec<News> needs { std.sys.Clock, std.sys.Fs } {
         let changed = false
         match look_at_contract(mut w.lines[i]) {
             .Same => ()
-            .Changed => { changed = true }
+            .Changed => {
+                changed = true
+                // The rule that somebody has just put right may be the one that stopped an event.
+                w.lines[i].look_mended()
+                for b in mut w.lines[i].back { b.look_mended() }
+            }
             .Moved => { moved = true }
         }
         if look_at_queue(mut w.lines[i], i, false, mut news) { changed = true }
+        for b in mut w.lines[i].back {
+            let some: Vec<News> = []
+            if look_at_queue(mut b, i, false, mut some) { changed = true }
+            for n in some { news.push(n.turned()) }
+        }
+        if w.lines[i].look_around(bloodline.now_ms()) { changed = true }
         if w.lines[i].tell_slow(bloodline.now_ms()) { changed = true }
         if w.lines[i].tell_issue() || changed { w.changes += 1 }
     }
@@ -236,6 +274,7 @@ fn tell_live(mut w: World, on: Vec<bool>) {
     for i in 0..std.num.min(w.lines.len(), on.len()) {
         if w.lines[i].live == on[i] { continue }
         w.lines[i].live = on[i]
+        for b in mut w.lines[i].back { b.live = on[i] }
         w.changes += 1
     }
 }
@@ -268,6 +307,10 @@ fn rebuild(mut w: World) needs { std.sys.Clock, std.sys.Fs } {
         for i in 0..w.lines.len() {
             fresh.lines[i].live = w.lines[i].live
             fresh.lines[i].look = Look { contract: fresh.lines[i].look.contract, blank: fresh.lines[i].look.blank, wrong: fresh.lines[i].look.wrong.clone(), lost: fresh.lines[i].look.lost, event: fresh.lines[i].look.event, again: true, ..w.lines[i].look.clone() }
+            for k in 0..std.num.min(fresh.lines[i].back.len(), w.lines[i].back.len()) {
+                fresh.lines[i].back[k].live = w.lines[i].live
+                fresh.lines[i].back[k].look = Look { again: true, ..w.lines[i].back[k].look.clone() }
+            }
         }
     }
     fresh.changes = w.changes + 1
@@ -287,10 +330,13 @@ fn look_at_contract(mut l: Line) -> Paper needs { std.sys.Clock, std.sys.Fs } {
     try {
         let c = read_contract(l.dir)?
         l.look.contract = bloodline.settled(now)
-        if l.look.blank || c.from.app != l.contract.from.app || c.from.type != l.contract.from.type || c.to.app != l.contract.to.app || c.to.type != l.contract.to.type { return .Moved }
+        if l.look.blank || c.from.app != l.contract.from.app || c.from.type != l.contract.from.type || c.to.app != l.contract.to.app || c.to.type != l.contract.to.type || [(t.to.app.clone(), t.to.type.clone()) for t in c.then] != [(t.to.app.clone(), t.to.type.clone()) for t in l.contract.then] { return .Moved }
         // Read again only because it was written a moment ago: there is nothing new to show.
         if c == l.contract && !l.look.lost && trouble(c) == was { return .Same }
         l.take(move c)
+        l.turn_round()
+        l.look.around_ms = 0
+        l.look.sender_ms = 0
     } catch {
         // The last one that could be read stays on show.
         Unread { why } => {
@@ -313,7 +359,7 @@ fn Line.take(mut l: Line, move c: bloodline.Contract) {
 
 /// Reads the queue if it was written since the last time; whether there is something new to show. At the `first` look all is history.
 fn look_at_queue(mut l: Line, at: u64, first: bool, mut news: Vec<News>) -> bool needs { std.sys.Clock, std.sys.Fs } {
-    let path = "${l.dir}/events.db"
+    let path = "${l.dir}/${l.look.file}"
     let now = bloodline.now_ms()
     if l.look.back_until > 0 { l.go_on_sending(path) }
     let found = bloodline.stamp(path)
@@ -323,6 +369,7 @@ fn look_at_queue(mut l: Line, at: u64, first: bool, mut news: Vec<News>) -> bool
         l.pending = 0
         l.sent = 0
         l.failed = 0
+        l.more = More { lacks: l.more.lacks.clone(), lacks_of: l.more.lacks_of.clone(), back_lacks: l.more.back_lacks.clone(), seat: l.more.seat, ahead: l.more.ahead }
         l.stuck.clear()
         l.look.off = ""
         l.look.again = true
@@ -345,10 +392,10 @@ fn look_at_queue(mut l: Line, at: u64, first: bool, mut news: Vec<News>) -> bool
             l.look.again = true
             if l.look.busy_ms == 0 { l.look.busy_ms = now }
             if now - l.look.busy_ms < LOCKED_MS { return false }
-            off = "Another program keeps events.db locked, so these numbers may be old."
+            off = "Another program keeps ${l.look.file} locked, so these numbers may be old."
         }
         bsqlite.Error.NotFound => { off = "This queue was made by an older Bloodline. Starting the integration brings it up to date." }
-        e => { off = "events.db can't be read: ${bsqlite.error_text(e)}." }
+        e => { off = "${l.look.file} can't be read: ${bsqlite.error_text(e)}." }
     }
     l.look.queue = found
     l.look.since = now
@@ -360,12 +407,16 @@ fn look_at_queue(mut l: Line, at: u64, first: bool, mut news: Vec<News>) -> bool
 fn read_queue(mut l: Line, path: str, file: bloodline.Stamp, at: u64, first: bool, mut news: Vec<News>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
+    // While thousands go through, there is hardly a moment when nobody writes. A look that came at the wrong one waits a little the next time.
+    if l.look.busy_ms != 0 { db.set_busy_timeout(std.time.millis(20)) }
     let _ = db.exec("begin")?
-    let counts = bloodline.counts_in(db.query("select state, n from tally")?)
+    let tally = db.query("select state, n from tally")?
+    let counts = bloodline.counts_in(tally)
     let changed = counts.pending != l.pending || counts.sent != l.sent || counts.failed != l.failed
     l.pending = counts.pending
     l.sent = counts.sent
     l.failed = counts.failed
+    if l.read_more(mut db, tally)? { changed = true }
     let last = one_number(mut db, "select id from news order by id desc limit 1")?
     // The queue says which one it is; Linux gives the number of a deleted file to the next. One that an older Bloodline made can't say.
     let origin = try { one_number(mut db, "select id from origin")? } catch {
@@ -374,6 +425,8 @@ fn read_queue(mut l: Line, path: str, file: bloodline.Stamp, at: u64, first: boo
     }
     let same_file = if l.look.queue is .Some(old) { old.file == file.file && (origin == l.look.origin || l.look.origin == 0) } else { false }
     l.look.origin = origin
+    let links = if l.contract.then.is_empty() { 0 } else { l.last_link(mut db)? }
+    if first { l.look.links = links } else if !same_file || links < l.look.links { l.look.links = 0 }
     if first { l.look.seen = last } else if !same_file && !(l.look.queue is .None && l.look.seen == 0 && last == 0) || last < l.look.seen {
         // Another queue took its place. If it was there before the last look, what it holds is history.
         l.look.seen = if one_number(mut db, "select received from events order by id limit 1")? >= l.look.since { 0 } else { last }
@@ -388,11 +441,16 @@ fn read_queue(mut l: Line, path: str, file: bloodline.Stamp, at: u64, first: boo
                 "new" => news.push(.Arrived { line: at, key })
                 "sent" => {
                     if l.stuck.any({ s => s.key == key }) { stuck = true }
-                    news.push(.Delivered { line: at, key })
+                    // A chain tells of each destination by itself.
+                    if l.contract.then.is_empty() { news.push(.Delivered { line: at, key }) }
                 }
                 "failed" => {
                     stuck = true
-                    news.push(.Refused { line: at, key })
+                    if l.contract.then.is_empty() || !l.stopped_at_link(mut db, key)? { news.push(.Refused { line: at, key }) }
+                }
+                "left" | "dropped" => {
+                    stuck = true
+                    news.push(.Lost { line: at, key })
                 }
                 // Tried without an answer, put back in the queue by a person, or gone because a later version arrived.
                 _ => { stuck = true }
@@ -402,8 +460,14 @@ fn read_queue(mut l: Line, path: str, file: bloodline.Stamp, at: u64, first: boo
         if l.look.seen < last { l.look.again = true }
         changed = true
     }
+    if links > l.look.links {
+        l.tell_links(mut db, at, mut news)?
+        stuck = true
+        changed = true
+    }
     if stuck && l.read_stuck(mut db)? { changed = true }
     if l.read_samples(mut db)? { changed = true }
+    if l.read_log(mut db)? { changed = true }
     changed
 }
 
@@ -413,24 +477,48 @@ fn Line.read_stuck(mut l: Line, mut db: bsqlite.Database) -> bool needs { std.sy
     let start = std.sys.Clock.now()
     let rows = db.query("select id, key, state, error, tries, received from events indexed by events_stuck where state = 'failed' or state = 'pending' and tries > 0 order by id desc limit $MAX_STUCK")?
     let out: Vec<Stuck> = []
-    for i in 0..rows.len() {
-        let id = bloodline.number_at(rows, i, 0)
-        let key = bloodline.text_at(rows, i, 1)
-        let body = ""
-        let name = ""
-        // A body never changes, and may be long.
-        if l.stuck.find_index({ s => s.id == id && s.key == key && !s.body.is_empty() }) is .Some(k) {
-            body = l.stuck[k].body.clone()
-            name = l.stuck[k].name.clone()
-        } else if std.sys.Clock.now() - start < BODIES_NS {
-            body = cut_at(bloodline.text_at(db.query("select substr(body, 1, ${BODY_SHOWN + 1}) from events where id = $id")?, 0, 0), BODY_SHOWN)
-            name = called(l.contract, body)
-        } else { l.look.again = true }
-        out.push(Stuck { id, key, body, name, why: bloodline.text_at(rows, i, 3), tries: bloodline.number_at(rows, i, 4), received_ms: bloodline.number_at(rows, i, 5), waiting: bloodline.text_at(rows, i, 2) == "pending" })
+    for i in 0..rows.len() { l.read_one(mut db, rows, i, start, mut out)? }
+    // While a destination is away, those that are tried again may fill the list. What waits for a person keeps a place in it.
+    if l.failed > 0 && out.all({ s => s.waiting }) {
+        let few = db.query("select id, key, state, error, tries, received from events indexed by events_stuck where (state = 'failed' or state = 'pending' and tries > 0) and state = 'failed' order by id desc limit ${MAX_STUCK / 5}")?
+        out.truncate(MAX_STUCK - std.num.min(few.len(), MAX_STUCK))
+        for i in 0..few.len() { l.read_one(mut db, few, i, start, mut out)? }
     }
+    l.mend(mut out)
     if out == l.stuck { return false }
     l.stuck = move out
     true
+}
+
+/// One row of those that wait, with its body as far as there is time to read it.
+priv fn Line.read_one(mut l: Line, mut db: bsqlite.Database, rows: bsqlite.RowSet, i: u64, start: u64, mut out: Vec<Stuck>) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let id = bloodline.number_at(rows, i, 0)
+    let key = bloodline.text_at(rows, i, 1)
+    let body = ""
+    let name = ""
+    // A body never changes, and may be long.
+    if l.stuck.find_index({ s => s.id == id && s.key == key && !s.body.is_empty() }) is .Some(k) {
+        body = l.stuck[k].body.clone()
+        name = l.stuck[k].name.clone()
+    } else if std.sys.Clock.now() - start < BODIES_NS {
+        body = cut_at(bloodline.text_at(db.query("select substr(body, 1, ${BODY_SHOWN + 1}) from events where id = $id")?, 0, 0), BODY_SHOWN)
+        name = called(l.contract, body)
+    } else { l.look.again = true }
+    let (link, why) = l.stopped_where(bloodline.text_at(rows, i, 3))
+    let waiting = bloodline.text_at(rows, i, 2) == "pending"
+    let (version, stopped_ms) = (0i64, 0i64)
+    if !waiting && is_rule_fault(why) {
+        try {
+            let r = db.query_params("select version, at from runlog where key = ? and what = 'stopped' order by id desc limit 1", [bsqlite.OwnedVal.text(key)])?
+            version = bloodline.number_at(r, 0, 0)
+            stopped_ms = bloodline.number_at(r, 0, 1)
+        } catch {
+            // A queue of an older Bloodline has no log yet.
+            bsqlite.Error.NotFound => { version = 0 }
+            e => fail e
+        }
+    }
+    out.push(Stuck { id, key, body, name, link, why, tries: bloodline.number_at(rows, i, 4), received_ms: bloodline.number_at(rows, i, 5), waiting, version, stopped_ms })
 }
 
 /// What people call an event: the first value that a rule copies as it is and whose name says that it's a number or a reference.
@@ -542,7 +630,7 @@ fn noted(dir: str, what: str, about: str, work: () -> str from { work }) -> str 
 
 fn approved(mut w: World, line: u64, to: str) -> str needs { std.sys.Clock, std.sys.Fs } {
     let l = w.lines[line].contract.clone()
-    if !l.fields.any({ r => r.status == "confirm" && (to.is_empty() || r.to == to) }) { return if to.is_empty() { "No rule waits for you here." } else { "${bloodline.clean(to, 200)} doesn't wait for you any more." } }
+    if !w.lines[line].all_rules().any({ r => r.rule.status == "confirm" && (to.is_empty() || r.name == to) }) { return if to.is_empty() { "No rule waits for you here." } else { "${bloodline.clean(to, 200)} doesn't wait for you any more." } }
     let c = try { bloodline.confirm(w.lines[line].dir, if to.is_empty() { [] } else { [to.clone()] }, .Some(l))? } catch {
         bloodline.NotNow { why } => return "Nothing was approved: ${bloodline.clean(why, 300)}. Look at it again."
         std.sys.IoError { .. } => return if bloodline.stamp("${w.lines[line].dir}/contract.json") is .None { "Nothing was approved: contract.json isn't there any more." } else { "Nothing was approved: contract.json can't be written. Is it read-only, or open in another program?" }
@@ -554,26 +642,27 @@ fn approved(mut w: World, line: u64, to: str) -> str needs { std.sys.Clock, std.
 }
 
 /// Puts one refused event back in the queue, or all when `key` is empty. Gives back what went wrong, or nothing.
-fn send_again(mut w: World, line: u64, key: str) -> str needs { std.sys.Clock, std.sys.Fs } {
-    if line >= w.lines.len() { return "This integration isn't here any more." }
-    let path = "${w.lines[line].dir}/events.db"
+fn send_again(mut w: World, line: u64, key: str, back: bool = false) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if line >= w.lines.len() || back && w.lines[line].back.is_empty() { return "This integration isn't here any more." }
+    let path = "${w.lines[line].dir}/${if back { "back.db" } else { "events.db" }}"
     // Opening a queue that isn't there would create it.
     if bloodline.stamp(path) is .None { return "There is no queue yet: no event has arrived." }
     let dir = w.lines[line].dir.clone()
-    noted(dir, "retry", key) { => put_again(mut w, line, path, key) }
+    noted(dir, "retry", if back { "${if key.is_empty() { "" } else { "$key " }}--back" } else { key }) { => put_again(mut w, line, path, key, back) }
 }
 
-fn put_again(mut w: World, line: u64, path: str, key: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+fn put_again(mut w: World, line: u64, path: str, key: str, back: bool) -> str needs { std.sys.Clock, std.sys.Fs } {
     let until = bloodline.now_ms()
     let n = try { bloodline.put_back(path, key, until, CLICK_TRIES)? } catch {
-        bsqlite.Error.Busy => return "The queue is in use right now. Try again in a moment."
+        bsqlite.Error.Busy => return IN_USE.clone()
         e => return "The queue can't be changed: ${bsqlite.error_text(e)}."
     }
     if n == 0 {
         if key.is_empty() { return "No event is refused, so there is nothing to send again." }
-        return if w.lines[line].stuck.any({ s => s.key == key && s.waiting }) { "This event is already waiting: Bloodline tries it again by itself." } else { "This event isn't refused any more." }
+        let stuck = if back { w.lines[line].back[0].stuck.clone() } else { w.lines[line].stuck.clone() }
+        return if stuck.any({ s => s.key == key && s.waiting }) { "This event is already waiting: Bloodline tries it again by itself." } else { "This event isn't refused any more." }
     }
-    if key.is_empty() && n == bloodline.BACK_AT_ONCE { w.lines[line].look.back_until = until }
+    if key.is_empty() && n == bloodline.BACK_AT_ONCE { if back { w.lines[line].back[0].look.back_until = until } else { w.lines[line].look.back_until = until } }
     ""
 }
 

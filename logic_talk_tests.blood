@@ -76,7 +76,7 @@ test "in the window a condition is three presses, also for a choice with a comma
         assert c.only[0].options() == ["paid", "sent, late"] && c.only[0].problem() is .None
         let forms: Vec<Form> = []
         for l in std.sys.Stdio.Capture.stdout_text()?.split("\n") { if form_of(l) is .Some(f) { forms.push(f.clone()) } }
-        assert [f.title.clone() for f in forms] == ["Which value says whether a Order goes?", "status ..", "status is one of .."] && [o.name.clone() for o in forms[2].options] == ["open", "paid", "sent, late"]
+        assert [f.title.clone() for f in forms] == ["Which value says whether an Order goes?", "status ..", "status is one of .."] && [o.name.clone() for o in forms[2].options] == ["open", "paid", "sent, late"]
         assert [r.say.clone() for r in logic_rows(c, stall()?)] == ["only 1", "only", "each", "lookup"]
     }
 }

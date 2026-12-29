@@ -123,6 +123,8 @@ test "old records go behind the day's, once, in their latest version" {
         history_hold(path, false)?
         assert history_said("")? == "history: 1 of about 4 old records delivered, 3 waiting. The list is still being read"
         assert history_off(path)? == 1 && !start_queue(path)?.contains("4 ") && history_said("")? == "history: 1 old records delivered, 2 waiting. The rest was called off"
+        // What is left of a page that was read before stays out as well.
+        assert l.put(path, history_contract(), history_list(["4 x"]), start_json(HISTORY_FORM), now_ms())? == 0 && !start_queue(path)?.contains("4 ")
         // It's there from before again, and no news.
         assert history_day(path, ["4 x"])? == 0
         history_begin(path, HistoryAsk { }, 1)?
@@ -292,4 +294,32 @@ test "the trail has what somebody decided about old records, and of what was typ
         let all = [std.json.decode<AuditLine>(l)? for l in audit_lines("/d")]
         assert [(l.what.clone(), l.about.clone()) for l in all] == [("history", "--since 2h --by placed"), ("history", "--pause"), ("history", "--cancel")]
     }
+}
+
+test "which of the old records go is one question, with how many beside each answer" {
+    provide { std.sys.Stdio.Capture } {
+        let now = 1782900000000
+        let day = 86400000
+        // Two from this week, three from this month, four from long ago and one that says nothing.
+        let n = HistorySum { goes: 10, day_by: "createdAt", days: [(now - d * day) * 1000 for d in [1i64, 2, 10, 11, 12, 800, 801, 802, 803]] }
+        typed(["2026-06-24", "y", "2026-06-20", "all", ""])
+        let t = Talk { forms: true }
+        // None is the usual one, and a yes alone doesn't say which.
+        assert t.history_which(n, now)? == "2026-06-24" && t.history_which(n, now)? == "2026-06-20" && t.history_which(n, now)? == HISTORY_ALL && t.history_which(n, now)? == ""
+        let f = form_of(std.sys.Stdio.Capture.stdout_text()?.split("\n")[0]) ?? Form { kind: "", title: "" }
+        // Since January it's the same five as in a month, so that is said once.
+        assert f.usual == "n" && [o.name.clone() for o in f.options] == ["The 2 since 2026-06-24", "The 5 since 2026-01-01", "All 10", "None, leave them where they are"]
+        assert f.note.contains("createdAt") && n.since("2026-06-20") == 4
+        // A list that ended long ago is told apart by its own last month, and one from a single day not at all.
+        let old = HistorySum { goes: 3, day_by: "at", days: [history_at("2019-03-02T10:00:00Z"), history_at("2020-05-03T10:00:00Z"), history_at("2020-05-09T10:00:00Z")] }
+        assert old.proposed(now) == [("2020-05-01", 2u64)]
+        assert HistorySum { days: [old.days[0], old.days[0], old.days[0]], ..old.clone() }.proposed(now).is_empty()
+    }
+}
+
+test "a value that holds a date is found, and a number isn't one" {
+    assert history_dated("2026-06-24") && history_dated("2026-06-24T10:00:00Z") && !history_dated("1782900000") && !history_dated("AB-12") && !history_dated("")
+    // One that is only a day belongs to that day, wherever it was written.
+    let a = HistoryAsk { since: history_at("2026-06-24T00:00:00Z"), by: "on" }
+    assert a.has(start_json("{\"on\":\"2026-06-24\"}")) && !a.has(start_json("{\"on\":\"2026-06-23\"}"))
 }

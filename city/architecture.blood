@@ -169,6 +169,18 @@ fn architecture(mut m: Vec<Tri>, b: Block, t: Town) -> u64 {
     let body = box(x + w*0.04, y + d*0.02, foot, w*0.84, d*0.80, rise)
     block(mut m, body, BASE, [false,true,true])
 
+    if t.sort != .App {
+        works(mut m,s,t.sort,b.floors,foot,crown,stone)
+        block(mut m, Solid { z0: crown, ..s }, stone, [true;3])
+        let deck = inset(s,0.064*w)
+        slab(mut m,deck,RECESS)
+        slab(mut m,inset(deck,0.06),INK_DECK)
+        roof_of(mut m,s,t.sort)
+        let fine = m.len()
+        intake(mut m,b,s,foot,crown,stone)
+        return fine
+    }
+
     // Four massing systems. The reinforced end of the slab always remains
     // directly above the loading bay, even on very narrow lots.
     if compact || id == 2 {
@@ -232,25 +244,7 @@ fn architecture(mut m: Vec<Tri>, b: Block, t: Town) -> u64 {
     let cover = box(x+w*0.48,y+d*(if id==0 { 0.5 } else { 0.20 }),z,w*0.38,d*(if id==0 { 0.34 } else { 0.58 }),0.08)
     slab(mut m,cover,BASE+2)
     let fine = m.len()
-    // The intake faces the street. The black chamber leaves room for more
-    // than one terminal, their exact positions come from the routes.
-    for right in [false,true] {
-        let span = if right { d } else { w }
-        let socket = b.fixed && right != b.ahead
-        let a = span*(if socket { 0.095f32 } else { 0.18 })
-        let v = span*(if socket { 0.905f32 } else { 0.6 })
-        facade(mut m,s,right,0.0,span,foot-0.21,foot,CONTACT,AIR)
-        facade(mut m,s,right,a,v,s.z0,foot,BASE+2,RECESS)
-        facade(mut m,s,right,a,v,foot-0.085,foot-0.045,if socket { STRIP } else { STEEL },0)
-        if !socket {
-            for j in 1..4 {
-                let h = s.z0 + (foot-s.z0)*0.17*j.to_f32()
-                facade(mut m,s,right,a,v,h,h+0.035,STEEL+1,0)
-            }
-        }
-        facade(mut m,s,right,0.0,span,crown,crown+0.036,if right { STEEL+2 } else { STEEL+1 },0)
-        facade(mut m,s,right,0.0,span,z-0.032,z,if right { stone+1 } else { RIM },0)
-    }
+    intake(mut m,b,s,foot,crown,stone)
     // A recessed vertical register on the return wall. Very tall buildings
     // pack several fields into a band in the city, never in the section.
     if !compact {
@@ -309,4 +303,121 @@ fn architecture(mut m: Vec<Tri>, b: Block, t: Town) -> u64 {
         }
     }
     fine
+}
+
+/// Where arteries come in, on the two walls that can be seen.
+priv fn intake(mut m: Vec<Tri>, b: Block, s: Solid, foot: f32, crown: f32, stone: u64) {
+    let (w,d,z) = (s.x1-s.x0,s.y1-s.y0,s.z1)
+    // The intake faces the street. The black chamber leaves room for more
+    // than one terminal, their exact positions come from the routes.
+    for right in [false,true] {
+        let span = if right { d } else { w }
+        let socket = b.fixed && right != b.ahead
+        let a = span*(if socket { 0.095f32 } else { 0.18 })
+        let v = span*(if socket { 0.905f32 } else { 0.6 })
+        facade(mut m,s,right,0.0,span,foot-0.21,foot,CONTACT,AIR)
+        facade(mut m,s,right,a,v,s.z0,foot,BASE+2,RECESS)
+        facade(mut m,s,right,a,v,foot-0.085,foot-0.045,if socket { STRIP } else { STEEL },0)
+        if !socket {
+            for j in 1..4 {
+                let h = s.z0 + (foot-s.z0)*0.17*j.to_f32()
+                facade(mut m,s,right,a,v,h,h+0.035,STEEL+1,0)
+            }
+        }
+        facade(mut m,s,right,0.0,span,crown,crown+0.036,if right { STEEL+2 } else { STEEL+1 },0)
+        facade(mut m,s,right,0.0,span,z-0.032,z,if right { stone+1 } else { RIM },0)
+    }
+}
+
+/// What stands between the foot and the lintel where there is no app with code: drums for a database, sheets for a file, more of them in a tray for
+/// a folder, a shut box with a flap for mail, and a block without a window for a service, since nobody sees into it.
+priv fn works(mut m: Vec<Tri>, s: Solid, sort: Sort, floors: u64, foot: f32, crown: f32, stone: u64) {
+    let (w,d,rise) = (s.x1-s.x0,s.y1-s.y0,crown-foot)
+    let core = Solid { x0: s.x0+w*0.06, x1: s.x1-w*0.06, y0: s.y0+d*0.06, y1: s.y1-d*0.06, z0: foot, z1: crown }
+    match sort {
+        .Table => {
+            block(mut m, inset(core,0.10), BASE, [false,true,true])
+            let n = std.num.clamp((rise/0.62).to_u64(),1,5)
+            let step = rise/n.to_f32()
+            let r = std.num.min(w,d)*0.5
+            for k in 0..n { drum(mut m,(s.x0+s.x1)*0.5,(s.y0+s.y1)*0.5,r*(w/std.num.min(w,d)),r*(d/std.num.min(w,d)),foot+(k.to_f32()+0.14)*step,foot+(k.to_f32()+0.90)*step,stone) }
+        }
+        .File | .Folder => {
+            // One sheet for each value, a little out of line, as paper lies.
+            block(mut m, inset(core,0.14), BASE, [false,true,true])
+            let n = std.num.clamp(floors,3,9)
+            let step = rise/n.to_f32()
+            for k in 0..n {
+                let slip = (chance(k*7+floors)-0.5)*0.13
+                let at = foot+(k.to_f32()+0.30)*step
+                block(mut m, Solid { x0: s.x0+w*0.07+slip, x1: s.x1-w*0.07+slip, y0: s.y0+d*0.07, y1: s.y1-d*0.07-slip*0.5, z0: at, z1: at+step*0.52 }, INK_HOUSE, [true;3])
+            }
+            if sort == .Folder {
+                // The tray: a low wall in front and at the side, with a tab.
+                let wall = Solid { z1: foot+rise*0.38, ..s }
+                facade(mut m,wall,false,0.0,w,foot,wall.z1,stone+1,0)
+                facade(mut m,wall,true,0.0,d,foot,wall.z1,stone+2,0)
+                facade(mut m,wall,false,w*0.08,w*0.42,wall.z1,wall.z1+0.16,stone+1,0)
+            }
+        }
+        .Mail => {
+            casting(mut m,core,stone)
+            // The flap of an envelope, over the whole face.
+            let mid = foot+rise*0.42
+            for side in [false,true] {
+                let long = if side { core.y1-core.y0 } else { core.x1-core.x0 }
+                for part in 0..2 {
+                    let (a,b) = if part == 0 { (0.0f32,long*0.5) } else { (long,long*0.5) }
+                    quad(mut m,on_wall(core,side,a,crown),on_wall(core,side,a,crown-0.075),on_wall(core,side,b,mid-0.075),on_wall(core,side,b,mid),BASE+1)
+                }
+            }
+        }
+        _ => {
+            casting(mut m,core,stone)
+            // One seam all around, and a slot of light where the door would be.
+            for right in [false,true] {
+                let long = if right { core.y1-core.y0 } else { core.x1-core.x0 }
+                facade(mut m,core,right,0.0,long,foot+rise*0.62,foot+rise*0.62+0.045,BASE+1,0)
+                facade(mut m,core,right,long*0.46,long*0.54,foot+rise*0.12,foot+rise*0.46,BASE+2,0)
+                facade(mut m,core,right,long*0.485,long*0.515,foot+rise*0.15,foot+rise*0.43,STRIP,0)
+            }
+        }
+    }
+}
+
+/// A point of one of the two walls that can be seen, `u` along it.
+priv fn on_wall(s: Solid, right: bool, u: f32, h: f32) -> P2 { if right { seen(s.x1,s.y0+u,h) } else { seen(s.x0+u,s.y1,h) } }
+
+/// What tells them apart from above.
+priv fn roof_of(mut m: Vec<Tri>, s: Solid, sort: Sort) {
+    let (w,d,z) = (s.x1-s.x0,s.y1-s.y0,s.z1)
+    match sort {
+        .Table => drum(mut m,(s.x0+s.x1)*0.5,(s.y0+s.y1)*0.5,w*0.33,d*0.33,z,z+0.24,INK_HOUSE)
+        .File | .Folder => {
+            let sheet = box(s.x0+w*0.24,s.y0+d*0.18,z,w*0.52,d*0.64,0.10)
+            block(mut m,sheet,INK_HOUSE,[true;3])
+            for k in 0..3 { tile(mut m,sheet.x0+w*0.07,sheet.y0+d*(0.13+k.to_f32()*0.14),sheet.z1,w*0.38,0.055,BASE+1) }
+        }
+        .Mail => {
+            // The flag of a letter box.
+            let pole = box(s.x0+w*0.68,s.y0+d*0.46,z,0.10,0.10,0.86)
+            block(mut m,pole,STEEL,[true;3])
+            block(mut m,box(pole.x0-0.42,pole.y0,z+0.56,0.44,0.10,0.26),INK_HOUSE,[true;3])
+        }
+        _ => slab(mut m,inset(s,std.num.min(w,d)*0.30),BASE+2)
+    }
+}
+
+/// A round piece, seen from above: the half of its wall that faces the eye, in the light on the left and in the shade on the right, and its top.
+priv fn drum(mut m: Vec<Tri>, x: f32, y: f32, rx: f32, ry: f32, lo: f32, hi: f32, ink: u64) {
+    let sides: u64 = 16
+    let (above,below): (Vec<P2>,Vec<P2>) = ([],[])
+    for k in 0..=sides {
+        let (sin,cos) = std.f32.sin_cos((k%sides).to_f32()*std.f32.TAU/sides.to_f32()-std.f32.PI*0.25)
+        above.push(seen(x+cos*rx,y+sin*ry,hi))
+        below.push(seen(x+cos*rx,y+sin*ry,lo))
+    }
+    for k in 0..sides/2 { quad(mut m,above[k],above[k+1],below[k+1],below[k],if k < 3 { ink+2 } else { ink+1 }) }
+    let top = seen(x,y,hi)
+    for k in 0..sides { m.push(Tri { a: top, b: above[k], c: above[k+1], ink, sharp: 8|32 }) }
 }

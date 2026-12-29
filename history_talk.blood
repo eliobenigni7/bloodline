@@ -4,13 +4,16 @@ namespace bloodline
 
 /// What a count found: `goes` of the `records` would go, `known` are in the queue or were sent, `out` don't meet the conditions, `elsewhen` lie
 /// outside the time that was asked for, and `lacks` of those that would go lack something that a rule needs. `some` are the first of them, and `by` the value that says when they were.
-struct HistorySum { by: str = "", records: u64 = 0, goes: u64 = 0, known: u64 = 0, out: u64 = 0, elsewhen: u64 = 0, lacks: u64 = 0, why: str = "", some: Vec<std.json.Value> = [], seen: Set<str> = Set.new() }
+/// `days` is when each of those that would go was made, going by `day_by`, as far as they say it: from that a day can be chosen.
+/// `dated` are the other values that hold a date, for where nothing tells which one that is.
+struct HistorySum { by: str = "", records: u64 = 0, goes: u64 = 0, known: u64 = 0, out: u64 = 0, elsewhen: u64 = 0, lacks: u64 = 0, why: str = "", some: Vec<std.json.Value> = [], seen: Set<str> = Set.new(), days: Vec<i64> = [], day_by: str = "", dated: Vec<str> = [] }
 
 /// How many examples a person sees.
 const HISTORY_SHOWN: u64 = 3
 
 fn HistoryLook.count(mut l: HistoryLook, path: str, c: Contract, s: Start, all: Vec<StartRecord>, used: std.json.Value) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     if l.ask.ranged() && l.ask.by.is_empty() && !all.is_empty() { l.ask.by = history_by(s, all[0].whole) }
+    if l.sum.day_by.is_empty() && !all.is_empty() { l.sum.day_by = if l.ask.by.is_empty() { history_by(s, all[0].whole) } else { l.ask.by.clone() } }
     let form = used.encode()
     let db = start_open(path)?
     defer bsqlite.Database.close(move db)
@@ -26,6 +29,8 @@ fn HistoryLook.count(mut l: HistoryLook, path: str, c: Contract, s: Start, all: 
             .Elsewhen => { l.sum.elsewhen += 1 }
             _ => {
                 l.sum.goes += 1
+                if l.sum.goes <= 50 { for k in history_names(r.whole) { if !l.sum.dated.contains(k) && is_sound(k) && history_dated(start_text(start_at(r.whole, k))) { l.sum.dated.push(k.clone()) } } }
+                if !l.sum.day_by.is_empty() && history_on(start_text(start_at(r.whole, l.sum.day_by))) is .Some(at) { l.sum.days.push(at) }
                 if l.sum.some.len() < HISTORY_SHOWN { l.sum.some.push(r.whole.clone()) }
                 // With lookups or a record per item only `try` can tell.
                 if !c.lookup.is_empty() || !c.each.is_empty() { continue }
@@ -37,6 +42,67 @@ fn HistoryLook.count(mut l: HistoryLook, path: str, c: Contract, s: Start, all: 
         }
     }
     0
+}
+
+/// Whether a value is a date as somebody writes it. A number may count anything.
+fn history_dated(text: str) -> bool { text.contains("-") && history_on(text) is .Some(_) }
+
+const HISTORY_ALL: str = "all"
+
+/// The days worth proposing, each with how many records there are since, from the widest to the narrowest. One that tells nothing apart is none.
+fn HistorySum.proposed(n: HistorySum, now: i64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let days: Vec<str> = ["${start_time(now)[0..4]}-01-01", start_time(now - 30 * DAY_MS)[0..10].clone(), start_time(now - 7 * DAY_MS)[0..10].clone()]
+    // In January the year is younger than the last month.
+    days.sort()
+    // Of a list that ended long ago, its last month or its last day.
+    let newest: i64 = 0
+    for d in n.days { newest = std.num.max(newest, d) }
+    let end = start_time(newest / 1000)[0..10].clone()
+    for some in [days, ["${end[0..7]}-01"], [end]] {
+        let last = n.goes
+        for day in some {
+            let count = n.since(day)
+            if count == 0 || count >= last { continue }
+            out.push((day.clone(), count))
+            last = count
+        }
+        if !out.is_empty() { return out }
+    }
+    out
+}
+
+/// Which of the old records should go: `all`, those since a day, or nothing for none. Beside each answer stands how many that are. Ten years of
+/// orders that were sent by mistake can't be taken back, so none is the usual one, and the narrowest comes first.
+fn Talk.history_which(mut t: Talk, n: HistorySum, now: i64) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let days = n.proposed(now)
+    if days.is_empty() { return HISTORY_ALL }
+    let (near, few) = days[days.len() - 1].clone()
+    let options: Vec<Pickable> = [Pickable { say: day.clone(), name: "The $some since $day" } for (day, some) in days]
+    options.reverse()
+    options.push(Pickable { say: HISTORY_ALL.clone(), name: "All ${n.goes}" })
+    options.push(Pickable { say: "n", name: "None, leave them where they are" })
+    loop {
+        let said = std.text.lower(t.put("Which of these ${n.goes} should go? $near for the $few since then, another day, all, or Enter for none >", Form { kind: "one", title: "Which of these ${n.goes} should go?", note: "They go behind whatever is new. A day goes by ${n.day_by}. You see the first of them before anything is sent.", options: options.clone(), usual: "n", free: "Those since another day, such as $near" })?)
+        if said == HISTORY_ALL { return said }
+        if said is "" | "n" | "no" | "none" { return "" }
+        if said.len() == 10 && runlog_moment(said, now) is .Some(_) { return said }
+        say("  a day such as $near, all, or none")?
+    }
+}
+
+/// Which value says when a record was made, where its name doesn't tell.
+fn Talk.history_dates(mut t: Talk, n: HistorySum) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    loop {
+        let said = t.put("Which value says when a record was made: ${std.text.join(n.dated, ", ")}? Or nothing to leave them >", Form { kind: "one", title: "Which value says when a record was made?", note: "Then you can send only those since a day.", options: [Pickable { say: d.clone(), name: d.clone() } for d in n.dated] })?
+        if said.is_empty() || n.dated.contains(said) { return said }
+        say("  one of ${std.text.join(n.dated, ", ")}")?
+    }
+}
+
+fn HistorySum.since(n: HistorySum, day: str) -> u64 {
+    let from = (runlog_moment(day, 0) ?? return 0) * 1000
+    n.days.count { d => d >= from }
 }
 
 /// What becomes of old records that the destination has already, or what else a person should know before saying yes.
@@ -61,8 +127,8 @@ fn history_missing(c: Contract) -> str {
     let source = short_name(c.from.app)
     match c.start_by() {
         "poll" => ""
-        "webhook" => "What is in $source already stays there: messages only bring what happens from now on. For the rest Bloodline lacks a list to read, which start in contract.json would name"
-        _ => "What is in $source already stays there: its code only hands over what it saves from now on. For the rest Bloodline lacks a list to read, which start in contract.json would name"
+        "webhook" => "What is in $source already stays there: messages only bring what happens from now on. For the rest Bloodline lacks a list to read"
+        _ => "What is in $source already stays there: its code only hands over what it saves from now on. For the rest Bloodline lacks a list to read"
     }
 }
 
@@ -80,6 +146,13 @@ fn history_ready(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.
 /// Reads the whole list, says how many of its records would go, and shows what the first ones become. `None` when that can't be told, which it
 /// then says.
 fn history_shown(dir: str, c: Contract, ask: HistoryAsk) -> Option<HistorySum> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let n = history_counted(dir, c, ask) ?? return .None
+    history_tells(dir, c, ask, n)
+    .Some(n)
+}
+
+/// The count alone.
+fn history_counted(dir: str, c: Contract, ask: HistoryAsk) -> Option<HistorySum> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let .Some(s) = c.start else { return .None }
     let path = "$dir/events.db"
     let lost = start_lacks(dir, c)
@@ -107,28 +180,34 @@ fn history_shown(dir: str, c: Contract, ask: HistoryAsk) -> Option<HistorySum> n
         note("nothing in the records ${history_place(s)} says when they were made: name the value that does with --by")
         return .None
     }
+    .Some(n)
+}
+
+/// What a count found, in words, and what the first records become.
+fn history_tells(dir: str, c: Contract, ask: HistoryAsk, n: HistorySum) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(s) = c.start else { return }
     let parts: Vec<str> = []
     if n.known > 0 { parts.push("${n.known} came to Bloodline already") }
     if n.out > 0 { parts.push("${n.out} don't meet the conditions") }
     if n.elsewhen > 0 { parts.push(if ask.unsure { "${n.elsewhen} were surely there before, or aren't there any more" } else { "${n.elsewhen} aren't from that time, going by ${n.by}" }) }
     let to = short_name(c.to.app)
     let _ = report(shown("${n.records} records are ${history_place(s)}, and ${n.goes} of them would go to $to${if parts.is_empty() { "" } else { ": ${std.text.join(parts, ", ")}" }}."))
-    if n.goes == 0 { return .Some(n) }
+    if n.goes == 0 { return }
     if n.lacks > 0 { let _ = report(shown("! ${n.lacks} of those would stop, since something is missing in them that a rule needs. The first: ${n.why}")) }
     let _ = report(if n.some.len() == 1 { "It becomes:" } else { "The first ${n.some.len()} become:" })
     for v in n.some { let _ = (try try_event(dir, c, v)).ok() }
     let _ = report(shown("? ${history_twice(c)}"))
-    .Some(n)
 }
 
 /// `history DIR [--since WHEN] [--until WHEN] [--by VALUE] [--unsure] [--yes]`, or `--pause`, `--resume` or `--cancel` for what is under way.
-fn history_command(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn history_command(a: Vec<str>, forms: bool = false) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let dir = a[1].clone()
     let path = "$dir/events.db"
     let ask = HistoryAsk { }
     let sure = false
+    let day = ""
     let i: u64 = 2
-    if a.len() == 3 && a[2] is "--pause" | "--resume" | "--cancel" { return history_change(dir, a[2]) catch { e => refused(path, e) } }
+    if a.len() == 3 && a[2] is "--pause" | "--resume" | "--cancel" { return history_change(dir, a[2], forms) catch { e => refused(path, e) } }
     while i < a.len() {
         match a[i] {
             "--yes" => { sure = true }
@@ -162,13 +241,39 @@ fn history_command(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sy
             note("the old records are on their way already. To begin anew, call them off first: bloodline history $dir --cancel")
             return 1
         }
-        let sum = history_shown(dir, c, ask) ?? return 1
+        let sum = history_counted(dir, c, ask) ?? return 1
+        // Whoever named a time, or has only one to send, has chosen already.
+        if !sure && !ask.ranged() && !ask.unsure && sum.goes > 1 {
+            let t = Talk { forms }
+            try {
+                if sum.days.is_empty() && !sum.dated.is_empty() {
+                    let by = t.history_dates(sum)?
+                    if by.is_empty() { return report("Nothing was changed.") }
+                    sum = history_counted(dir, c, HistoryAsk { by, ..ask.clone() }) ?? return 1
+                }
+                if sum.days.is_empty() { let _ = report("Nothing in these records says when they were made, so they can't be told apart by day.") } else {
+                    let which = t.history_which(sum, now_ms())?
+                    if which.is_empty() { return report("Nothing was changed.") }
+                    if which != HISTORY_ALL {
+                        day = which.clone()
+                        ask.since = (runlog_moment(which, now_ms()) ?? return 1) * 1000
+                        ask.by = sum.day_by.clone()
+                        sum = history_counted(dir, c, ask) ?? return 1
+                    }
+                }
+            } catch {
+                Gone { } => return report("Nothing was changed.")
+                e => fail e
+            }
+        }
+        history_tells(dir, c, ask, sum)
         let n = sum.goes
         if n == 0 { return 0 }
-        if !agreed(sure, "Send ${if n == 1 { "it" } else { "these $n" }}, after whatever is new?")? { return 1 }
+        if !agreed(sure, "Send ${if n == 1 { "it" } else { "these $n" }}${if day.is_empty() { "" } else { " since $day" }}, after whatever is new?", Talk { forms }, if n == 1 { "Send it" } else { "Send them" })? { return 1 }
         // What the count went by holds for the reading too.
         ask.by = sum.by.clone()
         history_begin(path, ask, n.to_i64())?
+        if forms { return report(if answers(dir) { "They go now, behind what is new." } else { "They go as soon as it runs, behind what is new." }) }
         report("${if answers(dir) { "They go now, behind what is new" } else { "They go as soon as it runs, behind what is new: bloodline run $dir" }}. How far they are: bloodline history $dir. With --pause they wait, and with --cancel the rest stays out")
     } catch {
         std.sys.IoError { .. } => 1
@@ -176,7 +281,7 @@ fn history_command(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sy
     }
 }
 
-fn history_change(dir: str, how: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+fn history_change(dir: str, how: str, forms: bool = false) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     let path = "$dir/events.db"
     if !has_queue(path) { return 1 }
     history_ready(path)?
@@ -187,6 +292,8 @@ fn history_change(dir: str, how: str) -> u8 needs { std.sys.Clock, std.sys.Fs, s
             note("no old records are on their way")
             return 1
         }
+        // At a terminal the word itself is the yes.
+        if forms && !(agreed(false, if going { "Call off the old records that haven't gone yet?" } else { "Leave out those that may be new?" }, Talk { forms: true }, if going { "Call them off" } else { "Leave them out" }) ?? false) { return 1 }
         let n = history_off(path)?
         return report(if going { "called off: ${if n == 0 { "" } else { "$n that were in the queue stay out, and " }}what was delivered stays there" } else { "those that may be new stay out" })
     }
@@ -211,6 +318,7 @@ fn Talk.history(mut t: Talk, dir: str, mut c: Contract, to_app: App, to: Side) n
     if n == 0 { return }
     if !t.yes("Send ${if n == 1 { "it" } else { "these $n" }}, after whatever is new?", true)? {
         c.start = .Some(Start { all: false, ..s.clone() })
+        if n > 1 { say(if t.forms { "Then they stay where they are. To send only those since a day: Records from before, under More on its page." } else { "They stay where they are. To send only those since a day: bloodline history $dir --since DAY" })? }
         return write_contract(dir, c)?
     }
     t.batch(dir, mut c, to_app, to)?

@@ -150,3 +150,23 @@ test "events held before a gate are counted on one board and stand still" {
     let all = signs(c, w, c.fit(VIEW), VIEW, .Nothing, .Nothing, 100 * FLIGHT_NS)
     assert all.any({ s => s.text == "50+ retrying" && s.pick == .Line(0) })
 }
+
+test "the name of a district that isn't an app leaves the buildings to be seen" {
+    let w = made_pair()
+    w.towns[0].sort = .Table
+    w.towns[1].sort = .Folder
+    // Names that the ground has no letters for, or no room.
+    w.towns[0].name = "台帳"
+    w.towns[1].name = "受信"
+    for size in [VIEW, ui.Size { w: 655.0, h: 768.0 }] {
+        let c = City.new(w)
+        let cam = c.fit(size)
+        if cam.zoom <= 8.0 { continue }
+        let names = [s.clone() for s in signs(c, w, cam, size, .Nothing, .Nothing, 0) if s.board == .Plot]
+        assert names.len() == 2
+        for s in names { for i in 0..c.blocks.len() {
+            let r = c.covers(i, cam, size)
+            assert s.x + s.w <= r.0 || s.x >= r.2 || s.y + s.h <= r.1 || s.y >= r.3
+        } }
+    }
+}

@@ -40,13 +40,13 @@ test "an integration says what it needs, the stopped events first" {
 }
 
 test "reasons are said in words, and nothing hidden gets through" {
-    assert reason("consignee.country: no case for \"CH\"").starts_with("The rule for consignee.country has no case for \"CH\". In contract.json, add {\"is\": \"CH\", \"then\": \"...\"} to the cases")
+    assert reason("consignee.country: no case for \"CH\"")== "The rule for consignee.country has no case for \"CH\". Say in that rule what it becomes, then send the event again."
     assert reason("no answer: RequestError.Connect { detail: 127.0.0.1:8001: Connection refused }") == "The destination didn't answer (127.0.0.1:8001: Connection refused). Is it running?"
     assert reason("no answer") == "The destination didn't answer. Is it running?"
     assert reason("weight: step scale can't work on true") == "weight can't be filled: step scale can't work on true"
     assert reason("the destination answered 422: no\u{202e}pe") == "The destination answered 422: no pe."
     let refusal = "the destination answered 422: consignee.country: Input should be 'ITA' or 'FRA', but it got \"CHE\"\n{\"detail\":[]}"
-    assert reason(refusal) == "The destination refused consignee.country: Input should be 'ITA' or 'FRA', but it got \"CHE\". Correct that rule in contract.json, then send the event again."
+    assert reason(refusal) == "The destination refused consignee.country: Input should be 'ITA' or 'FRA', but it got \"CHE\". Change that rule, then send the event again."
     assert raw_answer(refusal) == "{\"detail\":[]}" && raw_answer("weight: no") == ""
     assert reason("the destination answered 404: not found").contains("Check its address") && reason("the destination answered 503") == "The destination answered 503."
     assert reason("http://127.0.0.1:1/x can't be reached") == "http://127.0.0.1:1/x can't be reached"
@@ -85,4 +85,15 @@ test "a value says which integration uses it, and whether it does yet" {
     assert w.lines[0].uses(Place { town: 1, house: 3 }, "declared_value.amount") == ["from totalCents in storefront"]
     assert w.lines[1].uses(Place { town: 2, house: 0 }, "deliveryAddress.line_1") == ["fills consignee.line_1 in fatturaufficio, once approved"]
     assert w.lines[1].uses(Place { town: 0, house: 0 }, "orderNumber").is_empty()
+}
+
+test "a path breaks after a slash and never inside a name" {
+    assert at_slashes("/home/ada/Bloodline/shop-to-warehouse", 24) == "/home/ada/Bloodline/\nshop-to-warehouse"
+    assert at_slashes("/short", 24) == "/short" && at_slashes("a-name-that-is-longer-than-a-line", 10) == "a-name-that-is-longer-than-a-line"
+    assert at_slashes("/a/a-name-that-is-longer-than-a-line/b", 10) == "/a/\na-name-that-is-longer-than-a-line/\nb"
+    assert at_slashes("orders-of-the-shop-to-warehouse", 20, "-") == "orders-of-the-shop-\nto-warehouse"
+}
+
+test "what lies within what can be seen in a payload" {
+    assert stepped(laid_out("{\"a\":{\"b\":[1]},\"c\":2}")) == "{\n    \"a\": {\n        \"b\": [\n            1\n        ]\n    },\n    \"c\": 2\n}"
 }
