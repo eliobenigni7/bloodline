@@ -27,7 +27,7 @@ const ROUND: str = "going round: "
 fn Contract.returning(c: Contract) -> Option<Contract> {
     let .Some(b) = c.back else { return .None }
     .Some(Contract {
-        name: "${c.name}$BACK", scope: slug("${c.name}$BACK"), start: .None, back: .None, only: [], lookup: [], each: "", each_key: "", tell: [], fields: [r.clone() for r in b.fields], from: End { app: c.to.app.clone(), type: b.from.clone() }
+        name: "${c.name}$BACK", scope: slug("${c.name}$BACK"), start: .None, back: .None, only: [], lookup: [], each: "", each_key: "", tell: [], then: [], fields: [r.clone() for r in b.fields], from: End { app: c.to.app.clone(), type: b.from.clone() }
         to: End { app: c.from.app.clone(), type: b.type.clone(), method: b.method.clone(), url: b.url.clone(), auth: b.auth.clone(), login: b.login.clone(), headers: b.headers.clone(), body: b.body.clone(), sign: b.sign.clone() }, ..c.clone()
     })
 }
@@ -51,6 +51,18 @@ fn is_back_queue(path: str) -> bool { path.ends_with("/back.db") }
 /// Where the answer to a new record has its id, as far as somebody needs it.
 fn Contract.id_wanted(c: Contract) -> Option<str> { if c.to.change is .Some(l) { .Some(l.id.clone()) } else if c.back is .Some(b) { .Some(b.id.clone()) } else { .None } }
 
+/// Looks for early news of the record that the destination calls `made`, until it's done. False when the process is ending.
+fn welcomed(dir: str, made: str, key: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        let _ = welcome(dir, escaped(made)) catch { e => {
+            note("can't look for early news of $key, trying again: ${bsqlite.error_text(e)}")
+            std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return false }
+            continue
+        } }
+        return true
+    }
+}
+
 fn back_problems(c: Contract) -> Vec<str> {
     let out: Vec<str> = []
     let .Some(b) = c.back else { return out }
@@ -67,6 +79,13 @@ fn back_problems(c: Contract) -> Vec<str> {
     own.to.url = own.to.url.replace(ITS_KEY, "x")
     for p in problems(own) { if !p.contains("there is no lookup called") { out.push(if p.starts_with("to.") { "back.${p[3..p.len()]}" } else { "back: $p" }) } }
     out
+}
+
+/// What a person still has to write down before a record can go all the way there. The way back may come later: see `back_missing`.
+fn lacks_any(dir: str, c: Contract) -> str needs { std.sys.Fs } {
+    let first = lacks(dir, c)
+    if !first.is_empty() { return first }
+    chain_lacks(dir, c)
 }
 
 /// Why nothing can come back yet, or nothing: the source's key isn't there or, until the first news has come, the destination has no sender for
@@ -276,6 +295,12 @@ fn back_ways(app: App, root: str, spec: str) -> Vec<ChangeWay> needs { std.sys.F
 
 /// The type of the record that the destination has once it took in what the contract sends: the one that its endpoint gives back.
 fn kept_type(app: App, c: Contract) -> str {
+    let best = given_back(app, c, true)
+    if best.is_empty() { c.to.type.clone() } else { best }
+}
+
+/// What the endpoint that takes in what the contract sends gives back, or nothing when the code doesn't say. `keyed`: only a type that has an id.
+fn given_back(app: App, c: Contract, keyed: bool) -> str {
     let name = type_name(c.to.type)
     let best = ""
     for u in app.uses {
@@ -292,17 +317,17 @@ fn kept_type(app: App, c: Contract) -> str {
         for o in app.uses {
             if !o.out || o.file != u.file || o.line < from || o.line >= end || !best.is_empty() && (o.line > u.line || o.line < near) { continue }
             let ty = named_in(app, o.ty, o.file)
-            if ty.is_empty() || key_name(leaves(app, ty)).is_empty() { continue }
+            if ty.is_empty() || (if keyed { key_name(leaves(app, ty)).is_empty() } else { leaves(app, ty).is_empty() }) { continue }
             best = ty
             near = o.line
         }
     }
-    if best.is_empty() { c.to.type.clone() } else { best }
+    best
 }
 
 /// What may come back: only what the destination alone knows. What it got from the source it may have shortened or put together.
 fn back_rules(c: Contract, p: Pair) -> Vec<Rule> {
-    let sent = [no_lists(r.to) for r in c.every() if r.status == "ok"]
+    let sent = [no_lists(r.to) for r in c.link(0).every() if r.status == "ok"]
     let out: Vec<Rule> = []
     for i in 0..p.to.leaves.len() {
         let l = p.to.leaves[i]
@@ -514,8 +539,12 @@ fn id_given(dir: str, record: str) -> str needs { std.sys.Clock, std.sys.Fs } fa
 fn sent_times(path: str, record: str, since: i64, now: i64) -> Vec<i64> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
-    let rows = db.query_params("select sent from events where record = ? and sent > $since and sent <= $now order by sent", [bsqlite.OwnedVal.text(record)])?
-    [number_at(rows, i, 0) for i in 0..rows.len()]
+    let rows = db.query_params("select sent, key from events where record = ? and sent > $since and sent <= $now order by sent", [bsqlite.OwnedVal.text(record)])?
+    let first = chain_times(mut db, record, since, now)?
+    let out = [number_at(rows, i, 0) for i in 0..rows.len() if !first.any({ f => f.0 == text_at(rows, i, 1) })]
+    for f in first { out.push(f.1) }
+    out.sort()
+    out
 }
 
 /// How often the direction changes in these deliveries, both in order of time, when one more goes `back` or not.

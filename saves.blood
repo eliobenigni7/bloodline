@@ -1623,6 +1623,8 @@ fn not_saved(app: App, from: Side, c: Contract, s: Site) -> Vec<str> {
         // Of its relations Prisma gives back only what the call asks for.
         for r in c.every() {
             for f in r.from {
+                // What is looked up was never in the record.
+                if looked_up(f) is .Some(_) { continue }
                 let top = f.replace("[]", "").split(".")[0].clone()
                 if r.status != "empty" && !s.brings.contains(top) && !out.contains(top) && relation(app, app.decls[m], top) is .Some(_) { out.push(top) }
             }
@@ -1637,6 +1639,7 @@ fn not_saved(app: App, from: Side, c: Contract, s: Site) -> Vec<str> {
     for r in c.every() {
         if r.status == "empty" { continue }
         for f in r.from {
+            if looked_up(f) is .Some(_) { continue }
             let top = f.replace("[]", "").split(".")[0].clone()
             if !has.contains(top) && !out.contains(top) { out.push(top) }
         }

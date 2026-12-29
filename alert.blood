@@ -24,9 +24,9 @@ const ALERT_START_MS: i64 = 60000
 const ALERT_TIMEOUT_MS: u64 = 10000
 const ALERT_MOST: u64 = 10
 
-/// What there is to tell. `what` is `stopped`, `unreachable`, `unreadable` (the source that is polled) or `quiet`, or `test` for the first word to an address; with `over` it's well again. `n` counts the stopped events.
+/// What there is to tell. `what` is `stopped`, `unreachable`, `unreadable` (the source that is polled) or `quiet`, or `test` for the first word to an address; with `over` it's well again. `n` counts the stopped events. `who` is the destination that is away, where there are several.
 @derive(Eq)
-struct Alert { what: str, over: bool, since: i64, n: i64 = 0, why: str = "" }
+struct Alert { what: str, over: bool, since: i64, n: i64 = 0, why: str = "", who: str = "" }
 
 /// What goes to an address of one's own. `text` is all of it in words, and `way` is `there` or, about what comes back to the source, `back`.
 @derive(std.Json)
@@ -61,7 +61,7 @@ fn Alert.text(a: Alert, c: Contract, now: i64) -> str {
     match a.what {
         "stopped" => if a.over { "$me is well again: no event is stopped any more." } else { "$me: ${a.n} ${if a.n == 1 { "event has stopped and needs" } else { "events have stopped and need" }} you${if a.why.is_empty() { "" } else { ". The last one: ${a.why}" }}. To see them: bloodline log, with --state stopped." }
         "test" => "$me: this is where Bloodline will tell you when something needs you."
-        "unreachable" => if a.over { "$me is well again: the destination of $to answers, and what waited is on its way." } else { "$me: the destination of $to hasn't taken anything for $long${if a.why.is_empty() { "" } else { " (${a.why})" }}. ${a.n} ${if a.n == 1 { "event waits" } else { "events wait" }}; Bloodline goes on trying by itself." }
+        "unreachable" => if a.over { "$me is well again: ${if c.then.is_empty() { "the destination of $to" } else { "every destination" }} answers, and what waited is on its way." } else { "$me: ${if a.who.is_empty() { "the destination of $to" } else { a.who }} hasn't taken anything for $long${if a.why.is_empty() { "" } else { " (${a.why})" }}. ${a.n} ${if a.n == 1 { "event waits" } else { "events wait" }}; Bloodline goes on trying by itself." }
         // What the source said may have anything in it, so that stays in `status`.
         "unreadable" => if a.over { "$me is well again: the list of $from can be read." } else { "$me: the list of $from can't be read for $long. ${if a.why.is_empty() { "Bloodline goes on trying by itself" } else { "It lets nobody in: ${a.why}" }}. To see why: bloodline status." }
         _ => if a.over { "$me is well again: events come in." } else { "$me: ${match c.start_by() { "poll" => "nothing new or changed was in the list of $from", "webhook" => "no message with a $from has come", _ => "no $from has come from the source app" }} for $long, longer than expected." }
@@ -125,12 +125,13 @@ fn alerts_due(mut db: bsqlite.Database, t: Tell, by: str, now: i64, started: i64
         if alert_told(told, "stopped") is .Some(i) { out.push(Alert { what: "stopped", over: true, since: number_at(told, i, 2) }) }
     }
 
-    let down = db.query("select since from alarm where kind in ('down', 'busy') and over = 0 order by since limit 1")?
+    let down = db.query("select since, kind from alarm where $CHAIN_ALARMS and over = 0 order by since limit 1")?
     if down.is_empty() {
         if alert_told(told, "unreachable") is .Some(i) { out.push(Alert { what: "unreachable", over: true, since: number_at(told, i, 2) }) }
     } else if alert_told(told, "unreachable") is .None && tally.pending > 0 && !t.down.is_empty() && now - number_at(down, 0, 0) >= (span_ms(t.down) ?? std.i64.MAX) {
-        let last = db.query("select why from runlog where what = 'waits' order by id desc limit 1")?
-        out.push(Alert { what: "unreachable", over: false, since: number_at(down, 0, 0), n: tally.pending, why: text_at(last, 0, 0) })
+        let who = chain_who(text_at(down, 0, 1))
+        let last = db.query_params("select why from runlog where what = 'waits' and (? = '' or item = ?) order by id desc limit 1", [bsqlite.OwnedVal.text(who), bsqlite.OwnedVal.text("@$who")])?
+        out.push(Alert { who, what: "unreachable", over: false, since: number_at(down, 0, 0), n: tally.pending, why: text_at(last, 0, 0) })
     }
 
     // One that isn't polled any more has nothing to be read.
