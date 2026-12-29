@@ -302,12 +302,24 @@ test "which of the old records go is one question, with how many beside each ans
         let day = 86400000
         // Two from this week, three from this month, four from long ago and one that says nothing.
         let n = HistorySum { goes: 10, day_by: "createdAt", days: [(now - d * day) * 1000 for d in [1i64, 2, 10, 11, 12, 800, 801, 802, 803]] }
-        typed(["", "next week", "2026-06-20", "y"])
+        typed(["", "next week", "2026-06-20", "all", "none"])
         let t = Talk { forms: true }
-        assert t.history_which(n, now)? == "" && t.history_which(n, now)? == "2026-06-20" && t.history_which(n, now)? == HISTORY_ALL
+        // The narrowest is the usual one.
+        assert t.history_which(n, now)? == "2026-06-24" && t.history_which(n, now)? == "2026-06-20" && t.history_which(n, now)? == HISTORY_ALL && t.history_which(n, now)? == ""
         let f = form_of(std.sys.Stdio.Capture.stdout_text()?.split("\n")[0]) ?? Form { kind: "", title: "" }
-        // Sending none is the usual answer. Since January it's the same five as in a month, so that is said once.
-        assert f.usual == "n" && [o.name.clone() for o in f.options] == ["All 10", "The 5 since 2026-01-01", "The 2 since 2026-06-24", "None, leave them where they are"]
+        // Since January it's the same five as in a month, so that is said once.
+        assert f.usual == "2026-06-24" && [o.name.clone() for o in f.options] == ["The 2 since 2026-06-24", "The 5 since 2026-01-01", "All 10", "None, leave them where they are"]
         assert f.note.contains("createdAt") && n.since("2026-06-20") == 4
+        // A list that ended long ago is told apart by its own last month, and one from a single day not at all.
+        let old = HistorySum { goes: 3, day_by: "at", days: [history_at("2019-03-02T10:00:00Z"), history_at("2020-05-03T10:00:00Z"), history_at("2020-05-09T10:00:00Z")] }
+        assert old.proposed(now) == [("2020-05-01", 2u64)]
+        assert HistorySum { days: [old.days[0], old.days[0], old.days[0]], ..old.clone() }.proposed(now).is_empty()
     }
+}
+
+test "a value that holds a date is found, and a number isn't one" {
+    assert history_dated("2026-06-24") && history_dated("2026-06-24T10:00:00Z") && !history_dated("1782900000") && !history_dated("AB-12") && !history_dated("")
+    // One that is only a day belongs to that day, wherever it was written.
+    let a = HistoryAsk { since: history_at("2026-06-24T00:00:00Z"), by: "on" }
+    assert a.has(start_json("{\"on\":\"2026-06-24\"}")) && !a.has(start_json("{\"on\":\"2026-06-23\"}"))
 }

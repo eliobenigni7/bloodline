@@ -264,20 +264,26 @@ try {
   await press('More');
   await press('Records from before');
   const kept = () => books.prepare('select count(*) as n from contacts').get().n;
-  // Only those since a day: counted again, shown again, and left after all.
-  const week = ago(7).slice(0, 10);
-  const left = await settle({
-    'Which of these 3000': (f, p) => { assert(p.some((t) => t.startsWith('3000 records are at')) && p.includes('The first 3 become:') && p.includes('"code": "C-10000",') && f.usual === 'n' && f.note.includes('createdAt'), p.join('\n')); assert(f.options.some((o) => o.say === week && o.name === `The 40 since ${week}`), JSON.stringify(f.options)); return week; },
-    'Send these 40': (f, p) => { assert(p.some((t) => /and 40 of them would go to ledger: 2960 aren't from that time, going by createdAt/.test(t)), p.join('\n')); return 'n'; },
-  });
-  assert.match(left, /^Nothing was changed/);
-  await wait(1200);
-  assert.equal(kept(), 0);
+  // Only those since a day, which is the usual answer: asked before the examples, and the yes names the count and the day.
+  const week = ago(7).slice(0, 10), kinds = () => books.prepare('select code from contacts order by code').all().map((r) => r.code);
+  const which = (say) => (f, p) => {
+    assert(f.options[0].say === week && f.options[0].name === `The 40 since ${week}` && f.usual === week && f.note.includes('createdAt') && f.options.some((o) => o.name === 'All 3000'), JSON.stringify(f));
+    assert(!p.some((t) => t.includes('become:')), p.join('\n'));
+    return say;
+  };
+  assert.match(await settle({ 'Which of these 3000': which('n') }), /^Nothing was changed/);
   await press('More'); await press('Records from before');
-  await settle({ 'Which of these 3000': 'all' });
-  await until('some of them', () => kept() > 20);
+  await settle({ 'Which of these 3000': which(week), [`Send these 40 since ${week}`]: (f, p) => { assert(p.some((t) => /and 40 of them would go to ledger: 2960 aren't from that time, going by createdAt/.test(t)) && p.includes('The first 3 become:') && p.includes('    "code": "C-10000",'), p.join('\n')); return 'y'; } });
+  await until('those of the week', () => kept() === 40);
+  await until('their end', async () => (await page()).includes('40 DELIVERED') && !(await page()).some((t) => /^Records from before$/.test(t)));
+  await wait(1200);
+  assert.deepEqual(kinds(), Array.from({ length: 40 }, (_, i) => `C-${10000 + i}`));
+  said('old records since a day: 40 of 3000 were chosen, and exactly those arrived');
+  await press('More'); await press('Records from before');
+  await settle({ 'Which of these 2960': 'all', 'Send these 2960': 'y' });
+  await until('some of them', () => kept() > 60);
   await press('Pause');
-  await shows('Records from before, paused', /^[\d,]+ of (about )?3,000 delivered. What is new still goes.$/);
+  await shows('Records from before, paused', /^[\d,]+ of (about )?2,960 delivered. What is new still goes.$/);
   await wait(1500);
   const held = kept();
   await post('http://127.0.0.1:8034/customers', { code: 'NEW', name: 'New one', email: 'n@example.test', city: 'Roma', createdAt: new Date().toISOString() });
