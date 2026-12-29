@@ -326,6 +326,26 @@ fn Site.known_by(s: Site, id: str) -> Site {
     Site { lines, emit: Emit { key, call: s.emit.call.replace(", \"$old\"", ", \"$id\""), ..s.emit.clone() }, ..s.clone() }
 }
 
+/// Asks for the place where a record changes, when the code doesn't tell.
+fn Talk.changed_at(mut t: Talk, app: App, from: Side, r: Contract) -> Option<Site> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let target = short_name(r.from.app)
+    let what = type_name(from.spec)
+    let such = if is_py(from.place) { "main.py:62 shipment" } else { "src/orders.ts:62 order" }
+    loop {
+        let said = t.put("The line, and what holds it there, such as $such, or Enter to do it yourself >", text_form("After which line has a $what changed, and what holds it there?", "", "Such as $such. Before a return, name the line of the return. Leave it empty to add the line yourself."))?
+        if said.is_empty() { return .None }
+        let two = said.split_whitespace()
+        let k = std.text.rfind(two[0], ":") ?? 0
+        if two.len() == 2 && k > 0 && is_expr(two[1]) && app.files.contains(two[0][0..k]) {
+            if pointed(app, from, (two[0][0..k].clone(), std.num.parse_u64(two[0][k + 1..two[0].len()]) ?? 0), two[1]) is .Some(s) {
+                let site = Site { change: true, ..s }
+                if sending(app, r.from.app, [site.clone()], r) is .Some(_) { return .Some(site) }
+            }
+            say("  I can't put a line there safely: it has to be a whole statement, and the file needs an import")?
+        } else { say("  a file as it's called in $target, the number of a line, and a variable")? }
+    }
+}
+
 /// Offers to put the sender for changes into the destination. True when it's done.
 /// It comes after the other pieces are written, since both may go into the same file.
 fn Talk.install_back(mut t: Talk, dir: str, c: Contract) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
@@ -338,6 +358,9 @@ fn Talk.install_back(mut t: Talk, dir: str, c: Contract) -> bool needs { std.sys
     let id = if c.back is .Some(b) { b.id.clone() } else { "" }
     let at = [s.known_by(id) for s in t.where_changed(app, from, r)?]
     let target = short_name(c.to.app)
+    if at.is_empty() && changes_of(app, from).is_empty() {
+        if t.changed_at(app, from, r)? is .Some(s) { at.push(s.known_by(id)) }
+    }
     let all = if at.is_empty() { Option.None<Vec<Change>> } else { sending(app, c.to.app, at, r) }
     let .Some(some) = all else {
         say("The line that sends what changes in $target is yours to add: ${back_dir(dir)}/${own.0} goes there, and says how it is called.")?

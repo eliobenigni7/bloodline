@@ -1,0 +1,393 @@
+/// Reads routes that an app writes by hand, as with Node's own `http`: `if (req.method === 'PATCH' && match)`, where `match` comes from a
+/// regular expression on the path. Only what the code says for sure is taken: the verb held against a text, the whole path as a text or
+/// as an anchored expression whose groups are single steps of it. Anything else is no route, rather than a guessed one.
+namespace bloodline
+
+const HAND_VERBS: str = "GET POST PUT PATCH DELETE"
+
+/// What one part of a condition says: the verb, the path, or a name that may hold what an expression matched. `expr` is that expression.
+struct HandPart { verb: str = "", path: str = "", expr: str = "", name: str = "" }
+
+/// A condition and the tokens that run when it holds.
+struct HandIf { at: u64, from: u64, to: u64, parts: Vec<HandPart> }
+
+/// A function as it is declared: its parameters with their types, and what it gives back.
+struct HandFn { file: str, params: Vec<(str, str)>, gives: str }
+
+/// Adds the routes that `files` write by hand, with the type of the body where a function or an `as` says it.
+fn hand_routes(mut app: App, root: str, files: Vec<str>) needs { std.sys.Fs } {
+    let s = Shelf { root: root.clone(), files: [], read: Map.new() }
+    for file in files {
+        if is_for_trying(file) { continue }
+        let text = s.text(file)
+        let k = Code.new(text, file)
+        let lines = text.lines()
+        let ifs = k.hand_ifs(lines)
+        for f in ifs {
+            let verb = ""
+            let path = ""
+            let held = ""
+            let sure = true
+            // Both may be said by one condition, or by one inside the other.
+            for o in ifs {
+                if !(o.at == f.at || o.from <= f.at && f.at < o.to) { continue }
+                for p in o.parts {
+                    if !p.verb.is_empty() {
+                        if !verb.is_empty() { sure = false }
+                        verb = p.verb.clone()
+                    }
+                    let here = p.path.clone()
+                    let name = ""
+                    if here.is_empty() && !p.name.is_empty() {
+                        here = hand_path(k.hand_match(lines, p.name, f.at)) ?? continue
+                        name = p.name.clone()
+                    } else if here.is_empty() && !p.expr.is_empty() { here = hand_path(p.expr) ?? "" }
+                    if here.is_empty() { continue }
+                    if !path.is_empty() { sure = false }
+                    path = here
+                    held = name
+                }
+            }
+            if !sure || verb.is_empty() || path.is_empty() { continue }
+            // The outer one alone isn't a route, and the inner one has to add to it.
+            if !f.parts.any({ p => !p.verb.is_empty() || !p.path.is_empty() || !p.expr.is_empty() || !held.is_empty() && p.name == held }) { continue }
+            for n in 1..10u64 {
+                if !path.contains("{$n}") { break }
+                let name = if held.is_empty() { "" } else { k.hand_name(app, mut s, f, held, n) }
+                if !name.is_empty() && !path.contains("{$name}") { path = path.replace("{$n}", "{$name}") }
+            }
+            let line = k.c.toks[f.at].line
+            let low = std.text.lower(verb)
+            if app.routes.any({ r => r.file == file && r.verb == low && r.path == path }) { continue }
+            app.routes.push(Route { verb: low, path, file: file.clone(), line })
+            let ty = if verb is "GET" | "DELETE" { "" } else { k.hand_body(app, mut s, f) }
+            if !ty.is_empty() { app.uses.push(Use { out: false, ty, file: file.clone(), line }) }
+        }
+    }
+}
+
+/// Whether a file may have such routes, so that no other is read twice.
+fn is_hand(src: str) -> bool { src.contains("method") && src.contains("==") && (src.contains("pathname") || src.contains(".url") || src.contains(".path")) }
+
+/// Every `if` whose condition is one or more parts that all have to hold.
+fn Code.hand_ifs(k: Code, lines: Vec<str>) -> Vec<HandIf> {
+    let c = k.c
+    let out: Vec<HandIf> = []
+    let loose = k.hand_takes_method()
+    for i in 0..c.toks.len() {
+        if !c.at_is(i, "if") || !c.at_is(i + 1, "(") || i > 0 && c.at_is(i - 1, ".") { continue }
+        let close = c.group_end(i + 1) - 1
+        let from = c.solid(close + 1)
+        if from >= c.toks.len() { continue }
+        let to = from
+        if c.at_is(from, "{") { to = c.group_end(from) } else { while to < c.toks.len() && !(k.up[to] == k.up[from] && (c.toks[to].kind == .Line || c.at_is(to, ";"))) { to += 1 } }
+        let parts: Vec<HandPart> = []
+        let start = i + 2
+        let either = false
+        for j in i + 2..=close {
+            if j < close && k.up[j] != i + 2 { continue }
+            if j < close && c.at_is(j, "|") && c.at_is(j + 1, "|") { either = true }
+            if j == close || c.at_is(j, "&") && c.at_is(j + 1, "&") {
+                parts.push(k.hand_part(lines, start, j, loose))
+                start = j + 2
+            }
+        }
+        out.push(HandIf { at: i, from, to, parts: if either { [] } else { move parts } })
+    }
+    out
+}
+
+/// Whether the file takes `method` out of the request, as in `const { method, url } = req`.
+fn Code.hand_takes_method(k: Code) -> bool {
+    let c = k.c
+    for i in 0..c.toks.len() { if c.at_is(i, "}") && c.at_is(i + 1, "=") && c.word_at(i + 2) is "req" | "request" && !c.at_is(i + 3, ".") {
+        let open = k.opener(i)
+        for j in open..i { if c.at_is(j, "method") && !c.at_is(j + 1, ":") { return true } }
+    } }
+    false
+}
+
+fn Code.hand_part(k: Code, lines: Vec<str>, from: u64, to: u64, loose: bool) -> HandPart {
+    let c = k.c
+    let none = HandPart { }
+    let t = [i for i in from..to if c.toks[i].kind != .Line]
+    if t.is_empty() { return none }
+    if t.len() == 1 { return HandPart { name: c.word_at(t[0]), ..none } }
+    if k.hand_expr(lines, t) is .Some(x) { return HandPart { expr: x, ..none } }
+    let e = t.find_index({ i => c.at_is(i, "=") }) ?? return none
+    let n: u64 = 0
+    while e + n < t.len() && c.at_is(t[e + n], "=") { n += 1 }
+    if e == 0 || n < 2 || n > 3 || e + n >= t.len() { return none }
+    let a = [t[j] for j in 0..e]
+    let b = [t[j] for j in e + n..t.len()]
+    let (name, said) = if b.len() == 1 && c.is_text(b[0]) { (k.hand_name_of(a), c.toks[b[0]].text.clone()) } else if a.len() == 1 && c.is_text(a[0]) { (k.hand_name_of(b), c.toks[a[0]].text.clone()) } else { return none }
+    if (name is "req.method" | "request.method" || loose && name == "method") && is_one(said, HAND_VERBS) { return HandPart { verb: said, ..none } }
+    if is_hand_path(name) && said.starts_with("/") && is_route(said) { return HandPart { path: said, ..none } }
+    none
+}
+
+/// `url.pathname` for these tokens, or nothing when they are more than a name.
+fn Code.hand_name_of(k: Code, t: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..t.len() {
+        if if i % 2 == 0 { k.c.word_at(t[i]).is_empty() } else { !k.c.at_is(t[i], ".") } { return "" }
+        out.push(k.c.toks[t[i]].text)
+    }
+    out
+}
+
+/// Whether the value by this name is the path that was asked for.
+fn is_hand_path(name: str) -> bool { last_name(name) == "pathname" || name is "path" | "url" | "req.url" | "request.url" | "req.path" | "request.path" }
+
+/// The regular expression that these tokens hold the path against: `/^..$/.test(path)`, `/^..$/.exec(path)` or `path.match(/^..$/)`.
+fn Code.hand_expr(k: Code, lines: Vec<str>, t: Vec<u64>) -> Option<str> {
+    let c = k.c
+    let n = t.len()
+    if n < 6 || !c.at_is(t[n - 1], ")") { return .None }
+    if c.is_text(t[0]) && c.at_is(t[1], ".") && (c.at_is(t[2], "test") || c.at_is(t[2], "exec")) && c.at_is(t[3], "(") && is_hand_path(k.hand_name_of([t[i] for i in 4..n - 1])) { return k.hand_source(lines, t[0]) }
+    if c.is_text(t[n - 2]) && c.at_is(t[n - 3], "(") && c.at_is(t[n - 4], "match") && c.at_is(t[n - 5], ".") && is_hand_path(k.hand_name_of([t[i] for i in 0..n - 5])) { return k.hand_source(lines, t[n - 2]) }
+    .None
+}
+
+/// The expression at token `at`, whose text the tokens don't keep: the only one of its line that begins like one from the start of a text.
+fn Code.hand_source(k: Code, lines: Vec<str>, at: u64) -> Option<str> {
+    let line = line_of(lines, k.c.toks[at].line)
+    if !k.c.toks[at].text.is_empty() || starts(line, "/^").len() != 1 { return .None }
+    let from = line.find("/^") ?? return .None
+    let i = from + 1
+    let class = false
+    while i < line.len() && (class || line.byte(i) != '/') {
+        if line.byte(i) == '\\' { i += 1 } else if line.byte(i) == '[' { class = true } else if line.byte(i) == ']' { class = false }
+        i += 1
+    }
+    if i >= line.len() { return .None }
+    // `i`, `g` and the like change what it matches.
+    if i + 1 < line.len() && std.text.is_ascii_alnum(line.byte(i + 1)) { return .None }
+    .Some(line[from + 1..i].clone())
+}
+
+/// The expression that `name` was matched with, as far as the token `at` can see: `const match = path.match(/^..$/)`.
+fn Code.hand_match(k: Code, lines: Vec<str>, name: str, at: u64) -> str {
+    let c = k.c
+    let i = at
+    while i > 0 {
+        i -= 1
+        if !c.at_is(i, name) || !c.at_is(i + 1, "=") || c.at_is(i + 2, "=") || i > 0 && c.at_is(i - 1, ".") || !k.hand_sees(i, at) { continue }
+        // Whatever gave it its value last counts, and only a `const` keeps it.
+        if i == 0 || !c.at_is(i - 1, "const") { return "" }
+        let t: Vec<u64> = []
+        let j = i + 2
+        while j < c.toks.len() && !(k.up[j] == k.up[i] && (c.toks[j].kind == .Line || c.at_is(j, ";"))) {
+            if c.toks[j].kind != .Line { t.push(j) }
+            j += 1
+        }
+        return k.hand_expr(lines, t) ?? ""
+    }
+    ""
+}
+
+/// Whether what is declared at `i` is known at `at`: the block around it is around that too.
+fn Code.hand_sees(k: Code, i: u64, at: u64) -> bool {
+    let o = k.up[at]
+    loop {
+        if o == k.up[i] { return true }
+        if o == 0 { return false }
+        o = k.up[o - 1]
+    }
+}
+
+/// `/orders/{1}` for `^\/orders\/([\w-]+)$`, or `None` when it's more than texts and groups that are one step each.
+fn hand_path(expr: str) -> Option<str> {
+    if !expr.starts_with("^") || !expr.ends_with("$") || expr.ends_with("\\$") { return .None }
+    let e = expr[1..expr.len() - 1].clone()
+    // One slash more at the end is the same address.
+    e = (std.text.strip_suffix(e, "\\/?") ?? e).clone()
+    let out = ""
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < e.len() {
+        let b = e.byte(i)
+        if b == '\\' && i + 1 < e.len() && (e.byte(i + 1) is '/' | '.' | '-') {
+            out.push(e[i + 1..i + 2])
+            i += 2
+        } else if std.text.is_ascii_alnum(b) || b is '/' | '-' | '_' {
+            out.push(e[i..i + 1])
+            i += 1
+        } else if b == '(' && out.ends_with("/") {
+            let end = i + 1
+            let class = false
+            while end < e.len() && (class || e.byte(end) != ')') {
+                if e.byte(end) == '\\' { end += 1 } else if e.byte(end) == '[' { class = true } else if e.byte(end) == ']' { class = false }
+                end += 1
+            }
+            if end >= e.len() || end + 1 < e.len() && e.byte(end + 1) != '/' && !same_at(e, end + 1, "\\/") { return .None }
+            let inside = e[i + 1..end].clone()
+            n += 1
+            let name = "$n"
+            if inside.starts_with("?<") {
+                let cut = inside.find(">") ?? return .None
+                name = inside[2..cut].clone()
+                if name.is_empty() || !all_word_bytes(name) { return .None }
+                inside = inside[cut + 1..inside.len()].clone()
+            }
+            if !is_hand_step(inside) || out.contains("{$name}") { return .None }
+            out.push("{$name}")
+            i = end + 1
+        } else { return .None }
+    }
+    // `a?` and the like never come here, since `?` is none of these.
+    if out.starts_with("/") && !out.contains("//") { .Some(out) } else { .None }
+}
+
+/// Whether a group stands for one whole step of a path: one kind of sign, once or more, that isn't a slash.
+fn is_hand_step(s: str) -> bool {
+    if s is "\\d+" | "\\w+" { return true }
+    let inside = std.text.strip_suffix(std.text.strip_prefix(s, "[") ?? "", "]+") ?? return false
+    if inside.is_empty() || inside.contains("[") || inside.replace("\\]", "").contains("]") { return false }
+    if inside.starts_with("^") { return inside.contains("/") }
+    // What a class can hold besides letters and digits. `\W`, `\D`, `\S` and a range such as `!-~` have the slash in them.
+    let i: u64 = 0
+    while i < inside.len() {
+        let b = inside.byte(i)
+        if b == '\\' {
+            if i + 1 == inside.len() || !(inside.byte(i + 1) is 'd' | 'w' | '-' | '.' | '_') { return false }
+            i += 2
+            continue
+        }
+        if i + 2 < inside.len() && inside.byte(i + 1) == '-' {
+            if !(inside[i..i + 3] is "a-z" | "A-Z" | "0-9" | "a-f" | "A-F") { return false }
+            i += 3
+            continue
+        }
+        if !(std.text.is_ascii_alnum(b) || b is '-' | '_' | '.' | '~' | '%' | ':' | '@') { return false }
+        i += 1
+    }
+    true
+}
+
+/// What the code calls group `n` of the match `held` where the route runs: the constant that takes it, or the parameter it's handed to.
+fn Code.hand_name(k: Code, app: App, mut s: Shelf, f: HandIf, held: str, n: u64) -> str needs { std.sys.Fs } {
+    let c = k.c
+    for i in f.from..f.to {
+        // `const [, id] = match`
+        if c.at_is(i, "]") && c.at_is(i + 1, "=") && c.at_is(i + 2, held) && !c.at_is(i + 3, ".") && !c.at_is(i + 3, "[") {
+            let open = k.opener(i)
+            let at: u64 = 0
+            for j in open + 1..i { if c.at_is(j, ",") { at += 1 } else if at == n && !c.word_at(j).is_empty() { return c.word_at(j) } }
+        }
+        if !c.at_is(i, held) || c.at_is(i - 1, ".") { continue }
+        let open = if c.at_is(i + 1, "!") { i + 2 } else { i + 1 }
+        if !c.at_is(open, "[") || c.word_at(open + 1) != "$n" || !c.at_is(open + 2, "]") { continue }
+        let from = i
+        let to = if c.at_is(open + 3, "!") { open + 4 } else { open + 3 }
+        // `decodeURIComponent(match[1])` is still that value.
+        while c.at_is(from - 1, "(") && c.at_is(to, ")") && c.word_at(from - 2) is "decodeURIComponent" | "Number" | "String" | "parseInt" {
+            from -= 2
+            to += 1
+        }
+        if c.at_is(from - 1, "=") && !c.word_at(from - 2).is_empty() && c.at_is(from - 3, "const") { return c.word_at(from - 2) }
+        if k.hand_given(app, mut s, from, to) is .Some(p) { if !p.0.is_empty() { return p.0.clone() } }
+    }
+    ""
+}
+
+/// The parameter that the expression from `from` to `to` is handed to: its name, its type, and what the function gives back and where it is.
+fn Code.hand_given(k: Code, app: App, mut s: Shelf, from: u64, to: u64) -> Option<(str, str, str, str)> needs { std.sys.Fs } {
+    let c = k.c
+    if k.up[from] == 0 || !(c.at_is(to, ",") || c.at_is(to, ")")) { return .None }
+    let open = k.up[from] - 1
+    if !c.at_is(open, "(") || open == 0 || c.word_at(open - 1).is_empty() || open > 1 && c.at_is(open - 2, ".") { return .None }
+    let at: u64 = 0
+    for j in open + 1..from { if k.up[j] == open + 1 && c.at_is(j, ",") { at += 1 } }
+    // Nothing else stands before it in its place.
+    if !(c.at_is(from - 1, "(") || c.at_is(from - 1, ",")) { return .None }
+    let d = hand_function(app, mut s, c.file, c.word_at(open - 1)) ?? return .None
+    if at >= d.params.len() { return .None }
+    .Some((d.params[at].0.clone(), d.params[at].1.clone(), d.gives.clone(), d.file.clone()))
+}
+
+/// The type of what the route takes in, where the code says it, or nothing.
+fn Code.hand_body(k: Code, app: App, mut s: Shelf, f: HandIf) -> str needs { std.sys.Fs } {
+    let c = k.c
+    for i in f.from..f.to {
+        let to: u64 = 0
+        let said = ""
+        if c.at_is(i, "await") && c.word_at(i + 1) is "req" | "request" && c.at_is(i + 2, ".") && c.at_is(i + 3, "json") && c.at_is(i + 4, "(") && c.at_is(i + 5, ")") { to = i + 6 } else if c.at_is(i, "await") && !c.word_at(i + 1).is_empty() {
+            // `await readJson(req)`, `await readJson<OrderChange>(req)`
+            let open = i + 2
+            if c.at_is(open, "<") && c.at_is(open + 2, ">") {
+                said = c.word_at(open + 1)
+                open += 3
+            }
+            if c.at_is(open, "(") && c.word_at(open + 1) is "req" | "request" && c.at_is(open + 2, ")") { to = open + 3 }
+        } else if c.word_at(i) is "req" | "request" && c.at_is(i + 1, ".") && c.at_is(i + 2, "body") && !c.at_is(i + 3, ".") && !c.at_is(i + 3, "[") && !c.at_is(i - 1, ".") { to = i + 3 }
+        if to == 0 { continue }
+        let from = i
+        while from > 1 && c.at_is(from - 1, "(") && c.at_is(to, ")") && c.word_at(from - 2).is_empty() {
+            from -= 1
+            to += 1
+        }
+        let near = c.file.clone()
+        if said.is_empty() && c.at_is(to, "as") { said = c.word_at(to + 1) } else if said.is_empty() && c.at_is(from - 1, "=") && c.at_is(from - 3, ":") { said = c.word_at(from - 2) } else if said.is_empty() && c.at_is(from - 1, "(") && c.word_at(from - 2) is "parse" | "safeParse" && c.at_is(from - 3, ".") { said = c.word_at(from - 4) } else if said.is_empty() {
+            let p = k.hand_given(app, mut s, from, to) ?? return ""
+            near = p.3.clone()
+            // One that takes anything in tells by what it gives back what that has to be.
+            said = if p.1 is "unknown" | "any" | "" { hand_type(p.2) } else { hand_type(p.1) }
+        }
+        // The same name may be another type here than there.
+        let at = app.find(said, near)
+        return if !said.is_empty() && at is .Some(_) && at == app.find(said, c.file) && !leaves(app, "$near:$said").is_empty() { said } else { "" }
+    }
+    ""
+}
+
+/// The one name in a type, without the `Promise` around it.
+fn hand_type(ty: str) -> str {
+    let w = ty.split_whitespace()
+    if w.len() == 1 { return w[0].clone() }
+    if w.len() == 4 && w[0] == "Promise" && w[1] == "<" && w[3] == ">" { w[2].clone() } else { "" }
+}
+
+/// The function that `file` calls `name`: its own, or the one that it imports under that name.
+fn hand_function(app: App, mut s: Shelf, file: str, name: str) -> Option<HandFn> needs { std.sys.Fs } {
+    if hand_declared(mut s, file, name) is .Some(d) { return .Some(d) }
+    let there = app.imports.get("$file $name") ?? return .None
+    let plain = std.text.strip_suffix(there, ".js") ?? std.text.strip_suffix(there, ".ts") ?? there
+    for f in ["$plain.ts", "$plain.mts", "$plain/index.ts"] { if app.files.contains(f) { return hand_declared(mut s, f, name) } }
+    .None
+}
+
+fn hand_declared(mut s: Shelf, file: str, name: str) -> Option<HandFn> needs { std.sys.Fs } {
+    let text = s.text(file)
+    if !text.contains(name) { return .None }
+    let k = Code.new(text, file)
+    let c = k.c
+    for i in 1..c.toks.len() {
+        if !c.at_is(i, name) { continue }
+        let open: u64 = 0
+        if c.at_is(i - 1, "function") { open = i + 1 } else if c.at_is(i - 1, "const") && c.at_is(i + 1, "=") { open = if c.at_is(i + 2, "async") { i + 3 } else { i + 2 } }
+        if open == 0 || !c.at_is(open, "(") { continue }
+        let close = c.group_end(open) - 1
+        let params: Vec<(str, str)> = []
+        let from = open + 1
+        for j in open + 1..=close {
+            if j < close && !(k.up[j] == open + 1 && c.at_is(j, ",")) { continue }
+            let t = [x for x in from..j if c.toks[x].kind != .Line]
+            from = j + 1
+            if t.is_empty() { continue }
+            let colon = t.find_index({ x => k.up[x] == open + 1 && c.at_is(x, ":") }) ?? t.len()
+            let end = t.find_index({ x => k.up[x] == open + 1 && c.at_is(x, "=") }) ?? t.len()
+            params.push((c.word_at(t[0]), if colon < end { std.text.join([c.toks[t[x]].text.clone() for x in colon + 1..end], " ") } else { "" }))
+        }
+        let gives: Vec<str> = []
+        if c.at_is(close + 1, ":") {
+            let j = close + 2
+            while j < c.toks.len() && !c.at_is(j, "{") && !c.at_is(j, "=") && c.toks[j].kind != .Line {
+                gives.push(c.toks[j].text.clone())
+                j += 1
+            }
+        }
+        return .Some(HandFn { file: file.clone(), params, gives: std.text.join(gives, " ") })
+    }
+    .None
+}
