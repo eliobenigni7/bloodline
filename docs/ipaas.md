@@ -24,7 +24,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Chains over more than two apps | works | chains |
 | Files (CSV, JSON lines) and SQL databases (PostgreSQL, SQLite) as source and destination, mail as destination | works | data |
 | The records that were there before, and lists in bulk | being built | history |
-| People, roles, an audit trail, test and live environments | being built | governance |
+| People, roles, an audit trail, test and live environments | works | governance |
 | All of the above seen and handled in the city | second wave | city |
 
 Not planned: hosting it for others, and a catalogue of hand-made connectors. A service is reached through its own description instead.
@@ -73,7 +73,11 @@ End.batch:       Option<Batch>       history     Batch { items, most, wait, resu
 
 **Data** needs no field. What kind of end it is stands at the start of its address, in `to.app`, `to.url`, `from.app` and `start.url`: `csv:/data/orders.csv?separator=semicolon`, `postgres:shop/orders?code={code}`, `mail:example?from=..`. `data_kind` tells it, and `End` stays as it is, so a further destination of a chain can be a table, a file or mail like the first. `data_door.blood` is a layer around `http.Client` that answers these addresses as a server would, with a status and JSON: `send`, `start_ask`, retries, lookups and the log don't know the difference. Whoever provides an `http.Client` that is to reach data has to provide `DataEnds(dir)` beside it, as `serve_one` does. A database's address with its password is the whole of the file `key`, goes to that layer in the header `Bloodline-Address`, and is added only for such an address, in `End.with_more`. A data end describes itself in OpenAPI (`data_look`), which is why it counts as a service in `is_service` and `App.service`; the copy that an integration keeps has `x-bloodline` for what the wizard needs afterwards. Files that are watched have a look of their own, `data_files_look`, and what was read or added is in `events.db`, in `data_files` and `data_lines`. A row that can't be read is an event whose body has `@wrong`: it stops at once, with its line.
 
-**Environments** (governance) aren't in the contract: a file beside it holds what differs, addresses, ports, keys and who is told, so that the rules are one and the same everywhere.
+**Environments** (governance) aren't in the contract. A place is an ordinary integration folder inside the other, `live/` or `test/`, so whatever works on an integration works on it. `live.json`, beside the contract that is worked on, says which address there stands for which one here, and `promote` makes the live contract from that. Whoever adds an address to the contract adds it to `Contract.placed`, or it goes live as it is. The port, the name, the keys and who is told belong to each place.
+
+**The trail** (governance) is written by looking at the folder before and after a command: `audit_command_run` knows which commands may change something, and `AUDIT_ALWAYS` those that have to be noted though the contract stays the same. A process that finds a contract which no command left behind notes it as changed by hand. Whoever writes a contract outside a command calls `audited`.
+
+**The control interface** (governance) runs the commands themselves, with their output kept. `PEOPLE_MAY` has every command that may be used that way, with the role it needs; `history` is in it already. A command there never prints a key or a value of a record, unless its role is above `look`, and never takes the name of a file on that computer. A command that writes a contract or a key is told by `Reach` whether it comes from elsewhere. What may be in a contract from there is decided in `version_put`, on the very text that is written, and what can't be told is refused: a check of one reading before another is no check. A field that names a file has to be added to `people_named`.
 
 **One key per delivery.** A link of a chain (`KEY/NAME`), a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
 

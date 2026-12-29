@@ -1,0 +1,119 @@
+namespace bloodline
+
+fn places_contract() -> Contract {
+    Contract {
+        name: "link", scope: "link", port: 8790, from: End { app: "shop", type: "a.ts:Order", url: "", auth: "X-Key: {key}" }
+        to: End { app: "depot", type: "b.py:Parcel", method: "POST", url: "http://127.0.0.1:8001/v1/parcels", headers: ["X-Tenant: demo", "X-App: {key2}"], login: .Some(Login { url: "https://id.example.com/token", kind: "client_credentials", send: "audience=https://api.example.com" }), change: .Some(Later { method: "PATCH", url: "http://127.0.0.1:8001/v1/parcels/{@id}" }) }
+        start: .Some(Start { by: "poll", every: "5m", url: "http://127.0.0.1:80/orders?open=1", key: "id" })
+        lookup: [Lookup { name: "who", url: "http://127.0.0.1:8001/who?m={mail}" }], fields: [Rule { to: "v", status: "ok", required: true, kind: "text", from: ["a"] }]
+    }
+}
+
+test "places: every address of a contract is somebody's to say, once" {
+    let c = places_contract()
+    let (same, gaps) = c.placed([])
+    assert same == c && [g.text.clone() for g in gaps] == ["http://127.0.0.1:8001", "X-Tenant: demo", "https://id.example.com", "audience=https://api.example.com", "http://127.0.0.1:80"]
+    let ways: Vec<PlaceWay> = [PlaceWay { here: "http://127.0.0.1:8001", live: "https://depot.example.com/api" }, PlaceWay { here: "X-Tenant: demo", live: "X-Tenant: acme" }, PlaceWay { here: "https://id.example.com", live: "https://id.example.com" }, PlaceWay { here: "audience=https://api.example.com", live: "audience=https://live.example.com" }, PlaceWay { here: "http://127.0.0.1:80", live: "https://shop.example.com" }]
+    let (there, none) = c.placed(ways)
+    assert none.is_empty() && there.to.url == "https://depot.example.com/api/v1/parcels" && there.to.headers == ["X-Tenant: acme", "X-App: {key2}"] && there.lookup[0].url == "https://depot.example.com/api/who?m={mail}"
+    // `:80` isn't the beginning of `:8001`.
+    assert there.start is .Some(s) && s.url == "https://shop.example.com/orders?open=1" && there.to.change is .Some(l) && l.url == "https://depot.example.com/api/v1/parcels/{@id}"
+    assert there.to.login is .Some(g) && g.send == "audience=https://live.example.com" && there.fields == c.fields && there.name == c.name
+    let (again, lost) = there.placed([PlaceWay { here: w.live.clone(), live: w.here.clone() } for w in ways])
+    assert again == c && lost.is_empty()
+}
+
+test "places: live.json leads nowhere else and says each thing once" {
+    assert place_wrong(Place { folder: "live" }).is_empty() && place_wrong(Place { folder: ".." }).is_empty()
+    for f in ["../other", "/etc", "", "live/.."] { assert !place_wrong(Place { folder: f.clone() }).is_empty() }
+    assert !place_wrong(Place { folder: "live", addresses: [PlaceWay { here: "a", live: "b" }, PlaceWay { here: "a", live: "c" }] }).is_empty() && !place_wrong(Place { folder: "live", addresses: [PlaceWay { here: "a", live: "" }] }).is_empty()
+}
+
+test "places: what test and live share is said" {
+    provide { std.sys.MemFs } {
+        let c = Contract { to: End { app: "depot", type: "P", method: "POST", url: "https://api.example.com/x", auth: "X-Key: {key}" }, start: .None, lookup: [], ..places_contract() }
+        for d in ["a", "b"] { std.sys.Fs.make_dir_all(d)? }
+        keep_secret("a", "one\n")?
+        keep_secret("b", "two\n")?
+        assert place_shared(("a", c.clone()), ("b", c.clone())).is_empty()
+        keep_secret("b", "one\n")?
+        assert place_shared(("a", c.clone()), ("b", c.clone())).any { w => w.contains("same place") }
+        let other = Contract { to: End { url: "https://live.example.com/x", ..c.to.clone() }, ..c.clone() }
+        assert place_shared(("a", c), ("b", other)) == ["! test and live have the same key for depot"]
+    }
+}
+
+test "places: from test to live and on, with nothing of the one in the other" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        std.sys.Fs.make_dir_all("/w/link")?
+        let c = Contract { to: End { app: "depot", type: "b.py:P", method: "POST", url: "http://127.0.0.1:8001/p", auth: "X-Key: {key}" }, start: .None, lookup: [], ..places_contract() }
+        write_contract("/w/link", c)?
+        keep_secret("/w/link", "t\n")?
+        // Nobody answers for the key: nothing is live, and what was said is kept.
+        std.sys.Stdio.Capture.feed_text("n\nhttps://depot.example.com\n\n")
+        assert promote_command(["promote", "/w/link"], [8787], .Here)? == 1 && !std.sys.Fs.exists("/w/link/live/contract.json")?
+        std.sys.Stdio.Capture.feed_text("s\ny\n")
+        assert promote_command(["promote", "/w/link/"], [8787], .Here)? == 0
+        let live = load("/w/link/live")?
+        assert live.name == "link-live" && live.scope == "link-live" && live.port == 8788 && live.to.url == "https://depot.example.com/p" && key_in("/w/link/live") == "s" && key_in("/w/link") == "t"
+        assert versions_in("/w/link/live").len() == 1 && std.sys.Fs.exists("/w/link/live/send-to-bloodline.ts")?
+        // What is said of live there stays there.
+        write_contract("/w/link/live", Contract { tell: [Tell { }], port: 9000, ..live.clone() })?
+        write_contract("/w/link", Contract { at_once: 2, tell: [Tell { form: "slack" }], ..c.clone() })?
+        assert promote_command(["promote", "/w/link", "--yes"], [], .Here)? == 0
+        let next = load("/w/link/live")?
+        assert next.at_once == 2 && next.port == 9000 && next.tell == [Tell { }] && next.to.url == live.to.url
+        assert promote_command(["promote", "/w/link/live", "--yes"], [], .Here)? == 1
+        // One that can't run doesn't go live.
+        write_contract("/w/link", Contract { at_once: 99, ..c.clone() })?
+        assert promote_command(["promote", "/w/link", "--yes"], [], .Here)? == 1 && load("/w/link/live")? == next
+    }
+}
+
+test "places: a further destination has an address and a key of its own in either place" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        std.sys.Fs.make_dir_all("/w/link/then/books")?
+        let c = Contract { to: End { app: "depot", type: "b.py:P", method: "POST", url: "http://127.0.0.1:8001/p" }, start: .None, lookup: [], ..places_contract() }
+        c.then = [Then { name: "books", to: End { app: "books", type: "c.py:I", method: "POST", url: "http://127.0.0.1:8002/i", auth: "X-Key: {key}" }, fields: [Rule { to: "v", status: "ok", required: true, kind: "text", from: ["a"] }] }]
+        write_contract("/w/link", c)?
+        keep_secret("/w/link/then/books", "t\n")?
+        std.sys.write_text("/w/link/then/books/shapes.txt", "x\n")?
+        std.sys.Stdio.Capture.feed_text("n\nhttps://depot.example.com\nhttps://books.example.com\ns\ny\n")
+        assert promote_command(["promote", "/w/link"], [], .Here)? == 0
+        let live = load("/w/link/live")?
+        assert live.to.url == "https://depot.example.com/p" && live.then[0].to.url == "https://books.example.com/i" && live.then[0].fields == c.then[0].fields
+        assert key_in("/w/link/live/then/books") == "s" && key_in("/w/link/then/books") == "t" && std.sys.Fs.exists("/w/link/live/then/books/shapes.txt")? && usable("/w/link/live")? == live
+        // Its key is written by its name, and by no other that would lead elsewhere.
+        std.sys.Stdio.Capture.feed_text("n\n")
+        let _ = audited(["/w/link"], Actor { name: "anna" }, "key", "--of books") { => key_command(["key", "/w/link", "--of", "books"], .Here) ?? 1 }
+        assert key_in("/w/link/then/books") == "n" && std.json.decode<AuditLine>(audit_lines("/w/link")[0])?.changes == ["then/books/key: written"]
+        for bad in ["other", "../..", "books/..", ""] { assert key_command(["key", "/w/link", "--of", bad.clone()], .Here)? == 1 }
+    }
+}
+
+test "places: a file or a table of the test never goes live unsaid" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        for d in ["/w/link/then/books", "/in", "/real/in", "/w/link/from"] { std.sys.Fs.make_dir_all(d)? }
+        let rule = Rule { to: "code", status: "ok", required: true, kind: "text", from: ["a"] }
+        let c = Contract {
+            name: "link", scope: "link", from: End { app: "csv:/in/*.csv", type: "O" }, start: .Some(Start { by: "poll", every: "5m", url: "csv:/in/*.csv?separator=tab", key: "a" })
+            to: End { app: "/in/shop.db", type: "P", method: "PUT", url: "sqlite:/in/shop.db/orders?code={code}" }, fields: [rule.clone()]
+            then: [Then { name: "books", to: End { app: "postgres:books", type: "I", method: "PUT", url: "postgres:books/items?code={code}" }, fields: [rule] }]
+        }
+        assert problems(c).is_empty() && [g.text.clone() for g in c.placed([]).1] == ["sqlite:/in/shop.db", "csv:/in/*.csv"]
+        write_contract("/w/link", c)?
+        keep_secret("/w/link/then/books", "postgres://t:x@db/books\n")?
+        // Enter isn't enough for a file, nor is one in a folder that isn't there.
+        std.sys.Stdio.Capture.feed_text("n\n\n/nowhere/shop.db\n/real/shop.db\n/real/in\npostgres://l:y@DB/books\ny\n")
+        assert promote_command(["promote", "/w/link"], [], .Here)? == 0
+        let live = load("/w/link/live")?
+        assert live.to.app == "/real/shop.db" && live.to.url == "sqlite:/real/shop.db/orders?code={code}" && live.from.app == "csv:/real/in/*.csv" && live.start is .Some(s) && s.url == "csv:/real/in/*.csv?separator=tab"
+        assert live.then[0].to == c.then[0].to && key_in("/w/link/live/then/books") == "postgres://l:y@DB/books"
+        // The same database under another name to sign in with is the same place, and that is said.
+        let said = std.sys.Stdio.Capture.stdout_text()?
+        assert said.contains("there's no folder /nowhere") && said.contains("deliver to the same place at books") && !said.contains("same place at shop")
+    }
+}

@@ -176,3 +176,20 @@ test "what a first look leaves out is no event that came" {
         assert alert_words(path, t, "poll")? == "quiet over" && runlog_rows(path)?.ends_with("old#2 came 0 0 0 0 ")
     }
 }
+
+test "who is told counts at once, also while a sign-in is missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        let c = pair([step("join", " ")])
+        c.to.auth = "Authorization: Bearer {key}"
+        c.to.login = .Some(Login { url: "https://id.example.com/token", start: "https://id.example.com/yes", kind: "authorization_code" })
+        let next = Contract { tell: [Tell { }], ..c.clone() }
+        write_contract("d", next)?
+        assert (try usable("d")) is .Err && told_by("d", c) == next
+        // One that is broken changes nothing.
+        write_contract("d", Contract { at_once: 99, ..next.clone() })?
+        assert told_by("d", c) == c
+        std.sys.write_text("d/contract.json", "{")?
+        assert told_by("d", c) == c
+    }
+}
