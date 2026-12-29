@@ -19,6 +19,10 @@ test "a contract with lists is refused where they can't keep what is promised" {
         let all = problems(batch_contract(x.0))
         assert all.len() == 1 && all[0].contains(x.1)
     }
+    for x in [("postgres:books", "postgres:books/orders?code={code}", "PUT"), ("sqlite:/b.db", "sqlite:/b.db/orders?code={code}", "PUT"), ("csv:/out.csv", "csv:/out.csv", "POST"), ("lines:/out.jsonl", "lines:/out.jsonl", "POST"), ("mail:example", "mail:example?from=a@b.it", "POST")] {
+        let there = Contract { to: End { app: x.0.clone(), url: x.1.clone(), method: x.2.clone(), ..c.to.clone() }, ..c.clone() }
+        assert problems(there).any({ p => p.contains("to.batch is for apps") }) && !problems(Contract { to: End { batch: .None, ..there.to.clone() }, ..there.clone() }).any({ p => p.contains("batch") })
+    }
     assert problems(Contract { each: "lines[]", ..c.clone() }).any({ p => p.contains("doesn't work with each") })
     assert problems(Contract { to: End { method: "PUT", ..c.to.clone() }, ..c.clone() }).any({ p => p.contains("needs POST") })
     let further = Then { name: "books", to: End { batch: .None, url: "http://127.0.0.1/books", ..c.to.clone() }, fields: [r.clone() for r in c.fields] }

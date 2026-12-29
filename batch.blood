@@ -16,6 +16,7 @@ fn batch_problems(c: Contract) -> Vec<str> {
     let out: Vec<str> = []
     for t in c.then { if t.to.batch is .Some(_) { out.push("then ${t.name}: batch only works for the first destination, and only when it's the only one") } }
     let .Some(b) = c.to.batch else { return out }
+    if is_data(c.to.app) || is_data(c.to.url) { return ["to.batch is for apps: ${short_name(c.to.app)} is ${data_plain_kind(c.to.app)}, which takes one record at a time. Take batch out of the contract"] }
     if !c.then.is_empty() { return ["to.batch doesn't work with then: each record goes on from one destination to the next by itself. Take one of them out of the contract"] }
     if !c.to.mutation.is_empty() { return ["to.batch doesn't work with a GraphQL mutation"] }
     if !c.each.is_empty() { return ["to.batch doesn't work with each: one record of the source would be told of in several places of an answer. Take one of them out of the contract"] }

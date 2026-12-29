@@ -42,7 +42,8 @@ enum HistoryHow { Day, First, All, Past, Count }
 
 /// What one look knows and finds. `again` holds when an earlier one was cut short, and `began` is when the first of them did. The numbers
 /// are for the log. `wave` marks what goes behind the day's records, and `seen` the contract that a slow look began with.
-struct HistoryLook { how: HistoryHow = .Day, began: i64 = 0, heard: bool = false, again: bool = false, wave: i64 = 0, ask: HistoryAsk = HistoryAsk { }, before: u64 = 0, left: u64 = 0, came: u64 = 0, unsure: u64 = 0, seen: Option<Stamp> = .None, sum: HistorySum = HistorySum { } }
+/// With `old` all of a page was surely there before, and with `strict` a record that nobody knows is left to the look for news.
+struct HistoryLook { how: HistoryHow = .Day, began: i64 = 0, heard: bool = false, again: bool = false, wave: i64 = 0, ask: HistoryAsk = HistoryAsk { }, before: u64 = 0, left: u64 = 0, came: u64 = 0, unsure: u64 = 0, seen: Option<Stamp> = .None, old: bool = false, strict: bool = false, sum: HistorySum = HistorySum { } }
 
 /// Which records a person wants: those whose value `by` lies between two moments, in microseconds, or only those that may be new.
 struct HistoryAsk { since: i64 = 0, until: i64 = 0, by: str = "", unsure: bool = false }
@@ -79,10 +80,13 @@ const HISTORY_STOP_MS: i64 = 20000
 const HISTORY_SAME_MS: i64 = 2000
 
 /// Takes the source's own clock for the moment when the first look began, from its first answer. The records have their times from it.
+/// `date` is as HTTP writes it, or as a database does.
 fn HistoryLook.hear(mut l: HistoryLook, path: str, asked: i64, date: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     if l.how != .First || l.heard { return }
     l.heard = true
-    if http.parse_date(date) is .Some(at) {
+    let there = http.parse_date(date)
+    if there is .None { there = (try std.time.parse_rfc3339(date)).ok() }
+    if there is .Some(at) {
         let ahead = at.ns / 1000000 - now_ms()
         if ahead > HISTORY_SAME_MS || ahead < -HISTORY_SAME_MS { l.began += ahead * 1000 }
     }
@@ -124,6 +128,8 @@ fn history_names(v: std.json.Value) -> Vec<str> { if v is .Object { keys, .. } {
 /// The time that `text` stands for, as the first microsecond that it can be and the first that it no longer can. One without a time zone may
 /// be meant anywhere on Earth.
 fn history_moment(text: str) -> Option<(i64, i64)> {
+    // As SQLite writes it.
+    if text.len() > 10 && text.byte(10) == ' ' { return history_moment("${text[0..10]}T${text[11..text.len()]}") }
     if text.is_empty() { return .None }
     let (at, loose) = start_moment(text) ?? return .None
     // A small number counts something else.
@@ -163,7 +169,7 @@ fn HistoryLook.note(mut l: HistoryLook, path: str, c: Contract, s: Start, all: V
                 news.push(r.clone())
                 continue
             }
-            let when = history_when(r.whole, moment, l.began, l.again)
+            let when = if l.old { HistoryWhen.Before } else { history_when(r.whole, moment, l.began, l.again) }
             if when is .Since {
                 l.came += 1
                 news.push(r.clone())
@@ -188,7 +194,7 @@ fn HistoryLook.note(mut l: HistoryLook, path: str, c: Contract, s: Start, all: V
 
 /// What the log says when a first look is over.
 fn HistoryLook.said(l: HistoryLook, c: Contract, s: Start, dir: str) -> str {
-    let out = "${l.before} records were at ${start_shown(s.url)} already and stay out: only those that come from now on go${if l.left == 0 { "" } else { ", and ${l.left} more when they meet the conditions" }}"
+    let out = "${l.before} records were ${history_place(s)} already and stay out: only those that come from now on go${if l.left == 0 { "" } else { ", and ${l.left} more when they meet the conditions" }}"
     if l.came > 0 { out.push(". ${l.came} came since that look began, at ${start_time(l.began / 1000)}, and ${if l.came == 1 { "goes" } else { "go" }}") }
     if l.unsure > 0 { out.push(". ${history_unsure_said(l.unsure.to_i64(), c, dir)}") }
     out
@@ -244,7 +250,7 @@ fn HistoryLook.put(mut l: HistoryLook, path: str, c: Contract, all: Vec<StartRec
             .Renew => { let _ = store(path, r.key, r.text, asked * 1000, form, false, l.wave)? }
             .Revive => { if history_revive(path, r, asked, form, l.wave)? { n += 1 } }
             // The look for news finds it too, unless it slipped through between two pages.
-            .News => { n += start_store(path, [r.clone()], used)? }
+            .News => if !l.strict { n += start_store(path, [r.clone()], used)? }
             _ => {}
         }
     }
@@ -446,7 +452,7 @@ fn history_step(path: str, dir: str, c: Contract, seen: Option<Stamp>, mut pass:
     let look = HistoryLook { how: .Past, wave: h.began, ask: h.ask.clone(), seen }
     let got = StartRound { }
     for _ in 0..START_ROUNDS {
-        got = start_round(path, dir, c, s, s.url, "", mut look, mut pass, stop)?
+        got = history_round(path, dir, c, s, mut look, mut pass, stop)?
         if got.cut || !got.why.is_empty() || got.news == 0 || got.pages < 2 || !start_shifts(s.pages) { break }
     }
     if got.cut { return }
@@ -457,7 +463,7 @@ fn history_step(path: str, dir: str, c: Contract, seen: Option<Stamp>, mut pass:
         for _ in 0..std.num.min(h.tries, 20) { wait_ms = std.num.min(wait_ms * 2, LONGEST_WAIT_MS) }
         wait_ms = std.num.max(wait_ms, std.num.min(got.rest_ms, LONGEST_WAIT_MS))
         let _ = db.exec_params("update history set tries = tries + 1, again = ?, error = ? where state = 'reading' and began = ${h.began}", [bsqlite.OwnedVal.Int(now_ms() + wait_ms), bsqlite.OwnedVal.text(got.why)])?
-        note("${c.name}: can't read the old records at ${start_shown(s.url)}, trying again in ${wait_ms / 1000} s: ${got.why}")
+        note("${c.name}: can't read the old records ${history_place(s)}, trying again in ${wait_ms / 1000} s: ${got.why}")
         return
     }
     history_read(path, c, h.began)?

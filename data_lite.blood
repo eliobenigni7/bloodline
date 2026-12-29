@@ -1,0 +1,160 @@
+/// SQLite: a database that is one file on this computer.
+namespace bloodline
+
+/// How long to wait while another program writes.
+const DATA_LITE_WAIT_MS: i64 = 5000
+
+/// Why something failed, as a status and a sentence.
+fn data_lite_fault(e: bsqlite.Error, kind: Option<bsqlite.ConstraintKind>) -> (u16, str) {
+    match e {
+        bsqlite.Error.Busy => (503, "another program is writing in the database")
+        bsqlite.Error.Constraint => (422, "a rule of the table doesn't allow the row${if kind is .Some(k) { ": ${"$k".replace("ConstraintKind.", "").replace("bsqlite.", "")}" } else { "" }}")
+        bsqlite.Error.Unsupported => (422, "the database has something in it that I can't work with")
+        bsqlite.Error.NotFound | bsqlite.Error.Sql { .. } => (422, "there's no such table or column: ${bsqlite.error_text(e)}")
+        bsqlite.Error.Io | bsqlite.Error.Full => (503, "the file can't be read or written: ${bsqlite.error_text(e)}")
+        _ => (422, bsqlite.error_text(e))
+    }
+}
+
+fn data_lite_open(path: str, writes: bool) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Opening one that isn't there would make it.
+    if (try std.sys.Fs.stat(path)) is .Err(_) { fail .Io }
+    // ponytail: the trusted way, or each row would cost a look at the whole file. It's the person's own, and SQLite checks it when they do.
+    let db = if writes { bsqlite.Database.open_rw_trusted(path)? } else { bsqlite.Database.open(path)? }
+    db.set_busy_timeout(std.time.millis(DATA_LITE_WAIT_MS))
+    db
+}
+
+fn data_lite_columns(mut db: bsqlite.Database, table: str) -> Vec<DataSqlColumn> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("pragma table_xinfo(${data_quoted(table)})")?
+    let out: Vec<DataSqlColumn> = []
+    let pk = [i for i in 0..rows.len() if number_at(rows, i, 5) > 0]
+    for i in 0..rows.len() {
+        let (name, ty) = (text_at(rows, i, 1), text_at(rows, i, 2))
+        // An INTEGER PRIMARY KEY is the number of the row, which SQLite gives.
+        let number = pk.len() == 1 && pk[0] == i && ty.lower() == "integer"
+        let hidden = number_at(rows, i, 6)
+        if hidden == 1 { continue }
+        let kind = data_sql_kind(ty)
+        // It has no type for moments, and most apps keep them as texts with names like these.
+        if kind == "text" && (is_one(plain_name(name), START_CHANGED) || name.ends_with("_at") || name.ends_with("At")) { kind = "moment" }
+        out.push(DataSqlColumn { name, kind, must: number || number_at(rows, i, 3) == 1, fills: number || !(rows.cell(i, 4) is .Some(v) && v.is_null()), own: hidden > 1 })
+    }
+    out
+}
+
+/// All tables of the database at `path`.
+fn data_lite_tables(path: str) -> Result<Vec<DataSqlTable>, str> needs { std.sys.Fs } {
+    try {
+        let db = data_lite_open(path, false)?
+        defer bsqlite.Database.close(move db)
+        let names = db.query("select name, type from sqlite_schema where type in ('table', 'view') order by name")?
+        let out: Vec<DataSqlTable> = []
+        for i in 0..names.len() {
+            let name = text_at(names, i, 0)
+            if name.starts_with("sqlite_") { continue }
+            let t = DataSqlTable { name: name.clone(), writes: text_at(names, i, 1) == "table", columns: data_lite_columns(mut db, name)? }
+            let info = db.query("pragma table_xinfo(${data_quoted(name)})")?
+            let pk = [text_at(info, k, 1) for k in 0..info.len() if number_at(info, k, 5) > 0]
+            if pk.len() == 1 { t.keys.push(pk[0].clone()) }
+            let all = db.query("pragma index_list(${data_quoted(name)})")?
+            for k in 0..all.len() {
+                // Unique, and for all rows.
+                if number_at(all, k, 2) != 1 || number_at(all, k, 4) != 0 { continue }
+                let held = db.query("pragma index_info(${data_quoted(text_at(all, k, 1))})")?
+                if held.len() == 1 && !t.keys.contains(text_at(held, 0, 2)) && !text_at(held, 0, 2).is_empty() { t.keys.push(text_at(held, 0, 2)) }
+            }
+            out.push(t)
+        }
+        if out.is_empty() { .Err("there's no table in it") } else { .Ok(out) }
+    } catch { e => .Err(data_lite_fault(e, .None).1) }
+}
+
+/// A value of the database as JSON, as its column says. SQLite keeps true and false as 1 and 0.
+fn data_lite_json(v: bsqlite.OwnedVal, kind: str) -> std.json.Value {
+    if kind == "flag" && v.as_i64() is .Some(n) && n is 0 | 1 { return .Bool(n == 1) }
+    if kind == "json" && v.as_str() is .Some(s) { return std.json.Value.parse(s) ?? .Str(s.clone()) }
+    if v.as_i64() is .Some(n) { return std.json.Value.from_i64(n) }
+    if v.as_f64() is .Some(x) {
+        let out = ""
+        std.text.push_f64_shortest(mut out, x)
+        // A whole amount is 9 and not 9.0, as whoever wrote it had it.
+        return std.json.Value.parse(std.text.strip_suffix(out, ".0") ?? out) ?? .Null
+    }
+    if v.as_str() is .Some(s) { .Str(s.clone()) } else { .Null }
+}
+
+/// A value of JSON for the database.
+fn data_lite_val(v: std.json.Value) -> bsqlite.OwnedVal {
+    match v {
+        .Null => .Null
+        .Bool(b) => bsqlite.OwnedVal.bool(b)
+        .Str(s) => bsqlite.OwnedVal.text(s)
+        .Number(n) => if start_whole(n.text) is .Some(i) { .Int(i) } else { .Real(std.num.parse_f64(n.text) ?? 0.0) }
+        _ => bsqlite.OwnedVal.text(v.encode())
+    }
+}
+
+/// One page of a table.
+fn data_lite_read(u: DataUrl) -> (u16, str) needs { std.sys.Fs } {
+    let a = DataAsk.of(u)
+    try {
+        let db = data_lite_open(u.place, false)?
+        defer bsqlite.Database.close(move db)
+        let name = u.names[u.names.len() - 1]
+        let columns = [c.clone() for c in data_lite_columns(mut db, name)? if c.kind != "bytes"]
+        if columns.is_empty() { return (404, "there's no table $name") }
+        for k in [a.by.clone(), a.id.clone()] { if !k.is_empty() && !columns.any({ c => c.name == k }) { return (422, "the table has no column $k") } }
+        let (by, id) = (data_quoted(a.by), data_quoted(a.id))
+        let given: Vec<bsqlite.OwnedVal> = []
+        let where_text = ""
+        if a.after.len() == 2 {
+            where_text = " where ($by > ? or $by = ? and $id > ?)"
+            for v in [a.after[0].clone(), a.after[0].clone(), a.after[1].clone()] { given.push(data_lite_val(v)) }
+        } else if a.after.len() == 1 {
+            where_text = " where $id > ?"
+            given.push(data_lite_val(a.after[0]))
+        } else if !a.since.is_empty() && !a.by.is_empty() {
+            let mark = if start_whole(a.since) is .Some(n) { bsqlite.OwnedVal.Int(n) } else { bsqlite.OwnedVal.text(a.since) }
+            let back = db.query_params("select $by from ${u.table()} where $by <= ? order by $by desc limit 1 offset $DATA_BACK", [mark])?
+            // Without so many rows before the mark, all of them.
+            if !back.is_empty() && back.cell(0, 0) is .Some(v) {
+                where_text = " where ($by >= ? or $by >= ?)"
+                given.push(v.to_owned())
+                given.push(if start_whole(a.since) is .Some(n) { .Int(n) } else { bsqlite.OwnedVal.text(data_early(a.since)) })
+            }
+        }
+        let rows = db.query_params("select ${std.text.join([data_quoted(c.name) for c in columns], ", ")} from ${u.table()}$where_text order by ${if a.by.is_empty() { id } else { "$by, $id" }} limit $DATA_PAGE", given)?
+        let out: Vec<str> = []
+        let last: Vec<std.json.Value> = []
+        for i in 0..rows.len() {
+            let row = [data_lite_json((rows.cell(i, k) ?? continue).to_owned(), columns[k].kind) for k in 0..columns.len()]
+            if i + 1 == rows.len() { for k in [a.by.clone(), a.id.clone()] { if columns.find_index({ c => c.name == k }) is .Some(at) { last.push(row[at].clone()) } } }
+            out.push((std.json.Value.Object { keys: ([c.name.clone() for c in columns]).items, values: row.items }).encode())
+        }
+        (200, data_page(out, last))
+    } catch { e => data_lite_fault(e, .None) }
+}
+
+/// Writes one row: a new one, or over the one that has the same value in the column that the address names. All of it or nothing.
+fn data_lite_write(u: DataUrl, v: std.json.Value) -> (u16, str) needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        let db = data_lite_open(u.place, true)?
+        defer bsqlite.Database.close(move db)
+        db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+        let _ = db.exec("pragma foreign_keys = on")?
+        let _ = db.exec("begin immediate")?
+        // Looked up in the same transaction, so that nobody changes the table in between.
+        let columns = data_lite_columns(mut db, u.names[u.names.len() - 1])?
+        let (own, by) = match data_columns(u, v, [c.name.clone() for c in columns if !c.own]) {
+            .Ok(x) => x
+            .Err(why) => return (422, why)
+        }
+        let given = [data_lite_val(v.get(k) ?? .Null) for k in own]
+        let sql = data_upsert(u.table(), own, by, "values (${std.text.join(["?" for _ in own], ", ")})")
+        let done = try db.exec_params(sql, given)
+        if done is .Err(e) { return data_lite_fault(e, db.last_constraint_kind()) }
+        let _ = db.exec("commit")?
+        (200, "written")
+    } catch { e => data_lite_fault(e, .None) }
+}

@@ -111,7 +111,7 @@ fn chain_problems(c: Contract) -> Vec<str> {
             let from: Option<End> = if n == CHAIN_FIRST { .Some(c.to.clone()) } else if c.then.slice(0, i).find_index({ x => x.name == n }) is .Some(k) { .Some(c.then[k].to.clone()) } else { .None }
             match from {
                 .None => out.push(if c.then.any({ x => x.name == n }) { "${t.name}: ${r.0} reads ${r.1}, but only what an earlier destination answered can be read there: put $n before ${t.name}" } else { "${t.name}: ${r.0} reads ${r.1}, and there is no earlier destination and no lookup called $n" })
-                .Some(e) => if !e.mutation.is_empty() { out.push("${t.name}: ${r.0} reads ${r.1}, but the answer of a GraphQL mutation only says whether the record was made: look the value up instead") }
+                .Some(e) => if !e.mutation.is_empty() { out.push("${t.name}: ${r.0} reads ${r.1}, but the answer of a GraphQL mutation only says whether the record was made: look the value up instead") } else if is_data(e.app) { out.push("${t.name}: ${r.0} reads ${r.1}, but ${data_no_answer(e.app)}: take the value from the record, or look it up") }
             }
         }
     }

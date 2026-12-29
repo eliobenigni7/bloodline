@@ -162,3 +162,108 @@ test "that old records come in is no sign of life" {
         assert alert_heard(mut db, "poll")? == 1000000
     }
 }
+
+priv fn history_files_contract(url: str) -> Contract { Contract { from: End { app: url.split("?")[0].clone(), type: "Rows" }, ..start_contract(Start { by: "poll", every: "1m", url: url.clone(), key: "code" }) } }
+
+/// One look at the files, as the running process does.
+priv fn history_files_seen(c: Contract, stop: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bsqlite.Error } {
+    let .Some(s) = c.start else { return }
+    let st = start_read("/d/events.db")?
+    data_files_look("/d/events.db", c, s, mut st, stop)?
+}
+
+priv fn history_files_read(c: Contract, how: HistoryHow, a: HistoryAsk) -> HistoryLook needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(s) = c.start else { return HistoryLook { } }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let path = "/d/events.db"
+    let l = HistoryLook { how, ask: a.clone(), wave: history_state(path)?.began, seen: stamp("/d/contract.json"), strict: start_read(path)?.of == s.key }
+    let _ = history_files(path, "/d", c, s, mut l, stop)?
+    l
+}
+
+test "the old rows of files go when somebody asks, and no copy, new line or wrong row with them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let path = "/d/events.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1782900000))
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.write_text("/in/a.csv", "code,town\nA1,Rome\nA2,Turin\nA2,Milan\nA3,Bari\n")?
+        std.sys.write_text("/in/copy.csv", "code,town\nA1,Rome\nA2,Turin\nA2,Milan\nA3,Bari\n")?
+        set_up(path)?
+        let c = history_files_contract("csv:/in/*.csv")
+        // Before the first start everything there would go.
+        let count = history_files_read(c, .Count, HistoryAsk { })?.sum
+        assert count.records == 3 && count.goes == 3 && count.some[0].encode() == r#"{"code":"A1","town":"Rome"}"#
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        history_files_seen(c, stop)?
+        assert start_queue(path)? == "" && std.sys.Stdio.Capture.stderr_text()?.contains("records were in /in/*.csv already and stay out")
+        // A line that came since is for the look for news, and one that isn't ended yet for nobody.
+        std.sys.write_text("/in/a.csv", "code,town\nA1,Rome\nA2,Turin\nA2,Milan\nA3,Bari\nA4,Pisa\nA5")?
+        history_begin(path, HistoryAsk { }, 3)?
+        assert history_files_read(c, .Count, HistoryAsk { })?.sum.records == 3
+        let _ = history_files_read(c, .Past, HistoryAsk { })?
+        assert start_queue(path)? == r#"A1 {"code":"A1"}; A2 {"code":"A2"}; A3 {"code":"A3"}"#
+        assert history_count_of(path)? == 3
+    }
+}
+
+priv fn history_count_of(path: str) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    history_count(mut db, history_state_began(mut db)?)?.pending
+}
+
+priv fn history_state_began(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } { number_at(db.query("select began from history")?, 0, 0) }
+
+test "a file that nobody touched since a cut first look began was there, and of another it's said" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "/events.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1782900000))
+        set_up(path)?
+        let c = history_files_contract("csv:/in/*.csv")
+        let .Some(s) = c.start else { return }
+        let _ = history_look(path, s, true)?
+        let l = history_look(path, s, true)?
+        l.old = true
+        let _ = l.page(path, c, s, history_list(["1 ", "2 "]), start_json(HISTORY_FORM), now_ms())?
+        assert l.again && l.before == 2 && l.unsure == 0
+        l.old = false
+        let _ = l.page(path, c, s, history_list(["2 ", "3 ", "4 2026-07-01T11:00:00Z"]), start_json(HISTORY_FORM), now_ms())?
+        assert l.unsure == 1 && l.came == 1 && start_queue(path)? == r#"4 {"code":"4"}"#
+    }
+}
+
+test "old rows of a table are read page by page, in the time that was asked for" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "/events.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1782900000))
+        set_up(path)?
+        {
+            let db = bsqlite.Database.open_rw("/shop.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("create table sales(code text primary key, created_at text not null)")?
+            let _ = db.exec("insert into sales values ('a', '2026-01-01 10:00:00'), ('b', '2026-03-01 10:00:00'), ('c', '2026-05-01 10:00:00')")?
+        }
+        let (_, text) = data_lite_read(DataUrl.of("sqlite:/shop.db/sales?by=created_at&id=code") ?? DataUrl { kind: "", place: "" })
+        let used = start_json(HISTORY_FORM)
+        let all = [StartRecord.new(start_key(v, "code"), v, used) for v in start_list(start_json(text), "") ?? []]
+        history_begin(path, HistoryAsk { }, 1)?
+        let l = HistoryLook { how: .Past, wave: history_state(path)?.began, ask: HistoryAsk { since: history_at("2026-02-01T00:00:00Z"), until: history_at("2026-04-01T00:00:00Z"), by: "created_at" } }
+        assert l.put(path, history_contract(), all, used, now_ms())? == 1 && start_queue(path)? == r#"b {"code":"b"}"#
+        // What the database says of its time counts, not this computer's clock.
+        let first = HistoryLook { how: .First, began: 1782900000000000 }
+        first.hear(path, now_ms(), "2026-07-01T09:00:00.123456+00:00")?
+        assert first.began < 1782896401000000
+    }
+}
+
+priv fn history_told_of(app: str, url: str) -> str {
+    let c = start_contract(Start { by: "poll" })
+    history_twice(Contract { to: End { app: app.clone(), url: url.clone(), ..c.to.clone() }, ..c.clone() })
+}
+
+test "who says yes is told what it does to a table, a file or a mailbox" {
+    assert history_told_of("postgres:books", "postgres:books/orders?code={code}").contains("already under the same code is written over")
+    assert history_told_of("mail:example", "mail:example?from=a@b.it").contains("a message to somebody") && history_told_of("/data/out.csv", "csv:/data/out.csv").contains("would have twice")
+}

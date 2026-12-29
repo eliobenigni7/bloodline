@@ -523,7 +523,11 @@ fn Talk.which_apps(mut t: Talk, mut d: Discovery, home: str) -> Vec<Known> needs
 
 fn Talk.add_place(t: Talk, mut d: Discovery, said: str, mut on: Vec<str>, home: str) needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let typed = said.replace("\"", "").replace("\\", "/")
-    let place = if typed.starts_with("~") { "${user_folder()}${typed[1..typed.len()]}" } else { typed }
+    let place = data_root(if typed.starts_with("~") { "${user_folder()}${typed[1..typed.len()]}" } else { typed })
+    if data_is_far(place) {
+        say("? A database or a mail server needs its password, so it's connected by itself: bloodline connect APP ${if data_kind(place) == "mail" { "smtp://NAME@HOST" } else { "postgres://NAME@HOST/DATABASE" }}")?
+        return
+    }
     if is_service(place) {
         t.add_service(mut d, place, mut on, home)?
         return
@@ -549,7 +553,7 @@ fn Talk.add_place(t: Talk, mut d: Discovery, said: str, mut on: Vec<str>, home: 
 
 /// Adds a service by its description, and keeps what that says now.
 fn Talk.add_service(t: Talk, mut d: Discovery, place: str, mut on: Vec<str>, home: str) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let root = if is_remote(place) { place.clone() } else { std.sys.Fs.resolve(place) ?? place.clone() }
+    let root = if is_remote(place) || is_data(place) { place.clone() } else { std.sys.Fs.resolve(place) ?? place.clone() }
     if d.apps.any({ k => k.root == root }) { return }
     try {
         let src = description_now(root)?

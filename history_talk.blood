@@ -17,8 +17,10 @@ fn HistoryLook.count(mut l: HistoryLook, path: str, c: Contract, s: Start, all: 
     for r in all {
         // While pages are read, a record may move to the next one.
         if !l.sum.seen.insert(r.key.clone()) { continue }
+        let v = history_judge(mut db, c, r, l.ask, form)?
+        if v is .News && l.strict { continue }
         l.sum.records += 1
-        match history_judge(mut db, c, r, l.ask, form)? {
+        match v {
             .Known | .Renew => { l.sum.known += 1 }
             .Out => { l.sum.out += 1 }
             .Elsewhen => { l.sum.elsewhen += 1 }
@@ -35,6 +37,16 @@ fn HistoryLook.count(mut l: HistoryLook, path: str, c: Contract, s: Start, all: 
         }
     }
     0
+}
+
+/// What becomes of old records that the destination has already, or what else a person should know before saying yes.
+fn history_twice(c: Contract) -> str {
+    let to = short_name(c.to.app)
+    match data_kind(c.to.app) {
+        "mail" => "Each of them is a message to somebody, however old the record is."
+        "postgres" | "sqlite" => "What $to has already under the same ${std.text.join(holes(c.to.url), ", ")} is written over."
+        _ => "Bloodline only knows what it sent itself: what $to has of these from elsewhere, it would have twice."
+    }
 }
 
 /// The value that says when a record was made, or else when it changed.
@@ -80,18 +92,19 @@ fn history_shown(dir: str, c: Contract, ask: HistoryAsk) -> Option<HistorySum> n
     let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let got = try {
         history_ready(path)?
-        start_round(path, dir, c, s, s.url, "", mut look, mut pass, stop)?
+        look.strict = data_is_file(s.url) && start_read(path)?.of == s.key
+        history_round(path, dir, c, s, mut look, mut pass, stop)?
     } catch { e => {
         let _ = refused(path, e)
         return .None
     } }
     if !got.why.is_empty() {
-        note("can't read ${start_shown(s.url)}: ${got.why}")
+        note("can't read what is ${history_place(s)}: ${got.why}")
         return .None
     }
     let n = HistorySum { by: look.ask.by.clone(), ..look.sum.clone() }
     if ask.ranged() && n.by.is_empty() && n.records > 0 {
-        note("nothing in the records of ${start_shown(s.url)} says when they were made: name the value that does with --by")
+        note("nothing in the records ${history_place(s)} says when they were made: name the value that does with --by")
         return .None
     }
     let parts: Vec<str> = []
@@ -99,12 +112,12 @@ fn history_shown(dir: str, c: Contract, ask: HistoryAsk) -> Option<HistorySum> n
     if n.out > 0 { parts.push("${n.out} don't meet the conditions") }
     if n.elsewhen > 0 { parts.push(if ask.unsure { "${n.elsewhen} were surely there before, or aren't there any more" } else { "${n.elsewhen} aren't from that time, going by ${n.by}" }) }
     let to = short_name(c.to.app)
-    let _ = report(shown("${n.records} records are at ${start_shown(s.url)}, and ${n.goes} of them would go to $to${if parts.is_empty() { "" } else { ": ${std.text.join(parts, ", ")}" }}."))
+    let _ = report(shown("${n.records} records are ${history_place(s)}, and ${n.goes} of them would go to $to${if parts.is_empty() { "" } else { ": ${std.text.join(parts, ", ")}" }}."))
     if n.goes == 0 { return .Some(n) }
     if n.lacks > 0 { let _ = report(shown("! ${n.lacks} of those would stop, since something is missing in them that a rule needs. The first: ${n.why}")) }
     let _ = report(if n.some.len() == 1 { "It becomes:" } else { "The first ${n.some.len()} become:" })
     for v in n.some { let _ = (try try_event(dir, c, v)).ok() }
-    let _ = report(shown("? Bloodline only knows what it sent itself: what $to has of these from elsewhere, it would have twice."))
+    let _ = report(shown("? ${history_twice(c)}"))
     .Some(n)
 }
 

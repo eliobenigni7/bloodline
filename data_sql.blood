@@ -1,0 +1,118 @@
+/// Tables as a source and as a destination: what PostgreSQL and SQLite have in common. A table is a type and a column a value.
+///
+/// Reading goes by a column that grows, if the table has one that says when a row last changed, or else its number. Rows with the same value
+/// aren't lost between two pages, since the key decides among them. A row may also show up after a later one, when its transaction took
+/// longer: so each look goes back over the last `DATA_BACK` rows, and 5 minutes where the column is a time, and the first look of a day reads the whole table. The queue knows
+/// what it has, so that nothing goes twice. A row that changes without its column growing is found then too.
+namespace bloodline
+
+const DATA_BACK: u64 = 500
+const DATA_PAGE: u64 = 500
+
+/// `kind` is `text`, `number`, `flag`, `moment`, `day`, `json`, `bytes`, or one of these in a list, as `text[]`. `must` holds when it's never empty, `fills` when the database has
+/// a value of its own for it, and `own` when nobody else may give one.
+@derive(std.Json, Eq)
+struct DataSqlColumn { name: str, kind: str, must: bool = false, fills: bool = false, own: bool = false, about: str = "", choices: Vec<str> = [] }
+
+/// `keys` are the columns that are unique by themselves, the primary key first.
+@derive(std.Json, Eq)
+struct DataSqlTable { schema: str = "", name: str, about: str = "", writes: bool = true, reads: bool = true, columns: Vec<DataSqlColumn> = [], keys: Vec<str> = [] }
+
+/// The kind of value that a column holds, by the name of its type in either database.
+fn data_sql_kind(ty: str) -> str {
+    let t = ty.lower()
+    if t.ends_with("[]") { return "${data_sql_kind(t[0..t.len() - 2])}[]" }
+    if t.starts_with("bool") { return "flag" }
+    if t.starts_with("json") { return "json" }
+    if t.starts_with("timestamp") || t.starts_with("datetime") { return "moment" }
+    if t == "date" { return "day" }
+    if t is "bytea" || t.contains("blob") { return "bytes" }
+    if t is "interval" | "point" || t.contains("range") { return "text" }
+    if t.contains("int") || t.starts_with("numeric") || t.starts_with("decimal") || t.starts_with("real") || t.starts_with("double") || t.starts_with("float") || t.contains("serial") { "number" } else { "text" }
+}
+
+fn DataSqlColumn.schema(c: DataSqlColumn) -> str {
+    if c.kind.ends_with("[]") { return "{\"type\":\"array\",\"items\":${(DataSqlColumn { name: "", kind: c.kind[0..c.kind.len() - 2].clone() }).schema()}}" }
+    if !c.choices.is_empty() { return "{\"type\":\"string\",\"enum\":${std.json.encode(c.choices)}}" }
+    match c.kind { "number" => "{\"type\":\"number\"}", "flag" => "{\"type\":\"boolean\"}", "moment" => "{\"type\":\"string\",\"format\":\"date-time\"}", "day" => "{\"type\":\"string\",\"format\":\"date\"}", "json" => "{}", _ => "{\"type\":\"string\"}" }
+}
+
+/// The columns by which a table can be read, in this order, and the one that tells its rows apart. Without the second it can't be a source.
+fn DataSqlTable.grows(t: DataSqlTable) -> (str, str) {
+    let id = if t.keys.is_empty() { "" } else { t.keys[0].clone() }
+    let changed = START_CHANGED.split(" ")
+    for want in changed { for c in t.columns { if c.must && c.kind == "moment" && plain_name(c.name) == want { return (c.name.clone(), id) } } }
+    for c in t.columns { if c.name == id && c.kind == "number" && c.fills { return (id.clone(), id) } }
+    ("", id)
+}
+
+/// The part of an address that names the table.
+fn DataSqlTable.path(t: DataSqlTable) -> str { "/${if t.schema.is_empty() || t.schema == "public" { "" } else { "${escaped(t.schema)}/" }}${escaped(t.name)}" }
+
+/// The tables of a database, described.
+fn data_tables_said(root: str, all: Vec<DataSqlTable>, takes: bool) -> str {
+    let out: Vec<DataTable> = []
+    let more: Vec<str> = []
+    let used = Set.new<str>()
+    for t in all {
+        if takes && !t.writes || !takes && !t.reads { continue }
+        let name = oas_name(if t.schema.is_empty() || t.schema == "public" { t.name } else { "${t.schema}.${t.name}" })
+        if !used.insert(name.clone()) { continue }
+        let (by, id) = t.grows()
+        more.push("${std.json.encode(name)}:{\"path\":${std.json.encode(t.path())},\"keys\":${std.json.encode([k.clone() for k in t.keys if !t.columns.any({ c => c.name == k && c.own })])},\"by\":${std.json.encode(by)},\"id\":${std.json.encode(id)}}")
+        // A value in bytes can't be in JSON.
+        out.push(DataTable { path: t.path(), name, about: t.about.clone(), ways: if takes { ["put"] } else { ["get"] }, columns: [DataColumn { name: c.name.clone(), ty: c.schema(), must: c.must && !(takes && (c.fills || c.own)), shown: takes && c.own, about: c.about.clone() } for c in t.columns if !c.kind.starts_with("bytes")] })
+    }
+    data_description(data_called(root), "", "{\"tables\":{${std.text.join(more, ",")}}}", out)
+}
+
+fn data_quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// The table of an address, quoted.
+fn DataUrl.table(u: DataUrl) -> str { std.text.join([data_quoted(n) for n in u.names], ".") }
+
+/// What to read: after the row where the last page ended, or from a value of the column that grows, or everything.
+struct DataAsk { by: str, id: str, since: str = "", after: Vec<std.json.Value> = [] }
+
+fn DataAsk.of(u: DataUrl) -> DataAsk {
+    let a = DataAsk { by: u.said("by"), id: u.said("id"), since: u.said("after") }
+    if (std.json.Value.parse(u.said("cursor")) ?? .Null) is .List { items } { a.after = [x.clone() for x in items.view_of()] }
+    a
+}
+
+/// A page of rows as the answer of a server. `last` is where the next one goes on, if there is more, and `now` what time it is
+/// there, when that's another computer.
+fn data_page(rows: Vec<str>, last: Vec<std.json.Value>, now: str = "") -> str {
+    let next = if rows.len() < DATA_PAGE { "" } else { ",\"next_cursor\":${std.json.encode(list_of([x.clone() for x in last]).encode())}" }
+    "{\"items\":[${std.text.join(rows, ",")}]$next${if now.is_empty() { "" } else { ",\"now\":${std.json.encode(now)}" }}}"
+}
+
+/// What to ask with instead of the mark itself: nothing, which reads everything, on the first look of a day.
+fn data_since(mark: str, last_look: i64, now: i64) -> str { if last_look / DAY_MS != now / DAY_MS { "" } else { mark.clone() } }
+
+/// The later of two marks. The rows come in order, so that of a number it's the last one: a large one isn't taken for a time, as in a list of some app.
+fn data_later(a: str, v: Option<std.json.Value>, now: i64) -> str { if v is .Some(x) && x.is_number() { start_text(.Some(x.clone())) } else { start_later(a, start_text(v), now) } }
+
+/// What a write has to name, checked: the columns to fill, and that by which the row is found.
+fn data_columns(u: DataUrl, v: std.json.Value, has: Vec<str>) -> Result<(Vec<str>, str), str> {
+    if has.is_empty() { return .Err("there's no table ${u.names[u.names.len() - 1]}") }
+    let .Object { keys, .. } = v else { return .Err("a row has to be an object") }
+    let own = [k.clone() for k in keys.view_of()]
+    for k in own { if !has.contains(k) { return .Err("the table has no column $k") } }
+    let by = if u.more.len() == 1 { u.more[0].0.clone() } else { "" }
+    if !own.contains(by) { return .Err("the address doesn't say which column tells the rows apart, or the record has none") }
+    if (v.get(by) ?? .Null).is_null() { return .Err("$by is empty, and it tells the rows apart") }
+    .Ok((own, by))
+}
+
+/// `insert or update` in the words that both databases know.
+fn data_upsert(table: str, own: Vec<str>, by: str, values: str) -> str {
+    let set = ["${data_quoted(k)} = excluded.${data_quoted(k)}" for k in own if k != by || own.len() == 1]
+    "insert into $table (${std.text.join([data_quoted(k) for k in own], ", ")}) $values on conflict (${data_quoted(by)}) do update set ${std.text.join(set, ", ")}"
+}
+
+/// The time 5 minutes before a mark, written as the mark is; anything else as it is.
+fn data_early(mark: str) -> str {
+    let out = start_from(if mark.len() > 10 && mark.byte(10) == ' ' { "${mark[0..10]}T${mark[11..mark.len()]}" } else { mark })
+    if mark.len() > 10 && mark.byte(10) == ' ' && out.len() > 10 { "${out[0..10]} ${out[11..out.len()]}" } else { out }
+}

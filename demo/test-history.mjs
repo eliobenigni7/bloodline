@@ -1,12 +1,13 @@
 // node demo/test-history.mjs : a shop with 3000 old orders and a depot that takes many at once. The first look at the shop's list is cut
 // halfway, by a kill and by a stop, while new orders come in; then the old ones follow, behind the new ones, through kills, a pause, and a
-// depot that refuses some records of a list. It needs FastAPI as the other demos do, uses ports 8015, 8016 and some from 8787 on, and
-// deletes what it makes.
+// depot that refuses some records of a list. It needs Node 22.18 or later and FastAPI, uses ports 8015, 8016 and some from 8787 on, and
+// deletes what it makes. At the end the same with files and with a table of SQLite.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const FILES = {
@@ -364,6 +365,41 @@ try {
   assert.equal((await once('part')).length, some.length + 1 + left.length);
   await stop(p);
   said(`with all that is there wanted from the start, calling it off after ${some.length} leaves the rest out for good, also after a restart, until a part of it is asked for`);
+
+  // Rows of files and of a table that were there before.
+  mkdirSync(join(work, 'in'));
+  const csv = (name, from, n) => writeFileSync(join(work, 'in', name), 'Code;Town\n' + Array.from({ length: n }, (_, i) => `F-${from + i};Rome\n`).join(''));
+  csv('one.csv', 1, 300);
+  csv('two.csv', 301, 100);
+  csv('two again.csv', 301, 100);
+  const table = new DatabaseSync(join(work, 'rows.db'));
+  table.exec('create table sales(code text primary key, town text not null, created_at text not null); begin');
+  for (let i = 1; i <= 1200; i++) table.prepare('insert into sales values (?, ?, ?)').run(`T-${i}`, 'Rome', iso(first + i * 3600000));
+  table.exec('commit');
+  const plainly = (dir, port, app, start) => {
+    mkdirSync(join(work, dir));
+    writeFileSync(join(work, dir, 'contract.json'), JSON.stringify({ format: 1, name: dir, scope: dir, port, from: { app, type: 'Rows' }, to: { app: 'depot', type: 'ParcelIn', method: 'POST', url: DEPOT + '/parcels' }, start: { by: 'poll', every: '1s', ...start },
+      fields: [['code', dir === 'files' ? 'Code' : 'code'], ['town', dir === 'files' ? 'Town' : 'town']].map(([to, from]) => ({ to, status: 'ok', required: true, kind: 'text', from: [from], steps: [] })) }));
+  };
+  await post(DEPOT, { slow: 0 });
+  plainly('files', 8795, `csv:${work}/in/*.csv`, { url: `csv:${work}/in/*.csv?separator=semicolon`, key: 'Code' });
+  plainly('rows', 8796, `sqlite:${work}/rows.db`, { url: `sqlite:${work}/rows.db/sales?by=created_at&id=code`, key: 'code', since: 'after=created_at', pages: 'cursor cursor' });
+  let f = bloodline('files'), t = bloodline('rows');
+  await until('both first looks', () => /files: \d+ records were in /.test(log) && /rows: 1200 records were at sqlite:/.test(log));
+  const inFiles = asks('history', 'files', '--yes'), inRows = asks('history', 'rows', '--since', '2026-01-10', '--until', '2026-01-20', '--yes');
+  assert.match(inFiles.text, /400 records are in \S+\/in\/\*\.csv, and 400 of them would go to depot\./, inFiles.text);
+  assert.match(inRows.text, /1200 records are at sqlite:\S+\/rows\.db\/sales, and 240 of them would go to depot: 960 aren't from that time, going by created_at/, inRows.text);
+  await until('some of both', async () => (await made('files')).length > 20 && (await made('rows')).length > 20);
+  await Promise.all([stop(f), stop(t)]);
+  csv('three.csv', 900, 2);
+  table.prepare('insert into sales values (?, ?, ?)').run('T-new', 'Rome', iso(Date.now()));
+  table.close();
+  f = bloodline('files');
+  t = bloodline('rows');
+  await until('all of them', () => /files: the old records are done: 400 delivered, 0 stopped/.test(log) && /rows: the old records are done: 240 delivered, 0 stopped/.test(log));
+  await until('what is new', async () => (await once('files')).length === 402 && (await once('rows')).length === 241);
+  await Promise.all([stop(f), stop(t)]);
+  said('400 old rows of three files, one of them a copy, and 240 of a table with 1200, with a kill in between: each arrives once, and what is new too');
 
   // The same question in `connect`, with the apps there.
   talk = await connect('again', [['How often', '1s'], ['Should those that are there already go too', 'y'], ['Start it now', 'n']]);

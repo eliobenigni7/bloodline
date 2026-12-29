@@ -1,0 +1,70 @@
+/// The old rows of files. A look for news only opens a file that changed, so what somebody asks for later has to be read apart: here every
+/// file is read from its first line, and nothing is noted about the files themselves.
+namespace bloodline
+
+/// Where the records are, for a person.
+fn history_place(s: Start) -> str { if DataUrl.of(s.url) is .Some(u) && data_is_file(s.url) { "in ${data_shown(u)}" } else { "at ${start_shown(s.url)}" } }
+
+/// When a file last changed, was moved or got its name, in microseconds. One that is copied may keep the time of its original as that of its content.
+fn data_touched(file: str) -> i64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) ?? return std.i64.MAX
+    std.num.max(s.modified.ns, s.changed.ns) / 1000
+}
+
+/// One time through all that the source has, whatever kind it is.
+fn history_round(path: str, dir: str, c: Contract, s: Start, mut look: HistoryLook, mut pass: Pass, stop: std.sync.Atomic<bool>) -> StartRound needs { http.Client, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if !data_is_file(s.url) { return start_round(path, dir, c, s, s.url, "", mut look, mut pass, stop)? }
+    // The look for news keeps which rows were wrong, and finds the new ones: of those nothing is said here.
+    if look.how is .Past { look.strict = true }
+    history_files(path, dir, c, s, mut look, stop)?
+}
+
+fn history_files(path: str, dir: str, c: Contract, s: Start, mut look: HistoryLook, stop: std.sync.Atomic<bool>) -> StartRound needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let out = StartRound { }
+    let u = DataUrl.of(s.url) ?? return out
+    let files = data_paths(u.place) catch { std.sys.IoError { .. } => {
+        out.why = "there's no folder ${std.path.parent(u.place) ?? u.place}"
+        return out
+    } }
+    if !u.place.contains("*") && data_stamp(u.place).is_empty() {
+        out.why = "there's no file ${u.place}"
+        return out
+    }
+    let used = c.used()
+    let sums = Set.new<str>()
+    for file in files {
+        let name = std.path.file_name(file) ?? file
+        let asked = now_ms()
+        // It may be gone by now, and one that is too large was told of already.
+        let raw = std.sys.Fs.read_regular_bounded(file, DATA_LARGEST) catch { std.sys.IoError { .. } => continue }
+        let whole = now_ms() - data_touched(file) / 1000 > DATA_STILL_MS
+        let form = DataForm.of(u)
+        let bytes = data_plain(std.bytes.Bytes.into_vec(move raw), form.encoding)
+        // Of two with the same content only one counts.
+        if !sums.insert(data_sum(bytes)) { continue }
+        let r = DataReader.new(u.kind, form, bytes)
+        if !r.begin().is_empty() || u.kind == "csv" && data_used(c).any({ n => !r.names.contains(n) }) { continue }
+        out.pages += 1
+        let seen = Set.new<str>()
+        let batch: Vec<StartRecord> = []
+        loop {
+            let row = r.next()
+            // Somebody may still be writing the last line.
+            if row is .Some(_) && !whole && r.bytes[r.at - 1] != '\n' { row = .None }
+            if batch.len() == DATA_BATCH || row is .None {
+                if stop.load(.Acquire) || !look.goes_on(path, dir)? {
+                    out.cut = true
+                    return out
+                }
+                out.news += look.page(path, c, s, batch, used, asked)?
+                batch.clear()
+            }
+            let .Some(x) = row else { break }
+            let key = if x.wrong.is_empty() { data_row_key(x.value, s.key, name, x.line) } else { "" }
+            if key.is_empty() || !seen.insert(key.clone()) { continue }
+            out.records += 1
+            batch.push(StartRecord.new(key, x.value, used))
+        }
+    }
+    out
+}
