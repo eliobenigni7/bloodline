@@ -17,7 +17,7 @@ const answers = [
   '',                                                 // the first record that it proposes
   'orderNumber', '=VR2', 'deliveryMethod', 'ECO', 'PRI', '', 'paidAt', 'Europe/Rome', '', '', '', 'AUT', '', 'upper sku', '1', 'subtotalCents - discountCents', '',
   '5', 'deliveryAddress.lastName + deliveryAddress.firstName', '7', 'street + houseNumber', '8', 'addressLine2', '11', 'province', '18', 'unitWeightGrams * quantity', '23', 'deliveryNote',
-  '', '', '', '', '', 'n',                            // that's right, there it answers, no key, no third app, write the lines, don't start it yet
+  '', '', '', 'n', '', '', 'n',                       // that's right, there it answers, no key, nothing comes back, no third app, write the lines, don't start it yet
 ];
 const made = spawnSync(exe, ['connect', 'storefront', 'warehouse', 'integration'], { cwd: work, encoding: 'utf8', input: answers.join('\n') + '\n', env: { SystemRoot: process.env.SystemRoot ?? '' } });
 assert.match(made.stdout, /^Done: every new Order of storefront goes to warehouse/m, made.stdout + made.stderr);
