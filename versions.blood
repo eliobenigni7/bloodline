@@ -146,20 +146,26 @@ fn versions_command(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Puts version `n` in force again, after a yes.
-fn restore_command(dir: str, n: str, sure: bool) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn restore_command(dir: str, n: str, sure: bool, reach: Reach) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let all = versions_in(dir)
     let k = all.find_index({ v => "${v.n}" == n }) ?? {
         note("$dir has no version $n: see bloodline versions $dir")
         return 1
     }
-    version_put(dir, all[k].read()?, VersionAsk { called: "version $n", question: "Put version $n of ${all[k].at} in force again?", sure })?
+    version_put(dir, all[k].read()?, VersionAsk { called: "version $n", question: "Put version $n of ${all[k].at} in force again?", sure, reach })?
 }
 
+/// Where a command comes from: this computer, or elsewhere through the control interface. It has no usual value anywhere, so that whoever
+/// calls something that writes a contract or a key has to say it.
+@derive(Copy, Eq)
+enum Reach { Here, Afar }
+
 /// What to ask before a contract takes the place of another, unless the person is `sure`. `called` is what they call it.
-struct VersionAsk { called: str, question: str, sure: bool }
+struct VersionAsk { called: str, question: str, sure: bool, reach: Reach }
 
 /// Puts the contract in `text` in the place of the one in `dir`, after a yes. `port`, `scope` and `name` stay as they are: the source app
 /// sends to that port under that name, and with another `scope` what is sent again wouldn't be recognised.
+/// Every contract that comes from elsewhere is written here, and nowhere else: `approve` only says yes to rules of the one that is there.
 fn version_put(dir: str, text: str, ask: VersionAsk) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let held = std.sys.Fs.open("$dir/contract.lock", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move held)
@@ -171,7 +177,16 @@ fn version_put(dir: str, text: str, ask: VersionAsk) -> u8 needs { std.sys.Clock
     next = version_with(next, "name", .Str(now.name.clone()))
     next = version_with(next, "scope", .Str(now.scope.clone()))
     next = version_with(next, "port", std.json.Value.from_u64(now.port.to_u64()))
-    let c = std.json.decode<Contract>(next.encode())?
+    // From here on it's this text that counts: what is looked at below is what is written, and what the process reads.
+    let own = paper(next)
+    let c = std.json.decode<Contract>(own)?
+    if ask.reach == .Afar {
+        let far = people_new_file(now, c)
+        if !far.is_empty() {
+            note("${ask.called} can't be used from elsewhere: $far")
+            return 1
+        }
+    }
     let wrong = problems(c)
     let missing = lacks_any(dir, c)
     if !missing.is_empty() { wrong.push(missing) }
@@ -191,7 +206,7 @@ fn version_put(dir: str, text: str, ask: VersionAsk) -> u8 needs { std.sys.Clock
         return 1
     }
     let aside = "$dir/contract.json.new"
-    std.sys.Fs.write_durable(aside, std.bytes.of_str(paper(next)), .Stable)?
+    std.sys.Fs.write_durable(aside, std.bytes.of_str(own), .Stable)?
     std.sys.Fs.rename(aside, "$dir/contract.json")?
     say("Done. A running Bloodline takes it at once, and gives it a number of its own.")?
     if c.start_by() == "app" && c.used() != now.used() || used_back(c) != used_back(now) { say("Its rules use other values of the record: bloodline sender $dir")? }

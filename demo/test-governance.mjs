@@ -177,15 +177,48 @@ try {
   await until('the new contract', () => read(link).fields[0].steps.length === 1);
   assert.equal(as('rob', ['retry', 'link', 'c4']).status, 0);
   await until('c4', () => trial.got.some((p) => p.label === 'good'));
-  // Whoever may change everything still can't have a file of that computer read, or written over, by naming it in a contract.
-  const loot = join(work, 'loot.csv'), sure = readFileSync(join(link, 'contract.json'), 'utf8');
-  writeFileSync(loot, 'label,mail\n');
-  for (const to of [{ app: loot, url: `csv:${loot}` }, { app: join(work, 'x.db'), url: `sqlite:${join(work, 'x.db')}/t?label={label}`, method: 'PUT' }]) {
-    writeFileSync(paper, JSON.stringify({ ...mild, to: { type: 'P', method: 'POST', ...to } }));
+  // Whoever may change everything still can't have a file of that computer read, or written over, by naming it in a contract. Also not in a text
+  // that can't be read by itself, or that reads in two ways: it's looked at as it would be written.
+  const loot = join(work, 'loot.jsonl'), sure = readFileSync(join(link, 'contract.json'), 'utf8'), REFUSED = "can't be used from elsewhere";
+  writeFileSync(loot, '{"label":"x","mail":"y"}\n');
+  const bad = { ...mild, to: { app: loot, type: 'P', method: 'POST', url: `lines:${loot}` } }, plainText = JSON.stringify(bad), plainTo = JSON.stringify(mild.to);
+  const same = () => { assert.equal(readFileSync(join(link, 'contract.json'), 'utf8'), sure); assert.equal(readFileSync(loot, 'utf8'), '{"label":"x","mail":"y"}\n'); };
+  const { name: _name, ...unnamed } = bad;
+  for (const text of [plainText, JSON.stringify({ ...bad, port: 'x' }), JSON.stringify(unnamed), JSON.stringify({ ...bad, scope: 7 }), JSON.stringify({ ...bad, to: { app: join(work, 'x.db'), type: 'P', method: 'PUT', url: `sqlite:${join(work, 'x.db')}/t?label={label}` } })]) {
+    writeFileSync(paper, text);
     const no = as('chi', ['contract', 'link', '--set', paper, '--yes']);
-    assert(no.status === 1 && no.all.includes('a file has to be set on the computer itself'), no.all);
+    assert(no.status === 1 && no.all.includes(REFUSED), no.all);
+    // Nor after the question, which isn't even asked.
+    assert(as('chi', ['contract', 'link', '--set', paper], 'y\n').all.includes(REFUSED));
+    same();
   }
-  assert(readFileSync(join(link, 'contract.json'), 'utf8') === sure && readFileSync(loot, 'utf8') === 'label,mail\n');
+  for (const text of [plainText.replace('"to":{', `"to":${plainTo},"to":{`), plainText.replace(/}$/, `,"to":${plainTo}}`), plainText.replace('"url":"lines:', `"url":"${trial.url}/parcels","url":"lines:`)]) {
+    assert.notEqual(text, plainText);
+    writeFileSync(paper, text);
+    as('chi', ['contract', 'link', '--set', paper, '--yes']);
+    assert(!read(link).to.url.startsWith('lines:') && !readFileSync(join(link, 'contract.json'), 'utf8').includes(loot), 'a doubled key got through');
+    write(link, JSON.parse(sure));
+  }
+  // An earlier version that did, and one that the test has: they end at the same check. Somebody at the computer itself made both.
+  const stamp = 'versions/900-20261229T000000Z.json';
+  writeFileSync(join(link, stamp), plainText);
+  const back = as('chi', ['restore', 'link', '900', '--yes']);
+  assert(back.status === 1 && back.all.includes(REFUSED), back.all);
+  rmSync(join(link, stamp));
+  const liveWas = readFileSync(join(live, 'contract.json'), 'utf8'), map = readFileSync(join(link, 'live.json'), 'utf8');
+  write(link, bad);
+  // Where live is can't be said from elsewhere, whatever comes along.
+  assert(as('chi', ['promote', 'link', '--yes']).all.includes("isn't said yet where live is"));
+  const sent = await fetch(`${AT}/do`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${T.chi}` }, body: JSON.stringify({ args: ['promote', 'link'], given: `${join(work, 'real.jsonl')}\ny\n` }) });
+  assert.equal(sent.status, 400);
+  assert.equal(readFileSync(join(link, 'live.json'), 'utf8'), map);
+  writeFileSync(join(link, 'live.json'), JSON.stringify({ folder: 'live', addresses: [{ here: `lines:${loot}`, live: `lines:${join(work, 'real.jsonl')}` }] }));
+  const up2 = as('chi', ['promote', 'link', '--yes']);
+  assert(up2.status === 1 && up2.all.includes(REFUSED) && readFileSync(join(live, 'contract.json'), 'utf8') === liveWas, up2.all);
+  writeFileSync(join(link, 'live.json'), map);
+  writeFileSync(join(link, 'contract.json'), sure);
+  same();
+  said("no file of the computer is read or written because somebody elsewhere names it, however the contract is written");
   // Stopped, it stays so when the computer starts again, and what is posted meanwhile isn't taken.
   const off = as('rob', ['stop', 'link']);
   assert(off.status === 0 && /stopped by rob/.test(as('lea', ['status']).out), off.all);

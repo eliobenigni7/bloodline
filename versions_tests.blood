@@ -15,18 +15,18 @@ test "each contract that comes into force is kept once, as the file was" {
         assert [v.n for v in all] == [1, 2, 3] && all[0].at == "2001-09-09T01:46:40Z" && all[0].read()?.contains("\"mine\"")
         assert std.sys.Fs.read_text("d/versions/.gitignore")? == "*\n"
         // Nothing in it to be put in force without a yes: nobody answers here.
-        assert versions_command("d") == 0 && versions_command("none") == 1 && restore_command("d", "9", true)? == 1
+        assert versions_command("d") == 0 && versions_command("none") == 1 && restore_command("d", "9", true, .Here)? == 1
         write_contract("d", e)?
         let now = Contract { port: 9999, scope: "kept", at_once: 3, ..e.clone() }
         write_contract("d", now)?
-        assert restore_command("d", "2", true)? == 0
+        assert restore_command("d", "2", true, .Here)? == 0
         assert load("d")? == Contract { at_once: 2, ..now.clone() }
         // A contract that is broken can be put right too.
         std.sys.write_text("d/contract.json", "{")?
-        assert restore_command("d", "1", true)? == 0 && load("d")?.at_once == 8
+        assert restore_command("d", "1", true, .Here)? == 0 && load("d")?.at_once == 8
         // One that can't be used isn't put in force.
         std.sys.write_text("d/versions/4-20011010T000000Z.json", std.sys.Fs.read_text("d/contract.json")?.replace("\"at_once\": 8", "\"at_once\": 99"))?
-        assert restore_command("d", "4", true)? == 1 && load("d")?.at_once == 8
+        assert restore_command("d", "4", true, .Here)? == 1 && load("d")?.at_once == 8
     }
 }
 

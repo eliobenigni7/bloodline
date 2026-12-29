@@ -99,32 +99,57 @@ test "people: a role for the test is none for a live one that runs elsewhere" {
 fn people_filed(url: str, app: str) -> Contract { Contract { name: "l", from: End { app: "shop", type: "O" }, to: End { app: app.clone(), type: "P", method: "POST", url: url.clone() }, fields: [] } }
 
 test "people: nobody gets at a file of the computer by naming it in a contract" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
-        std.sys.Clock.Test.advance(std.time.seconds(1000))
-        std.sys.Fs.make_dir_all("/w/link/live")?
+    provide { std.sys.MemFs } {
+        for d in ["/data", "/etc", "/home/a"] { std.sys.Fs.make_dir_all(d)? }
         let c = people_filed("csv:/data/out.csv?separator=tab", "/data/out.csv")
-        write_contract("/w/link", c)?
-        assert people_named(c) == ["write /data/out.csv"]
-        let put: Vec<str> = ["contract", "/w/link", "--set", "-"]
         // The same file, said in another way.
-        assert people_files("/w/link", put, std.json.encode(people_filed("csv:/data/%6Fut.csv", "csv:/data/out.csv"))).is_empty()
-        for x in ["csv:/etc/passwd", "lines:/data/../etc/x", "sqlite:/home/a/.db/t?k={k}", "csv:/data/out.csv.bak"] { assert people_files("/w/link", put, std.json.encode(people_filed(x, "/data/out.csv"))).contains("on the computer itself") }
-        // By the source, a further destination or a lookup, and not even the same file the other way round.
-        let from = Contract { from: End { app: "/data/out.csv", type: "O" }, start: .Some(Start { by: "poll", url: "csv:/data/out.csv", key: "id" }), ..c.clone() }
-        assert people_files("/w/link", put, std.json.encode(from)).contains("read /data/out.csv")
-        let on = Contract { then: [Then { name: "x", to: people_filed("lines:/b.jsonl", "/b.jsonl").to, fields: [] }], ..c.clone() }
-        assert people_files("/w/link", put, std.json.encode(on)).contains("write /b.jsonl")
-        let far = people_filed("postgres:shop/orders?code={code}", "postgres:shop")
-        assert people_files("/w/link", put, std.json.encode(far)).is_empty()
-        // An earlier version, and what a test has.
-        assert version_kept("/w/link", people_filed("csv:/old.csv", "/old.csv")).0 == 1
-        assert !people_files("/w/link", ["restore", "/w/link", "1"], "").is_empty() && people_files("/w/link", ["restore", "/w/link", "9"], "").is_empty()
-        place_keep("/w/link", Place { folder: "live", addresses: [PlaceWay { here: "csv:/data/out.csv", live: "csv:/real/out.csv" }] })?
-        write_contract("/w/link/live", people_filed("csv:/other.csv", "/other.csv"))?
-        assert people_files("/w/link", ["promote", "/w/link"], "").contains("write /real/out.csv")
-        write_contract("/w/link/live", people_filed("csv:/real/out.csv", "/real/out.csv"))?
-        assert people_files("/w/link", ["promote", "/w/link"], "").is_empty()
-        assert !people_files("/w/link", ["key", "/w/link"], "csv:/etc/passwd\n").is_empty() && people_files("/w/link", ["key", "/w/link"], "pass.db\n").is_empty() && people_files("/w/link", ["key", "/w/link"], "postgres://a:b@h/d\n").is_empty()
+        assert people_new_file(c, people_filed("csv:/data/%6Fut.csv", "csv:/data/out.csv")).is_empty() && people_new_file(c, c).is_empty()
+        for x in ["csv:/etc/passwd", "lines:/data/../etc/x", "sqlite:/home/a/.db/t?k={k}", "csv:/data/out.csv.bak"] { assert !people_new_file(c, people_filed(x, "/data/out.csv")).is_empty() }
+        // By the source, a further destination, a lookup or the way back, and not even the same file the other way round.
+        assert people_new_file(c, Contract { from: End { app: "/data/out.csv", type: "O" }, ..c.clone() }).contains("read /data/out.csv")
+        assert people_new_file(c, Contract { start: .Some(Start { by: "poll", url: "csv:/data/out.csv", key: "id" }), ..c.clone() }).contains("read /data/out.csv")
+        assert people_new_file(c, Contract { then: [Then { name: "x", to: people_filed("lines:/data/b.jsonl", "x").to, fields: [] }], ..c.clone() }).contains("write /data/b.jsonl")
+        assert people_new_file(c, Contract { lookup: [Lookup { name: "x", url: "sqlite:/data/b.db/t" }], ..c.clone() }).contains("read /data/b.db")
+        assert people_new_file(c, Contract { back: .Some(Back { method: "PUT", url: "csv:/data/b.csv", fields: [] }), ..c.clone() }).contains("write /data/b.csv")
+        assert people_new_file(c, people_filed("postgres:shop/orders?code={code}", "postgres:shop")).is_empty()
+        // What can't be followed is refused, the same as before or not, and so is what isn't an address at all.
+        let lost = people_filed("csv:/nowhere/out.csv", "/nowhere/out.csv")
+        assert people_new_file(lost, lost).contains("no telling")
+        for x in ["CSV:/data/out.csv", "csv:", "sqlite:x"] { assert !people_new_file(c, people_filed(x, "/data/out.csv")).is_empty() }
+    }
+}
+
+test "people: what comes from elsewhere is looked at as it's written, by whichever command" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        for d in ["/w/link/live", "/data"] { std.sys.Fs.make_dir_all(d)? }
+        let rule = Rule { to: "v", status: "ok", required: true, kind: "text", from: ["a"] }
+        let c = Contract { scope: "l", port: 8790, fields: [rule], ..people_filed("http://127.0.0.1:1/p", "depot") }
+        let bad = Contract { to: people_filed("lines:/data/victim.jsonl", "/data/victim.jsonl").to, ..c.clone() }
+        write_contract("/w/link", c)?
+        write_contract("/w/link/live", c)?
+        let text = std.json.encode(bad)
+        // Each of these can't be read by itself, or reads differently, and is put right on the way.
+        for x in [text.clone(), text.replace("\"port\":8790", "\"port\":\"x\""), text.replace("\"name\":\"l\",", ""), text.replace("\"scope\":\"l\"", "\"scope\":7"), text.replace("\"to\":{", "\"to\":{\"app\":\"depot\",\"type\":\"P\",\"url\":\"http://127.0.0.1:1/p\"},\"to\":{"), text.replace("\"url\":\"lines:", "\"url\":\"http://127.0.0.1:1/p\",\"url\":\"lines:")] {
+            std.sys.Stdio.Capture.feed_text(x)
+            let done: Option<u8> = try contract_command(["contract", "/w/link", "--set", "-", "--yes"], .Afar)
+            assert !(done is .Some(0)) && load("/w/link")? == c
+        }
+        // An earlier version, and what a test has. On the computer itself both work.
+        assert version_kept("/w/link", bad).0 == 1
+        assert restore_command("/w/link", "1", true, .Afar)? == 1 && load("/w/link")? == c
+        write_contract("/w/link", bad)?
+        assert promote_command(["promote", "/w/link", "--yes"], [], .Afar)? == 1
+        place_keep("/w/link", Place { folder: "live", addresses: [PlaceWay { here: "lines:/data/victim.jsonl", live: "lines:/data/real.jsonl" }] })?
+        assert promote_command(["promote", "/w/link", "--yes"], [], .Afar)? == 1 && load("/w/link/live")? == c
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("what /w/link has can't be used from elsewhere: it would write /data/real.jsonl")
+        assert promote_command(["promote", "/w/link", "--yes"], [], .Here)? == 0
+        write_contract("/w/link", c)?
+        assert restore_command("/w/link", "1", true, .Here)? == 0
+        for x in [("csv:/etc/passwd", 1u8), ("one\nlines:/x", 1), ("pass.db", 0), ("postgres://a:b@h/d", 0)] {
+            std.sys.Stdio.Capture.feed_text("${x.0}\n\n")
+            assert key_command(["key", "/w/link"], .Afar)? == x.1
+        }
     }
 }
 
@@ -133,20 +158,19 @@ test "people: a file is the one that a path leads to, however it's spelled" {
         let t = std.r#test.TempDir.with_prefix("people")?
         defer std.r#test.TempDir.close_quiet(move t)
         let d = std.sys.Fs.resolve(t.path())?
-        for x in ["link", "data", "data/sub", "other"] { std.sys.Fs.make_dir_all("$d/$x")? }
+        for x in ["data", "data/sub", "other"] { std.sys.Fs.make_dir_all("$d/$x")? }
         for x in ["data/a.csv", "other/a.csv"] { std.sys.write_text("$d/$x", "a\n")? }
-        let put: Vec<str> = ["contract", "$d/link", "--set", "-"]
-        write_contract("$d/link", people_filed("csv:$d/data/a.csv", "$d/data/a.csv"))?
-        for x in ["csv:$d/data//a.csv", "csv:$d/data/sub/../a.csv", "csv:$d/data/./a.csv", "lines:$d/data/a.csv"] { assert people_files("$d/link", put, std.json.encode(people_filed(x, "x"))).is_empty() }
-        for x in ["csv:$d/data/../other/a.csv", "csv:$d/data/*.csv", "csv:$d/data/a.csv?new=day", "csv:$d/data/..", "csv:$d/data/b.csv"] { assert !people_files("$d/link", put, std.json.encode(people_filed(x, "x"))).is_empty() }
-        // A link is what it leads to, one that leads nowhere yet too.
+        let c = people_filed("csv:$d/data/a.csv", "$d/data/a.csv")
+        for x in ["csv:$d/data//a.csv", "csv:$d/data/sub/../a.csv", "csv:$d/data/./a.csv", "lines:$d/data/a.csv"] { assert people_new_file(c, people_filed(x, "x")).is_empty() }
+        for x in ["csv:$d/data/../other/a.csv", "csv:$d/data/*.csv", "csv:$d/data/a.csv?new=day", "csv:$d/data/..", "csv:$d/data/b.csv"] { assert !people_new_file(c, people_filed(x, "x")).is_empty() }
+        // A link is what it leads to, and one that leads nowhere yet can't be followed.
         if std.r#test.try_make_file_link("$d/data/same.csv", "$d/data/a.csv")? && std.r#test.try_make_file_link("$d/data/away.csv", "$d/other/a.csv")? && std.r#test.try_make_file_link("$d/data/void.csv", "$d/other/new.csv")? {
-            assert people_files("$d/link", put, std.json.encode(people_filed("csv:$d/data/same.csv", "x"))).is_empty()
-            for x in ["away", "void"] { assert !people_files("$d/link", put, std.json.encode(people_filed("csv:$d/data/$x.csv", "x"))).is_empty() }
+            assert people_new_file(c, people_filed("csv:$d/data/same.csv", "x")).is_empty()
+            for x in ["away", "void"] { assert !people_new_file(c, people_filed("csv:$d/data/$x.csv", "x")).is_empty() }
         }
         // Of a folder only the same files in it, and no wider pattern.
-        write_contract("$d/link", people_filed("csv:$d/data/*.csv", "csv:$d/data/*.csv"))?
-        assert people_files("$d/link", put, std.json.encode(people_filed("csv:$d/data/sub/../*.csv", "x"))).is_empty()
-        for x in ["csv:$d/data/*", "csv:$d/*.csv", "csv:$d/other/*.csv", "csv:$d/data/*.tsv"] { assert !people_files("$d/link", put, std.json.encode(people_filed(x, "x"))).is_empty() }
+        let all = people_filed("csv:$d/data/*.csv", "csv:$d/data/*.csv")
+        assert people_new_file(all, people_filed("csv:$d/data/sub/../*.csv", "x")).is_empty()
+        for x in ["csv:$d/data/*", "csv:$d/*.csv", "csv:$d/other/*.csv", "csv:$d/data/*.tsv"] { assert !people_new_file(all, people_filed(x, "x")).is_empty() }
     }
 }

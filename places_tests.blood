@@ -52,22 +52,22 @@ test "places: from test to live and on, with nothing of the one in the other" {
         keep_secret("/w/link", "t\n")?
         // Nobody answers for the key: nothing is live, and what was said is kept.
         std.sys.Stdio.Capture.feed_text("n\nhttps://depot.example.com\n\n")
-        assert promote_command(["promote", "/w/link"], [8787])? == 1 && !std.sys.Fs.exists("/w/link/live/contract.json")?
+        assert promote_command(["promote", "/w/link"], [8787], .Here)? == 1 && !std.sys.Fs.exists("/w/link/live/contract.json")?
         std.sys.Stdio.Capture.feed_text("s\ny\n")
-        assert promote_command(["promote", "/w/link/"], [8787])? == 0
+        assert promote_command(["promote", "/w/link/"], [8787], .Here)? == 0
         let live = load("/w/link/live")?
         assert live.name == "link-live" && live.scope == "link-live" && live.port == 8788 && live.to.url == "https://depot.example.com/p" && key_in("/w/link/live") == "s" && key_in("/w/link") == "t"
         assert versions_in("/w/link/live").len() == 1 && std.sys.Fs.exists("/w/link/live/send-to-bloodline.ts")?
         // What is said of live there stays there.
         write_contract("/w/link/live", Contract { tell: [Tell { }], port: 9000, ..live.clone() })?
         write_contract("/w/link", Contract { at_once: 2, tell: [Tell { form: "slack" }], ..c.clone() })?
-        assert promote_command(["promote", "/w/link", "--yes"], [])? == 0
+        assert promote_command(["promote", "/w/link", "--yes"], [], .Here)? == 0
         let next = load("/w/link/live")?
         assert next.at_once == 2 && next.port == 9000 && next.tell == [Tell { }] && next.to.url == live.to.url
-        assert promote_command(["promote", "/w/link/live", "--yes"], [])? == 1
+        assert promote_command(["promote", "/w/link/live", "--yes"], [], .Here)? == 1
         // One that can't run doesn't go live.
         write_contract("/w/link", Contract { at_once: 99, ..c.clone() })?
-        assert promote_command(["promote", "/w/link", "--yes"], [])? == 1 && load("/w/link/live")? == next
+        assert promote_command(["promote", "/w/link", "--yes"], [], .Here)? == 1 && load("/w/link/live")? == next
     }
 }
 
@@ -81,15 +81,15 @@ test "places: a further destination has an address and a key of its own in eithe
         keep_secret("/w/link/then/books", "t\n")?
         std.sys.write_text("/w/link/then/books/shapes.txt", "x\n")?
         std.sys.Stdio.Capture.feed_text("n\nhttps://depot.example.com\nhttps://books.example.com\ns\ny\n")
-        assert promote_command(["promote", "/w/link"], [])? == 0
+        assert promote_command(["promote", "/w/link"], [], .Here)? == 0
         let live = load("/w/link/live")?
         assert live.to.url == "https://depot.example.com/p" && live.then[0].to.url == "https://books.example.com/i" && live.then[0].fields == c.then[0].fields
         assert key_in("/w/link/live/then/books") == "s" && key_in("/w/link/then/books") == "t" && std.sys.Fs.exists("/w/link/live/then/books/shapes.txt")? && usable("/w/link/live")? == live
         // Its key is written by its name, and by no other that would lead elsewhere.
         std.sys.Stdio.Capture.feed_text("n\n")
-        let _ = audited(["/w/link"], Actor { name: "anna" }, "key", "--of books") { => key_command(["key", "/w/link", "--of", "books"]) ?? 1 }
+        let _ = audited(["/w/link"], Actor { name: "anna" }, "key", "--of books") { => key_command(["key", "/w/link", "--of", "books"], .Here) ?? 1 }
         assert key_in("/w/link/then/books") == "n" && std.json.decode<AuditLine>(audit_lines("/w/link")[0])?.changes == ["then/books/key: written"]
-        for bad in ["other", "../..", "books/..", ""] { assert key_command(["key", "/w/link", "--of", bad.clone()])? == 1 }
+        for bad in ["other", "../..", "books/..", ""] { assert key_command(["key", "/w/link", "--of", bad.clone()], .Here)? == 1 }
     }
 }
 
@@ -108,7 +108,7 @@ test "places: a file or a table of the test never goes live unsaid" {
         keep_secret("/w/link/then/books", "postgres://t:x@db/books\n")?
         // Enter isn't enough for a file, nor is one in a folder that isn't there.
         std.sys.Stdio.Capture.feed_text("n\n\n/nowhere/shop.db\n/real/shop.db\n/real/in\npostgres://l:y@DB/books\ny\n")
-        assert promote_command(["promote", "/w/link"], [])? == 0
+        assert promote_command(["promote", "/w/link"], [], .Here)? == 0
         let live = load("/w/link/live")?
         assert live.to.app == "/real/shop.db" && live.to.url == "sqlite:/real/shop.db/orders?code={code}" && live.from.app == "csv:/real/in/*.csv" && live.start is .Some(s) && s.url == "csv:/real/in/*.csv?separator=tab"
         assert live.then[0].to == c.then[0].to && key_in("/w/link/live/then/books") == "postgres://l:y@DB/books"

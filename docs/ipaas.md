@@ -77,7 +77,7 @@ End.batch:       Option<Batch>       history     Batch { items, most, wait, resu
 
 **The trail** (governance) is written by looking at the folder before and after a command: `audit_command_run` knows which commands may change something, and `AUDIT_ALWAYS` those that have to be noted though the contract stays the same. A process that finds a contract which no command left behind notes it as changed by hand. Whoever writes a contract outside a command calls `audited`.
 
-**The control interface** (governance) runs the commands themselves, with their output kept. `PEOPLE_MAY` has every command that may be used that way, with the role it needs; `history` is in it already. A command there never prints a key or a value of a record, unless its role is above `look`, and never takes the name of a file on that computer.
+**The control interface** (governance) runs the commands themselves, with their output kept. `PEOPLE_MAY` has every command that may be used that way, with the role it needs; `history` is in it already. A command there never prints a key or a value of a record, unless its role is above `look`, and never takes the name of a file on that computer. A command that writes a contract or a key is told by `Reach` whether it comes from elsewhere. What may be in a contract from there is decided in `version_put`, on the very text that is written, and what can't be told is refused: a check of one reading before another is no check. A field that names a file has to be added to `people_named`.
 
 **One key per delivery.** A link of a chain (`KEY/NAME`), a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
 

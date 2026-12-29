@@ -191,7 +191,7 @@ fn people_typed(question: str) -> str needs { std.sys.Stdio } fails { std.sys.Io
 
 /// `key DIR [--of to|from|back|tell|NAME]`: writes the key for the destination, for the source that is read, or for the source that changes come
 /// back to, or the address that hears of a trouble. A further destination goes by its name in `then`. It's never an argument, which other people on this computer could see.
-fn key_command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn key_command(a: Vec<str>, reach: Reach) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let of = if a.len() == 2 { "to" } else if a.len() == 4 && a[2] == "--of" { a[3].clone() } else { return usage() }
     let dir = a[1].clone()
     let (folder, file) = match of { "to" => (dir.clone(), "key"), "from" => (start_folder(dir), "key"), "back" => (back_dir(dir), "key"), "tell" => (dir.clone(), "tell"), _ => (chain_dir(dir, of), "key") }
@@ -212,6 +212,10 @@ fn key_command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { st
         note(if said.is_empty() { "nothing was given, so nothing was changed" } else { "that is too long for a key" })
         return 1
     }
+    if reach == .Afar && said.split("\n").any({ l => DataUrl.of(l.trim()) is .Some(_) && !data_is_far(l.trim()) }) {
+        note("a key can't be the path of a file")
+        return 1
+    }
     std.sys.Fs.make_dir_all(folder)?
     leave_out(dir, [file.clone(), "tokens*"])?
     keep_secret(folder, "$said\n", file)?
@@ -221,10 +225,10 @@ fn key_command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { st
 const KEY_ASK: str = "The key, which shows as you type. A name and a password, or two secrets, go on a line each"
 
 /// `contract DIR [--set FILE] [--yes]`: shows the contract, or puts another one in its place. `-` is what is piped in.
-fn contract_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn contract_command(a: Vec<str>, reach: Reach) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     if a.len() == 2 { return report(std.text.join([shown(l) for l in std.sys.Fs.read_regular_bounded("${a[1]}/contract.json", MAX_CONTRACT)?.to_str()?.trim().split("\n")], "\n")) }
     if !(a.len() == 4 || a.len() == 5 && a[4] == "--yes") || a[2] != "--set" { return usage() }
-    version_put(a[1], people_file_text(a[3])?, VersionAsk { called: "what you gave", question: "Put this contract in force?", sure: a.len() == 5 })?
+    version_put(a[1], people_file_text(a[3])?, VersionAsk { called: "what you gave", question: "Put this contract in force?", sure: a.len() == 5, reach })?
 }
 
 fn people_file_text(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {

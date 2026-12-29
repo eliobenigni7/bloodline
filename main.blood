@@ -169,14 +169,14 @@ pub fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env
         let a = if args.len() > 1 && args[0] == "--helper" { args.slice(1, args.len()) } else { args.clone() }
         if !a.is_empty() && a[0] == "run" { return people_run(a) }
         let next = ""
-        let code = audit_command_run(Actor { name: audit_who() }, a) { => run_command(a, mut next) }
+        let code = audit_command_run(Actor { name: audit_who() }, a) { => run_command(a, mut next, .Here) }
         if next.is_empty() { code } else { serve(next) }
     }
 }
 
 /// The same, with a network that it may use. `next` is the integration to run when it's done, which is no part of the command: whoever
 /// asked for it is noted before. Nor is `run`, which goes on until somebody stops it.
-fn run_command(a: Vec<str>, mut next: str) -> u8 needs { Abroad, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+fn run_command(a: Vec<str>, mut next: str, reach: Reach) -> u8 needs { Abroad, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
     try {
         if a.len() > 1 && a[0] == "think" {
             provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { think(a.slice(1, a.len())) }
@@ -230,17 +230,17 @@ fn run_command(a: Vec<str>, mut next: str) -> u8 needs { Abroad, std.sys.Clock, 
         } else if a.len() == 2 && a[0] == "versions" {
             versions_command(a[1])
         } else if (a.len() == 3 || a.len() == 4 && a[3] == "--yes") && a[0] == "restore" {
-            restore_command(a[1], a[2], a.len() == 4)?
+            restore_command(a[1], a[2], a.len() == 4, reach)?
         } else if a.len() >= 2 && a[0] == "promote" {
-            promote_command(a, busy_ports())?
+            promote_command(a, busy_ports(), reach)?
         } else if a.len() >= 1 && a[0] == "audit" {
             audit_command(a)
         } else if a.len() >= 1 && a[0] == "people" {
             people_command(a)?
         } else if a.len() >= 2 && a[0] == "key" {
-            key_command(a)?
+            key_command(a, reach)?
         } else if a.len() >= 2 && a[0] == "contract" {
-            contract_command(a)?
+            contract_command(a, reach)?
         } else if a.len() >= 1 && a[0] is "start" | "stop" {
             note("${a[0]} is for one that runs elsewhere, with --at. Here, start it with bloodline run and stop that")
             2

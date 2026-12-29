@@ -164,7 +164,7 @@ fn people_ran(who: str, home: str, args: Vec<str>, given: str) -> PeopleSaid nee
     provide { PeopleEnv(home), std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(given)
         let next = ""
-        let code = audit_command_run(Actor { name: who.clone(), how: "control" }, args) { => run_command(args, mut next) }
+        let code = audit_command_run(Actor { name: who.clone(), how: "control" }, args) { => run_command(args, mut next, .Afar) }
         PeopleSaid { code: code.to_i64(), out: std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes().view_of()), err: std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes().view_of()) }
     }
 }
@@ -214,9 +214,9 @@ fn people_do(p: Person, home: str, ask: PeopleAsk, served: Vec<(str, str)>) -> (
     args[1] = dir.clone()
     // A file is read where the person is, and its text is `given`. A name of one here would let them read this computer's.
     if what == "contract" && args.len() > 2 && !(args.len() > 3 && args[2] == "--set" && args[3] == "-") { return people_no(400, "the text of the contract has to come along") }
+    // Nobody answers questions from elsewhere: only these two take what comes along.
+    if !ask.given.is_empty() && !(what is "key" | "contract") { return people_no(400, "$what takes nothing along") }
     if what == "promote" && !people_reaches(dir, served) { return people_no(403, "live isn't run by this Bloodline, or nobody said yet where it is: promote it on the computer itself") }
-    let far = people_files(dir, args, ask.given)
-    if !far.is_empty() { return people_no(403, far) }
     if what == "status" {
         let out = people_status(args[1], dir).replace(dir, served[k].0)
         // The rest is what the destination or the source said, and that may quote a record.
@@ -239,8 +239,7 @@ fn people_do(p: Person, home: str, ask: PeopleAsk, served: Vec<(str, str)>) -> (
 
 /// The files on this computer that a contract reads or writes, with which of the two it does. One that it reads isn't to be written because
 /// of that, nor the other way round. What counts is where a path leads, however it's spelled.
-fn people_named(c: Contract) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
+fn people_named(c: Contract) -> Vec<PeopleFile> needs { std.sys.Fs } {
     let ends: Vec<(str, str)> = [("read", people_app_file(c.from.app)), ("read", people_url_file(c.from.url))]
     if c.start is .Some(s) { ends.push(("read", people_url_file(s.url))) }
     for l in c.lookup { ends.push(("read", people_url_file(l.url))) }
@@ -251,23 +250,21 @@ fn people_named(c: Contract) -> Vec<str> needs { std.sys.Fs } {
         ends.push(("write", people_url_file(to.url)))
         if to.change is .Some(l) { ends.push(("write", people_url_file(l.url))) }
     }
-    for e in ends {
-        if e.1.is_empty() { continue }
-        let one = "${e.0} ${people_real(e.1)}"
-        if !out.contains(one) { out.push(one) }
-    }
-    out
+    [PeopleFile { how: e.0.clone(), said: e.1.clone(), real: people_real(e.1) } for e in ends if !e.1.is_empty()]
 }
 
-/// Where a path leads, through links and `..`. A pattern such as `*.csv` stays as it is after its folder: a wider one is another. One that can't be
-/// followed is itself, and so is known only when it's spelled the same.
-fn people_real(path: str) -> str needs { std.sys.Fs } {
-    if !path.contains("*") && (std.sys.Fs.exists(path) ?? false) { return std.sys.Fs.resolve(path) ?? path.clone() }
+/// One of them: `how` is `read` or `write`, `said` the path as the contract has it, and `real` where it leads, if that can be told.
+struct PeopleFile { how: str, said: str, real: Option<str> }
+
+/// Where a path leads, through links and `..`. A pattern such as `*.csv` stays as it is after its folder: a wider one is another.
+fn people_real(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.contains("*") && (std.sys.Fs.exists(path) ?? false) { return (try std.sys.Fs.resolve(path)).ok() }
     let name = std.path.file_name(path) ?? ""
     let above = std.path.parent(path) ?? ""
+    if !above.is_empty() && !(std.sys.Fs.exists(above) ?? false) { return .None }
     // `..` isn't a name that could be made there, and a link that leads nowhere yet would be followed when it's written to.
-    if name.is_empty() || name is "." | ".." || (try std.sys.Fs.lstat(path)) is .Ok(_) { return path.clone() }
-    std.path.join(std.sys.Fs.resolve(if above.is_empty() { "." } else { above }) ?? return path.clone(), name)
+    if name.is_empty() || name is "." | ".." || (try std.sys.Fs.lstat(path)) is .Ok(_) { return .None }
+    .Some(std.path.join(std.sys.Fs.resolve(if above.is_empty() { "." } else { above }) ?? return .None, name))
 }
 
 /// The path in `to.app` or `from.app` is as a person writes it, and the one in an address as an address has it.
@@ -278,27 +275,15 @@ fn people_url_file(url: str) -> str { if !is_data(url) || data_is_far(url) { "" 
         if u.said("new").is_empty() { u.place.clone() } else { "${u.place} and those that ${u.said("new")} begins" }
     } else { url.clone() } }
 
-/// Why this command would lead to a file that isn't named yet, or nothing. A role is no account on this computer: with a file of their choice in a
-/// contract somebody could read or write over whatever the account that runs Bloodline can.
-fn people_files(dir: str, args: Vec<str>, given: str) -> str needs { std.sys.Fs } {
-    if args[0] == "key" { return if given.lines().any({ l => DataUrl.of(l.trim()) is .Some(_) && !data_is_far(l.trim()) }) { "a key can't be the path of a file" } else { "" } }
-    let live = dir.clone()
-    let next: Option<Contract> = .None
-    if args[0] == "contract" && args.contains("--set") { next = (try std.json.decode<Contract>(given)).ok() } else if args[0] == "restore" && args.len() > 2 {
-        for v in versions_in(dir) { if "${v.n}" == args[2] { next = (try std.json.decode<Contract>((try v.read()).ok() ?? "")).ok() } }
-    } else if args[0] == "promote" {
-        let here: Option<Contract> = try load(dir)
-        let place: Option<Place> = (try place_of(dir)).ok() ?? .None
-        if here is .Some(c) && place is .Some(p) {
-            live = "$dir/${p.folder}"
-            next = .Some(c.placed(p.addresses).0)
-        }
-    } else { return "" }
-    // One that can't be read is refused by the command itself.
-    let .Some(n) = next else { return "" }
-    let now: Option<Contract> = try load(live)
-    let known: Vec<str> = if now is .Some(c) { people_named(c) } else { [] }
-    for f in people_named(n) { if !known.contains(f) { return "the contract would ${shown(f)}, which the one in force doesn't: a file has to be set on the computer itself" } }
+/// Why `next` can't take the place of `now` when it comes from elsewhere, or nothing: it leads to a file that `now` doesn't. A role is no account on
+/// this computer: with a file of their choice in a contract somebody could read, or write over, whatever the account that runs Bloodline
+/// can. What can't be followed is refused too, also when it was there before.
+fn people_new_file(now: Contract, next: Contract) -> str needs { std.sys.Fs } {
+    let known = people_named(now)
+    for f in people_named(next) {
+        if f.real is .None { return "there's no telling where ${shown(f.said)} leads. A file has to be set on the computer itself" }
+        if !known.any({ k => k.how == f.how && k.real == f.real }) { return "it would ${f.how} ${shown(f.said)}, which the one in force doesn't. A file has to be set on the computer itself" }
+    }
     ""
 }
 
