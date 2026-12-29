@@ -189,15 +189,23 @@ fn people_typed(question: str) -> str needs { std.sys.Stdio } fails { std.sys.Io
     std.text.join(got, "\n")
 }
 
-/// `key DIR [--of to|from|back|tell]`: writes the key for the destination, for the source that is read, or for the source that changes come
-/// back to, or the address that hears of a trouble. It's never an argument, which other people on this computer could see.
+/// `key DIR [--of to|from|back|tell|NAME]`: writes the key for the destination, for the source that is read, or for the source that changes come
+/// back to, or the address that hears of a trouble. A further destination goes by its name in `then`. It's never an argument, which other people on this computer could see.
 fn key_command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let of = if a.len() == 2 { "to" } else if a.len() == 4 && a[2] == "--of" { a[3].clone() } else { return usage() }
     let dir = a[1].clone()
-    let (folder, file) = match of { "to" => (dir.clone(), "key"), "from" => (start_folder(dir), "key"), "back" => (back_dir(dir), "key"), "tell" => (dir.clone(), "tell"), _ => return usage() }
+    let (folder, file) = match of { "to" => (dir.clone(), "key"), "from" => (start_folder(dir), "key"), "back" => (back_dir(dir), "key"), "tell" => (dir.clone(), "tell"), _ => (chain_dir(dir, of), "key") }
     if !std.sys.Fs.exists("$dir/contract.json")? {
         note("there is no contract.json in $dir")
         return 1
+    }
+    if !(of is "to" | "from" | "back" | "tell") {
+        // Only a name that the contract has: it becomes a part of the path.
+        let c: Option<Contract> = try load(dir)
+        if !(all_word_bytes(of) && c is .Some(x) && x.then.any({ t => t.name == of })) {
+            note("$dir has no further destination called ${clean(of, 60)}")
+            return 1
+        }
     }
     let said = people_typed("$KEY_ASK >")?
     if said.is_empty() || said.len() >= MAX_KEY_FILE {

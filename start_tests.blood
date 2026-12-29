@@ -238,7 +238,7 @@ test "without a place to send from, one question has Bloodline read the list tha
 test "messages are asked for by how they're signed" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         start_apps()?
-        typed(["", "", "", "", "webhook", "md5", "stripe", "", "type = sale.paid, sale.changed", "", "n"])
+        typed(["", "", "", "", "", "webhook", "md5", "stripe", "", "type = sale.paid, sale.changed", "", "n"])
         let _ = guided(("/shop", "/depot"), "/link", Options { })?
         let c = load("/link")?
         assert c.start == .Some(Start { by: "webhook", url: "/hooks/shop", items: "data.object", key: "id", since: "created", sign: "stripe", type: "type", types: ["sale.paid", "sale.changed"] })
@@ -276,7 +276,7 @@ test "whoever turns the lines down is asked whether Bloodline should read the li
         start_apps()?
         let placed = "$START_SHOP\n\ndef create_sale(db, code: str) -> Sale:\n    sale = Sale(code=code)\n    db.add(sale)\n    db.commit()\n    db.refresh(sale)\n    return sale\n"
         std.sys.write_text("/shop/main.py", placed)?
-        typed(["", "", "", "", "n", "1h", "", "", "y", "", "n"])
+        typed(["", "", "", "", "", "n", "1h", "", "", "y", "", "n"])
         let _ = guided(("/shop", "/depot"), "/link", Options { })?
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("The code of shop can stay as it is.")

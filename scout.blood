@@ -57,8 +57,8 @@ struct Scouted { from: SeenType, to: SeenType, route: SeenRoute, only: Vec<Test>
 struct Found { from: SeenType = SeenType { }, to: SeenType = SeenType { } }
 
 /// What the AI proposes, as far as the code bears it out. `place` is where the code sets the endpoint up, or empty if it didn't show that.
-/// `only` are its conditions, and `lost` those that the values of the record don't bear out.
-struct Offer { from: str, to: str, way: Way, place: str, why: str, found: Found, only: Vec<Test> = [], lost: Vec<str> = [] }
+/// `only` are its conditions, `lost` those that the values of the record don't bear out, and `onward` the apps that the record goes on to.
+struct Offer { from: str, to: str, way: Way, place: str, why: str, found: Found, only: Vec<Test> = [], lost: Vec<str> = [], onward: Vec<Onward> = [] }
 
 fn listed_types(all: Vec<Candidate>) -> str {
     let out = ""

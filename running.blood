@@ -67,10 +67,10 @@ fn health_of(dir: str, port: u16) -> Health needs { std.sys.Clock, std.sys.Fs } 
         let n = counts_in(db.query("select state, n from tally")?)
         h.pending = n.pending
         h.stopped = n.failed
-        let down = out_of_reach(mut db, now_ms())?
+        let (down, who) = who_is_away(mut db, now_ms())?
         if down > 0 && n.pending > 0 {
             h.able = false
-            h.why.push("the destination hasn't taken anything since ${moment_text(down)}")
+            h.why.push("${if who.is_empty() { "the destination" } else { who }} hasn't taken anything since ${moment_text(down)}")
         }
         let blind = db.query("select since from alarm where kind = 'source' and over = 0")?
         if !blind.is_empty() && is_polled(dir) {

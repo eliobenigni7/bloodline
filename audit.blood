@@ -117,6 +117,7 @@ struct AuditSight { contract: Option<Contract>, keys: Vec<(str, str)> }
 
 fn audit_look(dir: str) -> AuditSight needs { std.sys.Fs } {
     let names: Vec<str> = [k.clone() for k in AUDIT_KEYS]
+    for e in std.sys.Fs.list("$dir/then") ?? [] { names.push("then/${e.name}/key") }
     for e in std.sys.Fs.list(dir) ?? [] { if e.name == "tell" || e.name.starts_with("tell-") { names.push(e.name.clone()) } }
     let keys: Vec<(str, str)> = []
     // The digests are only held against each other here, and never written: a short password could be guessed from its own.

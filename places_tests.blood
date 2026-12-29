@@ -39,7 +39,7 @@ test "places: what test and live share is said" {
         keep_secret("b", "one\n")?
         assert place_shared(("a", c.clone()), ("b", c.clone())).any { w => w.contains("same place") }
         let other = Contract { to: End { url: "https://live.example.com/x", ..c.to.clone() }, ..c.clone() }
-        assert place_shared(("a", c), ("b", other)) == ["! test and live have the same key"]
+        assert place_shared(("a", c), ("b", other)) == ["! test and live have the same key for depot"]
     }
 }
 
@@ -68,5 +68,27 @@ test "places: from test to live and on, with nothing of the one in the other" {
         // One that can't run doesn't go live.
         write_contract("/w/link", Contract { at_once: 99, ..c.clone() })?
         assert promote_command(["promote", "/w/link", "--yes"], [])? == 1 && load("/w/link/live")? == next
+    }
+}
+
+test "places: a further destination has an address and a key of its own in either place" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        std.sys.Fs.make_dir_all("/w/link/then/books")?
+        let c = Contract { to: End { app: "depot", type: "b.py:P", method: "POST", url: "http://127.0.0.1:8001/p" }, start: .None, lookup: [], ..places_contract() }
+        c.then = [Then { name: "books", to: End { app: "books", type: "c.py:I", method: "POST", url: "http://127.0.0.1:8002/i", auth: "X-Key: {key}" }, fields: [Rule { to: "v", status: "ok", required: true, kind: "text", from: ["a"] }] }]
+        write_contract("/w/link", c)?
+        keep_secret("/w/link/then/books", "t\n")?
+        std.sys.write_text("/w/link/then/books/shapes.txt", "x\n")?
+        std.sys.Stdio.Capture.feed_text("n\nhttps://depot.example.com\nhttps://books.example.com\ns\ny\n")
+        assert promote_command(["promote", "/w/link"], [])? == 0
+        let live = load("/w/link/live")?
+        assert live.to.url == "https://depot.example.com/p" && live.then[0].to.url == "https://books.example.com/i" && live.then[0].fields == c.then[0].fields
+        assert key_in("/w/link/live/then/books") == "s" && key_in("/w/link/then/books") == "t" && std.sys.Fs.exists("/w/link/live/then/books/shapes.txt")? && usable("/w/link/live")? == live
+        // Its key is written by its name, and by no other that would lead elsewhere.
+        std.sys.Stdio.Capture.feed_text("n\n")
+        let _ = audited(["/w/link"], Actor { name: "anna" }, "key", "--of books") { => key_command(["key", "/w/link", "--of", "books"]) ?? 1 }
+        assert key_in("/w/link/then/books") == "n" && std.json.decode<AuditLine>(audit_lines("/w/link")[0])?.changes == ["then/books/key: written"]
+        for bad in ["other", "../..", "books/..", ""] { assert key_command(["key", "/w/link", "--of", bad.clone()])? == 1 }
     }
 }

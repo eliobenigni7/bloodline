@@ -79,12 +79,13 @@ fn version_changes(a: Contract, b: Contract) -> Vec<str> {
     let ba = if a.back is .Some(x) { x.fields.clone() } else { [] }
     let bb = if b.back is .Some(x) { x.fields.clone() } else { [] }
     version_rules(ba, bb, " on the way back", mut out)
+    chain_changes(a, b, mut out)
     out
 }
 
 /// Whatever isn't a rule, by the name that it has in the file: so this also tells of settings that come later.
 fn version_values(a: std.json.Value, b: std.json.Value, path: str, mut out: Vec<str>) {
-    if a == b || path is "fields" | "to.change.fields" | "back.fields" { return }
+    if a == b || path is "fields" | "then" | "back.fields" || path.ends_with(".change.fields") { return }
     if a is .Object { keys: ka, .. } && b is .Object { keys: kb, .. } {
         let names: Vec<str> = [k.clone() for k in ka.view_of()]
         for k in kb.view_of() { if !names.contains(k) { names.push(k.clone()) } }
@@ -172,7 +173,7 @@ fn version_put(dir: str, text: str, ask: VersionAsk) -> u8 needs { std.sys.Clock
     next = version_with(next, "port", std.json.Value.from_u64(now.port.to_u64()))
     let c = std.json.decode<Contract>(next.encode())?
     let wrong = problems(c)
-    let missing = lacks(dir, c)
+    let missing = lacks_any(dir, c)
     if !missing.is_empty() { wrong.push(missing) }
     let wanting = start_lacks(dir, c)
     if !wanting.is_empty() { wrong.push(wanting) }

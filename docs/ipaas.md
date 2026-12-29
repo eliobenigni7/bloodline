@@ -21,7 +21,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Conditions, looking values up, one record into many, richer steps | works | logic |
 | Services without code at hand, from their OpenAPI description, as destinations and as sources; OAuth 2, signed requests, more headers, forms, rate limits | works | services |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | works | operations |
-| Chains over more than two apps | being built | chains |
+| Chains over more than two apps | works | chains |
 | Files (CSV, JSON lines), SQL databases, mail | being built | data |
 | The records that were there before, and lists in bulk | being built | history |
 | People, roles, an audit trail, test and live environments | works | governance |
@@ -65,10 +65,12 @@ It can't go round: a request of Bloodline carries `Bloodline-Echo`, the name of 
 Each part settles its fields and writes them here; these names are the start.
 
 ```
-Contract.then:   Vec<Then>           chains      Then { name, to: End, only, fields }     further destinations in order; rules read earlier answers as `@to.path` and `@name.path`
+Contract.then:   Vec<Then>           chains      Then { name, to: End, only: Vec<Test>, fields: Vec<Rule> }     further destinations in order; rules read earlier answers as `@to.path` and `@name.path`
 End.kind:        str                 data        "" for an app or a service, or csv, lines, postgres, sqlite, mail
 End.batch:       Option<Batch>       history     Batch { items, most, wait, results }     many records in one request
 ```
+
+**Chains.** In the code each link is a contract of its own, as if it were the only destination (`Contract.link`), so what works on a contract works on it: rules, problems, sign-in, `attempt`. The first is link 0, called `to`. Its folder is the integration's, that of the others `then/NAME`, laid out the same: `key`, `tokens`, `shapes.txt`, `to/` with the copy of a description. Whoever looks at `c.to` has to ask whether the others matter too: `for i in 1..=c.then.len()`. What arrived is in the table `chain` of `events.db`, one row for each event and link, with only those values of the answer that later rules use (`Contract.link_wanted`). An event is settled once, after its last link. In the run log a link is an `item` that begins with `@`, and its outages are alarms of their own, `down @NAME`: see `CHAIN_ALARMS`. The rest that a link asks for is in `Desk.rests`. `then` doesn't go with `each`.
 
 **Environments** (governance) aren't in the contract. A place is an ordinary integration folder inside the other, `live/` or `test/`, so whatever works on an integration works on it. `live.json`, beside the contract that is worked on, says which address there stands for which one here, and `promote` makes the live contract from that. Whoever adds an address to the contract adds it to `Contract.placed`, or it goes live as it is. The port, the name, the keys and who is told belong to each place.
 
@@ -76,7 +78,7 @@ End.batch:       Option<Batch>       history     Batch { items, most, wait, resu
 
 **The control interface** (governance) runs the commands themselves, with their output kept. `PEOPLE_MAY` has every command that may be used that way, with the role it needs; `history` is in it already. A command there never prints a key or a value of a record, unless its role is above `look`, and never takes the name of a file on that computer.
 
-**One key per delivery.** A link of a chain, a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
+**One key per delivery.** A link of a chain (`KEY/NAME`), a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
 
 ## Who touches what
 
