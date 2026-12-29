@@ -9,7 +9,7 @@ namespace bloodline
 /// What the conditions left out at the first look at a list is in `events` without a body and without a try. Nothing happened to it, so it
 /// isn't here, and `alarm` doesn't have it as the last that `came` either.
 /// Where every item of a list is a record, `item` says which one a row is about; the row of the event itself then has no number as `try`,
-/// since the tries were those of its items.
+/// since the tries were those of its items. Where a record has several destinations, `item` is `@` and the one that a row is about.
 const RUNLOG_TABLES: str = """
 begin immediate;
 create table if not exists runlog(id integer primary key, at integer not null, key text not null, what text not null, try integer not null default 0, status integer not null default 0, took integer not null default 0, version integer not null default 0, why text not null default '', item text not null default '');
@@ -46,11 +46,11 @@ const RUNLOG_SHOWN: u64 = 50
 const RUNLOG_PAGE: u64 = 200
 
 /// What `settle` can't know about a try: why it failed in words that are safe to keep, how long it took and which version of the contract
-/// it went with. `asked` holds when the destination got a request, and `busy` when that said that there were too many. An event is the `whole` of its `items` when each of them is a record.
-struct RunlogTry { why: str = "", took_ms: i64 = 0, version: i64 = 0, asked: bool = true, whole: bool = false, items: Vec<RunlogItem> = [], busy: bool = false }
+/// it went with. `asked` holds when the destination got a request, and `busy` when that said that there were too many. An event is the `whole` of its `items` when each of them is a record, and `linked` when they are the links of a chain.
+struct RunlogTry { why: str = "", took_ms: i64 = 0, version: i64 = 0, asked: bool = true, whole: bool = false, items: Vec<RunlogItem> = [], busy: bool = false, linked: bool = false }
 
-/// The same for one item of an event.
-struct RunlogItem { item: str, next: Next, try: i64, status: u16, took_ms: i64, asked: bool, why: str, busy: bool = false }
+/// The same for one item of an event. A `quiet` one says nothing of whether the destination can be reached.
+struct RunlogItem { item: str, next: Next, try: i64, status: u16, took_ms: i64, asked: bool, why: str, busy: bool = false, quiet: bool = false }
 
 fn runlog_since(began: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - began) / 1000000).to_i64() }
 
@@ -87,7 +87,7 @@ fn runlog_in_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b is '_' | '-' 
 /// Notes a try, in the write that `settle` has begun, and whether the destination can be reached, for the alerts and for `health`.
 fn runlog_tried(mut db: bsqlite.Database, key: str, next: Next, tries: i64, got: Reached, run: RunlogTry, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     for i in run.items { runlog_item(mut db, key, i, run.version, now)? }
-    runlog_item(mut db, key, RunlogItem { item: "", next, try: if run.whole || next is .Left { 0 } else { tries }, status: got.status, took_ms: std.num.max(run.took_ms, 0), asked: run.asked, why: run.why.clone(), busy: run.busy }, run.version, now)?
+    runlog_item(mut db, key, RunlogItem { item: "", next, try: if run.whole || next is .Left { 0 } else { tries }, status: got.status, took_ms: std.num.max(run.took_ms, 0), asked: run.asked, why: run.why.clone(), busy: run.busy, quiet: run.linked }, run.version, now)?
 }
 
 fn runlog_item(mut db: bsqlite.Database, key: str, i: RunlogItem, version: i64, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -101,12 +101,13 @@ fn runlog_item(mut db: bsqlite.Database, key: str, i: RunlogItem, version: i64, 
     let _ = db.exec_params("insert into runlog(at, key, what, try, status, took, version, why, item) values (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
         bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(what), bsqlite.OwnedVal.Int(i.try), bsqlite.OwnedVal.Int(i.status.to_i64())
         bsqlite.OwnedVal.Int(i.took_ms), bsqlite.OwnedVal.Int(version), bsqlite.OwnedVal.text(i.why), bsqlite.OwnedVal.text(i.item)])?
+    if i.quiet { return }
     if next is .Again { .. } {
         // An outage begins with the first try that gets nowhere after one that got through. Being asked to wait is noted apart: see `out_of_reach`.
-        let _ = db.exec("insert into alarm(kind, since) values ('${if i.busy { "busy" } else { "down" }}', $now) on conflict(kind) do update set since = case when over = 1 then excluded.since else since end, over = 0")?
+        let _ = db.exec_params("insert into alarm(kind, since) values (?, $now) on conflict(kind) do update set since = case when over = 1 then excluded.since else since end, over = 0", [bsqlite.OwnedVal.text(chain_alarm(if i.busy { "busy" } else { "down" }, i.item))])?
     } else if i.asked && i.status != 0 && after(i.status, 1) is .Sent | .Failed {
         // It answered, if only to say no.
-        let _ = db.exec("update alarm set over = 1 where kind in ('down', 'busy') and over = 0")?
+        let _ = db.exec_params("update alarm set over = 1 where kind in (?, ?) and over = 0", [bsqlite.OwnedVal.text(chain_alarm("down", i.item)), bsqlite.OwnedVal.text(chain_alarm("busy", i.item))])?
     }
 }
 
@@ -114,8 +115,12 @@ fn runlog_item(mut db: bsqlite.Database, key: str, i: RunlogItem, version: i64, 
 const BUSY_MS: i64 = 600000
 
 /// Since when the destination takes nothing, or 0 while it does. One that only asks to wait is well, unless that goes on and on.
-fn out_of_reach(mut db: bsqlite.Database, now: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    number_at(db.query("select since from alarm where over = 0 and (kind = 'down' or kind = 'busy' and since <= ${now - BUSY_MS}) order by since limit 1")?, 0, 0)
+fn out_of_reach(mut db: bsqlite.Database, now: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } { who_is_away(mut db, now)?.0 }
+
+/// The same with the name of the destination, where there are several.
+fn who_is_away(mut db: bsqlite.Database, now: i64) -> (i64, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query("select since, kind from alarm where over = 0 and $CHAIN_ALARMS and (kind like 'down%' or since <= ${now - BUSY_MS}) order by since limit 1")?
+    (number_at(r, 0, 0), chain_who(text_at(r, 0, 1)))
 }
 
 /// Notes something that a person or another event did to this one.
@@ -318,7 +323,7 @@ priv fn runlog_print(rows: bsqlite.RowSet, json: bool, named: bool, way: str) ->
             continue
         }
         let said = match r.what { "sent" => "delivered", "waits" => "no clear answer, it goes again", "back" => "back in the queue", "left" => "left out", "replaced" => "a later version of the record arrived, so this one won't go", w => w }
-        out.push(shown("${r.at}  ${if way == "back" { "back  " } else { "" }}${if same && !named { "" } else { "${r.key}  " }}${if r.item.is_empty() { "" } else { "item ${r.item}: " }}$said${if r.try == 0 { "" } else { ", try ${r.try}, ${span_text(r.took_ms)}" }}${if r.version == 0 { "" } else { ", version ${r.version}" }}${if r.why.is_empty() { "" } else { ": ${r.why}" }}"))
+        out.push(shown("${r.at}  ${if way == "back" { "back  " } else { "" }}${if same && !named { "" } else { "${r.key}  " }}${if r.item.is_empty() { "" } else if r.item.starts_with("@") { "${r.item[1..r.item.len()]}: " } else { "item ${r.item}: " }}$said${if r.try == 0 { "" } else { ", try ${r.try}, ${span_text(r.took_ms)}" }}${if r.version == 0 { "" } else { ", version ${r.version}" }}${if r.why.is_empty() { "" } else { ": ${r.why}" }}"))
     }
     if out.is_empty() { 0 } else { report(std.text.join(out, "\n")) }
 }

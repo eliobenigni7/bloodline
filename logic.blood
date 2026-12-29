@@ -156,6 +156,7 @@ fn Contract.readers(c: Contract) -> Vec<Rule> {
         if t.is is "has_value" | "is_empty" && is_list(t.value) { r.steps.push(Step { op: "count" }) }
         out.push(r)
     }
+    for t in c.then { for o in t.only { out.push(reads("${t.name}: a condition", o.value, "ok")) } }
     for l in c.lookup { for h in holes(l.url) { out.push(reads("the lookup ${l.name}", h, "ok")) } }
     if !c.each.is_empty() {
         out.push(Rule { steps: [Step { op: "count" }], ..reads("each", c.each, "ok") })

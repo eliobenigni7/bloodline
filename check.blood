@@ -232,6 +232,33 @@ fn write_shapes(dir: str, from: Vec<Leaf>, to: Vec<Leaf>, change: Vec<Leaf> = []
     std.sys.write_text("$dir/$SHAPES", "${std.text.join(lines, "\n")}\n")?
 }
 
+/// What the app at `root` takes in now, against the contract. `text` has the shapes of last time. `None` when a type is gone, which is said.
+fn end_look(dir: str, c: Contract, root: str, text: str) -> Option<EndLook> needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let app = if is_service(root) { read_any(root)? } else { read_end(dir, root, true)? }
+    let s = goal_of(app, root, c.to.type)
+    if s.leaves.is_empty() {
+        let _ = not_found(s)
+        return .None
+    }
+    let f = check_to(c, read_shapes(text, "to"), s.leaves)
+    if is_service(root) { f.add(check_service(c, read_copy(dir, root, true) ?? App.new(), app)) }
+    if !c.to.mutation.is_empty() {
+        let now = mutation_text(app, c.to.type, outcomes(c.to.mutation).0)
+        if !now.is_empty() && now != c.to.mutation { f.unsure.push("to.mutation isn't what the schema asks for any more, which would be: $now") }
+    }
+    let change: Vec<Leaf> = []
+    if c.to.change is .Some(l) && !l.type.is_empty() {
+        let its = goal_of(app, root, l.type)
+        if its.leaves.is_empty() {
+            let _ = not_found(its)
+            return .None
+        }
+        f.add(check_to(c.for_change(""), read_shapes(text, "change"), its.leaves).about("change"))
+        change = its.leaves.clone()
+    }
+    .Some(EndLook { found: move f, app: move app, to: s.leaves.clone(), change })
+}
+
 /// Naming one app checks that end only: whoever changes one app rarely has the other at hand.
 fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let c = load(dir)?
@@ -248,6 +275,7 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
     let way_back = c.returning()
     let f = Finding {}
     let both = from.is_empty() && to.is_empty()
+    let link = c.link_at(to)
     if both || !from.is_empty() {
         let root = if from.is_empty() { c.from.app } else { from }
         let app = if is_service(root) { read_any(root)? } else { read_end(dir, root, false)? }
@@ -255,6 +283,7 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
         if s.leaves.is_empty() { return not_found(s) }
         f.add(check_from(c, was_from, s.leaves))
         f.add(check_only(c, s.leaves))
+        for i in 1..=c.then.len() { f.add(check_only(c.link(i), s.leaves).about("${c.link_said(i)}:")) }
         if c.start_by() == "app" {
             f.add(check_senders(dir, SENDERS, c, dir))
             f.add(check_senders(root, app.files, c, dir))
@@ -268,25 +297,13 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
             now_back = its.leaves.clone()
         }
     }
-    if both || !to.is_empty() {
+    if both || !to.is_empty() && link == 0 {
         let root = if to.is_empty() { c.to.app } else { to }
-        let app = if is_service(root) { read_any(root)? } else { read_end(dir, root, true)? }
-        let s = goal_of(app, root, c.to.type)
-        if s.leaves.is_empty() { return not_found(s) }
-        f.add(check_to(c, was_to, s.leaves))
-        if is_service(root) { f.add(check_service(c, read_copy(dir, root, true) ?? App.new(), app)) }
-        if !c.to.mutation.is_empty() {
-            let now = mutation_text(app, c.to.type, outcomes(c.to.mutation).0)
-            if !now.is_empty() && now != c.to.mutation { f.unsure.push("to.mutation isn't what the schema asks for any more, which would be: $now") }
-        }
-        now_to = s.leaves.clone()
-        now_change = []
-        if c.to.change is .Some(l) && !l.type.is_empty() {
-            let its = goal_of(app, root, l.type)
-            if its.leaves.is_empty() { return not_found(its) }
-            f.add(check_to(c.for_change(""), was_change, its.leaves).about("change"))
-            now_change = its.leaves.clone()
-        }
+        let e = end_look(dir, c, root, text)? ?? return 1
+        let EndLook { found, app, to: takes_now, change } = move e
+        now_to = takes_now
+        now_change = change
+        f.add(move found)
         if way_back is .Some(r) {
             let its = side_of(app, root, r.from.type)
             if its.leaves.is_empty() { return not_found(its) }
@@ -296,6 +313,7 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
             now_news = its.leaves.clone()
         }
     }
+    for i in 1..=c.then.len() { if both || link == i { f.add(chain_look(dir, c, i, if link == i { to } else { c.then[i - 1].to.app }, false)? ?? return 1) } }
     for b in f.breaks { say("! $b")? }
     for u in f.unsure { say("? $u")? }
     for n in f.news { say("+ $n")? }
@@ -309,8 +327,9 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
         return 1
     }
     if is_service(c.from.app) && (both || !from.is_empty()) { keep_copy(copy_folder(dir, false), c.from.app, description_now(if from.is_empty() { c.from.app } else { from })?)? }
-    if is_service(c.to.app) && (both || !to.is_empty()) { keep_copy(copy_folder(dir, true), c.to.app, description_now(if to.is_empty() { c.to.app } else { to })?)? }
+    if is_service(c.to.app) && (both || !to.is_empty() && link == 0) { keep_copy(copy_folder(dir, true), c.to.app, description_now(if to.is_empty() { c.to.app } else { to })?)? }
     write_shapes(dir, now_from, now_to, now_change, now_news, now_back)?
+    for i in 1..=c.then.len() { if both || link == i { let _ = chain_look(dir, c, i, if link == i { to } else { c.then[i - 1].to.app }, true)? } }
     say("accepted: wrote $dir/$SHAPES")?
     0
 }

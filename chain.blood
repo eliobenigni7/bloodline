@@ -1,0 +1,478 @@
+/// Chains: one record through more than two apps, as a paid order that makes a shipment in the warehouse and then an invoice that carries
+/// the shipment's number. `to` is the first destination and `then` has the others, in order. Each is a link with rules, conditions, a key and an
+/// `Idempotency-Key` of its own, and may read what the earlier ones answered as `@to.path` and `@name.path`.
+/// What arrived is noted link by link, at once, so that after a crash or an outage it goes on from the link that is missing. Nothing after a link that is
+/// refused goes, and nothing before it is undone: the event stops, and says at which link.
+/// A later version of the record waits while an earlier one is on its way. If that one stopped, the later version takes over: it changes what is there
+/// and makes what is missing, and the stopped one is replaced.
+namespace bloodline
+
+/// What came of each link for each event. `state` is `sent`, `left` (its conditions left it out), `unsure` (given up without a clear answer, so it may be
+/// there), `before` (the link was added after the record had been delivered) or `again` (arrived, and a person wants it sent once more). `print` is the digest of what it was
+/// sent, `made` the id that it gave, and `kept` those values of its answer that later links use. They are personal data, and are forgotten when bodies are;
+/// `names` are only the names in an answer that lacked one of them.
+const CHAIN_TABLES: str = """
+create table if not exists chain(id integer primary key, event text not null, link text not null, record text not null, state text not null, at integer not null, made text not null default '', print text not null default '', kept text not null default '', names text not null default '', unique(event, link));
+create index if not exists chain_record on chain(record);
+create index if not exists chain_kept on chain(at) where kept <> '';
+"""
+
+/// How many destinations may come after the first.
+const CHAIN_MOST: u64 = 8
+
+/// What the rules call the first destination.
+const CHAIN_FIRST: str = "to"
+
+/// Stands in for an answer that was forgotten.
+const CHAIN_GONE: str = "gone"
+
+/// Where a link keeps what is only its own: its key, its tokens, and what its app looked like. That of the first destination is the integration's.
+fn chain_dir(dir: str, link: str) -> str { if link.is_empty() || link == CHAIN_FIRST { dir.clone() } else { "$dir/then/$link" } }
+
+fn Contract.link_name(c: Contract, i: u64) -> str { if i == 0 { CHAIN_FIRST.clone() } else { c.then[i - 1].name.clone() } }
+
+/// What people call it: the first destination has the name of its app.
+fn Contract.link_said(c: Contract, i: u64) -> str {
+    if i > 0 { return c.then[i - 1].name.clone() }
+    let name = short_name(c.to.app)
+    if c.then.any({ t => t.name == name }) { CHAIN_FIRST.clone() } else { name }
+}
+
+/// The contract as link `i` has it, as if it were the only destination.
+fn Contract.link(c: Contract, i: u64) -> Contract {
+    if i == 0 { return Contract { then: [], ..c.clone() } }
+    let t = c.then[i - 1]
+    Contract { to: t.to.clone(), only: [o.clone() for o in t.only], fields: [r.clone() for r in t.fields], then: [], back: .None, start: .None, tell: [], each: "", each_key: "", ..c.clone() }
+}
+
+/// What else reads the source's record: the rules of the further destinations, without what they take from answers.
+fn Contract.chain_rules(c: Contract) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for i in 1..=c.then.len() { for r in c.link(i).every() { out.push(Rule { to: "${c.link_name(i)}: ${r.to}", from: [p.clone() for p in r.from if looked_up(p) is .None], ..r.clone() }) } }
+    out
+}
+
+/// Whether two ends are the same app.
+fn same_app(a: str, b: str) -> bool {
+    let x = a.replace("\\", "/")
+    let y = b.replace("\\", "/")
+    (std.text.strip_suffix(x, "/") ?? x) == (std.text.strip_suffix(y, "/") ?? y)
+}
+
+/// The paths that link `i` reads besides those of the record.
+fn Contract.link_reads(c: Contract, i: u64) -> Vec<(str, str)> {
+    let own = c.link(i)
+    let out: Vec<(str, str)> = []
+    for r in own.every() {
+        if !(r.status is "ok" | "confirm") { continue }
+        let all = r.sources()
+        all.append_move(r.also())
+        for p in all { if looked_up(p) is .Some(_) { out.push((r.to.clone(), p.clone())) } }
+    }
+    for t in own.only { if looked_up(t.value) is .Some(_) { out.push(("a condition", t.value.clone())) } }
+    out
+}
+
+fn chain_problems(c: Contract) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.then.is_empty() { return out }
+    if !c.each.is_empty() { return ["then doesn't work with each: every item gets an answer of its own there, so there's none to go on with for the whole record. Take each out, or connect the further apps in an integration of their own"] }
+    if c.then.len() > CHAIN_MOST { out.push("then can have $CHAIN_MOST destinations at most") }
+    for i in 0..c.then.len() {
+        let t = c.then[i].clone()
+        let low = std.text.lower(t.name)
+        if t.name.is_empty() || !all_word_bytes(t.name) || low is "to" | "id" | "key" { out.push("a further destination's name needs letters, digits or _ only, and can't be to, id or key: \"${clean(t.name, 60)}\"") }
+        // A file system may not tell them apart either.
+        for k in 0..i { if std.text.lower(c.then[k].name) == low { out.push("two further destinations are called ${t.name}") } }
+        if c.lookup.any({ l => l.name == t.name }) { out.push("a lookup and a further destination are both called ${t.name}") }
+        if c.start_by() != "app" && same_app(t.to.app, c.from.app) { out.push("${t.name} is the app that the records come from, and Bloodline reads them there without a line in its code, so nothing would tell that a change is its own: it would come back as news. Take ${t.name} out of then, or let a line in the code of ${short_name(c.from.app)} send the records") }
+        // Alone, with nothing of what all links share: that is looked at once.
+        let own = Contract { at_once: 1, keep_days: 0, log_days: 0, scope: "", port: 1, lookup: [], ..c.link(i + 1) }
+        for p in problems(own) { if !p.contains("there is no lookup called") { out.push("${t.name}: $p") } }
+        for r in c.link_reads(i + 1) {
+            let n = looked_up(r.1) ?? ""
+            if !is_sound(r.1) || c.lookup.any({ l => l.name == n }) { continue }
+            let from: Option<End> = if n == CHAIN_FIRST { .Some(c.to.clone()) } else if c.then.slice(0, i).find_index({ x => x.name == n }) is .Some(k) { .Some(c.then[k].to.clone()) } else { .None }
+            match from {
+                .None => out.push(if c.then.any({ x => x.name == n }) { "${t.name}: ${r.0} reads ${r.1}, but only what an earlier destination answered can be read there: put $n before ${t.name}" } else { "${t.name}: ${r.0} reads ${r.1}, and there is no earlier destination and no lookup called $n" })
+                .Some(e) => if !e.mutation.is_empty() { out.push("${t.name}: ${r.0} reads ${r.1}, but the answer of a GraphQL mutation only says whether the record was made: look the value up instead") }
+            }
+        }
+    }
+    out
+}
+
+/// What a person still has to write down for the further destinations, or nothing.
+fn chain_lacks(dir: str, c: Contract) -> str needs { std.sys.Fs } {
+    for i in 1..=c.then.len() {
+        let missing = lacks(chain_dir(dir, c.link_name(i)), c.link(i))
+        if !missing.is_empty() { return missing }
+    }
+    ""
+}
+
+/// The sender that must not take what link `i` changes for news: that of the source when the chain ends where it began, or that of the way back.
+fn Contract.link_echo(c: Contract, i: u64) -> str {
+    let to = if i == 0 { c.to.app } else { c.then[i - 1].to.app }
+    if i > 0 && same_app(to, c.from.app) { slug(c.name) } else if c.back is .Some(_) && same_app(to, c.to.app) { slug("${c.name}$BACK") } else { "" }
+}
+
+// What an answer is kept for.
+
+/// The part of link `i`'s answer that later links use, in the form of `Contract.used`, or nothing when they use none.
+fn Contract.link_wanted(c: Contract, i: u64) -> Option<std.json.Value> {
+    let name = c.link_name(i)
+    let wants: Vec<Want> = []
+    for k in i + 1..=c.then.len() {
+        for r in c.link_reads(k) {
+            if looked_up(r.1) != .Some(name.clone()) { continue }
+            let rest = r.1[name.len() + 1..r.1.len()].clone()
+            wants.push(Want { stops: if rest.is_empty() { [] } else { stops(std.text.strip_prefix(rest, ".") ?? rest) }, whole: true })
+        }
+    }
+    if wants.is_empty() { .None } else { .Some(form(wants, 0)) }
+}
+
+fn chain_part(v: std.json.Value, shape: std.json.Value) -> std.json.Value {
+    match shape {
+        .List { items } => if v is .List { items: all } { list_of([chain_part(x, items[0]) for x in all.view_of()]) } else { .Null }
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let held: Vec<std.json.Value> = []
+            for i in 0..keys.len() { if v.get_view(keys[i]) is .Some(x) { if !(x is .Null) {
+                names.push(keys[i].clone())
+                held.push(chain_part(x, values[i]))
+            } } }
+            .Object { keys: move names.items, values: move held.items }
+        }
+        _ => v.clone()
+    }
+}
+
+/// Whether all of `shape` is there.
+fn chain_has(v: std.json.Value, shape: std.json.Value) -> bool {
+    match shape {
+        .List { items } => if v is .List { items: all } {
+            for x in all.view_of() { if !chain_has(x, items[0]) { return false } }
+            true
+        } else { false }
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if !(if v.get_view(keys[i]) is .Some(x) { chain_has(x, values[i]) } else { false }) { return false } }
+            true
+        }
+        _ => !(v is .Null)
+    }
+}
+
+/// What is kept of an answer, and the names in it when it lacks something.
+fn chain_kept(body: Vec<u8>, shape: std.json.Value) -> (str, str) {
+    if body.len() > MAX_LOOKED { return ("", "") }
+    let v: std.json.Value = std.json.Value.parse(std.text.from_utf8_lossy(body.view_of())) ?? .Null
+    if v is .Null { return ("", "") }
+    (chain_part(v, shape).encode(), if chain_has(v, shape) { "" } else { clean(names_of(v), 300) })
+}
+
+/// What is known after a change: its answer may have less in it than that to the new record.
+fn chain_merged(old: str, new: str) -> str {
+    let a: std.json.Value = std.json.Value.parse(old) ?? .Null
+    let b: std.json.Value = std.json.Value.parse(new) ?? .Null
+    if b is .Null { old.clone() } else if a is .Null { new.clone() } else { chain_both(a, b).encode() }
+}
+
+fn chain_both(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = a else { return b.clone() }
+    let .Object { keys: more, values: news } = b else { return b.clone() }
+    let names: Vec<str> = []
+    let held: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        names.push(keys[i].clone())
+        held.push(if b.get_view(keys[i]) is .Some(x) { chain_both(values[i], x) } else { values[i].clone() })
+    }
+    for i in 0..more.len() { if !names.contains(more[i]) {
+        names.push(more[i].clone())
+        held.push(news[i].clone())
+    } }
+    .Object { keys: move names.items, values: move held.items }
+}
+
+// The notes.
+
+/// One row of `chain`.
+struct ChainRow { event: str, link: str, state: str, made: str = "", print: str = "", kept: str = "", names: str = "" }
+
+/// All that is known of a record's links, the latest last. `delivered` holds when an earlier version went all the way.
+struct ChainPast { rows: Vec<ChainRow> = [], delivered: bool = false }
+
+/// One job in the queue for the links of a record.
+enum ChainJob { Look, Note(ChainRow, Option<RunlogItem>, i64) }
+
+/// Does the job, again and again until it's done: going on without it would send a link twice. `None` when the process is ending.
+fn chain_noted(desk: std.sync.Mutex<Desk>, path: str, j: Errand, job: ChainJob) -> Option<ChainPast> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        // One at a time, so that the tasks of this process don't wait for each other's locks.
+        let got = desk.with { mut _d => try chain_job(path, j, job) }
+        match move got {
+            .Ok(p) => return .Some(p)
+            .Err(e) => note("can't note what happened to ${j.key}, trying again: ${bsqlite.error_text(e)}")
+        }
+        std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return .None }
+    }
+}
+
+fn chain_job(path: str, j: Errand, job: ChainJob) -> ChainPast needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    match job {
+        .Look => chain_past(path, j.record, j.key)?
+        .Note(row, item, version) => chain_note(path, j.record, row, item, version)?
+    }
+}
+
+fn chain_past(path: str, record: str, key: str) -> ChainPast needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("select event, link, state, made, print, kept, names from chain where record = ? order by id", [bsqlite.OwnedVal.text(record)])?
+    let went = db.query_params("select 1 from events where record = ? and key <> ? and (state = 'sent' or sent is not null) limit 1", [bsqlite.OwnedVal.text(record), bsqlite.OwnedVal.text(key)])?
+    ChainPast { delivered: !went.is_empty(), rows: [ChainRow { event: text_at(rows, i, 0), link: text_at(rows, i, 1), state: text_at(rows, i, 2), made: text_at(rows, i, 3), print: text_at(rows, i, 4), kept: text_at(rows, i, 5), names: text_at(rows, i, 6) } for i in 0..rows.len()] }
+}
+
+/// Notes what came of a link, with what the run log has to say of it in the same write. Once the first link has the record as it is now, versions that
+/// stopped before are left behind: sending them now would undo it. The id that the first link gave is noted with the event, where the way back looks for it.
+fn chain_note(path: str, record: str, r: ChainRow, item: Option<RunlogItem>, version: i64) -> ChainPast needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let now = now_ms()
+    let _ = db.exec("begin immediate")?
+    if item is .Some(i) { runlog_item(mut db, r.event, i, version, now)? }
+    let _ = db.exec_params("insert or replace into chain(event, link, record, state, at, made, print, kept, names) values (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(r.event), bsqlite.OwnedVal.text(r.link), bsqlite.OwnedVal.text(record), bsqlite.OwnedVal.text(r.state), bsqlite.OwnedVal.Int(now)
+        bsqlite.OwnedVal.text(r.made), bsqlite.OwnedVal.text(r.print), bsqlite.OwnedVal.text(r.kept), bsqlite.OwnedVal.text(r.names)])?
+    if r.link == CHAIN_FIRST && r.state == "sent" {
+        let _ = db.exec_params("update events set made = coalesce(nullif(?, ''), made) where key = ?", [bsqlite.OwnedVal.text(r.made), bsqlite.OwnedVal.text(r.event)])?
+        overtake(mut db, r.event, false, now)?
+    }
+    let _ = db.exec("commit")?
+    ChainPast { }
+}
+
+/// Forgets the answers that are older than bodies may be, but for those of events that still have to go on. True when there were any.
+fn chain_sweep(mut db: bsqlite.Database, before: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let which = "kept <> '' and kept <> '$CHAIN_GONE' and at < $before and event not in (select key from events where state in ('pending', 'failed'))"
+    if db.query("select 1 from chain where $which limit 1")?.is_empty() { return false }
+    let _ = db.exec("update chain set kept = '$CHAIN_GONE' where $which")?
+    true
+}
+
+/// How many events have got through some of their links and not all.
+fn chain_halfway(path: str) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    number_at(db.query("select count(*) from events where state in ('pending', 'failed') and key in (select event from chain where state = 'sent')") catch { bsqlite.Error.NotFound => return 0, e => fail e }, 0, 0)
+}
+
+fn chain_status(path: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let n = chain_halfway(path)?
+    if n == 0 { "" } else { "\n$n of them ${if n == 1 { "is" } else { "are" }} halfway through the destinations" }
+}
+
+/// How many links of this event have arrived. With `go` they are to go once more, for `retry KEY --delivered`.
+fn chain_again(path: str, key: str, go: bool) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let mine = [bsqlite.OwnedVal.text(key)]
+    if go { return db.exec_params("update chain set state = 'again' where event = ? and state = 'sent'", mine)? }
+    number_at(db.query_params("select count(*) from chain where event = ? and state = 'sent'", mine)?, 0, 0)
+}
+
+/// When the first link of a record's versions arrived, for the brake: such an event may never have got all the way.
+fn chain_times(mut db: bsqlite.Database, record: str, since: i64, now: i64) -> Vec<(str, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("select event, at from chain where record = ? and link = '$CHAIN_FIRST' and state in ('sent', 'again') and at > $since and at <= $now", [bsqlite.OwnedVal.text(record)]) catch { bsqlite.Error.NotFound => return [], e => fail e }
+    [(text_at(rows, i, 0), number_at(rows, i, 1)) for i in 0..rows.len()]
+}
+
+// Rest and outages, each link its own.
+
+/// Who gets the records, so that a change of that is seen.
+fn Contract.ends(c: Contract) -> str {
+    let out = c.to.url.clone()
+    for t in c.then { out.push("\n${t.name} ${t.to.url}") }
+    out
+}
+
+/// Whether nothing may leave now. Whichever of the destinations asked for rest, the records would wait for it anyway.
+fn Desk.resting(d: Desk, now: i64) -> bool {
+    if d.rest.holds(now) || d.rest.slow > 0 && !d.busy.is_empty() { return true }
+    for r in d.rests.values_view() { if r.holds(now) || r.slow > 0 && !d.busy.is_empty() { return true } }
+    false
+}
+
+/// What follows an answer of `link`: see `Rest.after`.
+fn Desk.after(mut d: Desk, link: str, got: Reached, next: Next, now: i64) -> (Next, bool) {
+    if link.is_empty() || link == CHAIN_FIRST { return d.rest.after(got, next, now) }
+    let r = d.rests.lookup(link) ?? Rest { }
+    let out = r.after(got, next, now)
+    d.rests.insert(link.clone(), r)
+    out
+}
+
+/// How long `link` still wants to be left alone: another record may have heard it in the meantime.
+fn Desk.rest_of(d: Desk, link: str, now: i64) -> i64 {
+    let r = if link == CHAIN_FIRST { d.rest } else { d.rests.lookup(link) ?? Rest { } }
+    if r.holds(now) { r.until - now } else { 0 }
+}
+
+/// What `alarm` calls the trouble with a link: each has its own, or an app that takes the records would hide that the next one is away.
+fn chain_alarm(kind: str, item: str) -> str { if item.starts_with("@") { "$kind $item" } else { kind.clone() } }
+
+/// The troubles in `alarm` that are about a destination.
+const CHAIN_ALARMS: str = "(kind in ('down', 'busy') or kind like 'down @%' or kind like 'busy @%')"
+
+/// Forgets the troubles of destinations that the contract doesn't have any more: nothing would ever end them.
+fn chain_calm(path: str, c: Contract) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let there: Vec<str> = if c.then.is_empty() { ["down", "busy"] } else { [] }
+    if !c.then.is_empty() { for i in 0..=c.then.len() { for k in ["down", "busy"] { there.push("$k @${c.link_said(i)}") } } }
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let all = db.query("select kind from alarm where $CHAIN_ALARMS")?
+    for i in 0..all.len() { if !there.contains(text_at(all, i, 0)) { let _ = db.exec_params("delete from alarm where kind = ?", [bsqlite.OwnedVal.text(text_at(all, i, 0))])? } }
+}
+
+/// Which destination an alarm is about, or nothing when there's only one.
+fn chain_who(kind: str) -> str { if (try kind.find("@")) is .Ok(i) { kind[i + 1..kind.len()].clone() } else { "" } }
+
+// Sending.
+
+/// Says of an answer which link gave it.
+fn chain_about(who: str, got: Reached) -> Reached { Reached { why: if got.why.is_empty() { "" } else { "$who: ${got.why}" }, ..got.clone() } }
+
+/// Whether the link can't be made since it needs the answer of one that was left out: then it's left out with it.
+fn chain_without(own: Contract, left: Vec<str>) -> Option<str> {
+    for r in own.active() {
+        if !r.required || r.has("default") || r.has("default_when") || r.has("const") { continue }
+        for p in r.sources() { if looked_up(p) is .Some(n) { if left.contains(n) { return .Some(n) } } }
+    }
+    .None
+}
+
+/// Why a rule lacks what an earlier link should have answered, or nothing when that isn't it.
+fn chain_missing(c: Contract, own: Contract, event: std.json.Value, seen: Vec<ChainRow>) -> str {
+    for r in own.active() {
+        if !r.required { continue }
+        for p in r.sources() {
+            let n = looked_up(p) ?? continue
+            let k = seen.find_index({ s => s.link == n }) ?? continue
+            let v = look(event, stops(p), 0, [], r.to) catch { Unfit { .. } => continue }
+            if !(v is .Null) { continue }
+            let who = if n == CHAIN_FIRST { c.link_said(0) } else { n.clone() }
+            if seen[k].kept == CHAIN_GONE { return "${r.to}: it's made from $p, and what $who answered was forgotten after ${c.keep_days} days, as keep_days says: change it there by hand" }
+            return "${r.to}: it's made from $p, and that wasn't in what $who answered${if seen[k].names.is_empty() { "" } else { ", which has ${seen[k].names}" }}. Correct the rule; of that answer only what the rules used was kept, so to ask $who for it once more: bloodline retry, with the key and --delivered"
+        }
+    }
+    ""
+}
+
+/// Sends the links that haven't arrived, in order. `None` when the process is ending: told to stop, it finishes the link under way and notes it, and
+/// the others go at the next start.
+fn attempt_chain(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.Mutex<Pass>, gates: Vec<std.sync.Mutex<Pass>>, stop: std.sync.Atomic<bool>) -> Option<Attempt> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let dir = std.text.strip_suffix(path, "/events.db") ?? path
+    let c = j.contract
+    let stopped = Attempt { next: .Failed, got: Reached { status: 0, why: "" }, log: "", tries: j.tries + 1 }
+    let event: std.json.Value = .Null
+    try {
+        // Before anything goes: what a later link lacks must not turn up when the first has arrived.
+        unsent(c.for_new(), j.used, dir)?
+        event = std.json.Value.parse(j.body)?
+    } catch {
+        Unfit { to, why } => return .Some(Attempt { log: "can't fill $to", why: "can't fill $to", got: Reached { status: 0, why: "$to: $why" }, ..stopped })
+        std.json.Bad { .. } => return .Some(Attempt { log: "no JSON", why: "the body isn't valid JSON", got: Reached { status: 0, why: "the body isn't valid JSON" }, ..stopped })
+    }
+    let past = chain_noted(desk, path, j, .Look) ?? return .None
+    let looks = Looks { }
+    let began = std.sys.Clock.now()
+    // Whoever got something through starts to count the tries again.
+    let tries = j.tries
+    let made = ""
+    let seen: Vec<ChainRow> = []
+    let left: Vec<str> = []
+    let done: Vec<str> = []
+    for i in 0..=c.then.len() {
+        let name = c.link_name(i)
+        let who = c.link_said(i)
+        let own = c.link(i)
+        let mine: Option<ChainRow> = .None
+        // As it was for an earlier version: what its conditions left out, or came before the link, made nothing there.
+        let old: Option<ChainRow> = .None
+        let known = false
+        let id = ""
+        for r in past.rows {
+            if r.link != name { continue }
+            if r.event == j.key {
+                mine = .Some(r.clone())
+                continue
+            }
+            known = r.state != "before"
+            if r.state is "left" | "before" { continue }
+            old = .Some(r.clone())
+            if !r.made.is_empty() { id = r.made.clone() }
+        }
+        if i == 0 && id.is_empty() { id = j.made.clone() }
+        if mine is .Some(m) { if m.state == "sent" {
+            event = with_looked(event, name, std.json.Value.parse(m.kept) ?? .Null) catch { Unfit { to, why } => return .Some(Attempt { log: "can't fill $to", why: "can't fill $to", got: Reached { status: 0, why: "$to: $why" }, ..stopped }) }
+            if i == 0 { made = m.made.clone() }
+            seen.push(m.clone())
+            done.push(who.clone())
+            continue
+        } }
+        if stop.load(.Acquire) { return .None }
+        let quiet = RunlogItem { item: "@$who", next: .Left, try: 0, status: 0, took_ms: 0, asked: false, why: "" }
+        if i > 0 && !known && old is .None && past.delivered {
+            let _ = chain_noted(desk, path, j, .Note(ChainRow { event: j.key.clone(), link: name.clone(), state: "before" }, .Some(RunlogItem { why: "the record was delivered before $who was added", ..quiet }), j.version)) ?? return .None
+            left.push(name)
+            continue
+        }
+        if chain_without(own, left) is .Some(n) {
+            let _ = chain_noted(desk, path, j, .Note(ChainRow { event: j.key.clone(), link: name.clone(), state: "left" }, .Some(RunlogItem { why: "it needs what $n answers, which was left out", ..quiet }), j.version)) ?? return .None
+            left.push(name)
+            continue
+        }
+        let wait_ms = desk.with { mut d => d.rest_of(name, now_ms()) }
+        if wait_ms > 0 { return .Some(Attempt { next: .Again { wait_ms: std.num.min(wait_ms, LONGEST_WAIT_MS) }, tries, log: "$who: $TOO_MANY", why: "$who: $TOO_MANY", got: Reached { status: 0, why: "$who: it asked to be left alone for a while" }, busy: true, took_ms: runlog_since(began), ..stopped }) }
+        let sent_before = if old is .Some(o) { o.state == "sent" || o.state == "again" } else { false }
+        let e = Errand {
+            contract: own.clone(), link: name.clone(), echo: c.link_echo(i), keep: c.link_wanted(i), body: event.encode(), tries, made: id.clone()
+            key: if i == 0 { j.key.clone() } else { "${j.key}/$name" }, again: old is .Some(_) || i == 0 && j.again
+            print: if sent_before && old is .Some(o) { o.print.clone() } else { "" }, stop: if i == 0 { j.stop.clone() } else { "" }, ..j.clone()
+        }
+        let a = if i == 0 { attempt(e, [], mut looks, path, desk, door) } else { attempt(e, [], mut looks, path, desk, gates[i - 1]) }
+        let row = RunlogItem { next: a.next, try: if a.asked || a.next is .Again { .. } | .Failed { a.tries } else { 0 }, status: a.got.status, took_ms: a.took_ms, asked: a.asked, why: if a.log == AS_BEFORE { AS_BEFORE.clone() } else { a.why.clone() }, busy: a.busy, ..quiet }
+        match a.next {
+            .Left => {
+                // The conditions of the first are those of the whole record.
+                if i == 0 { return .Some(a) }
+                let _ = chain_noted(desk, path, j, .Note(ChainRow { event: j.key.clone(), link: name.clone(), state: "left" }, .Some(row), j.version)) ?? return .None
+                left.push(name)
+            }
+            .Sent => {
+                let was = if old is .Some(o) { o.kept.clone() } else { "" }
+                let now = ChainRow { event: j.key.clone(), link: name.clone(), state: "sent", made: if a.got.made.is_empty() { id } else { a.got.made.clone() }, print: a.print.clone(), kept: chain_merged(was, a.got.kept), names: a.got.names.clone() }
+                let _ = chain_noted(desk, path, j, .Note(now.clone(), .Some(row), j.version)) ?? return .None
+                if i == 0 {
+                    made = now.made.clone()
+                    // News of it may come long before the last link is through.
+                    if c.back is .Some(_) && !made.is_empty() && !welcomed(dir, made, j.key) { return .None }
+                }
+                event = with_looked(event, name, std.json.Value.parse(now.kept) ?? .Null) catch { Unfit { to, why } => return .Some(Attempt { log: "can't fill $to", why: "can't fill $to", got: Reached { status: 0, why: "$to: $why" }, ..stopped }) }
+                seen.push(now)
+                done.push(who)
+                if a.log != AS_BEFORE { tries = 0 }
+            }
+            .Again { .. } => return .Some(Attempt { items: [row], why: "$who: ${a.why}", took_ms: runlog_since(began), asked: false, got: chain_about(who, a.got), log: "$who: ${a.log}", ..a })
+            .Failed => {
+                // Given up without a clear answer, it may be there all the same.
+                if a.tries >= MAX_TRIES && old is .None && mine is .None { let _ = chain_noted(desk, path, j, .Note(ChainRow { event: j.key.clone(), link: name.clone(), state: "unsure" }, .None, j.version)) ?? return .None }
+                let why = if a.asked || i == 0 { "" } else { chain_missing(c, own, event, seen) }
+                return .Some(Attempt { items: [row], why: "$who: ${a.why}", took_ms: runlog_since(began), asked: false, got: chain_about(who, if why.is_empty() { a.got } else { Reached { why, ..a.got.clone() } }), log: "$who: ${a.log}", ..a })
+            }
+        }
+    }
+    let said = std.text.join(done, ", ")
+    .Some(Attempt { next: .Sent, log: said.clone(), why: said, got: Reached { status: 0, why: "", made }, took_ms: runlog_since(began), tries: tries + 1, ..stopped })
+}
