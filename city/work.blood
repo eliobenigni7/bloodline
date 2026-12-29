@@ -36,11 +36,11 @@ fn State.work(mut s: State, mut h: Hands) -> (bool, bool) needs { std.sys.Clock,
 /// The folders to choose from for a box: those that go with what is typed. Before that, the apps that are connected already, what
 /// lies beside the `other` app, and the person's own folders.
 fn State.folders_for(s: State, box: u8, other: u8) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let typed = s.join.boxes[box.to_u64()].value.trim().replace("~", user_folder())
+    let typed = s.join.boxes[box.to_u64()].value.trim().replace("~", bloodline.user_folder())
     if !typed.is_empty() { return [f.clone() for f in folders_like(typed) if f != typed] }
     let taken = s.join.path_in(other)
     let out: Vec<str> = if s.join.stage == .Folders { [t.root.clone() for t in s.world.towns if t.issue.is_empty() && t.root != taken] } else { [] }
-    let near = if s.join.stage == .Folders && is_folder(taken) { folders_like("${taken[0..std.text.rfind(taken, "/") ?? 0]}/") } else { folders_like("${user_folder()}/") }
+    let near = if s.join.stage == .Folders && is_folder(taken) { folders_like("${taken[0..std.text.rfind(taken, "/") ?? 0]}/") } else { folders_like("${bloodline.user_folder()}/") }
     for f in near { if f != taken && !out.contains(f) { out.push(f.clone()) } }
     out
 }
@@ -155,7 +155,7 @@ fn State.do_it(mut s: State, x: Deed, mut h: Hands) needs { std.sys.Clock, std.s
 
 fn Join.path_in(j: Join, box: u8) -> str needs { std.sys.Env } {
     let p = neat(j.boxes[box.to_u64()].value)
-    if p.starts_with("~") { "${user_folder()}${p[1..p.len()]}" } else { p }
+    if p.starts_with("~") { "${bloodline.user_folder()}${p[1..p.len()]}" } else { p }
 }
 
 /// Begins a process that asks or says something.

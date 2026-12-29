@@ -141,18 +141,6 @@ fn Hands.let_go(move h: Hands) needs { std.sys.Process } {
 
 // Where integrations are kept.
 
-/// The folder that new integrations go into.
-fn home_folder() -> str needs { std.sys.Env } {
-    let own = std.sys.Env.var("BLOODLINE_HOME") ?? ""
-    if !own.is_empty() { return own }
-    "${user_folder()}/Bloodline"
-}
-
-fn user_folder() -> str needs { std.sys.Env } {
-    let h = std.sys.Env.var(if std.os.windows() { "USERPROFILE" } else { "HOME" }) ?? "."
-    h.replace("\\", "/")
-}
-
 const ALSO: str = "opened.txt"
 
 /// The integrations in `home`, and those elsewhere that were opened once.

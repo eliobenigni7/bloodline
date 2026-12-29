@@ -1645,6 +1645,11 @@ pub fn read_py(mut app: App, src: str, file: str) {
 
 const SKIP: [str; 9] = ["node_modules", "__pycache__", "dist", "build", "venv", "__tests__", "tests", "migrations", "vendor"]
 
+fn is_skipped(name: str) -> bool {
+    for s in SKIP { if name == s { return true } }
+    false
+}
+
 /// Nobody writes a longer source file by hand.
 const MAX_SOURCE: u64 = 8000000
 
@@ -1667,8 +1672,7 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
             let rel = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
             let skipped = e.name.starts_with(".") || e.name.contains(".test.") || e.name.contains(".spec.")
                 || e.name.ends_with(".py") && (e.name.starts_with("test_") || e.name == "tests.py" || e.name.ends_with("_test.py"))
-            for s in SKIP { if e.name == s { skipped = true } }
-            if skipped { continue }
+            if skipped || is_skipped(e.name) { continue }
             if e.kind == .Dir {
                 todo.push(rel)
             } else if e.kind == .File {

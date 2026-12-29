@@ -268,7 +268,7 @@ priv fn backdrop(size: ui.Size, mut v: ui.View<Msg>) {
 priv fn say_empty(mut v: ui.View<Msg>) {
     let words = v.style(ui.Style { color: .Some(hex(INK)), font: ui.Font.aligned(17.0, SIGN, .Center) })
     v.col("empty", ui.Box { justify: .Center, align: .Center, ..ui.Box.fill() }) { mut v =>
-        v.text("say", "No integration here yet. Make one with the command bloodline make, then open its folder.", words)
+        v.text("say", "No integration here yet. Connect two apps and it shows here.", words)
     }
 }
 

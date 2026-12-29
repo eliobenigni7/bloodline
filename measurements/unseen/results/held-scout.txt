@@ -1,0 +1,50 @@
+a new form result of typebot.io becomes a new ticket of peppermint
+  key:      resultWithAnswersSchema -> Ticket, POST /api/v1/ticket/create
+  proposed: resultWithAnswersSchema -> CreatePublicTicket, POST /api/v1/ticket/public/create (apps/api/src/controllers/ticket.ts:143)
+  why:      Each new answer to your Typebot form opens a support ticket in Peppermint, so your team can follow it up. Typebot records a result as soon as a visitor begins, so send only finished ones (not unfinished or archived ones); the Peppermint address used here also accepts tickets without a login.
+  read:     title, name, detail, priority, email, type, company, company.id, engineer.id, engineer.name, createdBy.id, createdBy.name, createdBy.role, createdBy.email
+  cost:     0.176 USD, 32 s
+
+a new ticket of peppermint becomes a new case of dispatch
+  key:      Ticket -> CaseCreate, POST /api/v1/{organization}/cases
+  proposed: Ticket -> CaseCreate, POST /api/v1/{organization}/cases (src/dispatch/case/views.py:162)
+  why:      Each new Peppermint ticket opens a case in Dispatch, so your response team sees it without retyping it. A ticket has no Dispatch project, so one must be chosen when setting this up, or Dispatch will refuse the case unless a reporter is supplied.
+  cost:     0.169 USD, 22 s
+
+a new task of dispatch becomes a new project task of horilla
+  key:      TaskRead -> TaskSerializer, POST /api/v1/project/task/
+  proposed: TaskRead -> TaskSerializer, POST /api/v1/project/task/ (horilla_api/api_urls/project/urls.py:18)
+  why:      Each new task in Dispatch also appears as a project task in Horilla. Dispatch tasks have no title, so one must be made from the description, you have to choose which Horilla project receives them (titles must be unique within it), and Dispatch's status names need translating.
+  cost:     0.215 USD, 40 s
+
+a new recruitment of horilla becomes a new typebot (application bot) of typebot.io
+  key:      RecruitmentSerializer -> createTypebotInputSchema, POST /api/v1/typebots
+  proposed: RecruitmentSerializer -> createTypebotInputSchema, POST /api/v1/typebots (apps/builder/src/features/typebot/api/router.ts:62)
+  why:      Each new recruitment in Horilla gets its own new application bot in Typebot, named after it; the bot starts empty, and you must choose which Typebot workspace it goes into. Every new recruitment is sent, so you may want to leave out closed or unpublished ones.
+  cost:     0.199 USD, 43 s
+
+rallly scheduled event -> AdventureLog trip
+  key:      ScheduledEvent -> CollectionSerializer, POST /api/collections/
+  proposed: ScheduledEventDTO -> CollectionSerializer, POST /api/collections/ (backend/server/adventures/urls.py:52)
+  why:      When an event is scheduled in Rallly, a trip with its name and dates appears in AdventureLog, so you don't have to type it in again. Canceled events (and probably unconfirmed ones) shouldn't be sent, and an all-day event's end date must be moved back one day if Rallly stores it as the following midnight.
+  cost:     0.186 USD, 34 s
+
+AdventureLog location -> rallly poll
+  key:      LocationSerializer -> createPollInputSchema, POST /api/v1/polls
+  proposed: LocationSerializer -> createPollInputSchema, POST /api/v1/polls (apps/web/src/app/api/v1/[...route]/route.ts:468)
+  why:      Each new place saved in AdventureLog starts a Rallly poll so your group can vote on when to go; every place will do this, including ones already visited, which you may not want. A place has no dates to vote on, so the connection must be told which days or times to offer, and long names or descriptions may need shortening.
+  cost:     0.204 USD, 37 s
+
+netbox tenant -> infisical project
+  key:      TenantSerializer -> ProjectsSchema, POST /api/v1/projects
+  proposed: TenantSerializer -> CreateProject, None (None)
+  why:      Each new tenant in NetBox gets its own project in Infisical to hold that tenant's secrets. Infisical refuses project names over 64 characters (NetBox allows 100) and project short names (slugs) under 5 characters, so those need shortening, adjusting or leaving out.
+  read:     projectName, projectDescription, slug, kmsKeyId, template, type, shouldCreateDefaultEnvs, hasDeleteProtection
+  cost:     0.287 USD, 52 s
+
+infisical user -> netbox contact
+  key:      UsersSchema -> ContactSerializer, POST /api/tenancy/contacts/
+  proposed: SanitizedUserSchema -> ContactSerializer, POST /api/tenancy/contacts/ (netbox/tenancy/api/urls.py:15)
+  why:      Each new Infisical user is added to NetBox's contact list with their name and email, so you don't have to type them in twice. Skip internal placeholder ("ghost") accounts and perhaps invitations not yet accepted; NetBox requires a name, so use the username when a person has no first or last name.
+  cost:     0.192 USD, 32 s
+

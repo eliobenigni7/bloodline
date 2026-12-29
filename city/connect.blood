@@ -69,10 +69,16 @@ fn Join.hear(mut j: Join, lines: Vec<str>) -> bool {
             j.form = .Some(f.clone())
             j.steps += 1
             asked = true
-        } else if !l.trim().is_empty() { j.said.push(bloodline.shown(l)) }
+        } else if !l.trim().is_empty() {
+            // What the AI looks at goes by on one line.
+            if looks(l) && !j.said.is_empty() && looks(j.said[j.said.len() - 1]) { let _ = (try j.said.pop()).ok() }
+            j.said.push(bloodline.shown(l))
+        }
     }
     asked
 }
+
+fn looks(line: str) -> bool { line.starts_with("${OF_AI}reads ") || line.starts_with("${OF_AI}looks for ") }
 
 fn Join.answered(mut j: Join) {
     j.form = .None
@@ -199,6 +205,9 @@ fn draw_folders(j: Join, d: Desk, mut v: ui.View<Msg>) {
     }
 }
 
+/// What the lines about the work of an AI begin with.
+const OF_AI: str = "agent: "
+
 /// What was said, in the order it was said. Lines of code are in one slab.
 fn draw_said(said: Vec<str>, d: Desk, mut v: ui.View<Msg>) {
     let slab = v.style(ui.Style { bg: .Some(hex(GROUND)), pad: ui.Insets.xy(12.0, 10.0) })
@@ -211,7 +220,8 @@ fn draw_said(said: Vec<str>, d: Desk, mut v: ui.View<Msg>) {
             i = end
         } else {
             let odd = said[i].starts_with("? ") || said[i].starts_with("! ")
-            v.text_box("said $i", if odd { said[i][2..said[i].len()] } else { said[i] }, .Fill, .Hug, if odd { d.amber } else { d.body })
+            let work = said[i].starts_with(OF_AI)
+            v.text_box("said $i", if odd { said[i][2..said[i].len()] } else if work { "The AI: ${said[i][OF_AI.len()..said[i].len()]}" } else { said[i] }, .Fill, .Hug, if odd { d.amber } else if work { d.meta } else { d.body })
             i += 1
         }
         space(mut v, "after said $i", 8.0)
@@ -226,7 +236,7 @@ fn draw_talk(j: Join, busy: bool, d: Desk, mut v: ui.View<Msg>) {
     let .Some(f) = j.form else {
         part(mut v, "ask", false) { mut v =>
             if busy {
-                v.text_box("busy", if j.steps == 0 { "Reading both apps..." } else { "Working..." }, .Fill, .Hug, d.quiet)
+                v.text_box("busy", if j.steps == 0 { "Reading both apps..." } else if j.said.any({ l => l.starts_with(OF_AI) }) { "The AI is working. It can take some minutes, and you can leave this open..." } else { "Working..." }, .Fill, .Hug, d.quiet)
                 return
             }
             if j.check && j.over is .Some(same) { heading(mut v, "title", if same { "The apps still are what the rules were made for" } else { "Something in the apps has changed" }, d.title) }

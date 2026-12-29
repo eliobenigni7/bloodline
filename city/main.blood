@@ -427,10 +427,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
     let reduced = args.contains("--reduced-motion")
     let dirs = [a.clone() for a in args if a != "--showcase" && a != "--reduced-motion"]
     if demo && !dirs.is_empty() || dirs.any({ d => d.starts_with("--") }) {
-        std.sys.Stdio.eprintln("usage: bloodline-city [--reduced-motion] [DIR... | --showcase]\nDIR is the folder of an integration; without one, those in ${home_folder()} are shown")
+        std.sys.Stdio.eprintln("usage: bloodline-city [--reduced-motion] [DIR... | --showcase]\nDIR is the folder of an integration; without one, those in ${bloodline.home_folder()} are shown")
         return 2
     }
-    let home = home_folder()
+    let home = bloodline.home_folder()
     if dirs.is_empty() && !demo { dirs = known(home) }
     let world = if demo { World { demo: true, ..showcase_world() } } else { open_world(dirs) }
     let city = City.new(world)

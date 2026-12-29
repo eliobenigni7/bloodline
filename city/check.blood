@@ -43,7 +43,7 @@ fn answer(mut w: city.World, ask: str, live: Vec<bool>) -> Answer needs { std.sy
 struct Shown { page: str, dir: str, busy: bool, ended: bool, good: bool, said: Vec<str>, form: Option<bloodline.Form>, hint: str, like: Vec<Vec<str>>, notice: str, lines: Vec<str>, mine: u64 }
 
 fn window() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.desktop.Host } {
-    let home = city.home_folder()
+    let home = bloodline.home_folder()
     let dirs = city.known(home)
     let world = city.open_world(dirs)
     let s = city.State { city: city.City.new(world), world: move world, dirs: move dirs, home }

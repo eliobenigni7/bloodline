@@ -33,6 +33,14 @@ Of the 14 values without the right source first, 3 were in a body that wasn't re
 
 After this run we taught it routers with a value in their prefix and mounted FastAPI apps, because dispatch showed the need. No unseen app has tested that.
 
+## With an AI
+
+`results/held-scout.txt` is what Claude Code (Sonnet) proposed for the 8 held-out integrations, told only the name of each. An accepted endpoint for 7 of 8, where the rules had 2; the eighth, netbox to infisical, came without one, because the line it quoted was too short to look up. We then asked for longer quotes and ran that one again: `held-scout-again.txt` has the right one. By then we knew these apps, so this isn't a blind test. The names say in words which record becomes which, so it's told more than someone who leaves it empty.
+
+    python measurements/unseen/scout.py ./bloodline APPS measurements/unseen/key-held-1.json measurements/unseen/key-held-2.json
+
+It costs about 0.20 USD for each.
+
 ## Again
 
 Clone the apps of `versions.txt` at those commits into one folder, each under its name, and:

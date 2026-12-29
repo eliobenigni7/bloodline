@@ -1,0 +1,7 @@
+netbox tenant -> infisical project
+  key:      TenantSerializer -> ProjectsSchema, POST /api/v1/projects
+  proposed: TenantSerializer -> CreateProject, POST /api/v1/projects (backend/src/server/routes/v1/project-router.ts:158)
+  why:      Each new tenant in NetBox gets a matching project in Infisical, so nobody has to create it by hand. Infisical rejects names over 64 characters (NetBox may allow longer ones), and if the tenant's short name (slug) is reused, it must be 5 to 64 lowercase letters, numbers or hyphens.
+  read:     projectName, projectDescription, slug, kmsKeyId, template, type, shouldCreateDefaultEnvs, hasDeleteProtection
+  cost:     0.242 USD, 46 s
+

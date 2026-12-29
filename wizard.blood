@@ -456,6 +456,18 @@ fn short_name(root: str) -> str {
     std.path.file_name(p) ?? p
 }
 
+/// Asks for the parts of the path that are the same for every record, such as the account.
+fn Talk.fill_holes(mut t: Talk, mut way: Way) needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    for hole in holes(way.path) {
+        loop {
+            let v = t.put("  $hole in ${way.path} is >", text_form("What is $hole in ${way.path}?", "", "The same for every record, such as the name of your account."))?
+            if v.is_empty() || !is_route(v) || v.contains("/") { continue }
+            way.path = way.path.replace("{$hole}", v)
+            break
+        }
+    }
+}
+
 /// Where the destination answers, and what lets a request in. Until that is said, `to.url` holds only the path, if it's known.
 fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     let name = short_name(c.to.app)
@@ -471,15 +483,7 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
         let k = if said.is_empty() { 1 } else { std.num.parse_u64(answer) ?? 0 }
         if k > 0 && k <= std.num.min(ways.len(), SCREEN) {
             way = ways[k - 1].clone()
-            // A part of the path that is the same for every record, such as the account.
-            for hole in holes(way.path) {
-                loop {
-                    let v = t.put("  $hole in ${way.path} is >", text_form("What is $hole in ${way.path}?", "", "The same for every record, such as the name of your account."))?
-                    if v.is_empty() || !is_route(v) || v.contains("/") { continue }
-                    way.path = way.path.replace("{$hole}", v)
-                    break
-                }
-            }
+            t.fill_holes(mut way)?
         } else if said.len() == 2 && is_route(said[1]) && said[1].starts_with("/") && (std.text.upper(said[0]) == "POST" || !graph && std.text.upper(said[0]) is "PUT" | "PATCH") { way = Way { method: std.text.upper(said[0]), path: said[1].clone() } }
     }
     // More than one answer sounds like a yes: which of them is one, only a person knows.
@@ -747,11 +751,19 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
     send is .Some(_)
 }
 
-/// Whether `claude` can be started from here.
-fn has_claude() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let path = std.sys.Env.var("PATH") ?? ""
-    for d in path.split(if path.contains(";") { ";" } else { ":" }) { for n in ["claude", "claude.exe"] { if !d.is_empty() && (std.sys.Fs.exists("$d/$n") ?? false) { return true } } }
-    false
+/// What the AI proposes to connect, if the person says yes to it. The types that only it could read are then part of the apps.
+fn Talk.offered(mut t: Talk, from: (str, str), mut a: App, to: (str, str), mut b: App, by: str) -> Option<Offer> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let wish = t.put("What should happen, in your own words? Enter to let it propose something >", text_form("What should happen?", "", "In your own words, such as: when an order is paid, the warehouse should ship it. Leave it empty and it proposes something."))?
+    say("It reads both apps now. That usually takes a minute or two.")?
+    let o = scout(from.0, mut a, to.0, mut b, wish, by) ?? return .None
+    say("")?
+    say("${type_name(o.from)} of ${from.1} becomes ${type_name(o.to)} of ${to.1}${if o.way.path.is_empty() { "" } else { ", at ${o.way.method} ${o.way.path}  (${if o.place.is_empty() { "the AI shows no line for that" } else { o.place }})" }}.")?
+    if !o.why.is_empty() { say(o.why)? }
+    for x in [(from.1.clone(), o.found.from.clone()), (to.1.clone(), o.found.to.clone())] {
+        if x.1.name.is_empty() { continue }
+        say("${x.0} doesn't declare ${x.1.name} in a way that I can read. The AI found these values in its code: ${clean(std.text.join([v.path.clone() for v in x.1.fields], ", "), 600)}")?
+    }
+    if t.yes("Is that what you want?", true)? { .Some(o) } else { .None }
 }
 
 /// Tells the window that nothing is left to ask. It starts the integration itself.
@@ -765,13 +777,14 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
     let t = Talk { forms: o.forms }
     let (from_root, to_root) = apps.clone()
     let base = o.base.clone()
-    let from_app = read_app(from_root)?
-    let to_app = read_app(to_root)?
     let source = short_name(std.sys.Fs.resolve(from_root) ?? from_root)
     let target = short_name(std.sys.Fs.resolve(to_root) ?? to_root)
     let dir = if folder.is_empty() { "$source-to-$target" } else { folder.clone() }
+    let from_app = read_end(dir, from_root, false)?
+    let to_app = read_end(dir, to_root, true)?
     try {
-        let by = o.model.clone()
+        let by = if o.model.is_empty() { "" } else { some_helper(o.model) }
+        let offer: Option<Offer> = .None
         let spot: Option<Emit> = .None
         let again = std.sys.Fs.exists("$dir/contract.json")?
         let from = Side { root: from_root.clone(), spec: "", place: "", leaves: [] }
@@ -783,15 +796,25 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
             from = side_of(from_app, from_root, c.from.type)
             to = goal_of(to_app, to_root, c.to.type)
         } else {
-            let a = t.pick("What should $source send to $target?", from_app, records(from_app, to_app, ""), { w => records(from_app, to_app, w) })?
+            if by.is_empty() { by = t.helper()? }
+            if !by.is_empty() { offer = t.offered((from_root.clone(), source.clone()), mut from_app, (to_root.clone(), target.clone()), mut to_app, by)?
+                if offer is .None {
+                    // Without what only the AI read, which nothing would keep.
+                    from_app = read_app(from_root)?
+                    to_app = read_app(to_root)?
+                }
+            }
+            let a = if offer is .Some(x) { x.from.clone() } else { t.pick("What should $source send to $target?", from_app, records(from_app, to_app, ""), { w => records(from_app, to_app, w) })? }
             from = side_of(from_app, from_root, a)
-            let how = missing_schema(to_app, to_root)
-            if !how.is_empty() { say("? $target answers GraphQL, but keeps its schema only in its code, so its mutations aren't here. To get them, let it write the schema into a file: $how. Then ${if t.forms { "connect them again" } else { "run the command again" }}.")? }
-            let ways = targets(from_app, a, to_app, "")
-            let b = if ways.len() == 1 { ways[0].spec.clone() } else { t.pick("What does ${type_name(a)} become in $target?", to_app, ways, { w => targets(from_app, a, to_app, w) })? }
-            to = goal_of(to_app, to_root, b)
-            say("")?
-            say("${type_name(a)} of $source becomes ${type_name(b)} of $target.")?
+            if offer is .Some(x) { to = goal_of(to_app, to_root, x.to) } else {
+                let how = missing_schema(to_app, to_root)
+                if !how.is_empty() { say("? $target answers GraphQL, but keeps its schema only in its code, so its mutations aren't here. To get them, let it write the schema into a file: $how. Then ${if t.forms { "connect them again" } else { "run the command again" }}.")? }
+                let ways = targets(from_app, a, to_app, "")
+                let b = if ways.len() == 1 { ways[0].spec.clone() } else { t.pick("What does ${type_name(a)} become in $target?", to_app, ways, { w => targets(from_app, a, to_app, w) })? }
+                to = goal_of(to_app, to_root, b)
+                say("")?
+                say("${type_name(a)} of $source becomes ${type_name(b)} of $target.")?
+            }
         }
         if from.leaves.is_empty() || to.leaves.is_empty() {
             std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { from.spec } else { to.spec }}")
@@ -800,23 +823,27 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
         let links = propose(from.leaves, from.spec, to.leaves, to.spec)
         let p = Pair { from, to, links }
         if !again {
-            if by.is_empty() && has_claude() {
-                say("Your Claude Code can read both apps and work out most of the rest. It costs you money, usually some cents and at most 2 USD, and the code it reads goes to Anthropic.")?
-                if t.yes("Use it?", false, "Let Claude Code do that?")? { by = DEFAULT_MODEL.clone() }
+            let way = sure_way(to_app, to_root, p.to.spec)
+            // The AI may know the path better than the reader, which can miss a prefix but not the end of it.
+            if offer is .Some(x) && way.mutation.is_empty() && !x.way.path.is_empty() && (way.path.is_empty() || x.way.path.ends_with(way.path)) {
+                way = x.way.clone()
+                t.fill_holes(mut way)?
             }
-            let d = drafted(p.from, p.to, sure_way(to_app, to_root, p.to.spec), dir, if base.is_empty() { DEFAULT_BASE } else { base }, by)
+            let d = drafted(p.from, p.to, way, dir, if base.is_empty() { DEFAULT_BASE } else { base }, by)
             // The two apps' own ports are taken too, also while they are off.
             let busy = o.busy.clone()
             for u in [base.clone(), base_of(from_root, from_app), base_of(to_root, to_app)] { if port_of(u) is .Some(n) { busy.push(n) } }
             d.contract.port = free_port(dir, from_root, from_app.files, busy)
             // The agent may know the path better than the reader; the rest of the address is still to be asked.
             d.contract.to.url = (std.text.strip_prefix(d.contract.to.url, if base.is_empty() { DEFAULT_BASE } else { base }) ?? "").clone()
+            if !by.is_empty() && !d.contract.to.url.is_empty() && d.contract.to.url != way.path { say("Going by the AI, the endpoint is ${d.contract.to.method} ${d.contract.to.url}.")? }
             spot = d.spot.clone()
             if d.spot is .None {
                 let found = [s.clone() for s in places(from_app, p.from) if s.bad.is_empty() && s.swap is .None]
                 if found.len() == 1 { d.spot = .Some(found[0].emit.clone()) }
             }
             write_folder(dir, d, p.from, p.to)?
+            if offer is .Some(x) && !(x.found.from.name.is_empty() && x.found.to.name.is_empty()) { std.sys.write_text("$dir/$FOUND", "${paper(std.json.Value.parse(std.json.encode(x.found))?)}")? }
             c = d.contract.clone()
         }
         if o.review && again {

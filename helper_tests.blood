@@ -1,0 +1,96 @@
+namespace bloodline
+
+test "an AI is named by its way, its model, or both" {
+    assert helper_of("claude") == ("claude", "sonnet") && helper_of("opus") == ("claude", "opus") && helper_of("claude:haiku") == ("claude", "haiku")
+    assert helper_of("codex") == ("codex", "") && helper_of("codex:some-model") == ("codex", "some-model")
+    assert helper_of("api").0 == "api" && helper_of("api:claude-sonnet-5-6") == ("api", "claude-sonnet-5-6")
+    // Not one of the three, so a model of Claude Code.
+    assert helper_of("us.anthropic.claude-v1:0") == ("claude", "us.anthropic.claude-v1:0")
+}
+
+test "without a name it's the one used last, as long as it's there" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODLINE_HOME", "/me")
+        assert some_helper("codex") == "codex" && some_helper(ANY_HELPER) == "claude"
+        remember_helper("api:claude-sonnet-5-6")
+        assert some_helper(ANY_HELPER) == "claude"
+        keep_secret("/me/ai", "sk-x\n")?
+        assert claude_key() == "sk-x" && some_helper(ANY_HELPER) == "api:claude-sonnet-5-6"
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-y")
+        assert claude_key() == "sk-y"
+    }
+}
+
+test "Codex may read the apps, its own program and nothing else" {
+    assert codex_folder("/usr/lib/node_modules/@openai/codex/bin/codex.js") == "/usr/lib/node_modules/@openai"
+    assert codex_folder("/opt/homebrew/Cellar/codex/1/bin/codex") == "/opt/homebrew/Cellar/codex/1/bin"
+    let (used, wrong) = codex_said("Reading\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":7,\"cached_input_tokens\":2,\"output_tokens\":3}}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"no credit\"}}\n")
+    assert used == 10 && wrong == "no credit"
+}
+
+priv fn shows(path: str, kind: str, file: str, line: u64, quote: str) -> SeenValue { SeenValue { path: path.clone(), kind: kind.clone(), file: file.clone(), line, quote: quote.clone() } }
+
+test "a type that only an AI could read is one of the app, as far as the code shows it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk")?
+        std.sys.write_text("/desk/server.ts", "const { subject } = req.body;\nconst mail = req.body.requester.email;\nfor (const l of req.body.lines) add(l.sku, l.count);\nconst level = req.body.level ?? 'low';\n")?
+        std.sys.write_text("/secret.ts", "const token = req.body.token;\n")?
+        let t = SeenType { name: "CreateTicket", file: "server.ts", line: 1, fields: [
+            shows("subject", "text", "server.ts", 1, "const { subject } = req.body;")
+            // The parts say more than the whole.
+            shows("requester", "unknown", "server.ts", 2, "req.body.requester.email")
+            shows("requester.email", "text", "server.ts", 2, "req.body.requester.email")
+            shows("lines[].sku", "text", "server.ts", 3, "add(l.sku, l.count)")
+            shows("lines[].count", "number", "server.ts", 3, "add(l.sku, l.count)")
+            SeenValue { optional: true, choices: ["low", "high"], ..shows("level", "choice", "server.ts", 4, "req.body.level ?? 'low'") }
+            // Not in the code, in another file than it says, outside the app, or no name at all.
+            shows("ghost", "text", "server.ts", 1, "const { ghost } = req.body;")
+            shows("token", "text", "../secret.ts", 1, "const token = req.body.token;")
+            shows("x; }", "text", "server.ts", 1, "const { subject } = req.body;")
+        ] }
+        let app = read_app("/desk")?
+        let found = SeenType { }
+        assert known_type(mut app, "/desk", t, true, mut found) == "server.ts:CreateTicket" && found.fields.len() == 9
+        let got = ["${l.path} ${l.sort.name()}${if l.optional { "?" } else { "" }} ${l.file}:${l.line} ${std.text.join(l.choices, ",")}".trim() for l in taken(app, "server.ts:CreateTicket")]
+        assert got == ["subject text server.ts:1", "requester.email text server.ts:2", "lines[].sku text server.ts:3", "lines[].count number server.ts:3", "level choice? server.ts:4 low,high"]
+        // What isn't in the code at all makes no type.
+        assert known_type(mut app, "/desk", SeenType { fields: [t.fields[6].clone()], name: "Other", ..t.clone() }, true, mut SeenType { }) == ""
+        assert known_type(mut app, "/desk", SeenType { name: "Nowhere", ..SeenType { } }, true, mut SeenType { }) == ""
+    }
+}
+
+test "what an AI looks up stays inside the two apps and out of hidden files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/shop/src")?
+        std.sys.Fs.make_dir_all("/shop/node_modules/x")?
+        std.sys.write_text("/shop/src/a.ts", "one\nTwo words\nthree\n")?
+        std.sys.write_text("/shop/.env", "KEY=1\n")?
+        std.sys.write_text("/shop/node_modules/x/a.ts", "two\n")?
+        std.sys.write_text("/other.ts", "two\n")?
+        let files = source_files("/shop")
+        assert files == ["src/a.ts"]
+        let w = Wanted { app: "from" }
+        assert look_up("search", Wanted { text: "nothing| two ", ..w.clone() }, "/shop", files) == ("src/a.ts:2: Two words\n", true)
+        assert look_up("read_file", Wanted { file: "src/a.ts", line: 3, ..w.clone() }, "/shop", files) == ("3\tthree\n", true)
+        for bad in [".env", "../other.ts", "/other.ts", "node_modules/x/a.ts", ""] { assert !look_up("read_file", Wanted { file: bad.clone(), ..w.clone() }, "/shop", files).1 }
+        assert !look_up("write_file", w, "/shop", files).1 && !look_up("list_files", Wanted { }, "/shop", files).1
+    }
+}
+
+test "the key travels to Claude or to this computer, and never in the clear to another" {
+    provide { std.sys.Env.Test } {
+        assert claude_url()? == CLAUDE_URL
+        std.sys.Env.Test.set("ANTHROPIC_BASE_URL", "http://127.0.0.1:9/")
+        assert claude_url()? == "http://127.0.0.1:9"
+        for bad in ["http://proxy.example.com", "http://127.0.0.1.example.com"] {
+            std.sys.Env.Test.set("ANTHROPIC_BASE_URL", bad)
+            assert (try claude_url()) is .Err
+        }
+    }
+}
+
+test "what a request cost counts what was read again and what was new" {
+    let s = Spent { input_tokens: 1000000, output_tokens: 100000, cache_creation_input_tokens: .Some(1000000), cache_read_input_tokens: .Some(1000000) }
+    assert std.text.fmt_f64_fixed(s.usd("claude-sonnet-5-6"), 2) == "5.70"
+    assert s.usd("claude-opus-5-6") > s.usd("claude-sonnet-5-6") && s.usd("something-new") > s.usd("claude-opus-5-6")
+}
