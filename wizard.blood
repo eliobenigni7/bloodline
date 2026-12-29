@@ -892,8 +892,8 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         }
         say("Done: every new ${type_name(c.from.type)} of $source goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}. The integration is in $dir.")?
         say("Restart both apps, so that they run the new lines. ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
-        if c.tell.is_empty() { let _ = t.alerts(dir, mut c)? }
         if t.forms { return t.over(dir, true)? }
+        if c.tell.is_empty() { say("To hear about it when something stops: bloodline tell $dir")? }
         if t.yes("Start it now?", true)? { dir } else { "" }
     } catch {
         Gone { } => {

@@ -79,9 +79,9 @@ try {
   Object.assign(long.from, { app: 'storefront' });
   Object.assign(long.to, { app: 'warehouse' });
   writeFileSync(join(work, 'integration/contract.json'), JSON.stringify(long));
-  connect('warehouse', 'integration', 2);
-  connect('crm', 'to-crm', 6);
-  connect('crm', 'to-crm-again', 6);
+  connect('warehouse', 'integration', 1);
+  connect('crm', 'to-crm', 5);
+  connect('crm', 'to-crm-again', 5);
   assert.equal(new Set(links.map((d) => contract(d).port)).size, 3);
   assert.deepEqual(code().split('\n').filter((l) => l.includes('sendToBloodline')), [
     "import { sendToBloodline as sendToBloodlineToCrmAgain } from './send-to-bloodline-to-crm-again.ts';",
@@ -92,7 +92,7 @@ try {
     '  await sendToBloodlineToCrmAgain(order, String(order.id));',
   ]);
   const before = code();
-  connect('crm', 'to-crm', 1);
+  connect('crm', 'to-crm', 0);
   assert.equal(code(), before);
   for (const d of links) { const r = spawnSync(exe, ['check', d], { cwd: work, encoding: 'utf8' }); assert(r.status === 0 && r.stdout.includes('0 breaks (!), 0 to look at (?)'), r.stdout); }
   said('three integrations of one shop, by Enter alone: each with its own port, folder and line, and no line twice');
