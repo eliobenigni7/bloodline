@@ -13,6 +13,7 @@ fn Contract.for_change(c: Contract, id: str) -> Contract {
     let .Some(l) = c.to.change else { return c.clone() }
     let to = End { method: l.method.clone(), url: l.url.replace(ITS_ID, escaped(id)), change: .None, ..c.to.clone() }
     if !l.type.is_empty() { to.type = l.type.clone() }
+    if !l.body.is_empty() { to.body = if l.body == "json" { "" } else { l.body.clone() } }
     Contract { to, fields: if l.fields.is_empty() { [r.clone() for r in c.fields] } else { [r.clone() for r in l.fields] }, ..c.clone() }
 }
 
@@ -104,6 +105,7 @@ fn makes_one(app: App, r: Route, name: str) -> bool {
 
 /// The endpoints that change what `POST path` with the type `spec` makes, the likeliest first.
 fn change_ways(app: App, root: str, spec: str, path: str) -> Vec<ChangeWay> needs { std.sys.Fs } {
+    if app.service is .Some(s) { return s.change_ways(app, path) }
     let out: Vec<ChangeWay> = []
     let name = type_name(spec)
     // FastAPI, Express and the like: whole routes, with the type in the function under them.
@@ -203,6 +205,7 @@ fn django_changes(mut s: Shelf, app: App, file: str, name: str, path: str) -> Ve
 
 /// Where the answer to a new record has what the path calls `hole`, when that isn't one of the usual names for an id.
 fn id_place(app: App, path: str, hole: str) -> str {
+    if app.service is .Some(s) { return s.id_place(app, "POST", path, hole) }
     for r in app.routes {
         if r.verb != "post" || !(path == r.path || path.ends_with(r.path) && r.path.len() > 1) { continue }
         let end = u64.MAX

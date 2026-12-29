@@ -46,11 +46,11 @@ const RUNLOG_SHOWN: u64 = 50
 const RUNLOG_PAGE: u64 = 200
 
 /// What `settle` can't know about a try: why it failed in words that are safe to keep, how long it took and which version of the contract
-/// it went with. `asked` holds when the destination got a request. An event is the `whole` of its `items` when each of them is a record.
-struct RunlogTry { why: str = "", took_ms: i64 = 0, version: i64 = 0, asked: bool = true, whole: bool = false, items: Vec<RunlogItem> = [] }
+/// it went with. `asked` holds when the destination got a request, and `busy` when that said that there were too many. An event is the `whole` of its `items` when each of them is a record.
+struct RunlogTry { why: str = "", took_ms: i64 = 0, version: i64 = 0, asked: bool = true, whole: bool = false, items: Vec<RunlogItem> = [], busy: bool = false }
 
 /// The same for one item of an event.
-struct RunlogItem { item: str, next: Next, try: i64, status: u16, took_ms: i64, asked: bool, why: str }
+struct RunlogItem { item: str, next: Next, try: i64, status: u16, took_ms: i64, asked: bool, why: str, busy: bool = false }
 
 fn runlog_since(began: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - began) / 1000000).to_i64() }
 
@@ -87,7 +87,7 @@ fn runlog_in_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b is '_' | '-' 
 /// Notes a try, in the write that `settle` has begun, and whether the destination can be reached, for the alerts and for `health`.
 fn runlog_tried(mut db: bsqlite.Database, key: str, next: Next, tries: i64, got: Reached, run: RunlogTry, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     for i in run.items { runlog_item(mut db, key, i, run.version, now)? }
-    runlog_item(mut db, key, RunlogItem { item: "", next, try: if run.whole || next is .Left { 0 } else { tries }, status: got.status, took_ms: std.num.max(run.took_ms, 0), asked: run.asked, why: run.why.clone() }, run.version, now)?
+    runlog_item(mut db, key, RunlogItem { item: "", next, try: if run.whole || next is .Left { 0 } else { tries }, status: got.status, took_ms: std.num.max(run.took_ms, 0), asked: run.asked, why: run.why.clone(), busy: run.busy }, run.version, now)?
 }
 
 fn runlog_item(mut db: bsqlite.Database, key: str, i: RunlogItem, version: i64, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -102,12 +102,20 @@ fn runlog_item(mut db: bsqlite.Database, key: str, i: RunlogItem, version: i64, 
         bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(what), bsqlite.OwnedVal.Int(i.try), bsqlite.OwnedVal.Int(i.status.to_i64())
         bsqlite.OwnedVal.Int(i.took_ms), bsqlite.OwnedVal.Int(version), bsqlite.OwnedVal.text(i.why), bsqlite.OwnedVal.text(i.item)])?
     if next is .Again { .. } {
-        // An outage begins with the first try that gets nowhere after one that got through.
-        let _ = db.exec("insert into alarm(kind, since) values ('down', $now) on conflict(kind) do update set since = case when over = 1 then excluded.since else since end, over = 0")?
+        // An outage begins with the first try that gets nowhere after one that got through. Being asked to wait is noted apart: see `out_of_reach`.
+        let _ = db.exec("insert into alarm(kind, since) values ('${if i.busy { "busy" } else { "down" }}', $now) on conflict(kind) do update set since = case when over = 1 then excluded.since else since end, over = 0")?
     } else if i.asked && i.status != 0 && after(i.status, 1) is .Sent | .Failed {
         // It answered, if only to say no.
-        let _ = db.exec("update alarm set over = 1 where kind = 'down' and over = 0")?
+        let _ = db.exec("update alarm set over = 1 where kind in ('down', 'busy') and over = 0")?
     }
+}
+
+/// How long a destination may say that there are too many requests before it counts as out of reach.
+const BUSY_MS: i64 = 600000
+
+/// Since when the destination takes nothing, or 0 while it does. One that only asks to wait is well, unless that goes on and on.
+fn out_of_reach(mut db: bsqlite.Database, now: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    number_at(db.query("select since from alarm where over = 0 and (kind = 'down' or kind = 'busy' and since <= ${now - BUSY_MS}) order by since limit 1")?, 0, 0)
 }
 
 /// Notes something that a person or another event did to this one.

@@ -1,0 +1,100 @@
+namespace bloodline
+
+const OAUTH_APP: Login = Login { url: "https://id.example.com/token", kind: "client_credentials", scope: "a b" }
+const OAUTH_PERSON: Login = Login { url: "https://id.example.com/token", kind: "authorization_code", start: "https://id.example.com/authorize?access_type=offline", scope: "a b" }
+
+fn oauth_deal(l: Login) -> Contract {
+    let c = deal([rule("a", "a", [])])
+    c.to.login = .Some(l.clone())
+    c.to.auth = BEARER.clone()
+    c
+}
+
+/// What the service answers from now on.
+priv fn token_gives(status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/token", status, body)
+}
+
+test "the address that a person opens has all that PKCE asks for, and what stood there before" {
+    // The example of RFC 7636, appendix B.
+    assert oauth_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let page = oauth_page(OAUTH_PERSON, "me & you", "st", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    assert page == "https://id.example.com/authorize?access_type=offline&response_type=code&client_id=me%20%26%20you&redirect_uri=http%3A%2F%2F127.0.0.1%3A8786%2Fcallback&state=st&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=a%20b"
+}
+
+test "only the answer to our own question is taken" {
+    assert oauth_back("code=a%2Fb+c&state=s1", "s1") == .Some(("a/b c", ""))
+    assert oauth_back("code=x&state=s2", "s1") is .None && oauth_back("code=x", "s1") is .None && oauth_back("state=s1", "s1") is .None && oauth_back("", "s1") is .None
+    assert oauth_back("error=access_denied&error_description=not+today&state=s1", "s1") == .Some(("", "the service said no: access_denied, not today"))
+}
+
+test "the lines of the file key, for each kind" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        let rows: Vec<(str, bool, bool, bool)> = [("id\nsecret\n", true, true, false), ("id\n", false, true, false), ("id\n\nrt\n", false, false, true), ("id\r\nsecret\r\nrt", false, false, true), ("", false, false, false), ("a\nb\nc\nd", false, false, false), ("i\td\ns", false, false, false)]
+        for r in rows {
+            std.sys.write_text("/l/key", r.0)?
+            assert !oauth_keys("/l", OAUTH_APP).id.is_empty() == r.1 && !oauth_keys("/l", OAUTH_PERSON).id.is_empty() == r.2
+            assert !oauth_keys("/l", Login { kind: "refresh_token", ..OAUTH_APP.clone() }).id.is_empty() == r.3
+        }
+    }
+}
+
+test "tokens go only where nobody can listen, and no secret is in the contract" {
+    assert problems(oauth_deal(OAUTH_APP)).is_empty() && problems(oauth_deal(OAUTH_PERSON)).is_empty()
+    assert problems(oauth_deal(Login { url: "http://127.0.0.1:8005/token", ..OAUTH_APP.clone() })).is_empty()
+    for l in [Login { url: "http://id.example.com/token", ..OAUTH_APP.clone() }, Login { url: "https://a:b@id.example.com/token", ..OAUTH_APP.clone() }, Login { url: "http://127.0.0.1.example.com/token", ..OAUTH_APP.clone() }, Login { start: "", ..OAUTH_PERSON.clone() }, Login { kind: "implicit", ..OAUTH_APP.clone() }, Login { client: "query", ..OAUTH_APP.clone() }, Login { send: "client_secret=x", ..OAUTH_APP.clone() }, Login { send: "a={password}", ..OAUTH_APP.clone() }] { assert problems(oauth_deal(l)).len() == 1 }
+    assert problems(oauth_deal(Login { send: "audience=https://api.example.com", ..OAUTH_APP.clone() })).is_empty()
+}
+
+test "a refresh token is used once, what comes instead is kept, and one that's refused is said to need a person" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/key", "id\nse:c\n")?
+        std.sys.write_text("/l/.gitignore", "key")?
+        let c = oauth_deal(OAUTH_PERSON)
+        assert lacks("/l", c).contains("in the browser")
+        let of = oauth_of(OAUTH_PERSON, oauth_keys("/l", OAUTH_PERSON))
+        std.sys.Clock.sleep(std.time.seconds(5000))
+        oauth_keep("/l", OauthKept { of, access: "A1", refresh: "refresh-1", until: now_ms() + 1000, got: now_ms() })?
+        assert lacks("/l", c).is_empty() && std.sys.Fs.read_text("/l/.gitignore")? == "key\ntokens*\n"
+        let p = Pass { }
+        assert p.enter(c, "/l").token == "A1" && http.ClientStubCtrl.request_count() == 0
+        std.sys.Clock.sleep(std.time.seconds(2))
+        token_gives(200, r#"{"access_token":"A2","refresh_token":"refresh-2","expires_in":1000}"#)
+        assert p.enter(c, "/l").token == "A2" && p.enter(c, "/l").token == "A2"
+        let kept = oauth_kept("/l")
+        assert kept.access == "A2" && kept.refresh == "refresh-2" && kept.until == now_ms() + 940000
+        // The id and the secret as in a form, then in the header that HTTP has for them.
+        let first = http.ClientStubCtrl.requests()[0]
+        assert first.body == http.ClientBody.Text("grant_type=refresh_token&refresh_token=refresh-1") && first.headers.get("Authorization") == .Some("Basic ${std.enc.base64_str(std.bytes.of_str("id:se%3Ac"), .Standard)}")
+        // A service that gives no new one means the old one to stay.
+        assert p.renew(c, "/l", "A2").token == "A2"
+        std.sys.Clock.sleep(std.time.seconds(100))
+        token_gives(200, r#"{"access_token":"A3","expires_in":1000}"#)
+        assert p.renew(c, "/l", "A2").token == "A3" && oauth_kept("/l").refresh == "refresh-2"
+        std.sys.Clock.sleep(std.time.seconds(5000))
+        token_gives(400, r#"{"error":"invalid_grant","error_description":"refresh-2 is used up"}"#)
+        let no = p.enter(c, "/l")
+        assert no.token.is_empty() && no.no.counts == 401 && no.no.why.contains("invalid_grant, *** is used up") && no.no.why.contains("bloodline connect")
+        assert oauth_kept("/l").refresh.is_empty() && lacks("/l", c).contains("in the browser")
+        // Nobody asks again with what is no good.
+        assert p.enter(c, "/l").token.is_empty() && http.ClientStubCtrl.request_count() == 3
+        // Until a person has said yes again, in another process.
+        oauth_keep("/l", OauthKept { of: oauth_of(OAUTH_PERSON, oauth_keys("/l", OAUTH_PERSON)), access: "A9", refresh: "R9", until: now_ms() + 100000, got: now_ms() + 1 })?
+        assert p.enter(c, "/l").token == "A9"
+    }
+}
+
+test "tokens of another sign-in are no good for this one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/key", "id\nsecret\n")?
+        oauth_keep("/l", OauthKept { of: oauth_of(OAUTH_PERSON, oauth_keys("/l", OAUTH_PERSON)), access: "A", refresh: "R", got: 1 })?
+        assert lacks("/l", oauth_deal(OAUTH_PERSON)).is_empty()
+        assert !lacks("/l", oauth_deal(Login { scope: "c", ..OAUTH_PERSON.clone() })).is_empty()
+        std.sys.write_text("/l/key", "id\nother\n")?
+        assert !lacks("/l", oauth_deal(OAUTH_PERSON)).is_empty()
+    }
+}

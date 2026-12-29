@@ -8,4 +8,5 @@ bloodline-city
 city-check
 **/*.db*
 **/key
+**/tokens*
 **/tell

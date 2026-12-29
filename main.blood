@@ -7,26 +7,27 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio
 const DEFAULT_BASE: str = "http://127.0.0.1:8000"
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bloodline discover [FOLDER...] [--agent [AI]] [--again]\n       bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [AI]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [AI]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR [RECORD.json [--back]]\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP | --to APP]\n       bloodline run DIR... | status DIR | health DIR [--ready]\n       bloodline log DIR [KEY] [--state waiting|delivered|stopped|left|dropped|replaced] [--since WHEN] [--until WHEN] [--last N] [--json]\n       bloodline retry DIR [--left | KEY | --since WHEN --until WHEN] [--delivered] [--back] [--yes]\n       bloodline drop DIR KEY --why REASON [--back] [--yes]\n       bloodline tell DIR | versions DIR | restore DIR N [--yes]\n       bloodline service DIR... [--print | --system] [--yes]\nWHEN is a time ago, such as 2h or 7d, or a moment, such as 2026-12-31 or 2026-12-31T08:00:00Z\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets an AI read both apps, which costs money: claude (your Claude Code), codex (your Codex) or api (Claude with a key of yours), each with :MODEL if you like. Without a name it is the one you chose last, or the first that is there")
+    std.sys.Stdio.eprintln("usage: bloodline discover [FOLDER...] [--agent [AI]] [--again]\n       bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [AI]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [AI]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR [RECORD.json [--back]]\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP | --to APP]\n       bloodline run DIR... | status DIR | health DIR [--ready]\n       bloodline log DIR [KEY] [--state waiting|delivered|stopped|left|dropped|replaced] [--since WHEN] [--until WHEN] [--last N] [--json]\n       bloodline retry DIR [--left | KEY | --since WHEN --until WHEN] [--delivered] [--back] [--yes]\n       bloodline drop DIR KEY --why REASON [--back] [--yes]\n       bloodline tell DIR | versions DIR | restore DIR N [--yes]\n       bloodline service DIR... [--print | --system] [--yes]\nWHEN is a time ago, such as 2h or 7d, or a moment, such as 2026-12-31 or 2026-12-31T08:00:00Z\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\nAPP is the folder of its code, or the OpenAPI description of a service: a file (.json, .yaml) or an https address\n--agent lets an AI read both apps, which costs money: claude (your Claude Code), codex (your Codex) or api (Claude with a key of yours), each with :MODEL if you like. Without a name it is the one you chose last, or the first that is there")
     2
 }
 
-fn scan(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let app = read_app(root)?
+fn scan(root: str) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let app = read_any(root)?
     let fields: u64 = 0
     for d in app.decls { fields += d.fields.len() }
     say("${app.decls.len()} types, $fields fields, ${app.routes.len()} routes")?
     for r in app.routes { say("${r.verb} ${r.path}  ${r.file}:${r.line}")? }
+    if app.service is .Some(s) { for n in s.notes { say("? $n")? } }
 }
 
-fn types(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    for t in endpoint_types(read_app(root)?) { say("${if t.out { "out" } else { "in " }} ${t.name}  ${t.file}:${t.line}  used at ${t.used}")? }
+fn types(root: str) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for t in endpoint_types(read_any(root)?) { say("${if t.out { "out" } else { "in " }} ${t.name}  ${t.file}:${t.line}  used at ${t.used}")? }
 }
 
-fn side(root: str, spec: str) -> Side needs { std.sys.Fs } fails { std.sys.IoError } { side_of(read_app(root)?, root, spec) }
+fn side(root: str, spec: str) -> Side needs { Abroad, std.sys.Fs } fails { std.sys.IoError } { side_of(read_any(root)?, root, spec) }
 
 /// The end that takes the record in: without the values that it only shows.
-fn goal(root: str, spec: str) -> Side needs { std.sys.Fs } fails { std.sys.IoError } { goal_of(read_app(root)?, root, spec) }
+fn goal(root: str, spec: str) -> Side needs { Abroad, std.sys.Fs } fails { std.sys.IoError } { goal_of(read_any(root)?, root, spec) }
 
 fn goal_of(app: App, root: str, spec: str) -> Side { Side { leaves: taken(app, spec), ..side_of(app, root, spec) } }
 
@@ -71,11 +72,15 @@ fn options(a: Vec<str>, at: u64, with_url: bool) -> Option<Options> {
     .Some(o)
 }
 
-fn make_command(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+fn make_command(a: Vec<str>) -> u8 needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
     let o = options(a, 6, true) ?? return usage()
-    let source = read_app(a[2])?
+    let source = read_any(a[2])?
+    if source.service is .Some(_) {
+        std.sys.Stdio.eprintln(shown("${short_name(a[2])} is a service, and only `bloodline connect` asks how its records come to Bloodline: connect it with that"))
+        return 1
+    }
     let from = side_of(source, a[2], a[3])
-    let app = read_app(a[4])?
+    let app = read_any(a[4])?
     let to = goal_of(app, a[4], a[5])
     if from.leaves.is_empty() || to.leaves.is_empty() {
         std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { a[3] } else { a[5] }}")
@@ -83,10 +88,18 @@ fn make_command(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     }
     let way = sure_way(app, a[4], a[5])
     if !way.mutation.is_empty() { way.path = graph_ways(app, a[4], a[5])[0].path.clone() }
-    make(from, to, source.files, way, a[1], if o.base.is_empty() { DEFAULT_BASE } else { o.base }, some_helper(o.model))?
+    let service = app.service is .Some(_)
+    if service && !std.sys.Fs.exists("${a[1]}/contract.json")? {
+        keep_copy(copy_folder(a[1], true), a[4], description_now(a[4])?)?
+        to.seat = files_of(a[1], a[4], true)
+    }
+    let base = if !o.base.is_empty() { o.base } else if service { base_of(a[4], app) } else { DEFAULT_BASE }
+    let done = make(from, to, source.files, way, a[1], base, some_helper(o.model))?
+    if done == 0 && app.service is .Some(s) { for x in s.left_to_say(way) { say(x)? } }
+    done
 }
 
-fn connect(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+fn connect(a: Vec<str>) -> u8 needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let json = false
     let model = ""
     let i: u64 = 5
@@ -145,6 +158,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
 
 /// Runs one command. The window runs them too, in processes of its own.
 pub fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    // A description may be on this computer, as the one that a person's own service gives.
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Abroad.Live } { run_command(args) }
+}
+
+/// The same, with a network that it may use.
+fn run_command(args: Vec<str>) -> u8 needs { Abroad, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     // So that this program and the window start `think` in the same way.
     let a = if args.len() > 1 && args[0] == "--helper" { args.slice(1, args.len()) } else { args.clone() }
     try {

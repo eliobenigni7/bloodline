@@ -1,0 +1,87 @@
+namespace bloodline
+
+/// The world as far as `connect` sees it: one description, and a service that knows one secret, which it wants in the form.
+layer Abroad.Pretend(text_there: str): Abroad {
+    fn text(url: str) -> Result<str, str> { if url.contains("/.well-known/") { .Ok(r#"{"authorization_endpoint":"https://id.example.com/a","token_endpoint":"https://id.example.com/t","grant_types_supported":["client_credentials"]}"#) } else { .Ok(text_there.clone()) } }
+    fn enter(l: Login, k: OauthKeys) -> OauthGot { if k.secret == "right" && l.client == "body" { OauthGot { access: "AT", life: 600, at: 1000 } } else { OauthGot { no: Reached { status: 401, counts: 401, why: "the service answered 401: invalid_client" } } } }
+    fn consent(_l: Login, _k: OauthKeys) -> OauthGot { OauthGot { access: "AT", refresh: "RT", life: 600, at: 1000 } }
+}
+
+/// A description whose one request lets one in as `security` and `schemes` say.
+fn oas_locked(security: str, schemes: str) -> str {
+    "openapi: 3.0.0\ninfo: {title: Depot, version: '1'}\nservers: [{url: https://api.depot.example.com}]\nsecurity: $security\npaths:\n  /parcels:\n    post:\n      requestBody: {content: {application/json: {schema: {$$ref: '#/components/schemas/Parcel'}}}}\n      responses: {}\ncomponents:\n  securitySchemes: $schemes\n  schemas:\n    Parcel: {type: object, required: [code], properties: {code: {type: string}}}\n"
+}
+
+/// What the contract says of being let in after these answers, and what stands in the file `key`.
+fn let_in(security: str, schemes: str, answers: Vec<str>) -> (End, str, str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Pretend(oas_locked(security, schemes)) } {
+        std.sys.Fs.make_dir_all("/shop")?
+        std.sys.write_text("/shop/a.ts", "export interface Sale { id: string; code: string }\nexport async function make(): Promise<Sale> {\n  const sale = await db.sales.save({});\n  return sale;\n}\n")?
+        let all: Vec<str> = ["1", "", ""]
+        for a in answers { all.push(a.clone()) }
+        for _ in 0..4 { all.push("n") }
+        typed(all)
+        let _ = guided(("/shop", "https://api.depot.example.com/openapi.yaml"), "/link", Options { })?
+        let c = load("/link")?
+        assert std.sys.Fs.read_text("/link/to/openapi.yaml")?.contains("title: Depot") && c.to.app == "https://api.depot.example.com/openapi.yaml"
+        // Nothing secret is said back.
+        let said = std.sys.Stdio.Capture.stdout_text()?
+        assert !said.contains("s3cr3t") && !said.contains("right\n")
+        (c.to, (try std.sys.Fs.read_text("/link/key")).ok() ?? "", said)
+    }
+}
+
+test "how one is let in comes from the description" {
+    let key = let_in("[{k: []}]", "{k: {type: apiKey, in: header, name: X-Key}}", ["s3cr3t"])?
+    assert key.0.auth == "X-Key: {key}" && key.1 == "s3cr3t\n" && key.0.url == "https://api.depot.example.com/parcels"
+    let cookie = let_in("[{k: []}]", "{k: {type: apiKey, in: cookie, name: sid}}", ["s3cr3t"])?
+    assert cookie.0.auth == "Cookie: sid={key}"
+    let two = let_in("[{a: [], b: []}]", "{a: {type: apiKey, in: header, name: X-A}, b: {type: apiKey, in: header, name: X-B}}", ["s3cr3t1", "s3cr3t2"])?
+    assert two.0.auth == "X-A: {key}" && two.0.headers == ["X-B: {key2}"] && two.1 == "s3cr3t1\ns3cr3t2\n"
+    let basic = let_in("[{b: []}]", "{b: {type: http, scheme: Basic}}", ["ann", "s3cr3t"])?
+    assert basic.0.auth == "Authorization: Basic {key}" && basic.1.trim() == std.enc.base64_str(std.bytes.of_str("ann:s3cr3t"), .Standard)
+    let open = let_in("[{}]", "{}", [])?
+    assert open.0.auth.is_empty() && open.2.contains("wants no key")
+}
+
+test "of several ways a person chooses, and what can't be done is said" {
+    let bearer = let_in("[{q: []}, {b: []}, {}]", "{q: {type: apiKey, in: query, name: key}, b: {type: http, scheme: bearer}}", ["1", "s3cr3t"])?
+    assert bearer.0.auth == BEARER && bearer.2.contains("1  A key or token") && bearer.2.contains("2  Nothing: it lets anybody in")
+    // Then it's asked like for any other app.
+    let query = let_in("[{q: []}]", "{q: {type: apiKey, in: query, name: key}}", ["X-Own"])?
+    assert query.2.contains("where it would end up in logs: that I can't do") && query.0.auth == "X-Own: {key}"
+}
+
+test "OAuth 2 is tried at once, in both ways that services have" {
+    let schemes = "{o: {type: oauth2, flows: {clientCredentials: {tokenUrl: 'https://id.example.com/t', scopes: {w: Write}}}}}"
+    let app = let_in("[{o: []}]", schemes, ["me", "wrong", "y", "me", "right"])?
+    let l = app.0.login ?? Login { url: "" }
+    assert l == Login { url: "https://id.example.com/t", kind: "client_credentials", scope: "w", client: "body" } && app.0.auth == BEARER && app.1 == "me\nright\n" && app.2.contains("didn't let me in: the service answered 401")
+    let found = let_in("[{o: [w]}]", "{o: {type: openIdConnect, openIdConnectUrl: 'https://id.example.com/.well-known/openid-configuration'}}", ["me", "right"])?
+    assert (found.0.login ?? Login { url: "" }).url == "https://id.example.com/t"
+    let person = let_in("[{o: [w]}]", "{o: {type: oauth2, flows: {authorizationCode: {authorizationUrl: /a, tokenUrl: /t, scopes: {w: W, offline_access: O}}}}}", ["me", ""])?
+    let p = person.0.login ?? Login { url: "" }
+    assert p.start == "https://api.depot.example.com/a" && p.scope == "w offline_access" && person.1 == "me\n" && person.2.contains(OAUTH_BACK)
+}
+
+test "what a service is called" {
+    for x in [("https://api.github.com/openapi.json", "github"), ("https://raw.githubusercontent.com/stripe/openapi/master/openapi/spec3.json", "stripe"), ("https://petstore3.swagger.io/api/v3/openapi.json", "swagger"), ("https://www.shop.co.uk/v3/api-docs", "shop"), ("http://127.0.0.1:8005/openapi.json", "service-8005"), ("http://localhost:8005/notes.json", "notes"), ("/x/depot/openapi.yaml", "depot"), ("depot.yml", "depot"), ("openapi.json", "openapi")] { assert short_name(x.0) == x.1 }
+}
+
+test "an address with a secret in it, or one that anybody can listen to, is refused" {
+    for good in ["https://a.example.com/openapi.json", "https://a.example.com/schema/?format=openapi&v=2", "http://127.0.0.1:8000/openapi.json", "http://localhost/openapi.json"] { assert address_fault(good).is_empty() }
+    for bad in ["http://a.example.com/openapi.json", "https://u:p@a.example.com/x", "https://a.example.com/x?access_token=1", "https://a.example.com/x?a=1&api_key=2", "https://", "https://a b/x", "http://localhost.example.com/x"] { assert !address_fault(bad).is_empty() }
+}
+
+test "a request that is another one now is told, and so is what it wants besides" {
+    let was = oas_app(oas_locked("[{k: []}]", "{k: {type: apiKey, in: header, name: X-Key}}"), "a.yaml", "")?
+    let c = deal([rule("code", "code", [])])
+    c.to = End { app: "a.yaml", type: "a.yaml:Parcel", method: "POST", url: "https://api.depot.example.com/parcels" }
+    let same = check_service(c, was, was)
+    assert same.breaks.is_empty() && same.unsure.is_empty() && same.news.is_empty()
+    let text = oas_locked("[{b: []}]", "{b: {type: http, scheme: bearer}}").replace("application/json", "application/x-www-form-urlencoded").replace("    post:\n", "    parameters: [{in: header, name: X-Org, required: true, schema: {type: string}}]\n    post:\n").replace("https://api.depot", "https://new.depot")
+    let f = check_service(c, was, oas_app(text, "a.yaml", "")?)
+    assert f.breaks.len() == 2 && f.breaks[0].contains("as a form now") && f.breaks[1].contains("needs the header X-Org now")
+    assert f.unsure.len() == 2 && f.unsure[1].contains("https://new.depot.example.com now") && f.unsure[0].contains("lets one in by b now, and before by k")
+    assert check_service(c, was, oas_app(oas_locked("[]", "{}").replace("/parcels:", "/boxes:"), "a.yaml", "")?).breaks[0].contains("isn't in the description any more")
+}

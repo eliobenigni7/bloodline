@@ -15,9 +15,9 @@ create index if not exists events_left on events(due) where state = 'left' and b
 
 const AS_BEFORE: str = "as it was"
 
-/// What came of sending one record. `why` is the reason in words that the run log may keep, `asked` whether the destination got a request,
-/// and `items` what came of those items that aren't noted yet.
-struct Attempt { next: Next, got: Reached, log: str, tries: i64, print: str = "", why: str = "", took_ms: i64 = 0, asked: bool = false, items: Vec<RunlogItem> = [] }
+/// What came of sending one record. `why` is the reason in words that the run log may keep, `asked` whether the destination got a request, `busy` whether
+/// there were too many of them, and `items` what came of those items that aren't noted yet.
+struct Attempt { next: Next, got: Reached, log: str, tries: i64, print: str = "", why: str = "", took_ms: i64 = 0, asked: bool = false, items: Vec<RunlogItem> = [], busy: bool = false }
 
 /// What is known of an item.
 struct Item { made: str, print: str, event: str, sure: bool, gone: bool }
@@ -93,9 +93,9 @@ fn attempt_each(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync
         if stop.load(.Acquire) { return .None }
         let before = old is .Some(_) && !here
         let was = old.clone() ?? Item { made: "", print: "", event: "", sure: false, gone: false }
-        let a = attempt(Errand { key: "${if before { j.key } else { j.record }}/${p.key}", again: before, made: was.made.clone(), print: if before && was.sure { was.print.clone() } else { "" }, tries, ..j.clone() }, p.spots, mut looks, path, door)
+        let a = attempt(Errand { key: "${if before { j.key } else { j.record }}/${p.key}", again: before, made: was.made.clone(), print: if before && was.sure { was.print.clone() } else { "" }, tries, ..j.clone() }, p.spots, mut looks, path, desk, door)
         let now = Item { made: if a.got.made.is_empty() { was.made.clone() } else { a.got.made.clone() }, print: a.print.clone(), event: j.key.clone(), sure: a.next is .Sent, gone: false }
-        let row = RunlogItem { item: p.key.clone(), next: a.next, try: if a.asked || a.next is .Again { .. } | .Failed { a.tries } else { 0 }, status: a.got.status, took_ms: a.took_ms, asked: a.asked, why: if a.log == AS_BEFORE { AS_BEFORE.clone() } else { a.why.clone() } }
+        let row = RunlogItem { item: p.key.clone(), next: a.next, try: if a.asked || a.next is .Again { .. } | .Failed { a.tries } else { 0 }, status: a.got.status, took_ms: a.took_ms, asked: a.asked, why: if a.log == AS_BEFORE { AS_BEFORE.clone() } else { a.why.clone() }, busy: a.busy }
         if !(a.next is .Sent) { items.push(row.clone()) }
         match a.next {
             .Left => { left += 1 }
@@ -114,7 +114,7 @@ fn attempt_each(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync
                 stopped.tries = a.tries
                 stopped.why = "one of its items: ${a.why}"
                 // Nor would the others be let in.
-                if given_up || a.got.who || a.log == "not signed in" { break }
+                if given_up || a.got.who || a.log.starts_with(NOT_IN) { break }
             }
         }
     }

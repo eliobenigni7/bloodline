@@ -1,0 +1,324 @@
+/// Signs in with OAuth 2: as an app of its own, or for a person who says yes once in the browser. What the service gives is kept in the file
+/// `tokens` beside the contract, which only its owner can read. A token is renewed before it runs out, or when the service no longer takes
+/// it, by one task at a time: a refresh token may be good for one use only.
+namespace bloodline
+
+/// The file with the tokens, and how much of it is read.
+const TOKENS_FILE: str = "tokens"
+const MAX_TOKENS: u64 = 100000
+
+/// The port where the browser comes back to. Always the same one, since many services want the whole address beforehand.
+const OAUTH_PORT: u16 = 8786
+const OAUTH_BACK: str = "http://127.0.0.1:8786/callback"
+
+/// How long a person has to say yes in the browser.
+const OAUTH_WAIT_MS: u64 = 600000
+
+const OAUTH_KINDS: str = "client_credentials authorization_code refresh_token"
+
+/// Who asks for tokens: the lines of the file `key`. The secret may be missing where the service gave none, and only `refresh_token` has a third line.
+struct OauthKeys { id: str = "", secret: str = "", refresh: str = "" }
+
+/// What the file `tokens` holds. `of` tells which sign-in and which keys it's for, `got` when it came, and `until` when a new access token is
+/// needed, or 0 when only the service knows.
+@derive(std.Json, Eq)
+struct OauthKept { of: str = "", access: str = "", refresh: str = "", until: i64 = 0, got: i64 = 0 }
+
+/// The answer to a request for tokens, which came `at` that time. Without `access`, `no` says why, and `gone` that the refresh token will never be good again.
+struct OauthGot { access: str = "", refresh: str = "", life: i64 = 0, no: Reached = Reached { status: 0, why: "" }, gone: bool = false, at: i64 = 0 }
+
+fn oauth_keys(dir: str, l: Login) -> OauthKeys needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_regular_bounded("$dir/key", MAX_KEY_FILE)?.to_str()? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return OauthKeys { } }
+    let lines = [x.trim() for x in (std.text.strip_prefix(text, "\u{feff}") ?? text).split("\n")]
+    while !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = (try lines.pop()).ok() }
+    if lines.is_empty() || lines.len() > 3 { return OauthKeys { } }
+    for x in lines { for i in 0..x.len() { if x.byte(i) < 32 || x.byte(i) > 126 { return OauthKeys { } } } }
+    let k = OauthKeys { id: lines[0].clone(), secret: if lines.len() > 1 { lines[1].clone() } else { "" }, refresh: if lines.len() > 2 { lines[2].clone() } else { "" } }
+    let good = match l.kind {
+        "client_credentials" => !k.secret.is_empty() && k.refresh.is_empty()
+        "refresh_token" => !k.refresh.is_empty()
+        _ => k.refresh.is_empty()
+    }
+    if good && !k.id.is_empty() { k } else { OauthKeys { } }
+}
+
+/// Which sign-in the tokens are for: with another key, address or set of rights they are no good.
+fn oauth_of(l: Login, k: OauthKeys) -> str { digest("${std.json.encode(l)}\n${k.id}\n${k.secret}\n${k.refresh}") }
+
+fn oauth_kept(dir: str) -> OauthKept needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded("$dir/$TOKENS_FILE", MAX_TOKENS) ?? return OauthKept { })
+    std.json.decode<OauthKept>(text) ?? OauthKept { }
+}
+
+/// Writes the tokens beside the old ones first, so that a crash leaves one of the two whole.
+fn oauth_keep(dir: str, k: OauthKept) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$TOKENS_FILE"
+    // One left behind may be open to others.
+    let _ = (try std.sys.Fs.remove("$path.new")).ok()
+    write_owned("$path.new", "${std.json.encode(k)}\n")?
+    std.sys.Fs.rename("$path.new", path)?
+    // Integrations made before there were tokens.
+    let ignored = (try std.sys.Fs.read_text("$dir/.gitignore")).ok() ?? ""
+    if !ignored.contains("$TOKENS_FILE*") { std.sys.write_text("$dir/.gitignore", "$ignored${if ignored.is_empty() || ignored.ends_with("\n") { "" } else { "\n" }}$TOKENS_FILE*\n")? }
+}
+
+/// A file that only its owner can read, on the disk when this returns.
+fn write_owned(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+fn oauth_problems(c: Contract, l: Login) -> Vec<str> {
+    let out: Vec<str> = []
+    if !is_one(l.kind, OAUTH_KINDS) { out.push("to.login.kind must be empty or one of ${OAUTH_KINDS.replace(" ", ", ")}, not \"${clean(l.kind, 60)}\"") }
+    if !is_safe_url(l.url) { out.push("to.login.url must be the full https address where the service gives tokens, not \"${clean(l.url, 200)}\"") }
+    if l.kind == "authorization_code" && !is_safe_url(l.start) { out.push("to.login.start must be the full https address where a person signs in, not \"${clean(l.start, 200)}\"") }
+    if c.to.auth.is_empty() { out.push("to.auth must say in which header the token goes, such as \"Authorization: Bearer {key}\"") }
+    if !(l.client is "" | "body") { out.push("to.login.client must be empty, or \"body\" to send the client's name and secret in the form") }
+    if l.send.contains("{") || l.send.contains("\n") || oauth_names_secret(l.send) { out.push("to.login.send can only have what else goes along, such as audience=https://api.example.com: the secrets are in the file `key`") }
+    out
+}
+
+fn oauth_names_secret(form: str) -> bool { form.split("&").any({ p => names_secret(p.split("=")[0]) }) }
+
+/// Whether what has this name is likely a secret: such a thing doesn't belong in an address or a contract.
+fn names_secret(name: str) -> bool {
+    let n = plain_name(name)
+    ["secret", "password", "passwd", "token", "apikey", "accesskey", "signature", "credential"].any({ w => n.contains(w) }) || n is "key" | "sig" | "auth" | "pwd" | "code"
+}
+
+/// Tokens and secrets go only where nobody can listen: over https, or to this computer.
+fn is_safe_url(u: str) -> bool { is_url(u) && holes(u).is_empty() && !u.split("/").slice(0, 3)[2].contains("@") && (u.starts_with("https://") || is_here(u)) }
+
+fn is_here(u: str) -> bool {
+    let host = (std.text.strip_prefix(u, "http://") ?? std.text.strip_prefix(u, "https://") ?? return false).split("/")[0].split("?")[0].clone()
+    let name = if host.starts_with("[") { host.split("]")[0].clone() } else { host.split(":")[0].clone() }
+    name is "127.0.0.1" | "localhost" | "[::1"
+}
+
+/// What a person still has to do before Bloodline can sign in, or nothing.
+fn oauth_lacks(dir: str, c: Contract, l: Login) -> str needs { std.sys.Fs } {
+    let k = oauth_keys(dir, l)
+    if k.id.is_empty() {
+        return match l.kind {
+            "refresh_token" => "${c.to.app} wants a client id, a client secret and a refresh token: write them in $dir/key, on a line each. The second line stays empty if there's no secret"
+            "authorization_code" => "${c.to.app} wants a client id, and a client secret if it gave one: write them in $dir/key, on a line each"
+            _ => "${c.to.app} wants a client id and a client secret: write them in $dir/key, on a line each"
+        }
+    }
+    if l.kind != "authorization_code" { return "" }
+    let kept = oauth_kept(dir)
+    if kept.of == oauth_of(l, k) && !(kept.refresh.is_empty() && kept.access.is_empty()) { "" } else { oauth_again(dir, c) }
+}
+
+fn oauth_again(dir: str, c: Contract) -> str {
+    // For the source the contract is turned round: see `start_side`.
+    if c.from.app == c.to.app { "${c.to.app} wants you to sign in, in the browser: run `bloodline connect` again on the same two, for ${std.text.strip_suffix(dir, "/from") ?? dir}" } else { "${c.to.app} wants you to sign in, in the browser: run `bloodline connect ${c.from.app} ${c.to.app} $dir`" }
+}
+
+/// Neither a secret nor a token is told, however the service writes it back.
+fn oauth_hushed(why: str, secrets: Vec<str>) -> str {
+    let out = why.clone()
+    for s in secrets { if s.len() > 3 { out = out.replace(s, "***").replace(escaped(s), "***") } }
+    out
+}
+
+/// One request for tokens. `form` is what tells one kind from another.
+fn oauth_ask(l: Login, k: OauthKeys, form: Vec<(str, str)>) -> OauthGot needs { http.Client, std.sys.Clock } {
+    let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
+    let parts = ["${x.0}=${escaped(x.1)}" for x in form]
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("Content-Type", "application/x-www-form-urlencoded")]
+    if k.secret.is_empty() || l.client == "body" {
+        parts.push("client_id=${escaped(k.id)}")
+        if !k.secret.is_empty() { parts.push("client_secret=${escaped(k.secret)}") }
+    } else {
+        // Both are written as in a form before they are put together: RFC 6749, 2.3.1.
+        headers.push(("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str("${escaped(k.id)}:${escaped(k.secret)}"), .Standard)}"))
+    }
+    if !l.send.is_empty() { parts.push(l.send.clone()) }
+    let ask = http.ClientRequest.new(http.Method.Post, l.url).with_text_body(std.text.join(parts, "&"))
+    for h in headers { ask = ask.with_header(h.0, h.1) catch { e => return oauth_no("the header ${h.0} can't be sent: $e") } }
+    let secrets: Vec<str> = [k.secret.clone()]
+    for x in form { if !(x.0 is "grant_type" | "scope" | "redirect_uri") { secrets.push(x.1.clone()) } }
+    let got = try {
+        let r = http.Client.execute(ask.with_timeout(limit))?
+        let out = oauth_answer(r.status, [(std.text.lower(h.name), std.text.from_utf8_lossy(h.value.view_of())) for h in r.headers.entries()], r.body, l.token)
+        out
+    } catch {
+        http.ClientError.Response { status, body, .. } => OauthGot { no: not_in(status, body) }
+        http.ClientError.Request { kind, .. } => OauthGot { no: Reached { status: 0, why: clean("no answer: $kind", 297) } }
+    }
+    got.no.why = oauth_hushed(got.no.why, secrets)
+    got.at = now_ms()
+    got
+}
+
+fn text_under(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// What the answer comes down to. OAuth 2 has names of its own for what went wrong.
+fn oauth_answer(status: u16, headers: Vec<(str, str)>, body: Vec<u8>, place: str) -> OauthGot {
+    let (access, life, no) = token_in(status, headers, body, place)
+    let v: std.json.Value = if body.len() > MAX_ANSWER { .Null } else { std.json.Value.parse(std.text.from_utf8_lossy(body.view_of())) ?? .Null }
+    if !access.is_empty() {
+        let refresh = text_under(v, "refresh_token")
+        return OauthGot { access, life, no, refresh: if is_token(refresh) { refresh } else { "" } }
+    }
+    let error = text_under(v, "error")
+    if !error.is_empty() { no.why = "the service answered $status: ${clean(error, 100)}${if text_under(v, "error_description").is_empty() { "" } else { ", ${clean(text_under(v, "error_description"), 400)}" }}" }
+    OauthGot { no, gone: error == "invalid_grant" }
+}
+
+/// The token to send with, renewed first if it can't be good any more.
+fn Pass.enter_oauth(mut p: Pass, c: Contract, l: Login, dir: str) -> Leave needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let k = oauth_keys(dir, l)
+    if k.id.is_empty() { return Leave { token: "", no: Reached { status: 0, why: oauth_lacks(dir, c, l) } } }
+    let of = oauth_of(l, k)
+    if of != p.of { p = Pass { of: of.clone() } }
+    // From before this process started, or from a person who signed in again meanwhile.
+    let disk = oauth_kept(dir)
+    if disk.of == of && disk.got > p.kept.got {
+        p.kept = disk
+        p.token = p.kept.access.clone()
+        p.got = p.kept.got
+        p.until = p.kept.until
+        p.worked = true
+        p.hold = 0
+    }
+    let now = now_ms()
+    if !p.token.is_empty() && (p.until == 0 || now < p.until) { return Leave { token: p.token.clone(), no: Reached { status: 0, why: "" } } }
+    // A time further off means that the computer's clock was put back.
+    if now < p.hold && p.hold <= now + REFUSED_MS { return Leave { token: "", no: p.no.clone() } }
+    p.token = ""
+    let refresh = if !p.kept.refresh.is_empty() { p.kept.refresh.clone() } else { k.refresh.clone() }
+    if l.kind != "client_credentials" && refresh.is_empty() { return Leave { token: "", no: Reached { status: 0, counts: 401, why: "can't sign in at ${l.url}: ${oauth_again(dir, c)}" } } }
+    let got = oauth_ask(l, k, if l.kind == "client_credentials" { oauth_first(l) } else { [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())] })
+    now = now_ms()
+    if got.access.is_empty() {
+        let after_ms: i64 = if got.no.status == 0 { 1000 } else if got.no.counts == 401 { REFUSED_MS } else { 5000 }
+        p.hold = now + after_ms
+        let more = if got.gone && l.kind == "authorization_code" { ". ${oauth_again(dir, c)}" } else if got.no.counts == 401 { ". It's tried again when the file `key` changes, or in ${REFUSED_MS / 60000} minutes" } else { "" }
+        p.no = Reached { why: "can't sign in at ${l.url}: ${got.no.why}$more", ..got.no }
+        if got.gone && !p.kept.refresh.is_empty() {
+            p.kept = OauthKept { access: "", refresh: "", got: now, ..p.kept.clone() }
+            let _ = (try oauth_keep(dir, p.kept)).ok()
+        }
+        return Leave { token: "", no: p.no.clone() }
+    }
+    p.kept = oauth_taken(of, got, refresh, now)
+    // It's still good for as long as this process runs, but a refresh token that is used up and not kept would need a person again.
+    if (try oauth_keep(dir, p.kept)) is .Err(_) { p.no = Reached { status: 0, why: "can't write $dir/$TOKENS_FILE" } }
+    p.token = got.access.clone()
+    p.got = now
+    p.worked = false
+    p.until = p.kept.until
+    p.hold = 0
+    Leave { token: got.access, no: got.no }
+}
+
+/// What is asked of a service that knows the app itself.
+fn oauth_first(l: Login) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("grant_type", "client_credentials")]
+    if !l.scope.is_empty() { out.push(("scope", l.scope.clone())) }
+    out
+}
+
+/// What to keep of an answer. Without a new refresh token the old one stays good. A little early, so that nothing runs out on its way.
+fn oauth_taken(of: str, got: OauthGot, refresh: str, now: i64) -> OauthKept {
+    OauthKept { of: of.clone(), access: got.access.clone(), refresh: if got.refresh.is_empty() { refresh.clone() } else { got.refresh.clone() }, got: now, until: if got.life <= 0 { 0 } else { now + got.life * 1000 - std.num.min(60000, got.life * 200) } }
+}
+
+// A person says yes in the browser: the authorization code of OAuth 2 with PKCE, and a listener on this computer that the browser comes back to.
+
+/// Bytes that nobody can guess, as they can stand in an address.
+fn oauth_secret() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad) }
+
+fn oauth_challenge(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad) }
+
+/// The address to open. `start` may have parameters of its own, as `access_type=offline`.
+fn oauth_page(l: Login, id: str, state: str, verifier: str) -> str {
+    let more: Vec<(str, str)> = [("response_type", "code"), ("client_id", id.clone()), ("redirect_uri", OAUTH_BACK.clone()), ("state", state.clone()), ("code_challenge", oauth_challenge(verifier)), ("code_challenge_method", "S256")]
+    if !l.scope.is_empty() { more.push(("scope", l.scope.clone())) }
+    "${l.start}${if l.start.contains("?") { "&" } else { "?" }}${std.text.join(["${x.0}=${escaped(x.1)}" for x in more], "&")}"
+}
+
+/// What the browser brought back: the code, or why there's none. `None` for whatever isn't the answer to our question.
+fn oauth_back(query: str, state: str) -> Option<(str, str)> {
+    let has: Map<str, str> = Map.new()
+    for p in query.split("&") {
+        let two = std.text.splitn(p, "=", 2)
+        if two.len() == 2 { has.insert(two[0].clone(), oas_percent(two[1].replace("+", " "))) }
+    }
+    let theirs = has.lookup("state") ?? ""
+    if !std.crypto.ct_eq(std.bytes.of_str(theirs), std.bytes.of_str(state)) { return .None }
+    if has.lookup("error") is .Some(e) { return .Some(("", "the service said no: ${clean(e, 100)}${if has.lookup("error_description") is .Some(d) { ", ${clean(d, 300)}" } else { "" }}")) }
+    let code = has.lookup("code") ?? ""
+    if code.is_empty() { .None } else { .Some((code, "")) }
+}
+
+fn oauth_no(why: str) -> OauthGot { OauthGot { no: Reached { status: 0, why: why.clone() } } }
+
+/// Takes the browser when it comes back. `got` is empty until then.
+layer OauthBack(got: view std.sync.Mutex<Vec<(str, str)>>, state: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(http.Method.Get, "/callback", 1u32)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id != 1 { return http.Response.status(404) }
+        if (req.header("Host") ?? "").lower() != "127.0.0.1:$OAUTH_PORT" { return http.Response.text(403, "wrong Host") }
+        let .Some(said) = oauth_back(std.text.from_utf8_lossy(req.query()), state) else { return http.Response.text(400, "This isn't the answer that Bloodline waits for. Go back to it and open the address that it shows.") }
+        let good = said.1.is_empty()
+        got.with { mut g => if g.is_empty() { g.push(said) } }
+        http.Response.text(200, if good { "Done. You can close this page and go back to Bloodline." } else { "It didn't work. Go back to Bloodline, which says why." })
+    }
+}
+
+/// Shows the address, waits for the browser to come back and turns the code into tokens.
+fn oauth_consent(l: Login, k: OauthKeys) -> OauthGot needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let state = oauth_secret() ?? return oauth_no("this computer gives no random numbers")
+    let verifier = oauth_secret() ?? return oauth_no("this computer gives no random numbers")
+    let listener = http.listen(OAUTH_PORT) ?? return oauth_no("another program is using port $OAUTH_PORT, where the browser has to come back to")
+    defer std.sys.Net.close_quiet(move listener)
+    let page = oauth_page(l, k.id, state, verifier)
+    let _ = (try say("Open this address in your browser and say yes there. I wait for ${OAUTH_WAIT_MS / 60000} minutes.")).ok()
+    let _ = (try say("  $page")).ok()
+    open_page(page)
+    let got: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([])
+    let end = std.sys.Clock.now() + OAUTH_WAIT_MS * 1000000
+    provide { OauthBack(got, state) } {
+        try { http.serve_on(listener, http.ServeOptions { tick_ms: .Some(100), drain_ms: 1000 }, |_ms: u64| -> http.TickAction { if got.with({ mut g => !g.is_empty() }) || std.sys.Clock.now() > end { .Stop } else { .Continue } })? } catch {
+            std.sys.IoError { kind, .. } => note("the page for the browser stopped: $kind")
+            e => note("the page for the browser stopped: $e")
+        }
+    }
+    let all = std.sync.Mutex.into_inner(move got)
+    if all.is_empty() { return oauth_no("nobody said yes in the browser") }
+    if all[0].0.is_empty() { return oauth_no(all[0].1) }
+    oauth_ask(l, k, [("grant_type", "authorization_code"), ("code", all[0].0.clone()), ("redirect_uri", OAUTH_BACK.clone()), ("code_verifier", verifier)])
+}
+
+/// Opens a page in the person's browser, if there's a way to. The address is on the screen too.
+fn open_page(url: str) needs { std.sys.Process } {
+    if !is_safe_url(url.split("?")[0]) { return }
+    let c = std.sys.command(match std.os.target() { .Windows => "rundll32", .MacOs => "open", _ => "xdg-open" })
+    if std.os.windows() { std.sys.arg(mut c, "url.dll,FileProtocolHandler") }
+    std.sys.arg(mut c, url)
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { detached: true, stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }) ?? return
+    match move child.detach() {
+        .Ok(_) => ()
+        .Err(e) => {
+            let std.sys.IoDetachError { child: left, .. } = move e
+            left.abort()
+        }
+    }
+}
+
+/// What the log and the alerts say when only a person can help: `status` has the rest.
+const SIGN_AGAIN: str = "a person has to sign in again"
+
+/// Whether Bloodline can't go on by itself, by the reason that `enter_oauth` gives.
+fn wants_person(why: str) -> bool { why.starts_with("can't sign in") && (why.contains("wants you to sign in, in the browser") || why.contains("when the file `key` changes")) }
+
+/// The same reason for the log, without what the service said.
+fn no_way_in(why: str) -> str { if wants_person(why) { "$NOT_IN: $SIGN_AGAIN" } else { NOT_IN.clone() } }
+
+const NOT_IN: str = "not signed in"

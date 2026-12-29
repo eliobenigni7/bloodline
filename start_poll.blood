@@ -140,34 +140,39 @@ fn start_store(path: str, all: Vec<StartRecord>, used: std.json.Value) -> u64 ne
 
 // Asking.
 
-/// An answer of the source, or `why` there's none that can be used. `who` holds when it's about who asks.
-struct StartAnswer { body: Vec<u8> = [], link: str = "", why: str = "", who: bool = false }
+/// An answer of the source, or `why` there's none that can be used. `who` holds when it's about who asks, and `rest_ms`
+/// is how long it wants to be left alone.
+struct StartAnswer { body: Vec<u8> = [], link: str = "", why: str = "", who: bool = false, rest_ms: i64 = 0 }
 
 /// One request; redirects aren't followed, so the key goes nowhere else.
-fn start_ask(from: End, url: str, secret: str) -> StartAnswer needs { http.Client } {
+fn start_ask(from: End, url: str, secret: str) -> StartAnswer needs { http.Client, std.sys.Clock } {
     let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
     let request = http.ClientRequest.get(url).with_header("Accept", "application/json") catch { e => return StartAnswer { why: "the request can't be sent: $e" } }
     if !from.auth.is_empty() {
-        let .Some(h) = header_of(from.auth, secret) else { return StartAnswer { why: "from.auth can't be used" } }
+        let .Some(h) = header_of(from.auth, both_keys(secret).0) else { return StartAnswer { why: "from.auth can't be used" } }
         if secret.is_empty() { return StartAnswer { why: "it wants a key, and there's none in the file from/key beside contract.json" } }
         request = request.with_header(h.0, h.1) catch { e => return StartAnswer { why: "its key can't be sent: $e" } }
     }
+    let ready = match move from.with_more(request, "", secret, "") {
+        .Ok(r) => r
+        .Err(why) => return StartAnswer { why: why.replace("to.", "from.") }
+    }
     let said = try {
-        let r = http.Client.execute(request.with_timeout(limit).with_max_response_bytes(START_LARGEST))?
+        let r = http.Client.execute(ready.with_timeout(limit).with_max_response_bytes(START_LARGEST))?
         if r.status >= 200 && r.status < 300 { return StartAnswer { link: r.header("Link") ?? "", body: r.body } }
-        answered(r.status, r.body)
+        Reached { rest_ms: rest_in(r.headers.entries(), now_ms()), ..answered(r.status, r.body) }
     } catch {
-        http.ClientError.Response { status, body, .. } => if status >= 200 && status < 300 { Reached { status, why: "its answer broke off, or is too long" } } else { answered(status, body) }
+        http.ClientError.Response { status, headers, body, .. } => if status >= 200 && status < 300 { Reached { status, why: "its answer broke off, or is too long" } } else { Reached { rest_ms: rest_in(headers.entries(), now_ms()), ..answered(status, body) } }
         http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
     }
     let why = said.why.split("\n")[0].replace("the destination answered", "it answered")
-    StartAnswer { why: if secret.is_empty() { why } else { why.replace(secret, "***") }, who: said.who }
+    StartAnswer { why: oauth_hushed(why, secret.split("\n")), who: said.who, rest_ms: said.rest_ms }
 }
 
 /// The same as somebody who signed in, when the source wants that.
 fn start_fetch(mut pass: Pass, own: Contract, dir: str, url: str) -> StartAnswer needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let folder = start_folder(dir)
-    if own.to.login is .None { return start_ask(own.to, url, key_in(folder)) }
+    if own.to.login is .None { return start_ask(own.to, url, own.to.secret_in(folder)) }
     let e = pass.enter(own, folder)
     if e.token.is_empty() { return StartAnswer { why: e.no.why.split("\n")[0].clone() } }
     let got = start_ask(own.to, url, e.token)
@@ -182,7 +187,7 @@ fn start_fetch(mut pass: Pass, own: Contract, dir: str, url: str) -> StartAnswer
 }
 
 /// What came of one time through the pages. `left` are those of the first look that don't meet the conditions. `why` holds when it broke off, `cut` when the process was told to stop, and `odd` when some of it can't be right.
-struct StartRound { news: u64 = 0, pages: u64 = 0, records: u64 = 0, mark: str = "", before: Vec<StartRecord> = [], left: Vec<StartRecord> = [], why: str = "", odd: str = "", cut: bool = false }
+struct StartRound { news: u64 = 0, pages: u64 = 0, records: u64 = 0, mark: str = "", before: Vec<StartRecord> = [], left: Vec<StartRecord> = [], why: str = "", odd: str = "", cut: bool = false, rest_ms: i64 = 0 }
 
 fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str, note_only: bool, mut pass: Pass, stop: std.sync.Atomic<bool>) -> StartRound needs { http.Client, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let out = StartRound { mark: mark.clone() }
@@ -200,6 +205,7 @@ fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str
         }
         let got = start_fetch(mut pass, own, dir, at)
         out.why = got.why.clone()
+        out.rest_ms = got.rest_ms
         if !out.why.is_empty() { return out }
         let text = std.text.from_utf8_lossy(got.body.view_of())
         let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => {
@@ -274,6 +280,8 @@ fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mu
         st.tries += 1
         let wait_ms = FIRST_WAIT_MS
         for _ in 1..std.num.min(st.tries, 20) { wait_ms = std.num.min(wait_ms * 2, LONGEST_WAIT_MS) }
+        // As long as it asks for, as far as `StartState.due` knows a wait from a clock that was put back.
+        wait_ms = std.num.max(wait_ms, std.num.min(got.rest_ms, LONGEST_WAIT_MS))
         st.again = now + wait_ms
         st.error = got.why.clone()
         note("${c.name}: can't read ${start_shown(s.url)}, trying again in ${wait_ms / 1000} s: ${got.why}")

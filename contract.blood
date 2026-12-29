@@ -25,28 +25,57 @@ pub struct Rule { to: str, status: str, required: bool, kind: str, from: Vec<str
 
 /// `auth` is the header that lets the requests in, such as `Authorization: Bearer {key}`. The key itself is never in the contract, which
 /// goes into version control: it's in a file of its own, `key`, beside it. With `login`, `{key}` is the token that signing in gives.
+/// `app` may also be the description of a service, a file or an https address, instead of the folder of an app: see `openapi.blood`.
+/// `headers` are others to send, as `organization-id: 12`, where `{key}` is the same key, `{key2}` the second line of the file and `{time}` the seconds
+/// since 1970. `body` is how the record is written: empty for JSON, `form`, `brackets` for a form with `a[b]=c` in it, or a kind of JSON such as
+/// `application/vnd.api+json`. `sign` is the header that signs each request with HMAC-SHA256, as `X-Signature: t={time},v1={hex time.body}`: what
+/// is signed comes from a closed list, see `sign_plan`.
 @derive(std.Json, Eq)
-pub struct End { app: str, type: str, method: str = "", url: str = "", auth: str = "", login: Option<Login> = .None, mutation: str = "", change: Option<Later> = .None }
+pub struct End {
+    app: str
+    type: str
+    method: str = ""
+    url: str = ""
+    auth: str = ""
+    @std.Json(omit_empty) headers: Vec<str> = []
+    @std.Json(omit_empty) body: str = ""
+    @std.Json(omit_empty) sign: str = ""
+    login: Option<Login> = .None
+    mutation: str = ""
+    change: Option<Later> = .None
+}
 
 /// How a record that was delivered before is changed there. `url` may have `{@id}`, the id that the destination gave the record when it
 /// was made; `id` says where that answer has it, as `data.id`, and when it's empty the names that apps use for it are tried. `fields` are
-/// the rules for what a change sends, and `type` what they fill; without them it's the same as for a new record.
+/// the rules for what a change sends, and `type` what they fill; without them it's the same as for a new record. `body` is as in `End`, `json` for JSON
+/// where a new record isn't, and empty for the same.
 @derive(std.Json, Eq)
-pub struct Later { type: str = "", method: str, url: str, id: str = "", fields: Vec<Rule> = [] }
+pub struct Later { type: str = "", method: str, url: str, id: str = "", @std.Json(omit_empty) body: str = "", fields: Vec<Rule> = [] }
 
 /// How to get a token from an app that wants a name and a password. `send` is what goes to `url`: JSON, or a form when it doesn't start
 /// with a brace, with `{user}` and `{password}` in their places. `token` says where the answer has the token, as `data.token` or
 /// `header x-auth-token`; when it's empty, the names that apps use for it are tried. The name and the password are in the file `key`.
+/// `kind` is empty for that, or how OAuth 2 gives a token: `client_credentials`, `authorization_code` or `refresh_token`. Then `url` is where tokens are given,
+/// `start` where a person says yes, `scope` the rights to ask for, `send` what else goes along, as `audience=https://api.example.com`, and
+/// `client` is `body` where the client's name and secret go in the form instead of a header: see `oauth.blood`.
 @derive(std.Json, Eq)
-pub struct Login { url: str, send: str, token: str = "" }
+pub struct Login {
+    url: str
+    send: str = ""
+    token: str = ""
+    @std.Json(omit_empty) kind: str = ""
+    @std.Json(omit_empty) start: str = ""
+    @std.Json(omit_empty) scope: str = ""
+    @std.Json(omit_empty) client: str = ""
+}
 
 /// How a change in the destination comes back to the record that it was made from. `from` is the type that the destination hands over, and
 /// `fields` fill `type`, which the source takes in at `url`: `{@key}` in it is the key that the source gave the record. `id` says where the
-/// destination's answer to a new record has the id by which it calls it from then on, as in `Later`. `auth` and `login` are for the source, as in
+/// destination's answer to a new record has the id by which it calls it from then on, as in `Later`. `auth`, `login`, `headers`, `body` and `sign` are for the source, as in
 /// `End`; its secret is in the file `back/key`. `only` and `lookup` are there to be refused: they don't work
 /// on the way back, and whoever writes them has to be told.
 @derive(std.Json, Eq)
-pub struct Back { from: str = "", type: str = "", method: str, url: str, auth: str = "", login: Option<Login> = .None, id: str = "", @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], fields: Vec<Rule> }
+pub struct Back { from: str = "", type: str = "", method: str, url: str, auth: str = "", login: Option<Login> = .None, @std.Json(omit_empty) headers: Vec<str> = [], @std.Json(omit_empty) body: str = "", @std.Json(omit_empty) sign: str = "", id: str = "", @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], fields: Vec<Rule> }
 
 /// Who hears of it when an event stops, when the destination has been out of reach, or a polled source couldn't be read, for as long as `down` says, and when nothing has come for
 /// as long as `quiet` says; and again when it's well. Both are a number and `s`, `m`, `h` or `d`, or empty for never. The address is a secret,

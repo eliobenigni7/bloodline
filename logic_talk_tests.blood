@@ -35,7 +35,7 @@ def take_in(piece: Piece) -> None:
     uvicorn.run(app, port=8055)
 """
 
-priv fn stall() -> Pair needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn stall() -> Pair needs { Abroad, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/stall")?
     std.sys.Fs.make_dir_all("/store")?
     std.sys.write_text("/stall/order.ts", STALL_TS)?
@@ -46,7 +46,7 @@ priv fn stall() -> Pair needs { std.sys.Fs } fails { std.sys.IoError } {
 priv fn stall_contract() -> Contract { Contract { name: "x", from: End { app: "/stall", type: "order.ts:Order" }, to: End { app: "/store", type: "main.py:Piece", method: "POST", url: "http://127.0.0.1:8055/pieces" }, fields: [] } }
 
 /// What the lines written on the page of the rules make of a contract without logic.
-priv fn after_lines(lines: Vec<(str, Vec<str>)>, forms: bool) -> Contract needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, Gone } {
+priv fn after_lines(lines: Vec<(str, Vec<str>)>, forms: bool) -> Contract needs { Abroad, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, Gone } {
     let p = stall()?
     let c = stall_contract()
     let t = Talk { forms }
@@ -58,7 +58,7 @@ priv fn after_lines(lines: Vec<(str, Vec<str>)>, forms: bool) -> Contract needs 
 }
 
 test "conditions are added, changed and taken away on the page of the rules" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Abroad.Nowhere, std.sys.MemFs, std.sys.Stdio.Capture } {
         let c = after_lines([("only status is PAID", []), ("only total > 10.50", []), ("only gift is maybe", []), ("only status is payed", []), ("only nothing is x", []), ("only 2 total is less than 5", []), ("only items[].sku contains A", [])], false)?
         assert [said_back(t) for t in c.only] == ["status is paid", "total less 5", "items[].sku contains A"]
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -71,7 +71,7 @@ test "conditions are added, changed and taken away on the page of the rules" {
 }
 
 test "in the window a condition is three presses, also for a choice with a comma in it" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Abroad.Nowhere, std.sys.MemFs, std.sys.Stdio.Capture } {
         let c = after_lines([("only", ["status", "is one of", "2 3"])], true)?
         assert c.only[0].options() == ["paid", "sent, late"] && c.only[0].problem() is .None
         let forms: Vec<Form> = []
@@ -82,7 +82,7 @@ test "in the window a condition is three presses, also for a choice with a comma
 }
 
 test "a record per item and a lookup are set up in words, and only if they can work" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Abroad.Nowhere, std.sys.MemFs, std.sys.Stdio.Capture } {
         let c = after_lines([("each items", []), ("lookup who http://127.0.0.1:8055/people?mail={mail} data[] empty", []), ("lookup far http://{mail}/x", []), ("lookup who2 http://h/{@later.id}", []), ("only @who.tier is gold", []), ("only @nobody.tier is gold", []), ("lookup next", ["http://h/{sku}/{@who.id}", "", "n"])], false)?
         assert c.each == "items[]" && c.each_key == "items[].id" && c.only.len() == 1
         assert c.lookup == [Lookup { name: "who", url: "http://127.0.0.1:8055/people?mail={mail}", take: "data[]", missing: "empty" }, Lookup { name: "next", url: "http://h/{items[].sku}/{@who.id}", missing: "empty" }]
@@ -98,7 +98,7 @@ test "a record per item and a lookup are set up in words, and only if they can w
 }
 
 test "steps follow a value, and what they give is what the destination takes" {
-    provide { std.sys.MemFs } {
+    provide { Abroad.Nowhere, std.sys.MemFs } {
         let p = stall()?
         let to = p.to.leaves[1]
         let number = Leaf { sort: .Number, ..to.clone() }
@@ -115,7 +115,7 @@ test "steps follow a value, and what they give is what the destination takes" {
 }
 
 test "an AI's conditions count only when the values of the record bear them out, and wait for a yes" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    provide { Abroad.Nowhere, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let p = stall()?
         let (good, bad) = held_against([Test { value: "status", is: "is", arg: "paid" }, Test { value: "status", is: "is", arg: "done" }, Test { value: "region", is: "is", arg: "x" }, Test { value: "total", is: "matches", arg: "x" }], p.from.leaves)
         assert good == [Test { value: "status", is: "is", arg: "paid", status: "confirm" }] && bad == ["status is done", "region is x", "total matches x"]
@@ -134,7 +134,7 @@ test "an AI's conditions count only when the values of the record bear them out,
 }
 
 test "where the destination takes one thing at a time, a record per item is proposed" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Abroad.Nowhere, std.sys.MemFs, std.sys.Stdio.Capture } {
         let p = stall()?
         let c = stall_contract()
         c.fields = [Rule { to: "sku", status: "confirm", required: true, kind: "text", from: ["items[].sku"] }]

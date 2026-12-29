@@ -1,0 +1,90 @@
+namespace bloodline
+
+/// A service that sends orders to a depot and wants all that a service can want when something comes back.
+priv fn service_back() -> Contract {
+    let c = deal([rule("a", "a", [])])
+    c.back = .Some(Back { from: "p.ts:Parcel", type: "s.yaml:OrderPatch", method: "PATCH", url: "https://h.example.com/orders/{@key}", auth: "X-Key: {key}", headers: ["X-Tenant: main"], body: "form", sign: "X-Sign: {hex body}", fields: [rule("note", "note", [])] })
+    c
+}
+
+priv fn backed(change: Back -> Back) -> str {
+    let c = service_back()
+    if c.back is .Some(b) { c.back = .Some(change(b)) }
+    std.text.join(problems(c), "\n")
+}
+
+test "a way back keeps the headers, the body and the signature that the source wants" {
+    assert backed({ b => b.clone() }) == ""
+    let to = (service_back().returning() ?? service_back()).to
+    assert to.headers == ["X-Tenant: main"] && to.body == "form" && to.sign == "X-Sign: {hex body}"
+    assert backed({ b => Back { headers: ["Host: x"], ..b.clone() } }).starts_with("back.headers") && backed({ b => Back { sign: "X: y", ..b.clone() } }).starts_with("back.sign") && backed({ b => Back { body: "xml", ..b.clone() } }).starts_with("back.body")
+    // Old contracts have none of it, and get none.
+    let plain = service_back()
+    if plain.back is .Some(b) { plain.back = .Some(Back { headers: [], body: "", sign: "", ..b.clone() }) }
+    let text = std.json.encode(plain.back)
+    for name in ["headers", "body", "sign"] { assert !text.contains("\"$name\"") }
+}
+
+test "nothing comes back from a service, whose code isn't here" {
+    let c = service_back()
+    c.to.app = "https://api.example.com/openapi.yaml"
+    assert problems(c).any({ p => p.starts_with("back needs lines in the code of") })
+}
+
+test "what comes back goes with the source's own secrets, and the mark isn't part of what is signed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/l/back")?
+        std.sys.write_text("/l/key", "wrong one\n")?
+        std.sys.write_text("/l/back/key", "one\ntwo\n")?
+        let c = service_back().returning() ?? service_back()
+        c.to.url = "https://h.example.com/orders/7"
+        http.ClientStubCtrl.on_patch("/orders/7", 429, "")
+        let desk = std.sync.Mutex.new(Desk { back: true, force: InForce { contract: c.clone() } })
+        let door = std.sync.Mutex.new(Pass { })
+        let j = Errand { contract: c, key: "P1", record: "P1", body: r#"{"note":"by hand"}"#, used: "", tries: 0, again: false }
+        let a = attempt(j, [], mut Looks { }, "/l/back.db", desk, door)
+        let asked = http.ClientStubCtrl.requests()[0]
+        assert asked.headers.get("X-Key") == .Some("one") && asked.headers.get("X-Tenant") == .Some("main") && asked.headers.get("Bloodline-Echo") is .Some(_)
+        assert asked.body == http.ClientBody.Text("note=by%20hand") && asked.headers.get("X-Sign") == .Some(hex(std.crypto.hmac_sha256(std.bytes.of_str("two"), std.bytes.of_str("note=by%20hand"))))
+        assert a.next is .Again { .. } && a.busy && a.tries == 0 && a.why == TOO_MANY
+        assert std.sync.Mutex.into_inner(move desk).rest.holds(now_ms())
+        let _ = std.sync.Mutex.into_inner(move door)
+    }
+}
+
+priv fn is_away(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    out_of_reach(mut db, now_ms())? > 0
+}
+
+test "a service that asks to wait is out of reach only when that lasts, and somebody hears of it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        set_up(path)?
+        let _ = store(path, "a", "1", 0)?
+        let wait = RunlogTry { why: TOO_MANY.clone(), busy: true }
+        settle(path, "a", .Again { wait_ms: 1 }, 0, Reached { status: 429, why: "slow down" }, wait)?
+        assert !is_away(path)?
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        let heard = alerts_now(path, Tell { down: "5m" }, "app", now_ms(), 0)?
+        assert heard.len() == 1 && heard[0].what == "unreachable" && heard[0].why == TOO_MANY && !is_away(path)?
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        assert is_away(path)?
+        settle(path, "a", .Sent, 1, Reached { status: 201, why: "" })?
+        assert !is_away(path)? && alerts_now(path, Tell { down: "5m" }, "app", now_ms(), 0)?.is_empty()
+    }
+}
+
+test "the log says when only a person can sign in, and nothing that the service said" {
+    assert no_way_in("can't sign in at x: secret words. y wants you to sign in, in the browser: run it") == "not signed in: a person has to sign in again"
+    assert no_way_in("can't sign in at x: no answer: Timeout") == "not signed in"
+}
+
+test "where a service takes a change back, whatever stands before the record" {
+    provide { std.sys.MemFs } {
+        let app = oas_app(r##"{"openapi":"3.0.0","paths":{"/v2/orders/{orderId}":{"patch":{"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Change"}}}}}},"/v2/orders/{id}/cancel":{"post":{"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Change"}}}}}},"/v2/shops/{id}":{"patch":{"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Change"}}}}}}},"components":{"schemas":{"Change":{"type":"object","properties":{"note":{"type":"string"}}},"Order":{"type":"object","properties":{"id":{"type":"string"}}}}}}"##, "s.json", "s.json")?
+        assert ["${w.method} ${w.path} ${type_name(w.type)}" for w in back_ways(app, "s.json", "s.json:Order")] == ["PATCH /v2/orders/{@key} Change"]
+    }
+}

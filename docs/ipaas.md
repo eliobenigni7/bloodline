@@ -19,7 +19,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | The destination's news back in the source record | works | return |
 | Starting from a schedule, from polling an API, from a signed webhook | works | triggers |
 | Conditions, looking values up, one record into many, richer steps | works | logic |
-| Services without code at hand, from their OpenAPI description; OAuth 2, signed requests, more headers | first wave | services |
+| Services without code at hand, from their OpenAPI description, as destinations and as sources; OAuth 2, signed requests, more headers, forms, rate limits | works | services |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | works | operations |
 | Chains over more than two apps | second wave | chains |
 | Files (CSV, JSON lines), SQL databases, mail | second wave | data |
@@ -34,30 +34,31 @@ Not planned: hosting it for others, and a catalogue of hand-made connectors. A s
 Each part owns the types below and adds them to `contract.blood` with these names. Fields may be added while building; what is here isn't renamed without telling the others, in the pull request.
 
 ```
-Contract.back:   Option<Back>        return      Back { from, type, method, url, auth, login, id: str = "", fields: Vec<Rule> }
+Contract.back:   Option<Back>        return      Back { from, type, method, url, auth, login, headers, body, sign, id: str = "", fields: Vec<Rule> }
 Contract.start:  Option<Start>       triggers    Start { by: "app" | "poll" | "webhook", every: str, url, items, key, since, pages, all: bool, sign, type, types: Vec<str> }
 Contract.only:   Vec<Test>           logic       Test { value: str, is: str, arg: str, status: "ok" | "confirm" }     all must hold
 Contract.lookup: Vec<Lookup>         logic       Lookup { name, url, take, missing: "stop" | "empty" }
 Contract.each:   str                 logic       the source list whose items become a record each
 Contract.each_key: str               logic       the value that tells its items apart, or their place in the list when empty
-End.headers:     Vec<str>            services    beside `auth`, with {key} where the secret goes
-End.login.kind:  str                 services    "" as today, or an OAuth 2 grant
-End.sign:        str                 services    how the request is signed
+End.headers:     Vec<str>            services    beside `auth`, with {key} where the secret goes, {key2} for a second one, {time}
+End.body:        str                 services    "" for JSON, form, brackets, or a kind of JSON; Later.body the same for changes
+End.login.kind:  str                 services    "" as today, or client_credentials, authorization_code, refresh_token; with start, scope, client
+End.sign:        str                 services    how the request is signed, as "X-Signature: t={time},v1={hex time.body}"
 Contract.tell:   Vec<Tell>           operations  Tell { form: "json" | "slack" | "teams", file, down, quiet }     who hears of a stopped event; the address is in `file`
 Contract.log_days: u64                operations  how long the run log is kept
 ```
 
-**Return.** The destination app gets a sender as the source app has one, for changes only. It hands the changed record to the same port, at a path of its own. Bloodline knows which source record it became, since it keeps the id the destination gave, and changes that one at `back.url`, where `{@key}` is the source's key. The way back has a queue of its own, `back.db`, with the same functions as `events.db`. In the code it is a contract with its ends swapped (`Contract.returning`), so what works on a contract works on it. `from` is the type that the destination hands over, `type` what the source takes in; the source's own key or login goes with `auth` and `login`, and its secret is in `back/key`.
+**Return.** The destination app gets a sender as the source app has one, for changes only. It hands the changed record to the same port, at a path of its own. Bloodline knows which source record it became, since it keeps the id the destination gave, and changes that one at `back.url`, where `{@key}` is the source's key. The way back has a queue of its own, `back.db`, with the same functions as `events.db`. In the code it is a contract with its ends swapped (`Contract.returning`), so what works on a contract works on it. `from` is the type that the destination hands over, `type` what the source takes in; the source's own key or login goes with `auth` and `login`, and its secret is in `back/key`. What `End` gets for requests has to be in `Back` too, and copied in `Contract.returning`. `Bloodline-Echo` isn't part of what `sign` signs.
 
 It can't go round: a request of Bloodline carries `Bloodline-Echo`, the name of the sender that must not take it for news. The sender marks what the app saves while it answers that request, and Bloodline notes it without sending it on. Nothing has to be remembered for it, so a crash changes nothing. Two apps that save after they have answered lose the mark: a record that went back and forth 20 times within an hour, going by the times in both queues, is stopped. Whoever writes another sender or another way to send has to keep both halves.
 
 **Triggers** put events into `events.db` through `store`, as the listener does. Nothing after the queue knows where an event came from. What lets Bloodline into the source is in `Contract.from`, an `End` like the destination, with its key in `from/key`: `Contract.start_side` turns the contract round, so that `login.blood` works for both. `start_ask` is the source's counterpart of `send`, and what `End` gets for signing and headers has to go in there too.
 
-**Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error: its `state` in `events.db` is `left`. A lookup asks for itself, in `ask_for` of `logic_lookup.blood`, with the header of `to.auth` when it's on the destination's own server: whatever `send` learns about headers and signatures has to be added there too.
+**Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error: its `state` in `events.db` is `left`. A lookup asks for itself, in `ask_for` of `logic_lookup.blood`: on the destination's own server with the same key, headers and signature as `send`, through `End.with_more`. When there are too many of them, `Rest.after` deals with it as for a record.
 
 **Operations** keep the log in the queue's own file. Whatever settles an event through `settle` is in the log, and whatever comes in through `store`. A new state of an event has to be known to `RUNLOG_STATES`, and has its row in `tally`.
 
-**Services** give the same `App` that reading code gives, so that matching, the wizard and `check` work on them unchanged.
+**Services** give the same `App` that reading code gives, so that matching, the wizard and `check` work on them unchanged. `App.service` has what isn't about types: requests, ways in, where it answers. As a source a service is read through the triggers: `Service.start_ways` finds its lists, and `End.with_more` puts headers and signature into `start_ask` as into `send`. `read_copy` reads the description that an integration keeps. What `connect` does on the network goes through `Abroad`, which tests replace. An answer that there were too many requests is dealt with in `Rest.after`, before `settle`. In the queue it's the alarm `busy` and not `down`: see `out_of_reach`. A service can't be the destination of a way back, since nobody can put a sender into it; reading its list for changes would be a start of its own for `back.db`.
 
 ## Who touches what
 
@@ -68,7 +69,7 @@ Names are global in the namespace, tests included, so new names start from the p
 | return | `back*.blood`, `demo/test-back.mjs` | `later.blood`, `saves.blood`, `sender.blood`, `make.blood`, `engine.blood`: `serve`, `receive`, `deliver` |
 | triggers | `start*.blood`, `demo/test-start.mjs` | `engine.blood`: `serve`; the wizard's choice of the source |
 | logic | `logic*.blood`, `demo/test-logic.mjs` | `engine.blood`: `deliver_one`, `Step.apply`, `Step.problem` |
-| services | `openapi*.blood`, `oauth*.blood`, `demo/test-openapi.mjs` | `shape.blood`, `login.blood`, `engine.blood`: `send` |
+| services | `openapi*.blood`, `oauth*.blood`, `demo/test-openapi.mjs` | `login.blood`, `engine.blood`: `send`, `deliver_one`, `Desk.take`; `wizard.blood`: `address`, `guided_from`; `back.blood`, `alert.blood`, `runlog.blood`, `check.blood`, `discover.blood`, `city/` |
 | operations | `runlog*.blood`, `alert*.blood`, `versions*.blood`, `running*.blood`, `Dockerfile`, `demo/test-operations.mjs` | `engine.blood`: `settle`; `main.blood` |
 
 Each part is a branch from this one and a pull request into it. The README section of a part is written with it, and its row above is updated.
