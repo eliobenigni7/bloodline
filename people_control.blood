@@ -367,7 +367,7 @@ fn people_run(a: Vec<str>) -> u8 needs { Abroad, std.sys.Clock, std.sys.Dns, std
 fn people_run_wrong(control: str, behind: str) -> str {
     if !behind.is_empty() && !(behind.starts_with("https://") && is_base(behind)) { return "--behind is the address that others use, such as https://bloodline.example.com: with TLS, or whoever listens on the way has the tokens" }
     let .Some((addr, _)) = people_place(control) else { return "--control takes a port, such as $PEOPLE_PORT, or an address and a port, such as 0.0.0.0:$PEOPLE_PORT" }
-    if addr != http.LOOPBACK && behind.is_empty() { return "to listen to more than this computer, say with --behind https://NAME which proxy speaks TLS in front of it: see the README" }
+    if addr != http.LOOPBACK && behind.is_empty() { return "to listen to more than this computer, say with --behind https://NAME which proxy speaks TLS in front of it: see docs/running.md" }
     ""
 }
 

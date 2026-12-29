@@ -103,7 +103,7 @@
       "kind": "text",
       "from": [],
       "steps": [],
-      "why": "Needs the finish day in Rome plus payment_days calendar days, and no operation adds days to a date.",
+      "why": "Needs the finish day in Rome plus payment_days calendar days, and add_days only adds a number that is always the same.",
       "seen": ["to src/types.ts:66","from models.py:80"]
     },
     {

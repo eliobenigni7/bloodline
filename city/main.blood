@@ -569,7 +569,7 @@ fn tools(s: State, size: ui.Size, mut v: ui.View<Msg>) {
         v.space()
         if size.w > 650.0 && s.section.is_none() { v.text("zoom", "$ratio%  ", title) }
         if s.pick != .Nothing && s.section.is_none() && size.w > 510.0 { v.button_box("focus", "Focus  F2", .Fixed(82.0), .Fixed(30.0), button, .Focus) }
-        if size.w > 410.0 { v.button_box("reset", if s.section.is_some() { "City  Home" } else { "Fit  Home" }, .Fixed(82.0), .Fixed(30.0), button, .Fit) }
+        if size.w > 410.0 { v.button_box("reset", if s.section.is_some() { "City  Home" } else { "Fit  Home" }, .Fixed(if s.section.is_some() { 94.0 } else { 82.0 }), .Fixed(30.0), button, .Fit) }
         v.button_box("toggle", if s.collapsed { "Inspector  F4" } else { "Hide panel  F4" }, .Fixed(112.0), .Fixed(30.0), button, .Toggle)
     }
 }
