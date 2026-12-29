@@ -12,3 +12,22 @@ test "the record that a person names comes first, as the app itself declares it"
     assert records(from, to, "order")[0].spec == "src/order/order.entity.ts:Order"
     assert records(from, to, "order change")[0].spec == "src/change/change.entity.ts:OrderChange"
 }
+
+test "to make a team its name is enough, where an endpoint takes that in" {
+    let from = app_of([("schema.prisma", "model Team {\n  id String @id\n  name String\n  kind String\n}\n")])
+    let to = app_of([("a.py", "class TeamIn(BaseModel):\n    name: str\nclass TeamName(BaseModel):\n    name: str\n@router.post(\"/teams\")\ndef add(t: TeamIn): pass\n")])
+    let got = targets(from, "schema.prisma:Team", to, "team")
+    assert [(c.name.clone()) for c in got] == ["TeamIn"]
+}
+
+test "a kind of document is no document, and what the database has comes before its copies" {
+    let row = "  id: string;\n  title: string;\n  total: number;\n"
+    let from = app_of([
+        ("web/a.ts", "export type Document = {\n$row};\nexport type DocumentType = {\n$row};\n"),
+        ("db/schema.prisma", "model Document {\n  id String @id\n  title String\n  total Int\n}\n"),
+    ])
+    let to = app_of([("a.py", "class PageIn(BaseModel):\n    title: str\n    total: float\n")])
+    let got = records(from, to, "document")
+    assert got[0].spec == "db/schema.prisma:Document"
+    assert got[1].name == "Document"
+}

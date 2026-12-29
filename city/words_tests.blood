@@ -71,7 +71,7 @@ test "a destination that doesn't answer is said, and one reason holds many event
 test "a folder with spaces is quoted in the command" {
     let w = fixture()
     assert w.lines[0].command() == "bloodline run demo/storefront-warehouse"
-    assert w.lines[0].start_said() == "Start it from a terminal:" && w.lines[1].start_said().starts_with("It can't start yet: 1 required value has no rule and 9 required rules aren't approved. When that is done")
+    assert w.lines[0].start_said() == "To run it without the window:" && w.lines[1].start_said().starts_with("It can't start yet: 1 required value has no rule and 9 required rules aren't approved. When that is done")
     w.lines[0].dir = "my demo"
     assert w.lines[0].command() == (if std.os.windows() { "bloodline run \"my demo\"" } else { "bloodline run 'my demo'" })
     w.lines[0].dir = "one/long/path/to/demo/integration"

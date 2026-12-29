@@ -26,6 +26,8 @@ struct Shape {
 const MOST_CHOICES: u64 = 40
 
 /// What following one type may cost, in tokens and fields. Real types take a small part of it.
+/// A type with more values than this is followed less deep.
+const MOST_LEAVES: u64 = 1500
 const FUEL: u64 = 5000000
 
 /// The way down to a type: the declarations being followed, so that a type inside itself ends, and what is left to spend.
@@ -487,15 +489,16 @@ fn App.is_all_here(app: App, k: u64, deep: u64) -> bool {
     true
 }
 
-priv fn walk(app: App, fields: Vec<Field>, path: str, depth: u64, optional: bool, shown: bool, mut open: Vec<u64>, mut trail: Trail, mut out: Vec<Leaf>) {
+priv fn walk(app: App, fields: Vec<Field>, path: str, depth: u64, deepest: u64, optional: bool, shown: bool, mut open: Vec<u64>, mut trail: Trail, mut out: Vec<Leaf>) {
     for f in fields {
+        if out.len() > MOST_LEAVES && deepest > 1 { return }
         let s = shape_of(app, f.ty.split_whitespace(), f.file, mut trail)
         let at = "${if path.is_empty() { "" } else { "$path." }}${f.name}${if s.list { "[]" } else { "" }}"
         let may_miss = optional || f.optional || s.optional
         let only_shown = shown || f.shown
         // A type inside itself (order -> customer -> orders) adds nothing new.
         let again = s.own.any({ n => open.contains(n) })
-        let inside = !s.fields.is_empty() && depth < 4 && !again
+        let inside = !s.fields.is_empty() && depth < deepest && !again
         // `string | Address` can be filled either way, so both are values.
         if !inside || s.sort != .Unknown {
             out.push(Leaf { path: at.clone(), sort: s.sort, file: f.file.clone(), line: f.line, doc: if f.doc.is_empty() { s.doc.clone() } else { f.doc.clone() }, optional: may_miss, choices: s.choices.clone(), example: f.example.clone(), shown: only_shown })
@@ -503,7 +506,7 @@ priv fn walk(app: App, fields: Vec<Field>, path: str, depth: u64, optional: bool
         if inside {
             let before = open.len()
             for n in s.names { open.push(n) }
-            walk(app, s.fields, at, depth + 1, may_miss, only_shown, mut open, mut trail, mut out)
+            walk(app, s.fields, at, depth + 1, deepest, may_miss, only_shown, mut open, mut trail, mut out)
             open.truncate(before)
         }
     }
@@ -519,10 +522,14 @@ pub fn leaves(app: App, spec: str) -> Vec<Leaf> {
     }
     let trail = Trail {}
     let s = named(app, name, [], near, mut trail)
-    let out: Vec<Leaf> = []
-    let open = s.names.clone()
-    walk(app, s.fields, "", 0, false, false, mut open, mut trail, mut out)
-    out
+    // Models that all lead to each other, as Prisma's do, have more values within four steps than anybody could look through.
+    for deepest in [4u64, 3, 2, 1] {
+        let out: Vec<Leaf> = []
+        let open = s.names.clone()
+        walk(app, s.fields, "", 0, deepest, false, false, mut open, mut trail, mut out)
+        if out.len() <= MOST_LEAVES || deepest == 1 { return out }
+    }
+    []
 }
 
 /// The values that the app takes in with a type: all but those it only shows.

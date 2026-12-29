@@ -7,7 +7,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio
 const DEFAULT_BASE: str = "http://127.0.0.1:8000"
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [MODEL]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [MODEL]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [MODEL]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR RECORD.json\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP]\n       bloodline run DIR... | status DIR | retry DIR\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets your own Claude Code read both apps (it costs money; MODEL is $DEFAULT_MODEL unless you name one)")
+    std.sys.Stdio.eprintln("usage: bloodline discover [FOLDER...] [--agent [AI]] [--again]\n       bloodline connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]\n       bloodline scan APP\n       bloodline types APP\n       bloodline connect FROM_APP TYPE TO_APP TYPE [--json] [--agent [AI]]\n       bloodline make DIR FROM_APP TYPE TO_APP TYPE [--url BASE] [--agent [AI]]\n       bloodline approve DIR (--all | VALUE...)\n       bloodline try DIR RECORD.json\n       bloodline check DIR [--from APP] [--to APP] [--accept]\n       bloodline sender DIR [--from APP]\n       bloodline run DIR... | status DIR | retry DIR\nTYPE is a name, or path/in/app.ts:Name when several share it; BASE is where the destination app answers, $DEFAULT_BASE unless you say\n--agent lets an AI read both apps, which costs money: claude (your Claude Code), codex (your Codex) or api (Claude with a key of yours), each with :MODEL if you like. Without a name it is the one you chose last, or the first that is there")
     2
 }
 
@@ -39,8 +39,9 @@ fn side_of(app: App, root: str, spec: str) -> Side {
     Side { root: root.clone(), spec: spec.clone(), place: if place is .Some(k) { "${app.decls[k].file}:${app.decls[k].line}" } else { "?" }, leaves: leaves(app, spec) }
 }
 
-/// What the options say: where the destination answers, and the model of the agent, each empty if not given.
-struct Options { base: str = "", model: str = "", busy: Vec<u16> = [] }
+/// What the options say: where the destination answers, and the AI to ask, each empty if not given. With `forms` a window asks the
+/// questions, and with `review` only about the rules of an integration that is there.
+struct Options { base: str = "", model: str = "", busy: Vec<u16> = [], forms: bool = false, review: bool = false }
 
 /// How many arguments come after the command and before the first option.
 fn named_args(a: Vec<str>) -> u64 {
@@ -60,8 +61,10 @@ fn options(a: Vec<str>, at: u64, with_url: bool) -> Option<Options> {
             o.base = if u.ends_with("/") { u[0..u.len() - 1].clone() } else { u.clone() }
             if !is_base(o.base) { return .None }
         } else if a[i] == "--agent" {
-            o.model = if named { a[i + 1].clone() } else { DEFAULT_MODEL.clone() }
+            o.model = if named { a[i + 1].clone() } else { ANY_HELPER.clone() }
             if !is_model(o.model) { return .None }
+        } else if a[i] is "--forms" | "--rules" && !named && with_url {
+            if a[i] == "--forms" { o.forms = true } else { o.review = true }
         } else { return .None }
         i += if named { 2 } else { 1 }
     }
@@ -78,9 +81,9 @@ fn make_command(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { a[3] } else { a[5] }}")
         return 1
     }
-    let way = route_for(app, a[5])
+    let way = sure_way(app, a[4], a[5])
     if !way.mutation.is_empty() { way.path = graph_ways(app, a[4], a[5])[0].path.clone() }
-    make(from, to, source.files, way, a[1], if o.base.is_empty() { DEFAULT_BASE } else { o.base }, o.model)?
+    make(from, to, source.files, way, a[1], if o.base.is_empty() { DEFAULT_BASE } else { o.base }, some_helper(o.model))?
 }
 
 fn connect(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
@@ -93,7 +96,7 @@ fn connect(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
         } else if a[i] == "--agent" {
             let named = i + 1 < a.len() && !a[i + 1].starts_with("--")
             if named { i += 1 }
-            model = if named { a[i].clone() } else { DEFAULT_MODEL.clone() }
+            model = if named { a[i].clone() } else { ANY_HELPER.clone() }
             if !is_model(model) { return usage() }
         } else {
             return usage()
@@ -107,7 +110,7 @@ fn connect(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
         return 1
     }
     let links = propose(from.leaves, a[2], to.leaves, a[4])
-    if !model.is_empty() { links = ask_agent(from, to, links, model) }
+    if !model.is_empty() { links = ask_agent(from, to, links, some_helper(model)) }
     if json {
         std.sys.Stdio.write_out("${std.json.encode(links)}\n")?
         return 0
@@ -137,19 +140,35 @@ fn connect(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
-    let a = std.os.args()
+    provide { std.tasks.PoolTasks } { cli(std.os.args()) }
+}
+
+/// Runs one command. The window runs them too, in processes of its own.
+pub fn cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    // So that this program and the window start `think` in the same way.
+    let a = if args.len() > 1 && args[0] == "--helper" { args.slice(1, args.len()) } else { args.clone() }
     try {
-        if a.len() == 2 && a[0] == "scan" {
+        if a.len() > 1 && a[0] == "think" {
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { think(a.slice(1, a.len())) }
+        } else if a.len() == 2 && a[0] == "scan" {
             scan(a[1])?
             0
         } else if a.len() == 2 && a[0] == "types" {
             types(a[1])?
             0
+        } else if a.is_empty() && std.sys.Stdio.is_tty(0) || a.len() > 0 && a[0] == "discover" {
+            // Alone it's for somebody who has just got it.
+            let b = [x.clone() for x in a if x != "--again"]
+            if b.is_empty() { b.push("discover") }
+            let o = options(b, 1 + named_args(b), true) ?? return usage()
+            o.busy = busy_ports()
+            let dir = discover(b.slice(1, 1 + named_args(b)), a.contains("--again"), o)?
+            if dir.is_empty() { 0 } else { serve(dir) }
         } else if a.len() >= 3 && a[0] == "connect" && named_args(a) <= 3 {
             let o = options(a, 1 + named_args(a), true) ?? return usage()
             o.busy = busy_ports()
             let dir = guided((a[1].clone(), a[2].clone()), if named_args(a) == 3 { a[3] } else { "" }, o)?
-            if dir.is_empty() { 0 } else { provide { std.tasks.PoolTasks } { serve(dir) } }
+            if dir.is_empty() { 0 } else { serve(dir) }
         } else if a.len() >= 5 && a[0] == "connect" {
             connect(a)?
         } else if a.len() >= 6 && a[0] == "make" {
@@ -163,7 +182,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
         } else if a.len() >= 2 && a[0] == "sender" {
             sender_command(a)?
         } else if a.len() >= 2 && a[0] == "run" {
-            provide { std.tasks.PoolTasks } { serve_all(a.slice(1, a.len())) }
+            serve_all(a.slice(1, a.len()))
         } else if a.len() == 2 && a[0] == "status" {
             status(a[1])
         } else if a.len() == 2 && a[0] == "retry" {

@@ -1,0 +1,131 @@
+/// The city beside a question: the apps rise as they are found, a proposal is a dry artery between two of them, and what isn't in it goes away.
+/// An integration that is there already stands in the real city.
+namespace city
+
+/// What is drawn while the page asks. `key` tells when it has to be laid out again.
+struct Scene { world: World = World {}, city: City = City {}, key: str = "" }
+
+/// Below this the page has the window to itself.
+const SCENE_LEAST: f32 = 400.0
+
+fn desk_width(total: f32) -> f32 {
+    let desk = std.f32.clamp(std.f32.round(total * 0.4), 480.0, 600.0)
+    if total - desk < SCENE_LEAST { total } else { desk }
+}
+
+/// The room that the city has in a window this wide and high.
+fn State.room(s: State, w: f32, h: f32) -> ui.Size {
+    let taken = if s.join.stage != .Shut { desk_width(w) } else if s.collapsed { 0.0 } else { panel_width(w) }
+    ui.Size { w: std.num.max(w - taken, 1.0), h }
+}
+
+/// The real integration that the page is about, if there is one.
+fn State.at_line(s: State) -> Option<u64> {
+    if s.join.dir.is_empty() || s.join.stage is .Shut | .Folders { return .None }
+    s.world.lines.find_index({ l => l.dir == s.join.dir })
+}
+
+/// Whether the real city is what stands beside the page.
+fn State.as_built(s: State) -> bool { s.join.stage is .Open | .Record || s.at_line() is .Some(_) }
+
+/// Draws up the city of the page again if it's about something else now.
+fn State.redraw(mut s: State) -> bool {
+    if s.join.stage == .Shut || s.as_built() {
+        let was = !s.scene.key.is_empty()
+        if was { s.scene = Scene {} }
+        return was
+    }
+    let (apps, routes) = s.join.on_the_map()
+    let key = "${s.join.open_values()} ${std.json.encode(apps)} ${std.json.encode(routes)}"
+    if key == s.scene.key { return false }
+    let world = drawn_up(apps, routes, s.join.open_values())
+    s.scene = Scene { city: City.new(world), world: move world, key: move key }
+    s.hover = .Nothing
+    true
+}
+
+/// How many required values have nothing yet: they close the gate, as they do in the real city.
+fn Join.open_values(j: Join) -> u64 { if j.form is .Some(f) && f.kind == "rules" { f.options.count({ o => o.alert }) } else { 0 } }
+
+/// The apps and the connections to draw. Apps that aren't ticked are left out, and the two folders stand there as soon as they are found.
+fn Join.on_the_map(j: Join) -> (Vec<bloodline.Pickable>, Vec<bloodline.Pickable>) {
+    if j.stage == .Folders {
+        let from = bloodline.Pickable { say: "", name: last_part(neat(j.typed(BOX_FROM))) }
+        let to = bloodline.Pickable { say: "", name: last_part(neat(j.typed(BOX_TO))) }
+        let both: Vec<bloodline.Pickable> = []
+        if j.fine_from { both.push(from.clone()) }
+        if j.fine_to && !(j.fine_from && from.name == to.name) { both.push(to.clone()) }
+        return (both.clone(), if both.len() == 2 { [bloodline.Pickable { say: "", name: "", parts: [from.name, to.name, "", ""] }] } else { [] })
+    }
+    let picks = j.form is .Some(f) && f.kind == "apps"
+    ([a.clone() for a in j.apps if !picks || j.ticked.contains(a.say)], [r.clone() for r in j.routes])
+}
+
+/// A world with a building for each record, as high as it has values.
+fn drawn_up(apps: Vec<bloodline.Pickable>, routes: Vec<bloodline.Pickable>, open: u64) -> World {
+    let w = World {}
+    for a in apps {
+        let t = Town { name: a.name.clone(), root: a.name.clone(), houses: [] }
+        for i in 0..a.parts.len() { t.houses.push(raised(a.parts[i], if i < a.sizes.len() { a.sizes[i] } else { 0 })) }
+        w.towns.push(move t)
+    }
+    for r in routes {
+        if r.parts.len() < 4 { continue }
+        let from = w.stand(r.parts[0], r.parts[2], if r.sizes.len() == 2 { r.sizes[0] } else { 0 })
+        let to = w.stand(r.parts[1], r.parts[3], if r.sizes.len() == 2 { r.sizes[1] } else { 0 })
+        let fields = [bloodline.Rule { to: "$k", status: "empty", required: true, kind: "" } for k in 0..open]
+        w.lines.push(Line { dir: "", contract: bloodline.Contract { name: "", from: bloodline.End { app: r.parts[0].clone(), type: r.parts[2].clone() }, to: bloodline.End { app: r.parts[1].clone(), type: r.parts[3].clone() }, fields }, from, to })
+    }
+    // Of an app that says little there is one low building.
+    for t in mut w.towns { if t.houses.is_empty() { t.houses.push(raised("", 0)) } }
+    w
+}
+
+priv fn raised(name: str, floors: u64) -> House { House { name: name.clone(), file: "", line: 0, floors: [Floor { path: "", kind: "", required: false, file: "", line: 0 } for _k in 0..std.num.min(floors, MAX_FLOORS)] } }
+
+/// The building of a record, which is put up if it isn't there.
+priv fn World.stand(mut w: World, app: str, record: str, floors: u64) -> Place {
+    let town = w.towns.find_index({ t => t.name == app }) ?? w.towns.len()
+    if town == w.towns.len() { w.towns.push(Town { name: app.clone(), root: app.clone(), houses: [] }) }
+    if w.towns[town].houses.find_index({ h => h.name == record }) is .Some(house) { return Place { town, house } }
+    w.towns[town].houses.push(raised(record, floors))
+    Place { town, house: w.towns[town].houses.len() - 1 }
+}
+
+/// What is lit: the proposal on show, or the integration that the page is about.
+fn State.lit(s: State) -> Pick {
+    if s.at_line() is .Some(i) { return .Line(i) }
+    if s.join.aim < s.scene.world.lines.len() { .Line(s.join.aim) } else { .Nothing }
+}
+
+/// What a click in this city picks: another proposal.
+fn State.pick_beside(mut s: State, x: f32, y: f32) -> Option<u64> {
+    if s.as_built() || !s.join.proposes() { return .None }
+    if s.under_page(x, y) is .Line(k) { .Some(k) } else { .None }
+}
+
+fn State.under_page(s: State, x: f32, y: f32) -> Pick {
+    let cam = s.scene.city.fit(s.size)
+    sign_at(signs(s.scene.city, s.scene.world, cam, s.size, s.lit(), s.hover, std.u64.MAX), x, y) ?? s.scene.city.under(cam, s.size, x, y)
+}
+
+fn Join.proposes(j: Join) -> bool { j.form is .Some(f) && f.kind == "ideas" }
+
+/// The window while a page asks.
+fn draw_joining(s: State, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(hex(GROUND)) })
+    v.row("window", ui.Box { h: .Fill, style: ground }) { mut v =>
+        let size = s.room(v.width(), v.height())
+        if desk_width(v.width()) < v.width() {
+            v.stack("left", ui.Box.fill()) { mut v =>
+                if s.as_built() { draw_city(s.world, s.city, s.city.fit(size), s.lit(), .Nothing, .None, size, mut v) }
+                else {
+                    draw_city(s.scene.world, s.scene.city, s.scene.city.fit(size), s.lit(), s.hover, .None, size, mut v, if s.join.stage == .Folders { "The two apps will stand here." } else { "Your apps will stand here." })
+                }
+            }
+            // Everything in it is on the page too, in words.
+            v.decorative()
+        }
+        draw_join(s.join, s.busy, s.open, s.sheet, mut v)
+    }
+}

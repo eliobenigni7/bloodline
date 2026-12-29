@@ -193,6 +193,18 @@ fn list_around(text: str, at: u64) -> str {
     if next < text.len() && text.byte(next) is '=' | ':' | '+' { text[i..end].clone() } else { "" }
 }
 
+/// Whether the Python file `text` calls the module `module` by the name `said`: `from .orders import urls as order_urls`.
+fn module_is_called(text: str, module: str, said: str) -> bool {
+    let last = last_name(module)
+    let folder = if last.len() < module.len() { last_name(module[0..module.len() - last.len() - 1].clone()) } else { "" }
+    for l in text.split("\n") {
+        if !l.contains(" as $said") || !has_word(l, said) || !l.contains("import ") || !has_word(l.split(" as ")[0], last) { continue }
+        // `from . import urls as x` says nothing of the folder, so it isn't taken.
+        if folder.is_empty() || has_word(l.split(" as ")[0], folder) { return true }
+    }
+    false
+}
+
 /// What stands before the patterns in the list `list` of `file`, going by what includes it: the file as a whole, or the list by its name.
 fn django_front(mut s: Shelf, file: str, list: str, deep: u64) -> str needs { std.sys.Fs } {
     if deep == 0 { return "" }
@@ -213,7 +225,7 @@ fn django_front(mut s: Shelf, file: str, list: str, deep: u64) -> str needs { st
                 while end < text.len() && (is_word_byte(text.byte(end)) || text.byte(end) == '.') { end += 1 }
                 let said = text[i..end].clone()
                 // `include(order_urls)` next to the list or where it is imported, and `include(order.api.order_urls)`.
-                if said == list { it = f == file || text.contains("import") && text.contains(last_name(module)) } else if (try std.text.strip_suffix(said, ".$list")) is .Ok(of) { it = module == of || module.ends_with(".$of") }
+                if (list.is_empty() || list == "urlpatterns") && f != file && module_is_called(text, module, said) { it = true } else if said == list { it = f == file || text.contains("import") && text.contains(last_name(module)) } else if (try std.text.strip_suffix(said, ".$list")) is .Ok(of) { it = module == of || module.ends_with(".$of") }
             }
             if it { return "${django_front(mut s, f, list_around(text, at), deep - 1)}${path_around(text, at) ?? ""}" }
         }
@@ -243,7 +255,8 @@ fn django_ways(mut s: Shelf, view: str) -> Vec<str> needs { std.sys.Fs } {
             let router = line[name..from].clone()
             let own = django_path(literal_at(text, from + 10) ?? "")
             let mount = ""
-            for i in starts(text, "include($router.urls") { mount = path_around(text, i) ?? "" }
+            // `include(router.urls)`, and `*router.urls` in a list that something includes.
+            for i in starts(text, "$router.urls") { mount = path_around(text, i) ?? "" }
             out.push(tidy("${django_front(mut s, f, "urlpatterns", 6)}$mount$own/"))
         }
     }
@@ -274,9 +287,86 @@ fn heirs(app: App, name: str) -> Vec<str> {
     out
 }
 
+/// What stands before the paths of the FastAPI router `name` in `file`, going by who includes it: `api.include_router(users.router, prefix="/v1")`,
+/// in this file or another, and `app.mount("/api", api)`. An empty `name` is whichever router the file offers.
+fn fastapi_front(mut s: Shelf, file: str, name: str, deep: u64) -> str needs { std.sys.Fs } {
+    if deep == 0 { return "" }
+    let module = (std.text.strip_suffix(file, ".py") ?? file).replace("/", ".")
+    if module.ends_with(".__init__") { module = module[0..module.len() - 9].clone() }
+    let last = last_name(module)
+    let best = ""
+    let close: u64 = 0
+    let how = ""
+    let onto = ""
+    let files = s.files.clone()
+    for f in files {
+        if !f.ends_with(".py") || f == file && name.is_empty() { continue }
+        let text = s.text(f)
+        for at in starts(text, "include_router(") {
+            let end = closing(text, at + 14)
+            let inside = text[at + 15..end].clone()
+            let said = inside.split(",")[0].trim().clone()
+            // Its module by name, or its router by the name it's imported under.
+            let it = if f == file { said == name } else { said.starts_with("$last.") && has_word(text, last) || !said.contains(".") && text.split("\n").any({ l => l.contains("import") && has_word(l, said) && has_word(l.split("import")[0], last) }) }
+            let near = if f == file { u64.MAX } else { shared_prefix(f, file) }
+            if !it || !best.is_empty() && near <= close { continue }
+            best = f.clone()
+            close = near
+            how = literal_after(text, at, "prefix=", end - at) ?? ""
+            onto = word_before(text, at)
+        }
+    }
+    if best.is_empty() {
+        let text = s.text(file)
+        for at in starts(text, ".mount(") {
+            let end = closing(text, at + 6)
+            if !name.is_empty() && has_word(text[at + 7..end].clone(), name) { return literal_at(text, at + 7) ?? "" }
+        }
+        return ""
+    }
+    let text = s.text(best)
+    let own = ""
+    for at in starts(text, "$onto = ") {
+        if at > 0 && is_word_byte(text.byte(at - 1)) { continue }
+        let open = at + (std.text.find(text[at..text.len()], "(") ?? 0)
+        if text[at..open].contains("\n") || !text[at..open].contains("Router") { continue }
+        own = literal_after(text, open, "prefix=", closing(text, open) - open) ?? ""
+    }
+    "${fastapi_front(mut s, best, onto, deep - 1)}$own$how"
+}
+
+/// The name right before the point at `at`, as in `api.include_router`.
+fn word_before(text: str, at: u64) -> str {
+    let end = if at > 0 { at - 1 } else { 0 }
+    let i = end
+    while i > 0 && is_word_byte(text.byte(i - 1)) { i -= 1 }
+    text[i..end].clone()
+}
+
+fn has_word(text: str, word: str) -> bool {
+    if word.is_empty() { return false }
+    starts(text, word).any({ at => (at == 0 || !is_word_byte(text.byte(at - 1))) && (at + word.len() >= text.len() || !is_word_byte(text.byte(at + word.len()))) })
+}
+
+/// The endpoint that takes in the type, with what other files put before its path.
+fn whole_way(app: App, root: str, spec: str) -> Way needs { std.sys.Fs } {
+    let w = route_for(app, spec)
+    if !w.file.ends_with(".py") { return w }
+    let s = Shelf { root: root.clone(), files: [f.clone() for f in app.files if !"/$f".contains("/test")], read: Map.new() }
+    let front = fastapi_front(mut s, w.file, "", 6)
+    if front.is_empty() { return w }
+    Way { path: tidy("$front${w.path}"), ..w }
+}
+
+/// The same, but nothing when a part of the path, such as the organization, is still to be asked.
+fn sure_way(app: App, root: str, spec: str) -> Way needs { std.sys.Fs } {
+    let w = whole_way(app, root, spec)
+    if w.path.contains("{") { Way { path: "", ..w } } else { w }
+}
+
 /// The endpoints that take in the type `spec`, the likeliest first: a short path that names nothing in it makes a new record.
 fn likely_ways(app: App, root: str, spec: str) -> Vec<Way> needs { std.sys.Fs } {
-    let sure = route_for(app, spec)
+    let sure = whole_way(app, root, spec)
     if !sure.path.is_empty() { return [sure] }
     if !sure.mutation.is_empty() { return graph_ways(app, root, spec) }
     let name = type_name(spec)

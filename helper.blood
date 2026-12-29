@@ -1,0 +1,297 @@
+/// The AI that reads both apps, if the person wants one: their own Claude Code or Codex, or Claude with a key of theirs. Each is a command
+/// that gets a brief and tools to read with, and gives back JSON of a fixed form. Nothing it says counts before it's checked.
+/// `--agent` names one: `claude`, `codex` or `api`, with `:MODEL` after it if need be. A model alone is one of Claude Code.
+namespace bloodline
+
+const BUDGET_USD: str = "1"
+const TIME_LIMIT_NS: u64 = 600000000000
+const DEFAULT_CLAUDE: str = "sonnet"
+/// For `api`.
+const DEFAULT_API: str = "claude-opus-5-6"
+/// `--agent` alone: the one chosen the last time, or else the first that is there.
+pub const ANY_HELPER: str = "any"
+/// The person said no to all of them, and isn't asked again.
+const NO_HELPER: str = "none"
+
+/// What the agent is asked, the form of its answer, and what holds `without` one. `what` ends the line that says so.
+struct Job { what: str, task: str, schema: str, brief: str, without: str }
+
+/// What Claude Code prints, and `think` too, apart from the answer: that is read later, so that a bad one doesn't hide the cost.
+@derive(std.Json)
+struct Receipt { is_error: bool = false, subtype: str = "", result: Option<str> = .None, total_cost_usd: f64 = 0.0 }
+
+/// One line of what Codex prints.
+@derive(std.Json)
+struct CodexLine { type: str = "", message: str = "", usage: Option<CodexUse> = .None, error: Option<CodexError> = .None }
+
+@derive(std.Json, Copy)
+struct CodexUse { input_tokens: u64 = 0, output_tokens: u64 = 0 }
+
+@derive(std.Json)
+struct CodexError { message: str = "" }
+
+/// Which of the three, and its model.
+fn helper_of(by: str) -> (str, str) {
+    for way in ["claude", "codex", "api"] {
+        if by == way { return (way.clone(), match way { "claude" => DEFAULT_CLAUDE.clone(), "api" => DEFAULT_API.clone(), _ => "" }) }
+        if (try std.text.strip_prefix(by, "$way:")) is .Ok(model) { return (way.clone(), model.clone()) }
+    }
+    ("claude", by.clone())
+}
+
+fn helper_name(by: str) -> str {
+    match helper_of(by).0 {
+        "codex" => "Codex"
+        "api" => "Claude"
+        _ => "Claude Code"
+    }
+}
+
+/// How the lines that say what goes on call it.
+fn helper_label(by: str) -> str {
+    let (way, model) = helper_of(by)
+    if way == "codex" { if model.is_empty() { "Codex" } else { "Codex ($model)" } } else { model }
+}
+
+// Where what belongs to the person is kept.
+
+pub fn user_folder() -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var(if std.os.windows() { "USERPROFILE" } else { "HOME" }) ?? "."
+    h.replace("\\", "/")
+}
+
+/// The folder that the window puts new integrations into.
+pub fn home_folder() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("BLOODLINE_HOME") ?? ""
+    if !own.is_empty() { return own }
+    "${user_folder()}/Bloodline"
+}
+
+/// The key for `api` and the name of the last helper chosen: never in an integration, which goes into version control.
+fn helper_folder() -> str needs { std.sys.Env } { "${home_folder()}/ai" }
+
+/// The key for Claude: from the environment, or as it was given in the window.
+fn claude_key() -> str needs { std.sys.Env, std.sys.Fs } {
+    let set = (std.sys.Env.var("ANTHROPIC_API_KEY") ?? "").trim()
+    if !set.is_empty() { return set }
+    (std.sys.Fs.read_text("${helper_folder()}/key") ?? "").trim()
+}
+
+fn last_helper() -> str needs { std.sys.Env, std.sys.Fs } {
+    let by = (std.sys.Fs.read_text("${helper_folder()}/helper") ?? "").trim()
+    if is_model(by) { by } else { "" }
+}
+
+fn remember_helper(by: str) needs { std.sys.Env, std.sys.Fs } {
+    // Without it the question only has no usual answer the next time.
+    let _ = (try std.sys.Fs.make_dir_all(helper_folder())).ok()
+    let _ = (try std.sys.write_text("${helper_folder()}/helper", "$by\n")).ok()
+}
+
+/// Where a program is. A script, as npm puts there on Windows, can't be started safely with what an app's folder is called.
+fn program(name: str) -> str needs { std.sys.Env, std.sys.Fs } { std.sys.which(name, .BinaryOnly) ?? "" }
+
+/// Whether a helper can be asked now.
+fn is_there(way: str) -> bool needs { std.sys.Env, std.sys.Fs } { if way == "api" { !claude_key().is_empty() } else { !program(way).is_empty() } }
+
+/// The helper that `--agent` alone stands for.
+fn some_helper(by: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if by != ANY_HELPER { return by.clone() }
+    let last = last_helper()
+    if !last.is_empty() && is_there(helper_of(last).0) { return last }
+    for way in ["claude", "codex", "api"] { if is_there(way) { return way.clone() } }
+    "claude"
+}
+
+/// What the person still has to do before the helper answers, or nothing.
+fn not_ready(way: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if way == "api" { return if claude_key().is_empty() { "It needs a key, from platform.claude.com." } else { "" } }
+    let c = std.sys.command(way)
+    c.args = if way == "codex" { ["login", "status"] } else { ["auth", "status"] }
+    c.timeout_ns = 20000000000
+    // One that can't tell is asked, and says it then.
+    let o = std.sys.Process.run_status(c) ?? return ""
+    let said = "${o.stdout}${o.stderr}".replace(" ", "")
+    if way == "codex" && said.contains("Notloggedin") { "It isn't signed in: run codex login in a terminal, then choose it." } else if way == "claude" && said.contains("\"loggedIn\":false") { "It isn't signed in: run claude auth login in a terminal, then choose it." } else { "" }
+}
+
+/// The command for `job`, whose files are in `cwd`. Nothing here is free for the apps to change, and for the person only the model is.
+fn command(job: Job, apps: Vec<(str, str)>, by: str, cwd: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let (way, model) = helper_of(by)
+    let c = std.sys.command(way)
+    c.args = match way {
+        "claude" => {
+            let args: Vec<str> = ["-p", job.task.clone(), "--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob", "--disable-slash-commands", "--no-session-persistence",
+            "--model", model, "--max-budget-usd", BUDGET_USD.clone(), "--output-format", "json", "--json-schema", job.schema.clone(), "--add-dir"]
+            for a in apps { args.push(a.1.clone()) }
+            args
+        }
+        "codex" => {
+            // It can read these folders and what a program needs to run, change nothing and reach no network. Its settings and rules stay out.
+            let folders = [a.1.clone() for a in apps]
+            folders.push(cwd.clone())
+            folders.push(codex_folder(std.sys.Fs.resolve(program("codex")) ?? "codex"))
+            let reads = "{\":minimal\"=\"read\"${std.text.join([",${std.json.encode(f)}=\"read\"" for f in folders if f.contains("/") || f.contains("\\")], "")}}"
+            let args: Vec<str> = ["exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--web-search", "disabled", "--no-subagents", "--output-schema", "$cwd/schema.json", "-o", "$cwd/answer.json", "-C", cwd.clone()
+                "-c", "default_permissions=\"bloodline\"", "-c", "permissions.bloodline.filesystem=$reads", "-c", "permissions.bloodline.network={enabled=false}", "-c", "shell_environment_policy.inherit=\"core\""]
+            if !model.is_empty() {
+                args.push("-m")
+                args.push(model)
+            }
+            args.push(job.task.clone())
+            args
+        }
+        _ => {
+            // This program itself, in a process of its own like the others.
+            c.program = std.sys.Process.self_path()?
+            c.stderr = .Inherit
+            let args: Vec<str> = ["--helper", "think", cwd.clone(), model]
+            for a in apps { args.push("${a.0}=${a.1}") }
+            args
+        }
+    }
+    c.cwd = cwd.clone()
+    c.timeout_ns = TIME_LIMIT_NS
+    c
+}
+
+/// The folder that holds all of Codex: its program starts itself again behind its own fence.
+fn codex_folder(program: str) -> str {
+    let p = program.replace("\\", "/")
+    let i = p.find("/@openai/") ?? return std.path.parent(p) ?? p
+    p[0..i + 8].clone()
+}
+
+/// Asks the helper, which may read `apps`, each with the name that it goes by, in a folder of its own that holds the brief and is gone afterwards. Gives back the JSON of the answer; whatever goes
+/// wrong is said, and then there is none.
+fn consult(job: Job, apps: Vec<(str, str)>, by: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let label = helper_label(by)
+    warn("asking $label${job.what}")
+    try {
+        let dir = std.r#test.TempDir.with_prefix("bloodline")?
+        let out = try {
+            // The full name of the folder: a fence goes by that.
+            let cwd = std.sys.Fs.resolve(dir.path())?
+            for f in [("brief.md", job.brief.clone()), ("task.md", job.task.clone()), ("schema.json", job.schema.clone())] { std.sys.write_text("$cwd/${f.0}", f.1)? }
+            let o = std.sys.Process.run_status(command(job, apps, by, cwd)?)?
+            let said = if helper_of(by).0 == "codex" { std.sys.Fs.read_text("$cwd/answer.json") ?? "" } else { "" }
+            (o, said)
+        }
+        try { dir.close()? } catch { std.sys.IoError { path, .. } => warn("could not remove $path") }
+        let (o, said) = out?
+        let good = o.status == (std.sys.Exit.Code { code: 0 })
+        if o.timed_out {
+            warn("no answer in ${TIME_LIMIT_NS / 60000000000} minutes; ${job.without}")
+            return .None
+        }
+        if helper_of(by).0 == "codex" {
+            let (used, wrong) = codex_said(o.stdout)
+            warn("$used tokens, ${o.elapsed_ms / 1000} s")
+            if good && !said.trim().is_empty() { return .Some(said) }
+            warn("failed ${clean(if wrong.is_empty() { o.stderr } else { wrong }, 200)}; ${job.without}")
+            return .None
+        }
+        let r = std.json.decode<Receipt>(o.stdout)?
+        warn("${std.text.fmt_f64_fixed(r.total_cost_usd, 3)} USD, ${o.elapsed_ms / 1000} s")
+        if r.is_error || !good {
+            warn("failed (${clean(r.subtype, 40)}) ${clean(r.result ?? "", 200)}; ${job.without}")
+            return .None
+        }
+        .Some((std.json.Value.parse(o.stdout)?.get("structured_output") ?? .Null).encode())
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let name = helper_of(by).0
+            warn("${if kind == .TimedOut { "no answer in ${TIME_LIMIT_NS / 60000000000} minutes" } else if kind == .NotFound && path == name { "${helper_name(by)} ($name) is not installed" } else { "could not run it ($path)" }}; ${job.without}")
+            .None
+        }
+        std.json.Bad { .. } => {
+            warn("unreadable answer; ${job.without}")
+            .None
+        }
+    }
+}
+
+/// How many tokens Codex used, and what went wrong.
+fn codex_said(out: str) -> (u64, str) {
+    let used: u64 = 0
+    let wrong = ""
+    for l in out.lines() {
+        let x = std.json.decode<CodexLine>(l) ?? continue
+        if x.usage is .Some(u) { used += u.input_tokens + u.output_tokens }
+        if x.type == "error" { wrong = x.message.clone() }
+        if x.error is .Some(e) && !e.message.is_empty() { wrong = e.message.clone() }
+    }
+    (used, wrong)
+}
+
+/// Asks which AI should help, if any. At a terminal only when there is one to choose.
+fn Talk.helper(mut t: Talk, eager: bool = false) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let there = [w.clone() for w in ["claude", "codex"] if is_there(w)]
+    if !t.forms && there.is_empty() && claude_key().is_empty() { return "" }
+    let ways = there.clone()
+    ways.push("api")
+    let last = last_helper()
+    // Where all depends on it, one that can be asked at once is the usual one.
+    let usual = ways.find_index { w => w == helper_of(last).0 && !last.is_empty() }
+    if eager && usual is .None { usual = ways.find_index { w => is_there(w) && not_ready(w).is_empty() } }
+    loop {
+        let todo = [not_ready(w) for w in ways]
+        let notes: Vec<str> = []
+        for i in 0..ways.len() {
+            let what = match ways[i] {
+                "claude" => "With your own account. Usually less than 1 USD for an integration, never more than 1 USD for each of two to four requests. What it reads goes to Anthropic."
+                "codex" => "With your own account. It has no limit in USD, only one of ${TIME_LIMIT_NS / 60000000000} minutes for each of two to four requests. What it reads goes to OpenAI."
+                _ => "Built in: nothing to install. Never much more than 1 USD for each of two to four requests. What it reads goes to Anthropic."
+            }
+            notes.push(if todo[i].is_empty() { what.clone() } else { "${todo[i]} $what" })
+        }
+        let names: Vec<str> = [if w == "api" { "Claude, with an API key" } else { helper_name(w) } for w in ways]
+        t.list("")?
+        t.list("An AI can read both apps and answer most questions for you. It only reads, and you check what it proposes.")?
+        for i in 0..ways.len() { t.list("  ${i + 1}  ${names[i]}. ${notes[i]}")? }
+        let options = [Pickable { say: "${i + 1}", name: names[i].clone(), note: notes[i].clone(), alert: ways[i] != "api" && !todo[i].is_empty() } for i in 0..ways.len()]
+        options.push(Pickable { say: "none", name: "No AI", note: "Bloodline reads the code by itself, and asks you more." })
+        let said = t.put(if usual is .Some(i) { "Enter for ${names[i]}, a number, or none >" } else { "Enter to go on without, or a number >" }, Form { kind: "one", title: "Which AI should help?", note: if eager { "It reads the apps you chose, proposes what to connect, and then fills in most of the values. It only reads, and you check what it proposes." } else { "It reads both apps and answers most questions for you. It only reads, and you check what it proposes." }, options, usual: if usual is .Some(i) { "${i + 1}" } else { "none" } })?
+        let k = if said.is_empty() { if usual is .Some(i) { i + 1 } else { 0 } } else { std.num.parse_u64(said) ?? 0 }
+        if k == 0 {
+            if said.is_empty() || said == "none" { return "" }
+            continue
+        }
+        if k > ways.len() { continue }
+        let way = ways[k - 1].clone()
+        if way == "api" { if !t.key()? { continue } } else if !todo[k - 1].is_empty() {
+            // Perhaps it's done by now.
+            let still = not_ready(way)
+            if !still.is_empty() {
+                say("? $still")?
+                continue
+            }
+        }
+        // The model that was named the last time stays.
+        let by = if helper_of(last).0 == way && !last.is_empty() { last.clone() } else { way }
+        remember_helper(by)
+        return by
+    }
+}
+
+/// Makes sure that there is a key that Claude takes.
+fn Talk.key(mut t: Talk) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    if !claude_key().is_empty() { return true }
+    let dir = helper_folder()
+    loop {
+        let key = t.put("The key, which shows as you type. Enter to go back >", Form { kind: "secret", title: "The key for Claude", note: "Make one at platform.claude.com, under API keys. It's kept in $dir/key, which only you can read. Leave it empty to go back." })?
+        if key.is_empty() { return false }
+        std.sys.Fs.make_dir_all(dir)?
+        keep_secret(dir, "$key\n")?
+        let c = std.sys.command(std.sys.Process.self_path()?)
+        c.args = ["--helper", "think", "--key", DEFAULT_API.clone()]
+        c.timeout_ns = 60000000000
+        let o = std.sys.Process.run_status(c)?
+        if o.status == (std.sys.Exit.Code { code: 0 }) {
+            say("Kept in $dir/key.")?
+            return true
+        }
+        std.sys.Fs.remove("$dir/key")?
+        say("? ${clean(o.stderr, 300)}")?
+    }
+}

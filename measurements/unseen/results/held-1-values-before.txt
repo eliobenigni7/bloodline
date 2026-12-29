@@ -1,0 +1,70 @@
+  name: expected ['variables[].value', 'answers[].content'], proposed [] Verdict.Missing
+  company: expected [], proposed [] NOT READ
+  detail: expected ['answers[].content', 'variables[].value'], proposed [] Verdict.Missing
+  title: expected ['answers[].content', 'variables[].value'], proposed [] Verdict.Missing
+  email: expected ['variables[].value', 'answers[].content'], proposed [] Verdict.Missing
+  engineer.id: expected [], proposed [] NOT READ
+  engineer.name: expected [], proposed [] NOT READ
+  createdBy.id: expected [], proposed [] NOT READ
+  createdBy.name: expected [], proposed [] NOT READ
+  createdBy.role: expected [], proposed [] NOT READ
+  createdBy.email: expected [], proposed [] NOT READ
+typebot.io -> peppermint: {'fields': 13, 'read': 6, 'with_source': 3, 'first': 0, 'top5': 0, 'sure': 0, 'sure_right': 0, 'no_source': 9, 'empty_right': 2, 'empty_sure_wrong': 0, 'optional': 1, 'optional_right': 1} | extra leaves 873 | 
+  description: expected ['detail'], proposed ['title'] Verdict.Ask
+  assignee.individual.name: expected ['assignedTo.name'], proposed ['name'] Verdict.Ask
+  assignee.team: expected ['assignedTo.Team.name'], proposed ['team.name', 'assignedTo.Team.name', 'team.members[].Team'] Verdict.Ask
+  case_priority.name: expected ['priority'], proposed ['name', 'title'] Verdict.Ask
+  case_type.name: expected ['type'], proposed ['name', 'title', 'TicketFile[].user.name'] Verdict.Ask
+  reporter.individual.company: expected ['client.name'], proposed [] Verdict.Missing
+peppermint -> dispatch: {'fields': 51, 'read': 51, 'with_source': 7, 'first': 4, 'top5': 4, 'sure': 0, 'sure_right': 0, 'no_source': 40, 'empty_right': 29, 'empty_sure_wrong': 0, 'optional': 4, 'optional_right': 2} | extra leaves 528 | 
+  project_id: expected ['project.name', 'incident.name'], proposed ['project.id', 'project.stable_priority.project.id', 'owner.individual.filters[].project.id'] Verdict.Ask
+  task_managers_ids[]: expected ['owner.individual.email', 'creator.individual.email'], proposed [] Verdict.Missing
+  task_members_ids[]: expected ['assignees[].individual.email'], proposed [] Verdict.Missing
+  start_date: expected ['created_at'], proposed [] Verdict.Missing
+  end_date: expected ['resolve_by'], proposed [] Verdict.Missing
+dispatch -> horilla: {'fields': 13, 'read': 13, 'with_source': 7, 'first': 3, 'top5': 3, 'sure': 2, 'sure_right': 2, 'no_source': 5, 'empty_right': 3, 'empty_sure_wrong': 0, 'optional': 1, 'optional_right': 0} | extra leaves 1 | 
+  typebot.name: expected ['title'], proposed [] NOT READ
+  typebot.settings.metadata.title: expected ['title'], proposed [] NOT READ
+  typebot.settings.metadata.description: expected ['description'], proposed [] NOT READ
+  typebot.icon: expected [], proposed [] NOT READ
+  typebot.selectedThemeTemplateId: expected [], proposed [] NOT READ
+  typebot.folderId: expected [], proposed [] NOT READ
+  typebot.publicId: expected [], proposed [] NOT READ
+  typebot.customDomain: expected [], proposed [] NOT READ
+  typebot.groups[].id: expected [], proposed [] NOT READ
+  typebot.groups[].title: expected [], proposed [] NOT READ
+  typebot.groups[].graphCoordinates.x: expected [], proposed [] NOT READ
+  typebot.groups[].graphCoordinates.y: expected [], proposed [] NOT READ
+  typebot.groups[].blocks[]: expected [], proposed [] NOT READ
+  typebot.events[].id: expected [], proposed [] NOT READ
+  typebot.events[].type: expected [], proposed [] NOT READ
+  typebot.events[].outgoingEdgeId: expected [], proposed [] NOT READ
+  typebot.events[].graphCoordinates.x: expected [], proposed [] NOT READ
+  typebot.events[].graphCoordinates.y: expected [], proposed [] NOT READ
+  typebot.theme.customCss: expected [], proposed [] NOT READ
+  typebot.theme.general.font: expected [], proposed [] NOT READ
+  typebot.theme.chat.roundness: expected [], proposed [] NOT READ
+  typebot.settings.publicShare.isEnabled: expected [], proposed [] NOT READ
+  typebot.settings.security.allowedOrigins[]: expected [], proposed [] NOT READ
+  typebot.settings.general.isBrandingEnabled: expected [], proposed [] NOT READ
+  typebot.settings.general.isTypingEmulationEnabled: expected [], proposed [] NOT READ
+  typebot.settings.general.isInputPrefillEnabled: expected [], proposed [] NOT READ
+  typebot.settings.general.isHideQueryParamsEnabled: expected [], proposed [] NOT READ
+  typebot.settings.general.isNewResultOnRefreshEnabled: expected [], proposed [] NOT READ
+  typebot.settings.typingEmulation.enabled: expected [], proposed [] NOT READ
+  typebot.settings.typingEmulation.speed: expected [], proposed [] NOT READ
+  typebot.settings.typingEmulation.maxDelay: expected [], proposed [] NOT READ
+  typebot.settings.typingEmulation.delayBetweenBubbles: expected [], proposed [] NOT READ
+  typebot.settings.typingEmulation.isDisabledOnFirstMessage: expected [], proposed [] NOT READ
+  typebot.settings.metadata.imageUrl: expected [], proposed [] NOT READ
+  typebot.settings.metadata.favIconUrl: expected [], proposed [] NOT READ
+  typebot.settings.metadata.customHeadCode: expected [], proposed [] NOT READ
+  typebot.settings.metadata.googleTagManagerId: expected [], proposed [] NOT READ
+  typebot.settings.metadata.allowIndexing: expected [], proposed [] NOT READ
+  typebot.variables[].id: expected [], proposed [] NOT READ
+  typebot.variables[].name: expected [], proposed [] NOT READ
+  typebot.variables[].isSessionVariable: expected [], proposed [] NOT READ
+  typebot.variables[].value: expected [], proposed [] NOT READ
+  typebot.edges[].id: expected [], proposed [] NOT READ
+horilla -> typebot.io: {'fields': 44, 'read': 1, 'with_source': 1, 'first': 0, 'top5': 0, 'sure': 0, 'sure_right': 0, 'no_source': 41, 'empty_right': 1, 'empty_sure_wrong': 0, 'optional': 2, 'optional_right': 0} | extra leaves 1 | 
+TOTAL {'fields': 121, 'read': 71, 'with_source': 18, 'first': 7, 'top5': 7, 'sure': 2, 'sure_right': 2, 'no_source': 95, 'empty_right': 35, 'empty_sure_wrong': 0, 'optional': 8, 'optional_right': 3}

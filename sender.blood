@@ -237,7 +237,7 @@ fn stale(root: str, files: Vec<str>, c: Contract) -> Vec<Change> needs { std.sys
 }
 
 /// Brings the sender of the integration in `dir` up to date with its rules, there and, after a yes, in the source app.
-fn renew_senders(dir: str, from: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn renew_senders(dir: str, from: str, forms: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let c = load(dir)?
     let root = if from.is_empty() { c.from.app.clone() } else { from.clone() }
     if senders_in(dir, SENDERS, c).is_empty() {
@@ -259,8 +259,8 @@ fn renew_senders(dir: str, from: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     }
     say("These lines change in $root, and the rest of each file is made anew:")?
     for x in there { x.show()? }
-    let t = Talk { }
-    let yes = try { t.yes("Write them?", true)? } catch {
+    let t = Talk { forms }
+    let yes = try { t.yes("Write them?", true, "", "Write them", "Leave the apps as they are")? } catch {
         Gone { } => false
         _ => ?
     }
@@ -274,6 +274,7 @@ fn renew_senders(dir: str, from: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
 
 fn sender_command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     if a.len() == 2 { return renew_senders(a[1], "")? }
+    if a.len() == 3 && a[2] == "--forms" { return renew_senders(a[1], "", true)? }
     if a.len() == 4 && a[2] == "--from" && !a[3].is_empty() { return renew_senders(a[1], a[3])? }
     usage()
 }

@@ -6,12 +6,16 @@ namespace bloodline
 @derive(Copy, Show)
 struct Gone { }
 
-/// What the person has typed and wasn't read yet.
-struct Talk { held: Vec<u8> = [] }
+/// What the person has typed and wasn't read yet, and whether a window asks the questions: see `forms.blood`.
+struct Talk { held: Vec<u8> = [], forms: bool = false }
 
 /// One answer, without the spaces around it.
 fn Talk.ask(mut t: Talk, question: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     std.sys.Stdio.write_out("${shown(question)} ")?
+    t.answer()?
+}
+
+fn Talk.answer(mut t: Talk) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     loop {
         for i in 0..t.held.len() {
             if t.held[i] != '\n' { continue }
@@ -28,9 +32,9 @@ fn Talk.ask(mut t: Talk, question: str) -> str needs { std.sys.Stdio } fails { s
     }
 }
 
-fn Talk.yes(mut t: Talk, question: str, usual: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+fn Talk.yes(mut t: Talk, question: str, usual: bool, title: str = "", yes: str = "Yes", no: str = "No") -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     loop {
-        match std.text.lower(t.ask("$question ${if usual { "[Y/n]" } else { "[y/N]" }}")?) {
+        match std.text.lower(t.put("$question ${if usual { "[Y/n]" } else { "[y/N]" }}", yes_form(if title.is_empty() { question } else { title }, usual, yes, no))?) {
             "" => return usual
             "y" | "yes" => return true
             "n" | "no" => return false
@@ -67,15 +71,16 @@ fn Rule.plainly(r: Rule) -> str {
 const SCREEN: u64 = 6
 
 /// Lets the person take one of the types, by its number or by a word to look for.
-fn Talk.pick(mut t: Talk, question: str, first: Vec<Choice>, look: str -> Vec<Choice>) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+fn Talk.pick(mut t: Talk, question: str, app: App, first: Vec<Choice>, look: str -> Vec<Choice>) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let all = first.clone()
     loop {
-        say("")?
-        say(question)?
-        let n = std.num.min(all.len(), SCREEN)
-        for i in 0..n { say("  ${i + 1}  ${all[i].name}  ${clean(all[i].spec[0..all[i].spec.len() - all[i].name.len() - 1], 80)}")? }
+        t.list("")?
+        t.list(question)?
+        let n = std.num.min(all.len(), if t.forms { 2 * SCREEN } else { SCREEN })
+        for i in 0..n { t.list("  ${i + 1}  ${all[i].name}  ${clean(all[i].spec[0..all[i].spec.len() - all[i].name.len() - 1], 80)}")? }
         if n == 0 { say("  nothing found")? }
-        let said = t.ask(if n == 0 { "A word to look for, such as order >" } else { "Enter for 1, a number, or a word to look for >" })?
+        let options = if t.forms { [Pickable { say: "${i + 1}", name: all[i].name.clone(), note: glimpse(app, all[i].spec), place: all[i].spec[0..all[i].spec.len() - all[i].name.len() - 1].clone() } for i in 0..n] } else { [] }
+        let said = t.put(if n == 0 { "A word to look for, such as order >" } else { "Enter for 1, a number, or a word to look for >" }, Form { kind: "one", title: question.clone(), options, usual: if n > 0 { "1" } else { "" }, free: "Look for another, such as order" })?
         if said.is_empty() && n > 0 { return all[0].spec.clone() }
         let k = std.num.parse_u64(said) ?? 0
         if k > 0 && k <= n { return all[k - 1].spec.clone() }
@@ -204,7 +209,7 @@ fn Talk.cases(mut t: Talk, r: Rule, to: Leaf, from: Vec<Leaf>) -> Rule needs { s
     if can.is_empty() {
         say("  ${to.path} takes only ${std.text.join(to.choices, ", ")}, and the code doesn't say what ${r.from[0]} can be.")?
         loop {
-            let said = t.ask("  What becomes what, such as x=${to.choices[0]}, y=${to.choices[to.choices.len() - 1]}, or Enter if they're the same >")?
+            let said = t.put("  What becomes what, such as x=${to.choices[0]}, y=${to.choices[to.choices.len() - 1]}, or Enter if they're the same >", text_form("What becomes what?", "", "Such as x=${to.choices[0]}, y=${to.choices[to.choices.len() - 1]}. Leave it empty if they're the same."))?
             if said.is_empty() { return r.clone() }
             step.cases.clear()
             for p in said.split(",") {
@@ -226,7 +231,7 @@ fn Talk.cases(mut t: Talk, r: Rule, to: Leaf, from: Vec<Leaf>) -> Rule needs { s
             }
             loop {
                 let likely = likely_choice(x, to.choices)
-                let said = t.ask("  $x becomes? ${if likely.is_empty() { "Enter if such a record must stop" } else { "Enter for $likely, - if such a record must stop" }} >")?
+                let said = t.put("  $x becomes? ${if likely.is_empty() { "Enter if such a record must stop" } else { "Enter for $likely, - if such a record must stop" }} >", Form { kind: "one", title: "What does $x become?", options: [Pickable { say: if i < to.choices.len() { to.choices[i].clone() } else { "-" }, name: if i < to.choices.len() { to.choices[i].clone() } else { "Stop such a record" } } for i in 0..to.choices.len() + 1], usual: likely.clone() })?
                 if said.is_empty() { said = likely }
                 if said.is_empty() || said == "-" { break }
                 if to.choices.contains(said) {
@@ -249,8 +254,20 @@ fn Pair.to_leaf(p: Pair, r: Rule) -> Leaf {
     Leaf { path: r.to.clone(), sort: .Unknown, file: "?", line: 0 }
 }
 
-/// Asks where one value comes from. Enter leaves the rule as it is.
-fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>) -> Rule needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+fn value_form(p: Pair, old: Rule, to: Leaf, near: Vec<str>, unsure: bool) -> Form {
+    let options: Vec<Pickable> = []
+    let from = p.from.leaves
+    for n in near { for l in from { if l.path == n { options.push(Pickable { say: l.path.clone(), name: l.path.clone(), note: about_leaf(l), near: true }) } } }
+    // It takes one of a few texts: likely the same one for every record.
+    if to.choices.len() <= 12 { for c in to.choices { options.push(Pickable { say: "=$c", name: "Always $c", note: "the same for every record" }) } }
+    for l in from { if !near.contains(l.path) { options.push(Pickable { say: l.path.clone(), name: l.path.clone(), note: about_leaf(l) }) } }
+    Form { kind: "value", title: "What goes into ${old.to}?", note: "${if old.required { "Required: " } else { "" }}${about_leaf(to)}${if to.example.is_empty() { "" } else { ", such as ${clean(to.example, 60)}" }}", options, usual: if unsure || old.status == "empty" { "" } else { old.plainly() } }
+}
+
+fn about_leaf(l: Leaf) -> str { "${clean(kind_of(l), 80)}${if l.doc.is_empty() { "" } else { "  ${clean(l.doc, 160)}" }}" }
+
+/// Asks where one value comes from. Enter leaves the rule as it is. With `unsure` it's only a guess, that doesn't stay by itself.
+fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>, unsure: bool = false, which: str = "") -> Rule needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let to = p.to_leaf(old)
     let near: Vec<str> = []
     for l in p.links { if l.to == old.to { for g in l.guesses { if near.len() < 4 { near.push(g.from.clone()) } } } }
@@ -258,11 +275,13 @@ fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>) -> Rule needs 
     let likely = near.clone()
     for r in others { if r.status != "empty" && holder(r.to) == holder(old.to) { for f in r.from { likely.push(f.clone()) } } }
     say("")?
-    say("${old.to}  ${kind_of(to)}${if old.required { ", required" } else { "" }}")?
-    if !to.doc.is_empty() || !to.example.is_empty() { say("  ${clean(to.doc, 200)}${if to.example.is_empty() { "" } else { "${if to.doc.is_empty() { "" } else { ", " }}such as ${clean(to.example, 60)}" }}")? }
-    for i in 0..near.len() { say("    ${i + 1}  ${near[i]}")? }
+    t.list("${old.to}  ${kind_of(to)}${if old.required { ", required" } else { "" }}")?
+    if !t.forms && (!to.doc.is_empty() || !to.example.is_empty()) { say("  ${clean(to.doc, 200)}${if to.example.is_empty() { "" } else { "${if to.doc.is_empty() { "" } else { ", " }}such as ${clean(to.example, 60)}" }}")? }
+    for i in 0..near.len() { t.list("    ${i + 1}  ${near[i]}")? }
+    let form = if t.forms { value_form(p, old, to, near, unsure) } else { Form { kind: "", title: "" } }
+    form.note = "${form.note}$which"
     loop {
-        let said = t.ask("  >")?
+        let said = t.put("  >", form)?
         if said.is_empty() { return old.clone() }
         if said == "-" { return Rule { status: "empty", from: [], steps: [], why: "left out by hand", ..old.clone() } }
         if said == "?" {
@@ -285,7 +304,7 @@ fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>) -> Rule needs 
             say("  ${done.to}  <-  ${done.plainly()}")?
             return done
         } catch {
-            NotNow { why } => say("  $why")?
+            NotNow { why } => if t.forms { say("? ${why.replace(": ? lists them all", " in ${p.from.name()}. If it should be that text every time, press Always").replace("there's no", "There's no")}.")? } else { say("  $why")? }
             _ => ?
         }
     }
@@ -307,7 +326,7 @@ fn Talk.cents(mut t: Talk, r: Rule, p: Pair) -> Rule needs { std.sys.Stdio } fai
 fn Talk.zone(mut t: Talk, r: Rule) -> Rule needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let k = r.steps.len() - 1
     loop {
-        let said = t.ask("  The day in which time zone, such as Europe/Rome? Enter for the day as the record writes it >")?
+        let said = t.put("  The day in which time zone, such as Europe/Rome? Enter for the day as the record writes it >", text_form("The day in which time zone?", "", "Such as Europe/Rome. Leave it empty for the day as the record writes it."))?
         if said.is_empty() { return r.clone() }
         let step = Step { op: "date", arg: "${r.steps[k].arg} $said" }
         if step.problem() is .None {
@@ -361,11 +380,26 @@ fn help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     say("For each, a number or the name of a value will do. Also: a - b, a * b, a + b    =the same text every time    a or =text, for when a is empty    ? to see all values    - for nothing    Enter to go on")?
 }
 
+/// What a value gets, on one line.
+fn rule_line(r: Rule, p: Pair, by_agent: bool) -> str {
+    let why = rule_reason(r, by_agent)
+    if r.status == "empty" { return "${if r.required { "MISSING" } else { "left out" }}${if why.is_empty() { "" } else { "  ($why)" }}" }
+    "${r.plainly()}${if why.is_empty() { "" } else { "  ($why)" }}${if may_stop(r, p.from.leaves) { "  (when it's empty, nothing is sent: see a or =text)" } else { "" }}"
+}
+
+/// The same in two parts, for a window.
+fn rule_words(r: Rule, p: Pair) -> str { if r.status == "empty" { if r.required { "Missing" } else { "Left out" } } else { "${r.plainly()}${if may_stop(r, p.from.leaves) { ". When it's empty, nothing is sent" } else { "" }}" } }
+
+fn rule_reason(r: Rule, by_agent: bool) -> str { if r.why.contains("related: ") || r.why.contains("only in source: ") { "guessed from the names, so look at it" } else if r.status == "empty" { clean(r.why, 120) } else if by_agent && r.status == "confirm" { clean(r.why, 160) } else { "" } }
+
 /// The rules after the questions: first what is required and open, then everything on one page to say yes to. Without a `dir` nothing is
 /// written down on the way.
 fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, when: str = "") needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
-    let told = false
+    t.mark(route_form(c.from, c.to, [p.from.leaves.len(), p.to.leaves.len()]))?
+    let told: u64 = 0
     let astray = strays(c.fields)
+    let open: u64 = 0
+    for r in c.fields { if r.required && r.status != "ok" && (r.status == "empty" || !works(r) || astray.contains(r.to) || !by_agent && is_weak(r)) { open += 1 } }
     for i in 0..c.fields.len() {
         let r = c.fields[i].clone()
         if r.status == "ok" { continue }
@@ -379,43 +413,43 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, w
             if !by_agent { c.fields[i] = Rule { status: "confirm", ..t.cents(t.cases(r, p.to_leaf(r), p.from.leaves)?, p)? } }
             continue
         }
-        if !told {
-            told = true
+        told += 1
+        if told == 1 {
             say("")?
             say("${p.to.name()} requires some values that I can't be sure of.")?
-            help()?
+            if !t.forms { help()? }
         }
-        let a = t.value(p, r, c.fields)?
+        let a = t.value(p, r, c.fields, true, if open > 1 { "  ·  $told of $open" } else { "" })?
         c.fields[i] = if a == r { Rule { status: "empty", from: [], steps: [], why: if r.from.is_empty() { r.why.clone() } else { "perhaps ${r.plainly()}" }, ..r.clone() } } else { a }
         // Each answer is kept, so that nobody has to give it twice.
         if !dir.is_empty() { write_contract(dir, c)? }
     }
-    say("")?
-    say("What ${p.to.name()} will get$when:")?
+    t.list("")?
+    t.list("What ${p.to.name()} will get$when:")?
     let wide: u64 = 0
     for r in c.fields { wide = std.num.min(std.num.max(wide, r.to.len()), 40) }
-    for i in 0..c.fields.len() {
-        let r = c.fields[i]
-        let line = if r.status == "empty" { "${if r.required { "MISSING" } else { "left out" }}${if r.why.is_empty() { "" } else { "  (${clean(r.why, 120)})" }}" } else { "${r.plainly()}${if by_agent && r.status == "confirm" { "  (${clean(r.why, 160)})" } else { "" }}${if may_stop(r, p.from.leaves) { "  (when it's empty, nothing is sent: see a or =text)" } else { "" }}" }
-        say("${if i < 9 { "  " } else { " " }}${i + 1}  ${r.to}${" ".repeat(wide - std.num.min(r.to.len(), wide))}  $line")?
-    }
+    for i in 0..c.fields.len() { t.list("${if i < 9 { "  " } else { " " }}${i + 1}  ${c.fields[i].to}${" ".repeat(wide - std.num.min(c.fields[i].to.len(), wide))}  ${rule_line(c.fields[i], p, by_agent)}")? }
     let idle = [l.path.clone() for l in p.from.leaves if !c.fields.any({ r => r.from.contains(l.path) })]
-    if !idle.is_empty() { say("Not sent: ${clean(std.text.join(idle, ", "), 600)}")? }
+    if !idle.is_empty() { t.list("Not sent: ${clean(std.text.join(idle, ", "), 600)}")? }
     let warned = false
     loop {
-        let said = t.ask("Enter if it's right, or the number of a line to change >")?
+        let form = Form { kind: "", title: "" }
+        if t.forms {
+            form = Form { kind: "rules", title: "What ${p.to.name()} will get$when", usual: p.from.name(), free: clean(std.text.join(idle, ", "), 2000), options: [Pickable { say: "${i + 1}", name: c.fields[i].to.clone(), note: rule_words(c.fields[i], p), place: rule_reason(c.fields[i], by_agent), near: c.fields[i].status != "empty", alert: c.fields[i].required && c.fields[i].status == "empty" } for i in 0..c.fields.len()] }
+        }
+        let said = t.put("Enter if it's right, or the number of a line to change >", form)?
         if said.is_empty() {
             let open = [r.to.clone() for r in c.fields if r.required && r.status == "empty"]
             if warned || open.is_empty() { break }
             warned = true
-            say("  Nothing can be sent without ${std.text.join(open, ", ")}: give its number, or Enter again to leave it for later")?
+            say("${if t.forms { "?" } else { " " }} Nothing can be sent without ${std.text.join(open, ", ")}: ${if t.forms { "choose it, or go on to leave it for later" } else { "give its number, or Enter again to leave it for later" }}")?
             continue
         }
         let k = std.num.parse_u64(said) ?? 0
         if k == 0 || k > c.fields.len() { continue }
-        if !told {
-            told = true
-            help()?
+        if told == 0 {
+            told = 1
+            if !t.forms { help()? }
         }
         c.fields[k - 1] = t.value(p, c.fields[k - 1], c.fields)?
         if !dir.is_empty() { write_contract(dir, c)? }
@@ -432,6 +466,18 @@ fn short_name(root: str) -> str {
     std.path.file_name(p) ?? p
 }
 
+/// Asks for the parts of the path that are the same for every record, such as the account.
+fn Talk.fill_holes(mut t: Talk, mut way: Way) needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    for hole in holes(way.path) {
+        loop {
+            let v = t.put("  $hole in ${way.path} is >", text_form("What is $hole in ${way.path}?", "", "The same for every record, such as the name of your account."))?
+            if v.is_empty() || !is_route(v) || v.contains("/") { continue }
+            way.path = way.path.replace("{$hole}", v)
+            break
+        }
+    }
+}
+
 /// Where the destination answers, and what lets a request in. Until that is said, `to.url` holds only the path, if it's known.
 fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     let name = short_name(c.to.app)
@@ -439,29 +485,21 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
     say("")?
     let graph = !c.to.mutation.is_empty()
     let ways: Vec<Way> = if way.path.is_empty() { likely_ways(app, c.to.app, c.to.type) } else { [] }
-    if ways.len() > 1 { for i in 0..std.num.min(ways.len(), SCREEN) { say("  ${i + 1}  ${ways[i].method} ${ways[i].path}")? } }
+    if ways.len() > 1 { for i in 0..std.num.min(ways.len(), SCREEN) { t.list("  ${i + 1}  ${ways[i].method} ${ways[i].path}")? } }
     while way.path.is_empty() {
-        let answer = t.ask(if graph { "At which path does $name answer GraphQL? Enter for ${ways[0].path}, ${if ways.len() > 1 { "a number, " } else { "" }}or another one >" } else { "Which endpoint of $name takes in a new ${type_name(c.to.type)}? ${if ways.is_empty() { "Such as POST /orders" } else { "Enter for ${ways[0].method} ${ways[0].path}, ${if ways.len() > 1 { "a number, " } else { "" }}or another one" }} >" })?
+        let answer = t.put(if graph { "At which path does $name answer GraphQL? Enter for ${ways[0].path}, ${if ways.len() > 1 { "a number, " } else { "" }}or another one >" } else { "Which endpoint of $name takes in a new ${type_name(c.to.type)}? ${if ways.is_empty() { "Such as POST /orders" } else { "Enter for ${ways[0].method} ${ways[0].path}, ${if ways.len() > 1 { "a number, " } else { "" }}or another one" }} >" }, Form { kind: "one", title: if graph { "At which path does $name answer GraphQL?" } else { "Which endpoint of $name takes in a new ${type_name(c.to.type)}?" }, options: [Pickable { say: "${i + 1}", name: if graph { ways[i].path.clone() } else { "${ways[i].method} ${ways[i].path}" } } for i in 0..std.num.min(ways.len(), SCREEN)], usual: "1", free: if graph { "Another path, such as /graphql" } else { "Another one, such as POST /orders" } })?
         if graph && answer.starts_with("/") { answer = "POST $answer" }
         let said = answer.split_whitespace()
         let k = if said.is_empty() { 1 } else { std.num.parse_u64(answer) ?? 0 }
         if k > 0 && k <= std.num.min(ways.len(), SCREEN) {
             way = ways[k - 1].clone()
-            // A part of the path that is the same for every record, such as the account.
-            for hole in holes(way.path) {
-                loop {
-                    let v = t.ask("  $hole in ${way.path} is >")?
-                    if v.is_empty() || !is_route(v) || v.contains("/") { continue }
-                    way.path = way.path.replace("{$hole}", v)
-                    break
-                }
-            }
+            t.fill_holes(mut way)?
         } else if said.len() == 2 && is_route(said[1]) && said[1].starts_with("/") && (std.text.upper(said[0]) == "POST" || !graph && std.text.upper(said[0]) is "PUT" | "PATCH") { way = Way { method: std.text.upper(said[0]), path: said[1].clone() } }
     }
     // More than one answer sounds like a yes: which of them is one, only a person knows.
     let yes = if app.mutation(c.to.type) is .Some(m) { app.likely_made(m.0.ty, m.1) } else { [] }
     while yes.len() > 1 {
-        let said = t.ask("${type_name(c.to.type)} answers ${std.text.join(yes, " or ")}. Which means that the record was made? Enter for ${yes[0]}, or one or more names >")?
+        let said = t.put("${type_name(c.to.type)} answers ${std.text.join(yes, " or ")}. Which means that the record was made? Enter for ${yes[0]}, or one or more names >", Form { kind: "many", title: "Which answer of ${type_name(c.to.type)} means that the record was made?", options: [Pickable { say: x.clone(), name: x.clone() } for x in yes], usual: yes[0].clone() })?
         let chosen: Vec<str> = if said.is_empty() { [yes[0].clone()] } else { said.replace(",", " ").split_whitespace() }
         if !chosen.all({ x => yes.contains(x) }) { continue }
         c.to.mutation = mutation_text(app, c.to.type, chosen)
@@ -472,16 +510,16 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
     let at = base.clone()
     while at.is_empty() {
         let likely = base_of(c.to.app, app)
-        let said = t.ask("Where does $name answer? Enter for $likely >")?
+        let said = t.put("Where does $name answer? Enter for $likely >", text_form("Where does $name answer?", likely, "Its address, without a path."))?
         let u = if said.is_empty() { likely } else if said.ends_with("/") { said[0..said.len() - 1].clone() } else { said }
-        if is_base(u) { at = u } else { say("  a full address, such as https://warehouse.example.com")? }
+        if is_base(u) && u.split("://").len() == 2 { at = u } else { say(if t.forms { "? That isn't one address: write it like https://warehouse.example.com" } else { "  a full address, such as https://warehouse.example.com" })? }
     }
     c.to.method = way.method.clone()
     c.to.url = "$at${way.path}"
     let doors = doors_of(app, c, at)
     if !doors.is_empty() { say("  $name lets people in at ${doors[0].said()}")? }
     loop {
-        let said = t.ask("Does it want a key? Enter for no, the header it goes in, such as Authorization: Bearer, or login to sign in with a name and a password >")?
+        let said = t.put("Does it want a key? Enter for no, the header it goes in, such as Authorization: Bearer, or login to sign in with a name and a password >", Form { kind: "one", title: "Does $name want a key?", options: [Pickable { say: "", name: "No" }, Pickable { say: "Authorization: Bearer", name: "A key or token", note: "Authorization: Bearer ..." }, Pickable { say: "X-Api-Key", name: "A key in X-Api-Key" }, Pickable { say: "login", name: "A name and a password", note: if doors.is_empty() { "Bloodline signs in by itself" } else { "Bloodline signs in at ${doors[0].said()}" } }], usual: if doors.is_empty() { "" } else { "login" }, free: "Another header, such as Authorization: Token" })?
         if said.is_empty() { break }
         if std.text.lower(said) == "login" {
             t.login(dir, mut c, doors, at)?
@@ -490,7 +528,9 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
         let auth = if said.contains("{key}") { said } else if said.contains(":") { "$said {key}" } else { "$said: {key}" }
         if header_of(auth, "x") is .Some(_) {
             c.to.auth = auth
-            say("  write the key in $dir/key: git leaves it out")?
+            let key = if t.forms { t.put("", Form { kind: "secret", title: "The key", note: "It's kept in $dir/key, which git leaves out. Leave it empty to write it there yourself." })? } else { "" }
+            if !key.is_empty() { keep_secret(dir, "$key\n")? }
+            say(if key.is_empty() { "  write the key in $dir/key: git leaves it out" } else { "  kept in $dir/key, which git leaves out" })?
             break
         }
         say("  the name of a header, then : and what comes before the key")?
@@ -503,34 +543,39 @@ fn Talk.login(mut t: Talk, dir: str, mut c: Contract, doors: Vec<Door>, base: st
     let name = short_name(c.to.app)
     let n = std.num.min(doors.len(), SCREEN)
     let door: Option<Door> = if n == 1 { .Some(doors[0].clone()) } else { .None }
-    if n > 1 { for i in 0..n { say("  ${i + 1}  ${doors[i].said()}")? } }
+    if n > 1 { for i in 0..n { t.list("  ${i + 1}  ${doors[i].said()}")? } }
     if n == 1 {
-        let said = t.ask("Enter to sign in there, or another place, such as POST /login email password >")?
+        let said = t.put("Enter to sign in there, or another place, such as POST /login email password >", Form { kind: "one", title: "Where to sign in?", options: [Pickable { say: "", name: doors[0].said() }], free: "Another place, such as POST /login email password" })?
         if !said.is_empty() { door = door_said(said, base) }
     }
     while door is .None {
-        let said = t.ask(if n == 0 { "Where does one sign in to $name, and what are the name and the password called there? Such as POST /login email password >" } else { "Where to sign in? Enter for 1, a number, or another place, such as POST /login email password >" })?
+        let said = t.put(if n == 0 { "Where does one sign in to $name, and what are the name and the password called there? Such as POST /login email password >" } else { "Where to sign in? Enter for 1, a number, or another place, such as POST /login email password >" }, Form { kind: "one", title: "Where does one sign in to $name?", note: "The endpoint, then what the name and the password are called there.", options: [Pickable { say: "${i + 1}", name: doors[i].said() } for i in 0..n], usual: "1", free: "Such as POST /login email password" })?
         let k = if said.is_empty() { 1 } else { std.num.parse_u64(said) ?? 0 }
         door = if k > 0 && k <= n { .Some(doors[k - 1].clone()) } else { door_said(said, base) }
     }
     let .Some(d) = door else { return }
     c.to.login = .Some(d.login.clone())
     while c.to.auth.is_empty() {
-        let said = t.ask("In which header does the token go? Enter for ${d.header}, or another one >")?
+        let said = t.put("In which header does the token go? Enter for ${d.header}, or another one >", text_form("In which header does the token go?", d.header))?
         let auth = if said.is_empty() { "${d.header} {key}" } else if said.contains("{key}") { said } else if said.contains(":") { "$said {key}" } else { "$said: {key}" }
         if header_of(auth, "x") is .Some(_) { c.to.auth = auth } else { say("  the name of a header, then : and what comes before the token")? }
     }
-    let user = t.ask("Who should it sign in as? Enter to write the name and the password in $dir/key yourself, on a line each >")?
+    let user = t.put("Who should it sign in as? Enter to write the name and the password in $dir/key yourself, on a line each >", text_form("Who should it sign in as?", "", "Leave it empty to write the name and the password in $dir/key yourself, on a line each."))?
     if user.is_empty() {
         say("  git leaves $dir/key out")?
         return
     }
     let password = ""
-    while password.is_empty() { password = t.ask("The password, which shows as you type >")? }
+    while password.is_empty() { password = t.put("The password, which shows as you type >", Form { kind: "secret", title: "The password", note: "It's kept in $dir/key, which git leaves out." })? }
+    keep_secret(dir, "$user\n$password\n")?
+    say("  kept in $dir/key, which git leaves out")?
+}
+
+/// Writes the file `key`, which only its owner can read.
+fn keep_secret(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/key"), .Truncate, 384)?
     defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, std.bytes.of_str("$user\n$password\n").view_of())?
-    say("  kept in $dir/key, which git leaves out")?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
 }
 
 /// Asks whether what changes later should change in the destination too, if that has an endpoint for it.
@@ -583,10 +628,10 @@ fn Talk.where_changed(mut t: Talk, app: App, from: Side, c: Contract) -> Vec<Sit
     if good.len() > 1 {
         say("")?
         say("$source changes a $name in more than one place:")?
-        for i in 0..std.num.min(good.len(), 2 * SCREEN) { say("  ${i + 1}  ${good[i].emit.file}:${good[i].emit.line}  ${clean(good[i].saved, 100)}")? }
-        if good.len() > 2 * SCREEN { say("  and ${good.len() - 2 * SCREEN} more")? }
+        for i in 0..std.num.min(good.len(), 2 * SCREEN) { t.list("  ${i + 1}  ${good[i].emit.file}:${good[i].emit.line}  ${clean(good[i].saved, 100)}")? }
+        if good.len() > 2 * SCREEN { t.list("  and ${good.len() - 2 * SCREEN} more")? }
         loop {
-            let said = t.ask("Enter to send from all of them, numbers such as 1 3, or none >")?
+            let said = t.put("Enter to send from all of them, numbers such as 1 3, or none >", Form { kind: "many", title: "Which of them should send the change?", options: [Pickable { say: "${i + 1}", name: "${good[i].emit.file}:${good[i].emit.line}", note: clean(good[i].saved, 100) } for i in 0..std.num.min(good.len(), 2 * SCREEN)], usual: "all" })?
             if said == "none" { break }
             if said.is_empty() || said == "all" {
                 out = good.clone()
@@ -624,11 +669,11 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
     let shown = std.num.min(sites.len(), SCREEN)
     if sites.len() > 1 {
         say("")?
-        say("$source saves a new $name in more than one place. Which should send it?")?
-        for i in 0..shown { say("  ${i + 1}  ${sites[i].emit.file}:${sites[i].emit.line}  ${clean(sites[i].saved, 100)}")? }
-        if sites.len() > shown { say("  and ${sites.len() - shown} more, which \"all\" takes in too")? }
+        t.list("$source saves a new $name in more than one place. Which should send it?")?
+        for i in 0..shown { t.list("  ${i + 1}  ${sites[i].emit.file}:${sites[i].emit.line}  ${clean(sites[i].saved, 100)}")? }
+        if sites.len() > shown { t.list("  and ${sites.len() - shown} more, which \"all\" takes in too")? }
         loop {
-            let said = t.ask("Enter for 1, numbers such as 1 3, all, or none >")?
+            let said = t.put("Enter for 1, numbers such as 1 3, all, or none >", Form { kind: "many", title: "$source saves a new $name in more than one place. Which should send it?", note: if sites.len() > shown { "There are ${sites.len() - shown} more, which All takes in too." } else { "" }, options: [Pickable { say: "${i + 1}", name: "${sites[i].emit.file}:${sites[i].emit.line}", note: clean(sites[i].saved, 100) } for i in 0..shown], usual: "1" })?
             if said == "none" { break }
             if said == "all" { at = sites.clone() } else if said.is_empty() { at.push(sites[0].clone()) } else {
                 for w in said.replace(",", " ").split_whitespace() {
@@ -647,7 +692,7 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         for s in all_sites { say("${s.emit.file}:${s.emit.line} saves a new $name, but ${s.bad}.")? }
         if all_sites.is_empty() { say("The code doesn't tell me where $source has a new $name complete and saved.")? }
         loop {
-            let said = t.ask("The line, and what holds it there, such as src/orders.ts:62 order, or Enter to do it yourself >")?
+            let said = t.put("The line, and what holds it there, such as src/orders.ts:62 order, or Enter to do it yourself >", text_form("After which line is a new $name saved, and what holds it there?", "", "Such as src/orders.ts:62 order. Leave it empty to add the line yourself."))?
             if said.is_empty() { break }
             let two = said.split_whitespace()
             let k = std.text.rfind(two[0], ":") ?? 0
@@ -701,12 +746,12 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         say("To connect them, these lines go into your apps, and nothing else:")?
         for x in all { x.show()? }
         if django && all.any({ x => x.name.ends_with("once_per_key.py") }) { say("The guard against repeats makes a table bloodline_done in the database of $target, at the first request from Bloodline.")? }
-        if !t.yes("Write them?", true)? {
+        if !t.yes("Write them?", true, "", "Write them", "Leave the apps as they are")? {
             say("Left as they are. The README.md of the integration says what goes where.")?
             return false
         }
         if !carry_out(all)? {
-            say("A file changed meanwhile, so nothing was written: run the command again.")?
+            say("A file changed meanwhile, so nothing was written: ${if t.forms { "go through it again" } else { "run the command again" }}.")?
             return false
         }
         say("Written.")?
@@ -716,25 +761,44 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
     send is .Some(_)
 }
 
-/// Whether `claude` can be started from here.
-fn has_claude() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let path = std.sys.Env.var("PATH") ?? ""
-    for d in path.split(if path.contains(";") { ";" } else { ":" }) { for n in ["claude", "claude.exe"] { if !d.is_empty() && (std.sys.Fs.exists("$d/$n") ?? false) { return true } } }
-    false
+/// What the AI proposes to connect, if the person says yes to it. The types that only it could read are then part of the apps.
+fn Talk.offered(mut t: Talk, from: (str, str), mut a: App, to: (str, str), mut b: App, by: str, given: str) -> Option<Offer> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let wish = if !given.is_empty() { given.clone() } else { t.put("What should happen, in your own words? Enter to let it propose something >", text_form("What should happen?", "", "In your own words, such as: when an order is paid, the warehouse should ship it. Leave it empty and it proposes something."))? }
+    say("It reads both apps now. That usually takes a minute or two.")?
+    let o = scout(from.0, mut a, to.0, mut b, wish, by) ?? return .None
+    say("")?
+    say("${type_name(o.from)} of ${from.1} becomes ${type_name(o.to)} of ${to.1}${if o.way.path.is_empty() { "" } else { ", at ${o.way.method} ${o.way.path}  (${if o.place.is_empty() { "the AI shows no line for that" } else { o.place }})" }}.")?
+    if !o.why.is_empty() { say(o.why)? }
+    for x in [(from.1.clone(), o.found.from.clone()), (to.1.clone(), o.found.to.clone())] {
+        if x.1.name.is_empty() { continue }
+        say("${x.0} doesn't declare ${x.1.name} in a way that I can read. The AI found these values in its code: ${clean(std.text.join([v.path.clone() for v in x.1.fields], ", "), 600)}")?
+    }
+    if t.yes("Is that what you want?", true)? { .Some(o) } else { .None }
+}
+
+/// Tells the window that nothing is left to ask. It starts the integration itself.
+fn Talk.over(t: Talk, dir: str, ready: bool) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if ready { t.mark(step_form("start"))? }
+    if t.forms { std.sys.Stdio.write_out("$MARK${std.json.encode(Form { kind: "done", title: dir.clone(), usual: if ready { "start" } else { "" } })}\n")? }
+    ""
 }
 
 /// Goes through all of it. Gives back the folder of the integration to run, or nothing when it isn't to be run now.
 fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
-    let t = Talk { }
+    guided_from(Talk { forms: o.forms }, apps, folder, o, .None, "")?
+}
+
+/// The same after something was said already: `offer` is what the person took, or else `wish` says it in words.
+fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move offer: Option<Offer>, wish: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let (from_root, to_root) = apps.clone()
     let base = o.base.clone()
-    let from_app = read_app(from_root)?
-    let to_app = read_app(to_root)?
     let source = short_name(std.sys.Fs.resolve(from_root) ?? from_root)
     let target = short_name(std.sys.Fs.resolve(to_root) ?? to_root)
     let dir = if folder.is_empty() { "$source-to-$target" } else { folder.clone() }
+    let from_app = read_end(dir, from_root, false)?
+    let to_app = read_end(dir, to_root, true)?
     try {
-        let by = o.model.clone()
+        let by = if o.model.is_empty() || o.model == NO_HELPER { "" } else { some_helper(o.model) }
         let spot: Option<Emit> = .None
         let again = std.sys.Fs.exists("$dir/contract.json")?
         let from = Side { root: from_root.clone(), spec: "", place: "", leaves: [] }
@@ -746,15 +810,27 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
             from = side_of(from_app, from_root, c.from.type)
             to = goal_of(to_app, to_root, c.to.type)
         } else {
-            let a = t.pick("What should $source send to $target?", records(from_app, to_app, ""), { w => records(from_app, to_app, w) })?
+            t.mark(step_form("ideas"))?
+            if offer is .Some(x) { say("${type_name(x.from)} of $source becomes ${type_name(x.to)} of $target.")? } else {
+                if by.is_empty() && o.model != NO_HELPER { by = t.helper()? }
+                if !by.is_empty() { offer = t.offered((from_root.clone(), source.clone()), mut from_app, (to_root.clone(), target.clone()), mut to_app, by, wish)? }
+                if offer is .None {
+                    // Without what only the AI read, which nothing would keep.
+                    from_app = read_app(from_root)?
+                    to_app = read_app(to_root)?
+                }
+            }
+            let a = if offer is .Some(x) { x.from.clone() } else { t.pick("What should $source send to $target?", from_app, records(from_app, to_app, ""), { w => records(from_app, to_app, w) })? }
             from = side_of(from_app, from_root, a)
-            let how = missing_schema(to_app, to_root)
-            if !how.is_empty() { say("? $target answers GraphQL, but keeps its schema only in its code, so its mutations aren't here. To get them, let it write the schema into a file: $how. Then run the command again.")? }
-            let ways = targets(from_app, a, to_app, "")
-            let b = if ways.len() == 1 { ways[0].spec.clone() } else { t.pick("What does ${type_name(a)} become in $target?", ways, { w => targets(from_app, a, to_app, w) })? }
-            to = goal_of(to_app, to_root, b)
-            say("")?
-            say("${type_name(a)} of $source becomes ${type_name(b)} of $target.")?
+            if offer is .Some(x) { to = goal_of(to_app, to_root, x.to) } else {
+                let how = missing_schema(to_app, to_root)
+                if !how.is_empty() { say("? $target answers GraphQL, but keeps its schema only in its code, so its mutations aren't here. To get them, let it write the schema into a file: $how. Then ${if t.forms { "connect them again" } else { "run the command again" }}.")? }
+                let ways = targets(from_app, a, to_app, "")
+                let b = if ways.len() == 1 { ways[0].spec.clone() } else { t.pick("What does ${type_name(a)} become in $target?", to_app, ways, { w => targets(from_app, a, to_app, w) })? }
+                to = goal_of(to_app, to_root, b)
+                say("")?
+                say("${type_name(a)} of $source becomes ${type_name(b)} of $target.")?
+            }
         }
         if from.leaves.is_empty() || to.leaves.is_empty() {
             std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { from.spec } else { to.spec }}")
@@ -763,49 +839,64 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env,
         let links = propose(from.leaves, from.spec, to.leaves, to.spec)
         let p = Pair { from, to, links }
         if !again {
-            if by.is_empty() && has_claude() {
-                say("Your Claude Code can read both apps and work out most of the rest. It costs you money, usually some cents and at most 2 USD, and the code it reads goes to Anthropic.")?
-                if t.yes("Use it?", false)? { by = DEFAULT_MODEL.clone() }
+            let way = sure_way(to_app, to_root, p.to.spec)
+            // The AI may know the path better than the reader, which can miss a prefix but not the end of it.
+            if offer is .Some(x) && way.mutation.is_empty() && !x.way.path.is_empty() && (way.path.is_empty() || x.way.path.ends_with(way.path)) {
+                way = x.way.clone()
+                t.fill_holes(mut way)?
             }
-            let d = drafted(p.from, p.to, route_for(to_app, p.to.spec), dir, if base.is_empty() { DEFAULT_BASE } else { base }, by)
+            t.mark(step_form("values"))?
+            let d = drafted(p.from, p.to, way, dir, if base.is_empty() { DEFAULT_BASE } else { base }, by)
             // The two apps' own ports are taken too, also while they are off.
             let busy = o.busy.clone()
             for u in [base.clone(), base_of(from_root, from_app), base_of(to_root, to_app)] { if port_of(u) is .Some(n) { busy.push(n) } }
             d.contract.port = free_port(dir, from_root, from_app.files, busy)
             // The agent may know the path better than the reader; the rest of the address is still to be asked.
             d.contract.to.url = (std.text.strip_prefix(d.contract.to.url, if base.is_empty() { DEFAULT_BASE } else { base }) ?? "").clone()
+            if !by.is_empty() && !d.contract.to.url.is_empty() && d.contract.to.url != way.path { say("Going by the AI, the endpoint is ${d.contract.to.method} ${d.contract.to.url}.")? }
             spot = d.spot.clone()
             if d.spot is .None {
                 let found = [s.clone() for s in places(from_app, p.from) if s.bad.is_empty() && s.swap is .None]
                 if found.len() == 1 { d.spot = .Some(found[0].emit.clone()) }
             }
             write_folder(dir, d, p.from, p.to)?
+            if offer is .Some(x) && !(x.found.from.name.is_empty() && x.found.to.name.is_empty()) { std.sys.write_text("$dir/$FOUND", "${paper(std.json.Value.parse(std.json.encode(x.found))?)}")? }
             c = d.contract.clone()
         }
+        if o.review && again {
+            t.rules(dir, mut c, p, false)?
+            // The app sends what the rules ask for, so its copy changes with them.
+            let _ = renew_senders(dir, "", t.forms)?
+            return t.over(dir, false)?
+        }
+        t.mark(step_form("values"))?
         if c.fields.any({ r => r.status == "confirm" || r.required && r.status != "ok" }) { t.rules(dir, mut c, p, !by.is_empty())? }
+        t.mark(step_form("address"))?
         if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? }
         t.changes(dir, mut c, to_app, p.from)?
         // The answers decide what the source app sends.
         let own = sender(is_py(p.from.place), c)
         std.sys.write_text("$dir/${own.0}", own.1)?
+        t.mark(step_form("code"))?
         let ready = t.install(c, from_app, to_app, p.from, spot)?
         say("")?
         let wrong = problems(c)
         if !wrong.is_empty() {
             for w in wrong { say("! $w")? }
-            say("It can't start yet. To go on from here, run the same command again.")?
-            return ""
+            say("It can't start yet. ${if t.forms { "What you said is kept: choose Go on when you know more." } else { "To go on from here, run the same command again." }}")?
+            return t.over(dir, false)?
         }
         if !ready || !lacks(dir, c).is_empty() {
-            say("The integration is in $dir. When that is done: bloodline run $dir")?
-            return ""
+            say("The integration is in $dir. When that is done${if t.forms { ", start it" } else { ": bloodline run $dir" }}")?
+            return t.over(dir, false)?
         }
         say("Done: every new ${type_name(c.from.type)} of $source goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}. The integration is in $dir.")?
-        say("Restart both apps, so that they run the new lines. To start Bloodline later: bloodline run $dir")?
+        say("Restart both apps, so that they run the new lines. ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
+        if t.forms { return t.over(dir, true)? }
         if t.yes("Start it now?", true)? { dir } else { "" }
     } catch {
         Gone { } => {
-            if std.sys.Fs.exists("$dir/contract.json")? { say("Stopped. What you said is kept: the same command goes on from here.")? }
+            if std.sys.Fs.exists("$dir/contract.json")? { say("Stopped. What you said is kept. To go on from here: bloodline connect $from_root $to_root $dir")? }
             ""
         }
         _ => ?

@@ -90,7 +90,23 @@ Add `--reduced-motion` to either launch command to open floors instantly and tur
 
 ## Connect your own apps
 
-One command, with the folders of the two apps:
+Open `./bloodline-city` without a folder. The first time, it looks around by itself:
+
+1. **Your apps.** It finds the apps in your home folder and says what each one is, what it holds and how many endpoints it has. This happens on your computer, and nothing leaves it. Each app rises as a district in the city beside the page, with a building for each record it holds. You untick those that don't matter, and can add a folder.
+2. **Ideas.** The AI that you choose reads those apps together and proposes up to six connections. The most useful one is on show, and its artery is lit in the city: what happens, what it saves you, what to look out for. One whose record or endpoint isn't in the code is left out. Press another one, in the list or in the city, to look at it. Say what you want in your own words and it looks for that instead.
+3. **Values, address, code, start.** Press **Connect them**: the city keeps those two apps, and only what the AI couldn't settle is asked. One answer stands out wherever there is a usual one. A required value without a rule shuts the gate on the artery, and the artery lights up when the integration starts. Nothing in your apps changes before you have seen the lines and said yes.
+
+[![The city of the four apps that were found. The artery from the shop to the warehouse is lit, and beside it the page proposes that every paid order becomes a shipment.](docs/discover.png)](docs/discover.png)
+
+The ideas that you didn't take wait under **See ideas**, at no further cost. Without an AI you pick two of the apps that it found and answer more questions. `./bloodline discover` does the same at a terminal, and `./bloodline discover FOLDER` looks only there. To choose two folders yourself, press **Connect two apps**.
+
+[![The shop and the warehouse with the artery between them. Its gate is shut, with a 1 on it: of what the warehouse will get, listed beside the city, one required value is still missing.](docs/connect.png)](docs/connect.png)
+
+The window asks the same questions as the command below and writes the same files, into `~/Bloodline`. An integration then has its own buttons: **Start** and **Stop**, **Change rules**, **Check the apps**, **Try a record** to see what the destination would get without sending it, and **Bring the sender up to date**. Close the window halfway and **Go on connecting** picks up from there. **Open an integration from a folder** adds one made elsewhere.
+
+What you start in the window runs while the window is open.
+
+Or one command, with the folders of the two apps:
 
 ```sh
 ./bloodline connect path/to/shop path/to/warehouse
@@ -124,7 +140,17 @@ Write them? [Y/n]
 
 Then it starts. Restart the two apps, and the next order arrives. Stop halfway and the same command goes on from where you were. Run it again later, and it offers what the integration doesn't do yet.
 
-**Let Claude Code do more of it.** If you have [Claude Code](https://claude.com/claude-code), `connect` offers to use it, or add `--agent`. It reads both apps and works out most of what you'd be asked, conversions included, and you check its page. What it reads goes to Anthropic under your account. It gets tools for reading only, and at most 1 USD per request. In our runs an integration cost about 0.20 USD and took about a minute.
+**Let an AI do most of it.** `connect` and the window first ask which one should help. Say in your own words what should happen, or nothing at all, and it reads both apps and proposes which record goes, what it becomes and at which endpoint. After your yes it works out the values, conversions included, and you check its page. There are three ways, and it uses the same rules with each:
+
+| | What it needs | `--agent` |
+|---|---|---|
+| Claude Code | [Claude Code](https://claude.com/claude-code), signed in | `claude`, or `claude:MODEL` |
+| Codex | [Codex](https://developers.openai.com/codex/cli), signed in | `codex`, or `codex:MODEL` |
+| Built in | Nothing to install, only an API key from platform.claude.com. `connect` asks for it and keeps it in `~/Bloodline/ai/key`, or set `ANTHROPIC_API_KEY` | `api`, or `api:MODEL` |
+
+With `--agent` alone it takes the one used last. All three only read: Claude Code and the built-in one get tools for nothing else, and Codex runs in its own sandbox, without a network and with only the apps that you chose to read. What they read goes to Anthropic, or to OpenAI with Codex, under your account. There are at most three requests for an integration, and one each time that it looks for ideas. Claude Code and the built-in one stop at about 1 USD each, Codex only at 10 minutes. The demo above cost 0.40 USD and 80 seconds with Claude Code. The built-in one uses Claude Opus 5.6, which needs an account that lets Anthropic keep data for 30 days, and lets another Claude model answer if that one declines a request; `api:claude-sonnet-5-6` costs less.
+
+A type that Bloodline can't read by itself, such as a body checked by hand, the AI can describe. Each value counts only if the line it quotes is really there; they are kept in `found.json`, and `check` looks those lines up again.
 
 **What it writes.** The integration is a folder, `shop-to-warehouse` unless you give a third argument:
 
@@ -271,8 +297,8 @@ Then restart the source app and Bloodline.
 
 ## What it promises
 
-- **Nothing uncertain without you.** Only a match that the fixed rules are sure of goes ahead by itself. What the agent proposes always waits for a person. A required value without an approved rule keeps the integration from starting; an optional one is left out.
-- **Nothing invented.** The agent has to quote the code it relies on, and Bloodline looks the quote up in the file. A value it can't work out stays empty and is reported.
+- **Nothing uncertain without you.** Only a match that the fixed rules are sure of goes ahead by itself. What an AI proposes always waits for a person. A required value without an approved rule keeps the integration from starting; an optional one is left out.
+- **Nothing invented.** The AI has to quote the code it relies on, and Bloodline looks the quote up in the file. An endpoint without such a line is shown as one to check. A value it can't work out stays empty and is reported.
 - **No lost events.** The sender writes to disk before it returns, so the source app doesn't wait for Bloodline or fail when it's down. Accepted events are in SQLite before they are acknowledged. A Bloodline that gets a record meant for another integration refuses it, and the record waits in the source app for the right one.
 - **The latest version wins.** The versions of one record go in order, one at a time, and one that was refused is dropped when a later one arrives. A change goes to the record that was made for it and never makes a second one: without an endpoint for it, or without the id, it stops and waits for you. See [records that change](#records-that-change).
 - **At least one delivery.** After a crash an event may go out twice, always with the same `Idempotency-Key`. The destination has to recognise it, and the guard that `connect` adds does that for FastAPI, Starlette, Django, NestJS, Express and Fastify: a repeat gets the first answer again, one that is still running gets 425, and one that stopped halfway gets 409 for a person to look at. With Django it keeps a table `bloodline_done` in the app's database, with Node.js a folder `bloodline-keys`, which has to outlive a restart.
@@ -299,6 +325,10 @@ Two of the 8 were run for real, with both apps up. The first is Django-CRM with 
 
 The second is the way back: new items of BigCapital become products of Django-CRM, with 8 answers and no value to look up. In the last run 335 items were created, 200 of them in one import, while the processes were being killed; all 335 arrived, each once. An import cut off halfway sent nothing, and neither did a preview, which BigCapital saves and then undoes. When the CRM is killed in the middle of a request, Bloodline can't tell whether the record was made: it stops that event with a 409 and says how to go on. That was 3 of 476 deliveries, and one of them needed sending again.
 
+**Ideas from an AI.** Given 8 open-source apps at once and nothing else, Claude Code took 58 seconds and 0.46 USD for 5 ideas, among them every new incident of Dispatch as a ticket in Peppermint. Each named a record and an endpoint that are in the code. That was one run, and none of the five was carried through.
+
+**Finding what to connect with an AI.** On 8 integrations between apps that the rules read badly, Claude Code was told only the name of each, such as "a new ticket of peppermint becomes a new case of dispatch". It proposed an accepted endpoint for 7 of 8, and for the eighth after we changed how it has to quote code; the rules alone had found 2 of 8. For 2 of the 8 the record to send was another type than the one in the key. It cost 0.20 USD and 37 seconds on average. This was one run, and the values weren't measured. We had already studied these apps, so they are no blind test. `measurements/unseen/scout.py` runs it again.
+
 **A blind test on two more apps.** Vendure and InvenTree had never been opened before, the version was frozen, and an answer key was written from their code alone by an agent that hadn't seen Bloodline. We tried customer to company, product variant to part, order to sales order, and company to customer.
 
 | | Frozen version | After fixing what it showed |
@@ -309,6 +339,18 @@ The second is the way back: new items of BigCapital become products of Django-CR
 | Customers that arrived, run for real | 0 of 5 | 5 of 5, with 15 answers |
 
 The right column isn't blind any more. Vendure takes customers in by GraphQL, which Bloodline has learned since: a customer sent to a running Vendure was created, one with an address already in use was stopped with Vendure's own reason, and one sent while Vendure was off arrived when it was back. The requests made for all 211 mutations of Vendure and all 285 of GitHub's public schema are valid against those schemas. What is still wrong: an order is proposed when the cart is opened, not when it's placed, and its code isn't recognised as the customer's reference. For a variant the first place to send from is one of its tools, not the service that saves it.
+
+**Eight apps nobody had opened.** In December 2026 we drew sixteen more apps at random from a list of 24. On eight we studied what goes wrong and fixed what other apps would share. Then we froze the version and ran it, and the one from before the fixes, once on the other eight, against keys written from their code alone.
+
+| | Before the fixes | After |
+|---|---|---|
+| The record to send is among the six shown, given a word | 6 of 8 | 6 of 8 |
+| The record it becomes is among the six shown, given a word | 7 of 8 | 7 of 8 |
+| Right endpoint proposed | 2 of 8 | 2 of 8 |
+| Right source as first proposal, rules only | 18 of 32 | 18 of 32 |
+| Matches marked as sure that were right | 3 of 3 | 3 of 3 |
+
+The fixes helped the apps they were made on and hardly any other. On an app of your own, expect the right records to be offered, about half of the values matched by the rules alone, and to type the endpoint yourself more often than not. [What failed and why](measurements/unseen/README.md).
 
 `check` was replayed over the last year of the same four apps, with contracts that use every value of 15 types. In 56 comparisons, three or six months apart, it reported 9 breaks among 3,072 values. We looked each of them up in the code: all were real changes, 3 of them renames whose new name it suggested. One change it couldn't follow came out as `?`. This tells how rarely it's wrong when it speaks, not how much it misses.
 
@@ -325,6 +367,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 
 ## Limits
 
+- Codex and the built-in Claude were tested only against stand-ins, not with a real account. For Codex we also checked its sandbox for real on Linux. On Windows, `claude` and `codex` installed with npm aren't found, since those are scripts and not programs.
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST, and mutations in GraphQL schemas.
 - With GraphQL one record becomes one mutation. It can't look a record up first, and a change of a delivered record stops, since the mutation would make a second one. Mutations grouped under another field aren't found. Errors that say `INTERNAL_SERVER_ERROR` or that there were too many requests are tried again; all others, also those without a code, stop the event.
 - Senders made by earlier versions keep their limits until you [bring them up to date](#after-updating-bloodline). Those made before each integration had a folder of its own share `bloodline-unsent`, so with two of them in one app records meant for one may reach the other: `check` says so. What waited in the shared folder until then goes to whichever looks first.
@@ -339,7 +382,9 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
-- The window has been used only on Windows 11. On Ubuntu 24.04 every pull request and every push to `main` runs all the tests and the demos below, with real processes, but we haven't opened the window there: it needs the Wayland, XCB and xkbcommon headers when it's built.
+- An endpoint isn't found when its handler doesn't declare what it takes in, when the body is written inside the call (`body: z.object({ .. })`), or with oRPC. You can always type it.
+- Integrations that the window started stop when it closes. Records wait in the source app until it's open again. For a server, use `bloodline run`.
+- The window has been used on Windows 11 and, on a virtual display only, on Ubuntu 24.04. The page that connects two apps has been clicked through only on the second, where **Browse folders...** has no system dialog to open: type the path or press one of the folders shown. On Ubuntu every pull request and every push to `main` also runs all the tests and the demos below, with real processes.
 
 ## Commands
 
@@ -347,7 +392,8 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 |---|---|
 | `scan APP` | Counts types and lists routes |
 | `types APP` | Lists the types its endpoints use |
-| `connect FROM_APP TO_APP [DIR] [--url BASE] [--agent]` | Connects two apps from start to end, asking what it needs |
+| `discover [FOLDER...] [--agent [AI]] [--again]` | Finds the apps on this computer, or in these folders, proposes what to connect and connects what you choose. `--again` looks anew instead of showing the ideas that are left. At a terminal, `bloodline` alone does this too |
+| `connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]` | Connects two apps from start to end, asking what it needs |
 | `connect FROM_APP TYPE TO_APP TYPE` | Shows proposed matches without writing anything |
 | `make DIR FROM_APP TYPE TO_APP TYPE` | Writes an integration to `DIR` |
 | `approve DIR (--all \| VALUE...)` | Approves rules |
@@ -357,7 +403,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `run DIR...` | Receives and delivers events until you stop it, for one integration or several |
 | `status DIR`, `retry DIR` | Counts events, with the changed records that were left alone, and sends the stopped ones again |
 
-`bloodline-city [--reduced-motion] (DIR... | --showcase)` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation.
+`bloodline-city [--reduced-motion] [DIR... | --showcase]` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation. Without a folder it opens those in `~/Bloodline`, or in `BLOODLINE_HOME` if that is set, and those opened before with **Open one**.
 
 ## Development
 
@@ -367,9 +413,9 @@ blood test
 blood lint
 ```
 
-CI runs these and all the demos below. `python demo/test-django.py` connects a small Django app and checks what it sends, changes included (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
+CI runs these and all the demos below. `node demo/test-ai.mjs` plays the three AIs with stand-ins, so it costs nothing; not on Windows. `python demo/test-django.py` connects a small Django app and checks what it sends, changes included (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 
@@ -378,6 +424,7 @@ The root package stays graphics-free and can run on a server. [The window](city/
 - [Layout](city/plan.blood) places districts and routes. [Construction](city/build.blood) builds two levels of geometry including [facades, rooftop equipment and shadows](city/architecture.blood). Camera moves reuse that geometry.
 - [Inspection](city/inspection.blood) uses the field order from each type and the source and target paths from the contract. The [exploded view](city/plates.blood) draws the same plate geometry used for hit testing. Its conduit shows a field mapping even when the integration is offline.
 - [Painting](city/paint.blood) budgets for the Windows backend's 4,096 triangles per window frame. It culls objects outside the view and spends spare triangles on selected buildings first. Dense views switch to stroke paths and endpoint markers. Very large maps simplify bends and omit secondary labels.
+- [The scene](city/scene.blood) lays out the same kind of city for the pages that connect, from what `connect --forms` and `discover --forms` tell: apps found, connections proposed, required values still missing. In a window narrower than 880 points the page has it to itself.
 - [The feed](city/feed.blood) reads changes from the integration folders. [Motion](city/motion.blood) tracks arrivals and outcomes by event key. An idle city polls for changes without rendering a decorative loop. [Showcase](city/showcase.blood) supplies scripted events to the same renderer.
 
 Run `blood test -k "stress worlds"` to check the encoded city at 1, 2, 10, 50 and 100 routes, including a type with 1,000 fields.

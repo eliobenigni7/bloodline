@@ -1,0 +1,268 @@
+/// The AI that is built in: Claude over HTTPS with the person's own key, and three tools that only read, inside the two apps.
+/// It runs as `--helper think`, a process of its own, and prints what Claude Code would: see `helper.blood`.
+namespace bloodline
+
+const CLAUDE_URL: str = "https://api.anthropic.com"
+const CLAUDE_VERSION: str = "2026-10-21"
+/// If a model declines, another one answers in the same request.
+const CLAUDE_BETA: str = "server-side-fallback-2026-07-01"
+const MOST_TURNS: u64 = 60
+const MOST_OUT: u64 = 32000
+const FEWEST_OUT: u64 = 4000
+/// How many lines of a file, how many lines found and how many names go back at once, and how much text at most.
+const READ_LINES: u64 = 600
+const MOST_FOUND: u64 = 120
+const MOST_NAMES: u64 = 400
+const MOST_TEXT: u64 = 60000
+
+const TOOLS: str = r#"[{"name":"read_file","description":"Reads part of a file, with the number of each line before it. At most 600 lines at a time.","input_schema":{"type":"object","additionalProperties":false,"required":["app","file"],"properties":{"app":{"type":"string","enum":[%APPS%],"description":"Which of the two apps."},"file":{"type":"string","description":"Relative to the folder of that app."},"line":{"type":"integer","description":"The first line to read, 1 unless given."}}}},{"name":"search","description":"Finds the lines that have a text in the source files of an app, as file:line: text. Capitals count as small letters. It isn't a regular expression, but | separates several texts of which one is enough.","input_schema":{"type":"object","additionalProperties":false,"required":["app","text"],"properties":{"app":{"type":"string","enum":[%APPS%]},"text":{"type":"string"},"under":{"type":"string","description":"Only in files whose name starts with this, such as src/api/."}}}},{"name":"list_files","description":"Lists the source files of an app.","input_schema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":{"type":"string","enum":[%APPS%]},"under":{"type":"string","description":"Only those whose name starts with this."}}}}]"#
+
+@derive(std.Json, Copy)
+struct Spent { input_tokens: u64 = 0, output_tokens: u64 = 0, cache_creation_input_tokens: Option<u64> = .None, cache_read_input_tokens: Option<u64> = .None }
+
+@derive(std.Json)
+struct Piece { type: str, text: str = "", id: str = "", name: str = "", input: Option<Wanted> = .None }
+
+/// What a tool is asked.
+@derive(std.Json)
+struct Wanted { app: str = "", file: str = "", line: u64 = 1, text: str = "", under: str = "" }
+
+@derive(std.Json)
+struct Turn { stop_reason: str = "", content: Vec<Piece> = [], usage: Spent = Spent { } }
+
+/// Something that ends it, with what it cost until then.
+@derive(Show)
+struct Stopped { why: str }
+
+/// USD for a million tokens in and out. An unknown model counts as a dear one.
+fn price(model: str) -> (f64, f64) {
+    if model.contains("haiku") { (1.0, 5.0) } else if model.contains("sonnet-5") { (2.0, 10.0) } else if model.contains("sonnet") { (3.0, 15.0) } else if model.contains("opus-5-5") || model.contains("opus-5-6") { (4.0, 20.0) } else if model.contains("opus") { (5.0, 25.0) } else { (10.0, 50.0) }
+}
+
+/// What a request cost, or a little more: what comes from the cache counts as a tenth, and with some models costs less.
+fn Spent.usd(s: Spent, model: str) -> f64 {
+    let (a, b) = price(model)
+    ((s.input_tokens.to_f64() + 1.25 * (s.cache_creation_input_tokens ?? 0).to_f64() + 0.1 * (s.cache_read_input_tokens ?? 0).to_f64()) * a + s.output_tokens.to_f64() * b) / 1000000.0
+}
+
+/// The address of the service. Another one may be set, but the key doesn't travel in the clear beyond this computer.
+fn claude_url() -> str needs { std.sys.Env } fails { Stopped } {
+    let set = std.sys.Env.var("ANTHROPIC_BASE_URL") ?? ""
+    let u = if set.is_empty() { CLAUDE_URL.clone() } else { (std.text.strip_suffix(set, "/") ?? set).clone() }
+    if u.starts_with("https://") || u.starts_with("http://127.0.0.1:") || u.starts_with("http://localhost:") { u } else { fail Stopped { why: "ANTHROPIC_BASE_URL must start with https://" } }
+}
+
+/// One request; `body` is empty for a GET.
+fn call(method: http.Method, url: str, key: str, body: str, ms: u64) -> str needs { http.Client } fails { Stopped } {
+    let limit = http.ClientTimeout { connect_ms: 20000, headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let q = try {
+        let r = http.ClientRequest.new(method, url).with_header("x-api-key", key)?.with_header("anthropic-version", CLAUDE_VERSION)?.with_header("anthropic-beta", CLAUDE_BETA)?
+        if body.is_empty() { r } else { r.with_json_body(body) }
+    } catch { _bad => fail Stopped { why: "the key has characters that can't be sent" } }
+    try {
+        let r = http.Client.execute(q.with_timeout(limit))?
+        let said = std.text.from_utf8_lossy(r.body.view_of())
+        if r.status != 200 { fail Stopped { why: why_not(r.status, said) } }
+        said
+    } catch {
+        http.ClientError.Response { status, body: said, .. } => fail Stopped { why: why_not(status, std.text.from_utf8_lossy(said.view_of())) }
+        http.ClientError.Request { kind, .. } => fail Stopped { why: clean("no answer: $kind", 250) }
+        Stopped { why } => fail Stopped { why }
+    }
+}
+
+fn why_not(status: u16, body: str) -> str {
+    let v = std.json.Value.parse(body) ?? .Null
+    let why = if v.get_view("error") is .Some(e) && e.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }
+    match status {
+        401 => "Claude doesn't take this key"
+        429 => "too many requests for this key just now: ${clean(why, 200)}"
+        _ => "Claude answered $status: ${clean(why, 200)}"
+    }
+}
+
+/// `think --key MODEL`: whether the key is taken, which costs nothing. `think FOLDER MODEL NAME=APP..`: the job in that folder, about these apps.
+fn think(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let key = claude_key()
+    if a.len() == 2 && a[0] == "--key" {
+        try {
+            let _ = call(.Get, "${claude_url()?}/v1/models/${a[1]}", key, "", 30000)?
+            return 0
+        } catch { Stopped { why } => {
+            std.sys.Stdio.eprintln(why)
+            return 1
+        } }
+    }
+    let apps = [(x.split("=")[0].clone(), x[x.split("=")[0].len() + 1..x.len()].clone()) for x in a.slice(std.num.min(2, a.len()), a.len()) if x.contains("=")]
+    if a.len() < 4 || apps.len() + 2 != a.len() { return usage() }
+    let spent = 0.0
+    let end = try {
+        if key.is_empty() { fail Stopped { why: "there is no key: choose Claude in the window, or set ANTHROPIC_API_KEY" } }
+        work(a[0], a[1], apps, key, mut spent)?
+    }
+    let cost = std.text.fmt_f64_fixed(spent, 4)
+    let line = match end {
+        .Ok(said) => "{\"is_error\":false,\"subtype\":\"success\",\"total_cost_usd\":$cost,\"structured_output\":$said}"
+        .Err(Stopped { why }) => "{\"is_error\":true,\"subtype\":\"stopped\",\"total_cost_usd\":$cost,\"result\":${std.json.encode(why)}}"
+    }
+    // Nobody is there to hear it if this fails.
+    let _ = (try std.sys.Stdio.write_out("$line\n")).ok()
+    0
+}
+
+/// Asks, does what it wants looked up, and asks again until it answers.
+fn work(dir: str, model: str, apps: Vec<(str, str)>, key: str, mut spent: f64) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+    let url = "${claude_url()?}/v1/messages"
+    let texts: Vec<str> = []
+    for f in ["task.md", "schema.json", "brief.md"] { texts.push(std.sys.Fs.read_text("$dir/$f") catch { _e => fail Stopped { why: "the brief can't be read" } }) }
+    let files = [source_files(x.1) for x in apps]
+    let names = std.text.join([std.json.encode(x.0) for x in apps], ",")
+    let budget = std.num.parse_f64(BUDGET_USD) ?? 1.0
+    let system = "${texts[0]}\nYou have no brief.md to open: it is the first message. You read the apps with read_file, search and list_files, where `app` is one of $names. Ask for several things at once whenever you can."
+    // What was said is only ever added to, word for word, so that the service still has it at hand.
+    let talk: Vec<str> = ["{\"role\":\"user\",\"content\":${std.json.encode(texts[2])}}"]
+    let last = 0.0
+    let hurried = false
+    for turn in 0..MOST_TURNS {
+        let left = budget - spent - last
+        let room = if left > 0.0 { (left * 1000000.0 / price(model).1).to_u64() } else { 0 }
+        if room < FEWEST_OUT { fail Stopped { why: "it reached the limit of $BUDGET_USD USD" } }
+        let body = "{\"model\":${std.json.encode(model)},\"max_tokens\":${std.num.min(room, MOST_OUT)},\"cache_control\":{\"type\":\"ephemeral\"},\"fallbacks\":\"default\",\"output_config\":{\"effort\":\"medium\",\"format\":{\"type\":\"json_schema\",\"schema\":${texts[1]}}},\"system\":${std.json.encode(system)},\"tools\":${TOOLS.replace("%APPS%", names)},\"messages\":[${std.text.join(talk, ",")}]}"
+        let said = answer_to(url, key, body)?
+        let t = std.json.decode<Turn>(said) catch { std.json.Bad { .. } => fail Stopped { why: "Claude's answer can't be read" } }
+        let cost = t.usage.usd(model)
+        spent += cost
+        last = cost - t.usage.output_tokens.to_f64() * price(model).1 / 1000000.0
+        match t.stop_reason {
+            "end_turn" => {
+                let texts = [b.text.clone() for b in t.content if b.type == "text"]
+                if texts.is_empty() { fail Stopped { why: "Claude's answer can't be read" } }
+                let answer = texts[texts.len() - 1]
+                if (try std.json.Value.parse(answer)) is .Err { fail Stopped { why: "Claude's answer can't be read" } }
+                return answer.clone()
+            }
+            "tool_use" | "pause_turn" | "schema_enforcement_failed" => {}
+            "max_tokens" => fail Stopped { why: "the answer was too long" }
+            "refusal" => fail Stopped { why: "Claude declined to answer" }
+            other => fail Stopped { why: "it stopped: ${clean(other, 60)}" }
+        }
+        // What breaks the form is thrown away and asked again.
+        if t.stop_reason == "schema_enforcement_failed" { continue }
+        talk.push("{\"role\":\"assistant\",\"content\":${content_of(said)}}")
+        if t.stop_reason == "pause_turn" { continue }
+        let back: Vec<str> = []
+        for b in t.content {
+            if b.type != "tool_use" { continue }
+            let w = b.input ?? Wanted { }
+            let (text, good) = if apps.find_index({ x => x.0 == w.app }) is .Some(k) { look_up(b.name, w, apps[k].1, files[k]) } else { ("app must be one of $names", false) }
+            back.push("{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(b.id)},\"is_error\":${!good},\"content\":${std.json.encode(text)}}")
+        }
+        if back.is_empty() { fail Stopped { why: "Claude's answer can't be read" } }
+        if !hurried && (spent > budget * 0.6 || turn + 6 >= MOST_TURNS) {
+            hurried = true
+            back.push("{\"type\":\"text\",\"text\":\"Little time is left: look up only what you can't do without, then answer with what you know.\"}")
+        }
+        talk.push("{\"role\":\"user\",\"content\":[${std.text.join(back, ",")}]}")
+    }
+    fail Stopped { why: "it took too many steps" }
+}
+
+/// Tries again when the service is busy.
+fn answer_to(url: str, key: str, body: str) -> str needs { http.Client, std.sys.Clock } fails { Stopped } {
+    for wait in [2i64, 8, 20] {
+        match try call(.Post, url, key, body, TIME_LIMIT_NS / 1000000) {
+            .Ok(said) => return said
+            .Err(Stopped { why }) => if !(why.starts_with("too many requests") || why.starts_with("Claude answered 5")) { fail Stopped { why } }
+        }
+        std.sys.Clock.sleep(std.time.seconds(wait))
+    }
+    call(.Post, url, key, body, TIME_LIMIT_NS / 1000000)?
+}
+
+/// The `content` of an answer, exactly as it came.
+fn content_of(said: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(said).view_of())
+    let part = c.field("content") ?? return "[]"
+    std.text.from_utf8_lossy(part.raw() ?? return "[]")
+}
+
+/// The source files that can be looked into: not what is hidden, such as `.env`, nor what others wrote.
+fn source_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [""]
+    while !todo.is_empty() && out.len() < 50000 {
+        let dir = todo.pop() ?? ""
+        for e in std.sys.Fs.list("$root/$dir") ?? [] {
+            if e.name.starts_with(".") || is_skipped(e.name) { continue }
+            let rel = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            if e.kind == .Dir { todo.push(rel) } else if e.kind == .File && is_source(e.name) { out.push(rel) }
+        }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+fn is_source(name: str) -> bool {
+    for end in [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".jsx", ".py", ".prisma", ".graphql", ".graphqls", ".gql", ".sql", ".vue", ".md", ".mdx"] { if name.ends_with(end) { return true } }
+    name is "package.json" | "openapi.json" | "openapi.yaml" | "openapi.yml" | "swagger.json"
+}
+
+/// What a tool gives back, and whether that is what was asked. Only files on the list are opened.
+fn look_up(tool: str, w: Wanted, root: str, files: Vec<str>) -> (str, bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let some = [f.clone() for f in files if f.starts_with(w.under)]
+    match tool {
+        "list_files" => {
+            let names = some.slice(0, std.num.min(some.len(), MOST_NAMES))
+            (if some.is_empty() { "no source files there" } else { "${std.text.join(names, "\n")}${if some.len() > names.len() { "\nand ${some.len() - names.len()} more: narrow it with `under`" } else { "" }}" }, true)
+        }
+        "read_file" => {
+            let name = w.file.replace("\\", "/")
+            if !files.contains(name) { return ("there is no such source file: use list_files or search", false) }
+            warn("reads ${clean(name, 120)}")
+            let text = text_in(root, name) ?? return ("the file can't be read", false)
+            let lines = text.lines()
+            let first = std.num.max(w.line, 1) - 1
+            if first >= lines.len() { return ("the file has ${lines.len()} lines", false) }
+            let out = ""
+            let i = first
+            while i < std.num.min(lines.len(), first + READ_LINES) && out.len() < MOST_TEXT {
+                out.push("${i + 1}\t${clean_code(lines[i])}\n")
+                i += 1
+            }
+            if i < lines.len() { out.push("and ${lines.len() - i} more lines") }
+            (out, true)
+        }
+        "search" => {
+            let wanted = [x.trim().lower() for x in w.text.split("|") if x.trim().len() > 1]
+            if wanted.is_empty() { return ("text must have two letters or more", false) }
+            warn("looks for ${clean(w.text, 120)}")
+            let out = ""
+            let n: u64 = 0
+            for f in some {
+                let text = text_in(root, f) ?? continue
+                let low = text.lower()
+                if !wanted.any({ x => low.contains(x) }) { continue }
+                let lines = text.lines()
+                for i in 0..lines.len() {
+                    let l = lines[i].lower()
+                    if !wanted.any({ x => l.contains(x) }) { continue }
+                    n += 1
+                    if n <= MOST_FOUND { out.push("$f:${i + 1}: ${clean(lines[i], 240)}\n") }
+                }
+            }
+            if n > MOST_FOUND { out.push("and ${n - MOST_FOUND} more: narrow it with `under` or a longer text") }
+            (if n == 0 { "nothing found" } else { out }, true)
+        }
+        _ => ("there is no such tool", false)
+    }
+}
+
+/// Very long lines are made by tools, for tools.
+fn clean_code(l: str) -> str { if l.len() > 600 { "${l[0..l.floor_char_boundary(600)]}..." } else { l.clone() } }
+
+/// `None` for a file that isn't inside the app, or can't be read as text.
+fn text_in(root: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    let (real, _name) = inside(root, file) ?? return .None
+    let raw = std.sys.Fs.read_regular_bounded(real, MAX_FILE) ?? return .None
+    (try raw.to_str()).ok()
+}

@@ -1490,13 +1490,15 @@ fn answers(dir: str) -> bool needs { http.Client, std.sys.Fs } {
 
 /// Keeps `on` telling whether the process of each integration answers, until it's cancelled. On Windows a port where nobody
 /// listens takes seconds to say so: this is for a task of its own.
-pub fn watch(dirs: Vec<str>, on: std.sync.Mutex<Vec<bool>>) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn watch(on: std.sync.Mutex<Vec<(str, bool)>>) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let net = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.DnsLookup, http.ClientFetch(net) } {
         loop {
+            // The window may add integrations meanwhile, or take some away.
+            let dirs = on.with { mut v => [x.0.clone() for x in v] }
             std.tasks.for_n_bounded(dirs.len(), 8) { i =>
                 let yes = answers(dirs[i])
-                on.with { mut v => v[i] = yes }
+                on.with { mut v => for k in 0..v.len() { if v[k].0 == dirs[i] { v[k].1 = yes } } }
             }
             std.tasks.sleep(std.time.millis(ASK_EVERY_MS)) catch { std.tasks.Cancelled { .. } => return }
         }

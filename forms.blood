@@ -1,0 +1,66 @@
+/// The questions of `connect` for a program that asks them in a window: `connect .. --forms`. What is said is a line of text, as at a
+/// terminal. A question is a line that starts with `MARK`, followed by a `Form` as JSON, and the answer is a line, as it would be typed.
+namespace bloodline
+
+/// No text of an app can start with it: `shown` takes such characters out.
+pub const MARK: str = "\u{1e}"
+
+/// One question. `usual` is the `say` of the option to stress, or the text to begin with. `free` says what may also be typed.
+/// The kinds: `one` or `many` of the options; `text`; `secret`, which must not show; `value`, for where a value comes from; `rules`, to say
+/// yes to or to change one of, where `usual` is the name of the app they come from and `free` lists its values that go nowhere; `apps`, where those that are `near` are ticked and `usual` says how many at most; `ideas`, each a card; and `done`, which asks nothing: with the usual `start` the integration can run.
+@derive(std.Json, Eq)
+pub struct Form { kind: str, title: str, note: str = "", options: Vec<Pickable> = [], usual: str = "", free: str = "" }
+
+/// `say` is the answer that it stands for. `place` is where it stands in the code, `near` is among the likely ones, and with `alert` something is missing.
+/// The window draws it from `parts`: the records of an app; or the two apps of a connection and the record of each. `sizes` says how many values each record has, 0 when that isn't known.
+@derive(std.Json, Eq)
+pub struct Pickable { say: str, name: str, note: str = "", place: str = "", near: bool = false, alert: bool = false, parts: Vec<str> = [], sizes: Vec<u64> = [] }
+
+pub fn form_of(line: str) -> Option<Form> {
+    let text = std.text.strip_prefix(line, MARK) catch { std.NotFound { .. } => return .None }
+    (try std.json.decode<Form>(text)).ok()
+}
+
+fn yes_form(question: str, usual: bool, yes: str = "Yes", no: str = "No") -> Form {
+    Form { kind: "one", title: question.trim(), options: [Pickable { say: "y", name: yes.clone() }, Pickable { say: "n", name: no.clone() }], usual: if usual { "y" } else { "n" } }
+}
+
+fn text_form(title: str, usual: str = "", note: str = "") -> Form { Form { kind: "text", title: title.clone(), usual: usual.clone(), note: note.clone() } }
+
+/// Asks in the window or at the terminal, whichever there is.
+fn Talk.put(mut t: Talk, typed: str, f: Form) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    if !t.forms { return t.ask(typed)? }
+    let clean_form = Form { title: shown(f.title), note: shown(f.note), options: [Pickable { name: shown(o.name), note: lines_shown(o.note), place: shown(o.place), parts: [shown(p) for p in o.parts], ..o.clone() } for o in f.options], ..f.clone() }
+    std.sys.Stdio.write_out("$MARK${std.json.encode(clean_form)}\n")?
+    t.answer()?
+}
+
+/// Something for the window to show, which isn't a question: `step`, which part has begun; `found`, one more app; `into`, the folder of the integration; `route`, which two apps and records it is about.
+fn Talk.mark(t: Talk, f: Form) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !t.forms { return }
+    let safe = Form { options: [Pickable { name: shown(o.name), note: lines_shown(o.note), place: shown(o.place), parts: [shown(p) for p in o.parts], ..o.clone() } for o in f.options], ..f.clone() }
+    std.sys.Stdio.write_out("$MARK${std.json.encode(safe)}\n")?
+}
+
+/// The two apps and the record of each, for the window to draw.
+fn route_form(from: End, to: End, sizes: Vec<u64>) -> Form {
+    Form { kind: "route", title: "", options: [Pickable { say: "", name: "", parts: [short_name(from.app), short_name(to.app), type_name(from.type), type_name(to.type)], sizes: sizes.clone() }] }
+}
+
+/// A note may have more than one line.
+fn lines_shown(s: str) -> str { std.text.join([shown(l) for l in s.split("\n")], "\n") }
+
+/// What only a terminal needs, as the window has it in the question.
+fn Talk.list(t: Talk, s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { if !t.forms { say(s)? } }
+
+/// The first values of a type, to tell it from its likes.
+fn glimpse(app: App, spec: str) -> str {
+    let all = taken(app, spec)
+    if all.is_empty() { all = leaves(app, spec) }
+    let names: Vec<str> = []
+    for l in all { if names.len() < 8 && !names.contains(bare(l.path)) { names.push(bare(l.path)) } }
+    "${std.text.join(names, ", ")}${if all.len() > names.len() { ", ..." } else { "" }}"
+}
+
+/// Whether the integration has all that it needs to run.
+pub fn can_run(c: Contract) -> bool { problems(c).is_empty() }

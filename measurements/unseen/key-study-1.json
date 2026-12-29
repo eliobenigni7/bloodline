@@ -1,0 +1,192 @@
+{
+  "integrations": [
+    {
+      "name": "mealie user -> paperless-ngx user",
+      "from": {
+        "app": "mealie",
+        "type": "UserOut",
+        "file": "mealie/schema/user/user.py"
+      },
+      "to": {
+        "app": "paperless-ngx",
+        "type": "UserSerializer",
+        "file": "src/paperless/serialisers.py"
+      },
+      "endpoint": "POST /api/users/",
+      "saved_at": [
+        "mealie/services/user_services/registration_service.py:47",
+        "mealie/routes/admin/admin_management_users.py:52",
+        "mealie/core/security/providers/openid_provider.py:122",
+        "mealie/core/security/providers/ldap_provider.py:179",
+        "mealie/core/security/providers/reverse_proxy_provider.py:35"
+      ],
+      "word_from": "user",
+      "word_to": "user",
+      "fields": {
+        "username": {
+          "from": [
+            "username"
+          ],
+          "note": "",
+          "required": true
+        },
+        "email": {
+          "from": [
+            "email"
+          ],
+          "note": "",
+          "required": false
+        },
+        "password": {
+          "from": [],
+          "note": "Mealie never gives the password out (only a hash exists in the database); leave empty or set a new one",
+          "required": false
+        },
+        "first_name": {
+          "from": [
+            "full_name"
+          ],
+          "note": "convert: first part of the full name",
+          "required": false
+        },
+        "last_name": {
+          "from": [
+            "full_name"
+          ],
+          "note": "convert: rest of the full name after the first word",
+          "required": false
+        },
+        "date_joined": {
+          "from": [],
+          "note": "UserOut has no creation date; Paperless defaults to now",
+          "required": false
+        },
+        "is_staff": {
+          "from": [
+            "admin"
+          ],
+          "note": "optional: Paperless labels this 'Admin'; not granting rights across apps is equally right",
+          "required": false
+        },
+        "is_active": {
+          "from": [],
+          "note": "constant: true (also the default)",
+          "required": false
+        },
+        "is_superuser": {
+          "from": [
+            "admin"
+          ],
+          "note": "optional: a Mealie admin has all rights, as a superuser does; not granting rights across apps is equally right",
+          "required": false
+        },
+        "groups[]": {
+          "from": [],
+          "note": "ids of Paperless permission groups; Mealie's group and household are tenants, not permission groups",
+          "required": false
+        },
+        "user_permissions[]": {
+          "from": [],
+          "note": "Paperless permission codenames; Mealie's can_* flags have no equivalent",
+          "required": false
+        }
+      }
+    },
+    {
+      "name": "paperless-ngx document -> mealie recipe",
+      "from": {
+        "app": "paperless-ngx",
+        "type": "DocumentSerializer",
+        "file": "src/documents/serialisers.py"
+      },
+      "to": {
+        "app": "mealie",
+        "type": "RecipeCreate",
+        "file": "mealie/schema/recipe/recipe.py"
+      },
+      "endpoint": "POST /api/recipes",
+      "saved_at": [
+        "src/documents/consumer.py:941"
+      ],
+      "word_from": "document",
+      "word_to": "recipe",
+      "fields": {
+        "name": {
+          "from": [
+            "title"
+          ],
+          "note": "",
+          "required": true
+        }
+      }
+    },
+    {
+      "name": "amplication resource (service) -> hoppscotch team collection",
+      "from": {
+        "app": "amplication",
+        "type": "Resource",
+        "file": "packages/amplication-prisma-db/prisma/schema.prisma"
+      },
+      "to": {
+        "app": "hoppscotch",
+        "type": "CreateRootTeamCollectionArgs",
+        "file": "packages/hoppscotch-backend/src/team-collection/input-type.args.ts"
+      },
+      "endpoint": "createRootCollection",
+      "saved_at": [
+        "packages/amplication-server/src/core/resource/resource.service.ts:335"
+      ],
+      "word_from": "resource",
+      "word_to": "collection",
+      "fields": {
+        "teamID": {
+          "from": [],
+          "note": "constant: id of the Hoppscotch team that receives the collections. GraphQL only: the type is the @ArgsType of the createRootCollection mutation",
+          "required": true
+        },
+        "title": {
+          "from": [
+            "name"
+          ],
+          "note": "",
+          "required": true
+        },
+        "data": {
+          "from": [
+            "description"
+          ],
+          "note": "optional: convert: JSON string of the collection's data, whose 'description' property can hold the resource's description",
+          "required": false
+        }
+      }
+    },
+    {
+      "name": "hoppscotch team -> amplication team",
+      "from": {
+        "app": "hoppscotch",
+        "type": "Team",
+        "file": "packages/hoppscotch-backend/prisma/schema.prisma"
+      },
+      "to": {
+        "app": "amplication",
+        "type": "TeamCreateInput",
+        "file": "packages/amplication-server/src/core/team/dto/TeamCreateInput.ts"
+      },
+      "endpoint": "createTeam",
+      "saved_at": [
+        "packages/hoppscotch-backend/src/team/team.service.ts:249"
+      ],
+      "word_from": "team",
+      "word_to": "team",
+      "fields": {
+        "name": {
+          "from": [
+            "name"
+          ],
+          "note": "GraphQL only: input type of the createTeam mutation, passed as 'data'. The class's 'workspace' has no @Field: the server fills it from the signed-in user, so callers cannot send it",
+          "required": true
+        }
+      }
+    }
+  ]
+}

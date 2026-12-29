@@ -1,0 +1,465 @@
+{
+ "integrations": [
+  {
+   "name": "A new Saleor order becomes a new Twenty opportunity",
+   "from": {
+    "app": "saleor",
+    "type": "Order",
+    "file": "saleor/order/models.py"
+   },
+   "to": {
+    "app": "twenty",
+    "type": "OpportunityWorkspaceEntity",
+    "file": "packages/twenty-server/src/modules/opportunity/standard-objects/opportunity.workspace-entity.ts"
+   },
+   "endpoint": "POST /rest/opportunities",
+   "note": "Twenty builds the body's type at runtime from object metadata (GraphQL OpportunityCreateInput, mutation createOpportunity); the entity class is its closest declaration in the code. Left out: one-to-many relations and searchVector (not writable), updatedBy (always overwritten), deprecated probability (no longer a field), and the relation objects pointOfContact/company/owner in their connect form (their ids are listed).",
+   "saved_at": [
+    "saleor/checkout/complete_checkout.py:819",
+    "saleor/checkout/complete_checkout.py:1483",
+    "saleor/graphql/order/mutations/draft_order_create.py:441",
+    "saleor/graphql/order/bulk_mutations/order_bulk_create.py:2361"
+   ],
+   "word_from": "order",
+   "word_to": "opportunity",
+   "fields": {
+    "name": {
+     "from": [
+      "number"
+     ],
+     "note": "convert: build a title such as 'Order #<number>'; the order has no title of its own. Nullable in Twenty",
+     "required": false
+    },
+    "amount.amountMicros": {
+     "from": [
+      "total_gross_amount",
+      "total_gross.amount",
+      "total.gross.amount"
+     ],
+     "note": "convert: decimal amount x 1,000,000",
+     "required": false
+    },
+    "amount.currencyCode": {
+     "from": [
+      "currency"
+     ],
+     "note": "",
+     "required": false
+    },
+    "closeDate": {
+     "from": [
+      "created_at"
+     ],
+     "note": "The deal is won when the order is placed",
+     "required": false
+    },
+    "stage": {
+     "from": [],
+     "note": "constant: 'CUSTOMER' (options NEW, SCREENING, MEETING, PROPOSAL, CUSTOMER; default NEW). Order.status is a fulfilment status, not a sales stage",
+     "required": false
+    },
+    "pointOfContactId": {
+     "from": [],
+     "note": "UUID of a Twenty person: needs a lookup in Twenty by the order's user_email; Saleor's user id is not valid here",
+     "required": false
+    },
+    "companyId": {
+     "from": [],
+     "note": "UUID of a Twenty company: needs a lookup (e.g. by billing_address.company_name)",
+     "required": false
+    },
+    "ownerId": {
+     "from": [],
+     "note": "UUID of a Twenty workspace member; the order has no sales owner",
+     "required": false
+    },
+    "id": {
+     "from": [
+      "id"
+     ],
+     "note": "optional: both are UUIDs, so the order's id can be reused for idempotency; otherwise generated",
+     "required": false
+    },
+    "createdAt": {
+     "from": [
+      "created_at"
+     ],
+     "note": "optional: defaults to now",
+     "required": false
+    },
+    "updatedAt": {
+     "from": [
+      "updated_at"
+     ],
+     "note": "optional: defaults to now",
+     "required": false
+    },
+    "deletedAt": {
+     "from": [],
+     "note": "leave empty",
+     "required": false
+    },
+    "position": {
+     "from": [],
+     "note": "filled in by Twenty",
+     "required": false
+    },
+    "createdBy.source": {
+     "from": [],
+     "note": "filled in by Twenty from the caller",
+     "required": false
+    },
+    "createdBy.workspaceMemberId": {
+     "from": [],
+     "note": "filled in by Twenty from the caller",
+     "required": false
+    },
+    "createdBy.name": {
+     "from": [],
+     "note": "filled in by Twenty from the caller",
+     "required": false
+    },
+    "createdBy.context": {
+     "from": [],
+     "note": "filled in by Twenty from the caller",
+     "required": false
+    }
+   }
+  },
+  {
+   "name": "A new Twenty company becomes a new Trigger.dev organization",
+   "from": {
+    "app": "twenty",
+    "type": "CompanyWorkspaceEntity",
+    "file": "packages/twenty-server/src/modules/company/standard-objects/company.workspace-entity.ts"
+   },
+   "to": {
+    "app": "trigger.dev",
+    "type": "CreateOrgRequestBody",
+    "file": "packages/core/src/v3/schemas/api.ts"
+   },
+   "endpoint": "POST /api/v1/orgs",
+   "note": "Companies made by people and by the API go through Twenty's generic create runner, shared by all objects; the second place is the automatic creation from emails and calendars. The endpoint answers only with ORG_CREATION_API_ENABLED=1.",
+   "saved_at": [
+    "packages/twenty-server/src/engine/api/common/common-query-runners/common-create-many-query-runner/common-create-many-query-runner.service.ts:260",
+    "packages/twenty-server/src/modules/contact-creation-manager/services/create-company.service.ts:155"
+   ],
+   "word_from": "company",
+   "word_to": "organization",
+   "fields": {
+    "title": {
+     "from": [
+      "name"
+     ],
+     "note": "3 to 50 characters after trimming; the company's name is nullable in Twenty",
+     "required": true
+    },
+    "companySize": {
+     "from": [],
+     "note": "Twenty's company has no number of employees",
+     "required": false
+    },
+    "companyUrl": {
+     "from": [
+      "domainName.primaryLinkUrl"
+     ],
+     "note": "Used for onboarding data and the avatar's favicon",
+     "required": false
+    }
+   }
+  },
+  {
+   "name": "A new Trigger.dev organization becomes a new Baserow workspace",
+   "from": {
+    "app": "trigger.dev",
+    "type": "Organization",
+    "file": "internal-packages/database/prisma/schema.prisma"
+   },
+   "to": {
+    "app": "baserow",
+    "type": "WorkspaceSerializer",
+    "file": "backend/src/baserow/api/workspaces/serializers.py"
+   },
+   "endpoint": "POST /api/workspaces/",
+   "note": "id and generative_ai_models_enabled are read-only.",
+   "saved_at": [
+    "apps/webapp/app/models/organization.server.ts:151"
+   ],
+   "word_from": "organization",
+   "word_to": "workspace",
+   "fields": {
+    "name": {
+     "from": [
+      "title"
+     ],
+     "note": "Not the slug, which is title plus a random suffix. Values that look like a URL or spam are refused",
+     "required": true
+    }
+   }
+  },
+  {
+   "name": "A new Baserow user becomes a new Saleor customer",
+   "from": {
+    "app": "baserow",
+    "type": "UserSerializer",
+    "file": "backend/src/baserow/api/user/serializers.py"
+   },
+   "to": {
+    "app": "saleor",
+    "type": "UserCreateInput",
+    "file": "saleor/graphql/account/mutations/base.py"
+   },
+   "endpoint": "customerCreate",
+   "note": "Saleor is GraphQL only: mutation customerCreate(input: UserCreateInput!) at POST /graphql/. Names are as declared in Python; served in camelCase (first_name -> firstName). The input has more than 60 values: all with a source, the required one and the first 40 others are kept; the rest of attributes[], redirect_url and channel are left out and have no source.",
+   "saved_at": [
+    "backend/src/baserow/core/user/handler.py:190"
+   ],
+   "word_from": "user",
+   "word_to": "customer",
+   "fields": {
+    "first_name": {
+     "from": [
+      "first_name"
+     ],
+     "note": "convert: Baserow keeps the full name in first_name; take the first part",
+     "required": false
+    },
+    "last_name": {
+     "from": [
+      "first_name"
+     ],
+     "note": "convert: Baserow keeps the full name in first_name; take what follows the first part",
+     "required": false
+    },
+    "email": {
+     "from": [
+      "username"
+     ],
+     "note": "In Baserow the username is the email address. Optional in the GraphQL input, but the customer can't be saved without it",
+     "required": true
+    },
+    "is_active": {
+     "from": [],
+     "note": "defaults to true",
+     "required": false
+    },
+    "note": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "metadata[].key": {
+     "from": [],
+     "note": "constant: only if metadata is sent, e.g. 'baserow_user_id'",
+     "required": false
+    },
+    "metadata[].value": {
+     "from": [],
+     "note": "no metadata in the Baserow user",
+     "required": false
+    },
+    "private_metadata[].key": {
+     "from": [],
+     "note": "constant: only if metadata is sent",
+     "required": false
+    },
+    "private_metadata[].value": {
+     "from": [],
+     "note": "no metadata in the Baserow user",
+     "required": false
+    },
+    "default_billing_address.first_name": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.last_name": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.company_name": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.street_address_1": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.street_address_2": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.city": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.city_area": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.postal_code": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.country": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.country_area": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.phone": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.metadata[].key": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.metadata[].value": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_billing_address.skip_validation": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.first_name": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.last_name": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.company_name": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.street_address_1": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.street_address_2": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.city": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.city_area": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.postal_code": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.country": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.country_area": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.phone": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.metadata[].key": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.metadata[].value": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "default_shipping_address.skip_validation": {
+     "from": [],
+     "note": "The Baserow user has no address",
+     "required": false
+    },
+    "language_code": {
+     "from": [
+      "language"
+     ],
+     "note": "convert: 'en' or 'en-GB' to Saleor's enum (EN, EN_GB)",
+     "required": false
+    },
+    "external_reference": {
+     "from": [
+      "id"
+     ],
+     "note": "convert: number to string; the id of the record in the source app",
+     "required": false
+    },
+    "is_confirmed": {
+     "from": [
+      "email_verified"
+     ],
+     "note": "optional: deprecated and ignored on create, Saleor always starts the user as unconfirmed",
+     "required": false
+    },
+    "customer_type": {
+     "from": [],
+     "note": "ID of a Saleor customer type; the default one is used when empty",
+     "required": false
+    },
+    "attributes[].id": {
+     "from": [],
+     "note": "Saleor attribute, nothing in the Baserow user",
+     "required": false
+    },
+    "attributes[].external_reference": {
+     "from": [],
+     "note": "Saleor attribute, nothing in the Baserow user",
+     "required": false
+    },
+    "attributes[].values[]": {
+     "from": [],
+     "note": "Saleor attribute, nothing in the Baserow user",
+     "required": false
+    },
+    "attributes[].dropdown.id": {
+     "from": [],
+     "note": "Saleor attribute, nothing in the Baserow user",
+     "required": false
+    },
+    "attributes[].dropdown.external_reference": {
+     "from": [],
+     "note": "Saleor attribute, nothing in the Baserow user",
+     "required": false
+    }
+   }
+  }
+ ]
+}

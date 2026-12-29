@@ -16,6 +16,8 @@ const INK: u32 = 0xF5F2E9
 const QUIET: u32 = 0xB7B7B1
 const MUTED: u32 = 0x949692
 const BLOOD: u32 = 0xE00923
+/// What runs through an artery while its integration is off.
+const IDLE: u32 = 0x991726
 const HOT: u32 = 0xFF3C42
 const TRACE: u32 = 0xFFF3D9
 const CORE: u32 = 0xFFF0E1
@@ -65,7 +67,7 @@ fn colours() -> Vec<ui.Color> {
         hex(ROOF), hex(WALL), hex(SHADE), hex(0xB9B8AF), hex(0x93938F), hex(0x535655),
         hex(0x333637), hex(0x999A95), hex(0x555857), hex(0x242829),
         hex(0x1B080A), hex(0x870516), hex(BLOOD), hex(0xFF4342), hex(0xFFE0C7),
-        hex(0x110D0E), hex(0x656765), hex(0x3D0C12), hex(0x991726), hex(0xD29D96),
+        hex(0x110D0E), hex(0x656765), hex(0x3D0C12), hex(IDLE), hex(0xD29D96),
         hex(0x301317), hex(0x6E2021), hex(0xB63034), hex(0xFF6555), hex(CORE),
         hex(0xD6D3C7), hex(0x817F76), hex(0x494A46), ui.Color.clear(),
         hex(BRIGHT), hex(WORKS), hex(0xB06717), hex(0x211B15),

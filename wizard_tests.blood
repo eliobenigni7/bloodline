@@ -182,7 +182,7 @@ test "the header of the key" {
     }
 }
 
-/// Claude Code with one reply that serves both requests: which values match, and the exact steps.
+/// Claude Code with one reply that serves every request: what goes where, which values match, and the exact steps.
 layer std.sys.Process.Planner(move reply: str): std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         assert cmd.program == "claude" && std.text.join(cmd.args, " ").contains(" --restricted ")
@@ -193,12 +193,12 @@ layer std.sys.Process.Planner(move reply: str): std.sys.Process needs { std.sys.
 
 test "with the agent's plan there's only a page to say yes to" {
     let reply = """
-        {"is_error":false,"total_cost_usd":0.1,"subtype":"success","result":"","structured_output":{"answers":[],"rules":[
+        {"is_error":false,"total_cost_usd":0.1,"subtype":"success","result":"","structured_output":{"answers":[],"from":{"name":"Sale","file":"src/sales.ts","line":6,"quote":"export interface Sale {","fields":[]},"to":{"name":"ParcelIn","file":"main.py","line":1,"quote":"class ParcelIn","fields":[]},"why":"Each sale is sent out.","rules":[
         {"to":"reference","from":["code"],"steps":[],"why":"printed on the label"},
         {"to":"service","from":["speed"],"steps":[{"op":"map","arg":"","cases":[{"is":"slow","then":"ECO"},{"is":"fast","then":"FAST"}]}],"why":"both name the speed"},
         {"to":"value","from":["totalCents"],"steps":[{"op":"scale","arg":"0.01","cases":[]},{"op":"fixed","arg":"2","cases":[]}],"why":"cents to euros"},
         {"to":"day","from":["paidAt"],"steps":[{"op":"date","arg":"dd/mm/yyyy Europe/Rome","cases":[]}],"why":"the day it was paid"}],
-        "route":{"method":"POST","path":"/v1/parcels"},"emit":{"file":"src/sales.ts","line":18,"quote":"await save(sale);","record":"sale","key":"sale.id"}}}
+        "route":{"method":"POST","path":"/v1/parcels","file":"main.py","line":1,"quote":"nothing like it"},"emit":{"file":"src/sales.ts","line":18,"quote":"await save(sale);","record":"sale","key":"sale.id"}}}
         """
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test } {
         std.r#test.with_temp_dir("bloodline-guided") { root =>
@@ -207,9 +207,10 @@ test "with the agent's plan there's only a page to say yes to" {
             std.sys.write_text("$root/shop/src/sales.ts", SHOP_TS)?
             std.sys.write_text("$root/depot/main.py", DEPOT_PY)?
             provide { std.sys.Process.Planner(reply.clone()), std.sys.Stdio.Capture } {
-                typed(["sale", "", "", "", "", "", "n"])
+                typed(["send each sale", "", "", "", "", "", "n"])
                 assert guided(("$root/shop", "$root/depot"), "$root/link", Options { model: "sonnet" })? == ""
                 let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("Sale of shop becomes ParcelIn of depot, at POST /v1/parcels  (the AI shows no line for that).") && out.contains("Each sale is sent out.")
                 assert out.contains("(cents to euros)") && out.contains("Done: every new Sale") && !out.contains("can't be sure of")
             }
             let c = load("$root/link")?

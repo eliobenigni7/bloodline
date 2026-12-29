@@ -66,8 +66,8 @@ pub struct Stuck { key: str, why: str, tries: i64, waiting: bool, received_ms: i
 pub struct Sample { to: str, was: str, becomes: str, why: str = "" }
 
 /// `changes` grows whenever there is something new to show, and `shape` when the towns or the ends of a line are others, so that
-/// the city has to be laid out again.
-pub struct World { towns: Vec<Town> = [], lines: Vec<Line> = [], changes: u64 = 0, shape: u64 = 0 }
+/// the city has to be laid out again. A `demo` can't be changed, and the integrations `mine` are run by this window.
+pub struct World { towns: Vec<Town> = [], lines: Vec<Line> = [], changes: u64 = 0, shape: u64 = 0, demo: bool = false, mine: Vec<str> = [], ideas: u64 = 0 }
 
 /// Something that really happened since the last look. The city moves for these and for nothing else.
 @derive(Eq)
@@ -82,7 +82,6 @@ pub enum News {
 pub enum Pick { Nothing, Line(u64), House(Place) }
 
 /// What the person can do.
-@derive(Eq)
 pub enum Msg {
     Choose(Pick)
     Press { x: f32, y: f32 }
@@ -107,4 +106,20 @@ pub enum Msg {
     Open(Pick)
     /// The panel's page was scrolled.
     Read(Sheet)
+    /// The page that connects two apps, and the one that takes in an integration from elsewhere.
+    Connect
+    Discover
+    OpenOne
+    TryOne { line: u64 }
+    Leave
+    Type { box: u8, change: ui.FieldChange }
+    Fill { box: u8, path: str }
+    Tick { say: str }
+    /// Another proposal is looked at.
+    Aim { idea: u64 }
+    /// What is typed is the answer.
+    Send
+    /// A new question came: the keyboard goes there.
+    Asked
+    Do(Deed)
 }

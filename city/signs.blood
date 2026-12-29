@@ -99,8 +99,10 @@ priv fn put_name(mut out: Vec<Sign>, busy: Vec<(P2, f32)>, c: City, w: World, i:
     let foot = cam.show(size, P2 { x: c.roof(i).x, y: c.near.peaks[i] })
     if foot.x < 0.0 || foot.y < 0.0 || foot.x > size.w || foot.y > size.h { return }
     let h = t.houses[place.house]
+    // Of a record that nobody has settled on yet there is only the building.
+    if h.name.is_empty() { return }
     let text = shortened(h.name, 32)
-    if detail { text.push(if h.floors.len() == 1 { " · 1 field" } else { " · ${h.floors.len()} fields" }) }
+    if detail && !h.floors.is_empty() { text.push(if h.floors.len() == 1 { " · 1 field" } else { " · ${h.floors.len()} fields" }) }
     let before = out.len()
     put(mut out, busy, foot, text, .Name, .House(place), size, true)
     if detail && out.len() == before { put(mut out, busy, foot, shortened(h.name, 20), .Name, .House(place), size, true) }

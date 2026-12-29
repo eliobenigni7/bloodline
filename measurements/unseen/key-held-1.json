@@ -1,0 +1,769 @@
+{
+ "integrations": [
+  {
+   "name": "a new form result of typebot.io becomes a new ticket of peppermint",
+   "from": {
+    "app": "typebot.io",
+    "type": "resultWithAnswersSchema",
+    "file": "packages/results/src/schemas/results.ts"
+   },
+   "to": {
+    "app": "peppermint",
+    "type": "Ticket",
+    "file": "apps/api/src/prisma/schema.prisma"
+   },
+   "endpoint": "POST /api/v1/ticket/create",
+   "saved_at": [
+    "packages/bot-engine/src/queries/upsertResult.ts:85",
+    "packages/bot-engine/src/saveStateToDatabase.ts:81",
+    "packages/bot-engine/src/startBotFlow.ts:87",
+    "packages/bot-engine/src/walkFlowForward.ts:421",
+    "packages/bot-engine/src/queries/createResultIfNotExist.ts:24"
+   ],
+   "word_from": "result",
+   "word_to": "ticket",
+   "note": "The body has no declared type (request.body is any): the type is the Prisma model written, the field names are those the handler reads from the body (apps/api/src/controllers/ticket.ts). POST /api/v1/ticket/public/create takes the same body without login and is equally acceptable. A result is complete when isCompleted is true.",
+   "fields": {
+    "name": {
+     "from": [
+      "variables[].value",
+      "answers[].content"
+     ],
+     "note": "convert: which entry holds it depends on the bot: pick the one entry with the visitor's name",
+     "required": false
+    },
+    "company": {
+     "from": [],
+     "note": "constant: id of an existing Peppermint client (string, or object with id), or left out",
+     "required": false
+    },
+    "detail": {
+     "from": [
+      "answers[].content",
+      "variables[].value"
+     ],
+     "note": "convert: join all answers (with their question or variable name) into one text",
+     "required": false
+    },
+    "title": {
+     "from": [
+      "answers[].content",
+      "variables[].value"
+     ],
+     "note": "optional: which entry holds it depends on the bot: pick the one entry with the subject, if the bot asks for one; otherwise a constant such as 'New chatbot response' is equally right. The value itself must be sent",
+     "required": true
+    },
+    "priority": {
+     "from": [],
+     "note": "constant: the server falls back to 'low'",
+     "required": false
+    },
+    "email": {
+     "from": [
+      "variables[].value",
+      "answers[].content"
+     ],
+     "note": "convert: which entry holds it depends on the bot: pick the one entry with the visitor's email",
+     "required": false
+    },
+    "engineer.id": {
+     "from": [],
+     "note": "constant: a Peppermint user id, or leave engineer out",
+     "required": false
+    },
+    "engineer.name": {
+     "from": [],
+     "note": "constant: only compared with 'Unassigned'; leave engineer out",
+     "required": false
+    },
+    "type": {
+     "from": [],
+     "note": "constant: one of the TicketType values, server falls back to 'support'",
+     "required": false
+    },
+    "createdBy.id": {
+     "from": [],
+     "note": "Peppermint user; leave createdBy out",
+     "required": false
+    },
+    "createdBy.name": {
+     "from": [],
+     "note": "Peppermint user, not the visitor; leave createdBy out",
+     "required": false
+    },
+    "createdBy.role": {
+     "from": [],
+     "note": "Peppermint user; leave createdBy out",
+     "required": false
+    },
+    "createdBy.email": {
+     "from": [],
+     "note": "Peppermint user, not the visitor; leave createdBy out",
+     "required": false
+    }
+   }
+  },
+  {
+   "name": "a new ticket of peppermint becomes a new case of dispatch",
+   "from": {
+    "app": "peppermint",
+    "type": "Ticket",
+    "file": "apps/api/src/prisma/schema.prisma"
+   },
+   "to": {
+    "app": "dispatch",
+    "type": "CaseCreate",
+    "file": "src/dispatch/case/models.py"
+   },
+   "endpoint": "POST /api/v1/{organization}/cases",
+   "saved_at": [
+    "apps/api/src/controllers/ticket.ts:53",
+    "apps/api/src/controllers/ticket.ts:157",
+    "apps/api/src/lib/services/imap.service.ts:116"
+   ],
+   "word_from": "ticket",
+   "word_to": "case",
+   "note": "CaseCreate has far more than 60 values: all required and sourced ones are kept, plus 40 others (top-level ones first, then declaration order). createdBy is a Json column; its keys id, name, role, email are the ones the create handler writes.",
+   "fields": {
+    "title": {
+     "from": [
+      "title"
+     ],
+     "note": "",
+     "required": true
+    },
+    "description": {
+     "from": [
+      "detail"
+     ],
+     "note": "convert: detail is stored as JSON-stringified editor content or as HTML (mail); turn into plain text; an empty string is refused",
+     "required": false
+    },
+    "resolution": {
+     "from": [],
+     "note": "new case; also ignored by the create service",
+     "required": false
+    },
+    "resolution_reason": {
+     "from": [],
+     "note": "new case; also ignored by the create service",
+     "required": false
+    },
+    "status": {
+     "from": [
+      "status",
+      "isComplete"
+     ],
+     "note": "convert: map needs_support/hold/in_progress/in_review/done (or isComplete) to New/Triage/Escalated/Stable/Closed; constant 'New' also works for a new ticket",
+     "required": false
+    },
+    "visibility": {
+     "from": [],
+     "note": "constant: Open/Restricted, falls back to the case type's visibility; Ticket.hidden only hides a ticket from lists",
+     "required": false
+    },
+    "dedicated_channel": {
+     "from": [],
+     "note": "constant: true unless the case type has a conversation target, otherwise the create fails",
+     "required": false
+    },
+    "event": {
+     "from": [],
+     "note": "constant: false (default)",
+     "required": false
+    },
+    "assignee.individual.email": {
+     "from": [
+      "assignedTo.email"
+     ],
+     "note": "the only assignee value the create service uses",
+     "required": false
+    },
+    "assignee.individual.name": {
+     "from": [
+      "assignedTo.name"
+     ],
+     "note": "optional: the service finds the person by email",
+     "required": false
+    },
+    "assignee.team": {
+     "from": [
+      "assignedTo.Team.name"
+     ],
+     "note": "optional: the assignee's own team; ignored by the create service",
+     "required": false
+    },
+    "case_priority.name": {
+     "from": [
+      "priority"
+     ],
+     "note": "convert: low/medium/high to the name of a case priority of the project (default used when unknown); name is required if case_priority is sent",
+     "required": false
+    },
+    "case_severity.name": {
+     "from": [],
+     "note": "constant: Peppermint has no severity; default used when case_severity is left out",
+     "required": false
+    },
+    "case_type.name": {
+     "from": [
+      "type"
+     ],
+     "note": "convert: map the ticket type to the name of a case type of the project (default used when unknown); name is required if case_type is sent",
+     "required": false
+    },
+    "project.name": {
+     "from": [],
+     "note": "constant: the Dispatch project; needed when no reporter is sent, name is required if project is sent",
+     "required": false
+    },
+    "reporter.individual.email": {
+     "from": [
+      "email",
+      "createdBy.email"
+     ],
+     "note": "requester's email first, else who opened the ticket; without a reporter the API user becomes it",
+     "required": false
+    },
+    "reporter.individual.name": {
+     "from": [
+      "name",
+      "createdBy.name"
+     ],
+     "note": "optional: the service finds the person by email; must be the same person as the email",
+     "required": false
+    },
+    "reporter.individual.company": {
+     "from": [
+      "client.name"
+     ],
+     "note": "optional: ignored by the create service",
+     "required": false
+    },
+    "tags[].name": {
+     "from": [],
+     "note": "Ticket has no tags",
+     "required": false
+    },
+    "resolved_by.email": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.name": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.is_active": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.is_external": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.company": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.contact_type": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.notes": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.owner": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.mobile_phone": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.office_phone": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.title": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.weblink": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.external_id": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "resolved_by.id": {
+     "from": [],
+     "note": "new case; ignored by the create service",
+     "required": false
+    },
+    "assignee.location": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.department": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.added_reason": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.is_active": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.is_external": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.company": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.contact_type": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.notes": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.owner": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.mobile_phone": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.office_phone": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.title": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.weblink": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.external_id": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "assignee.individual.id": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "case_priority.color": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "case_priority.default": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "case_priority.page_assignee": {
+     "from": [],
+     "note": "",
+     "required": false
+    }
+   }
+  },
+  {
+   "name": "a new task of dispatch becomes a new project task of horilla",
+   "from": {
+    "app": "dispatch",
+    "type": "TaskRead",
+    "file": "src/dispatch/task/models.py"
+   },
+   "to": {
+    "app": "horilla",
+    "type": "TaskSerializer",
+    "file": "horilla_api/api_serializers/project/serializers.py"
+   },
+   "endpoint": "POST /api/v1/project/task/",
+   "saved_at": [
+    "src/dispatch/task/service.py:155",
+    "src/dispatch/task/views.py:60",
+    "src/dispatch/task/flows.py:172",
+    "src/dispatch/plugins/dispatch_slack/incident/interactive.py:1904"
+   ],
+   "word_from": "task",
+   "word_to": "task",
+   "note": "Also served under the unversioned alias /api/project/task/. Read-only values (project, stage, task_managers, task_members, created_at, created_by, modified_by) are left out.",
+   "fields": {
+    "title": {
+     "from": [
+      "description"
+     ],
+     "note": "convert: a Dispatch task has no title; use the description shortened to 200 characters (unique per project)",
+     "required": true
+    },
+    "description": {
+     "from": [
+      "description"
+     ],
+     "note": "",
+     "required": true
+    },
+    "project_id": {
+     "from": [
+      "project.name",
+      "incident.name"
+     ],
+     "note": "optional: look up the id of the Horilla project that stands for the Dispatch project or the incident; a constant project id is equally right. Declared required=False, but the unique_together (project, title) validator of DRF asks for it",
+     "required": true
+    },
+    "stage_id": {
+     "from": [],
+     "note": "constant: a stage id of the Horilla project, or left out",
+     "required": false
+    },
+    "task_managers_ids[]": {
+     "from": [
+      "owner.individual.email",
+      "creator.individual.email"
+     ],
+     "note": "convert: look up the Horilla employee id by email",
+     "required": false
+    },
+    "task_members_ids[]": {
+     "from": [
+      "assignees[].individual.email"
+     ],
+     "note": "convert: look up each Horilla employee id by email",
+     "required": false
+    },
+    "status": {
+     "from": [
+      "status"
+     ],
+     "note": "convert: Open -> to_do, Resolved -> completed",
+     "required": false
+    },
+    "start_date": {
+     "from": [
+      "created_at"
+     ],
+     "note": "convert: datetime to date",
+     "required": false
+    },
+    "end_date": {
+     "from": [
+      "resolve_by"
+     ],
+     "note": "convert: datetime to date",
+     "required": false
+    },
+    "allocated_hours": {
+     "from": [],
+     "note": "HH:MM, defaults to 00:00; Dispatch has no estimate",
+     "required": false
+    },
+    "document": {
+     "from": [],
+     "note": "a file upload; Dispatch's weblink is a link, not a file",
+     "required": false
+    },
+    "sequence": {
+     "from": [],
+     "note": "constant: 0 (default)",
+     "required": false
+    },
+    "is_active": {
+     "from": [],
+     "note": "constant: true (default)",
+     "required": false
+    }
+   }
+  },
+  {
+   "name": "a new recruitment of horilla becomes a new typebot (application bot) of typebot.io",
+   "from": {
+    "app": "horilla",
+    "type": "RecruitmentSerializer",
+    "file": "horilla_api/api_serializers/recruitment/serializers.py"
+   },
+   "to": {
+    "app": "typebot.io",
+    "type": "createTypebotInputSchema",
+    "file": "apps/builder/src/features/typebot/api/handleCreateTypebot.ts"
+   },
+   "endpoint": "POST /api/v1/typebots",
+   "saved_at": [
+    "recruitment/cbv/recruitment_view.py:790",
+    "horilla_api/api_views/recruitment/views.py:123",
+    "master_import/datasets/candidates.py:402"
+   ],
+   "word_from": "recruitment",
+   "word_to": "typebot",
+   "note": "The body has far more than 60 values: required and sourced ones are kept, plus 40 others, with at most 3 levels below the root.",
+   "fields": {
+    "workspaceId": {
+     "from": [],
+     "note": "constant: the Typebot workspace that holds the bot",
+     "required": true
+    },
+    "typebot.name": {
+     "from": [
+      "title"
+     ],
+     "note": "falls back to 'My typebot' when left out",
+     "required": false
+    },
+    "typebot.settings.metadata.title": {
+     "from": [
+      "title"
+     ],
+     "note": "optional: the title shown for the public page",
+     "required": false
+    },
+    "typebot.settings.metadata.description": {
+     "from": [
+      "description"
+     ],
+     "note": "optional: convert HTML/long text to a short plain one",
+     "required": false
+    },
+    "typebot.icon": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.selectedThemeTemplateId": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.folderId": {
+     "from": [],
+     "note": "constant: a folder of the workspace, or left out",
+     "required": false
+    },
+    "typebot.publicId": {
+     "from": [],
+     "note": "must be unique; left out until the bot is published",
+     "required": false
+    },
+    "typebot.customDomain": {
+     "from": [],
+     "note": "accepted but ignored on create",
+     "required": false
+    },
+    "typebot.groups[].id": {
+     "from": [],
+     "note": "the bot's flow: a constant template or left out",
+     "required": false
+    },
+    "typebot.groups[].title": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.groups[].graphCoordinates.x": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.groups[].graphCoordinates.y": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.groups[].blocks[]": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.events[].id": {
+     "from": [],
+     "note": "left out: the server makes the start event",
+     "required": false
+    },
+    "typebot.events[].type": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.events[].outgoingEdgeId": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.events[].graphCoordinates.x": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.events[].graphCoordinates.y": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.theme.customCss": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.theme.general.font": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.theme.chat.roundness": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.publicShare.isEnabled": {
+     "from": [],
+     "note": "about sharing the bot itself, not Recruitment.is_published",
+     "required": false
+    },
+    "typebot.settings.security.allowedOrigins[]": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.general.isBrandingEnabled": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.general.isTypingEmulationEnabled": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.general.isInputPrefillEnabled": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.general.isHideQueryParamsEnabled": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.general.isNewResultOnRefreshEnabled": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.typingEmulation.enabled": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.typingEmulation.speed": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.typingEmulation.maxDelay": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.typingEmulation.delayBetweenBubbles": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.typingEmulation.isDisabledOnFirstMessage": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.metadata.imageUrl": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.metadata.favIconUrl": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.metadata.customHeadCode": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.metadata.googleTagManagerId": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.settings.metadata.allowIndexing": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.variables[].id": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.variables[].name": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.variables[].isSessionVariable": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.variables[].value": {
+     "from": [],
+     "note": "",
+     "required": false
+    },
+    "typebot.edges[].id": {
+     "from": [],
+     "note": "",
+     "required": false
+    }
+   }
+  }
+ ]
+}

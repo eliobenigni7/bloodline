@@ -1,0 +1,213 @@
+namespace city
+
+fn typed_into(mut k: Desktop, text: str) needs { std.sys.Clock, std.sys.Fs } {
+    for i in 0..text.len() { k.does(.Commit { text: text[i..i + 1].clone() }) }
+}
+
+fn asks(f: bloodline.Form) -> Desktop {
+    let k = desktop(fixture(), .Nothing, 700.0)
+    k.s.join = Join { stage: .Talk, dir: "x" }
+    assert k.s.join.hear(["  a  \u{2190}  b", "${bloodline.MARK}${std.json.encode(f)}"])
+    k.w.invalidate()
+    k.look()
+    k
+}
+
+fn press_on(mut k: Desktop, id: ui.Id) -> Vec<Deed> needs { std.sys.Clock, std.sys.Fs } {
+    assert k.reach(id)
+    k.key(.Enter)
+    deeds(mut k)
+}
+
+fn deeds(mut k: Desktop) -> Vec<Deed> { std.mem.take(mut k.s.deeds) }
+
+test "what is typed stays in order, whatever the box is called" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Nothing, 700.0)
+        k.s.join = Join {}
+        k.w.invalidate()
+        k.look()
+        assert k.reach(box_id(BOX_TO))
+        typed_into(mut k, "/home/someone/apps/warehouse")
+        assert k.s.join.typed(BOX_TO) == "/home/someone/apps/warehouse" && k.s.join.typed(BOX_FROM).is_empty()
+        assert k.s.join.at == BOX_TO && deeds(mut k).contains(.Look)
+        // Enter goes on, and Escape goes back.
+        k.key(.Enter)
+        assert deeds(mut k) == [.Go]
+        k.key(.Escape)
+        assert deeds(mut k) == [.Hang]
+    }
+}
+
+test "a folder offered under a box goes into that box" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = desktop(fixture(), .Nothing, 900.0)
+        k.s.join = Join {}
+        k.s.join.like[0] = ["/apps/shop"]
+        k.s.join.like[1] = ["/apps/depot"]
+        k.w.invalidate()
+        k.look()
+        assert k.reach(ask_id().child("like 1").index(0))
+        k.key(.Enter)
+        assert k.s.join.typed(BOX_TO).starts_with("/apps/depot") && k.s.join.typed(BOX_FROM).is_empty()
+    }
+}
+
+test "each kind of question can be answered with the keyboard alone" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let two: Vec<bloodline.Pickable> = [bloodline.Pickable { say: "1", name: "Order", note: "id, total" }, bloodline.Pickable { say: "2", name: "Customer", near: true }]
+        let one = asks(bloodline.Form { kind: "one", title: "Which?", options: two.clone(), usual: "2", free: "Look for another" })
+        assert one.s.join.first_stop() == ask_id().child("list").index(1) && one.s.join.said.len() == 1
+        assert press_on(mut one, ask_id().child("list").index(1)) == [.Say { text: "2" }]
+        let yes = asks(bloodline.Form { kind: "one", title: "Sure?", options: [bloodline.Pickable { say: "y", name: "Yes" }, bloodline.Pickable { say: "n", name: "No" }], usual: "n" })
+        assert press_on(mut yes, yes.s.join.first_stop()) == [.Say { text: "n" }]
+
+        let many = asks(bloodline.Form { kind: "many", title: "Which?", options: two.clone(), usual: "1" })
+        assert press_on(mut many, ask_id().child("list").index(1)).is_empty() && many.s.join.ticked == ["1", "2"]
+        assert press_on(mut many, ask_id().child("do").child("go")) == [.Say { text: "1 2" }]
+
+        let text = asks(bloodline.Form { kind: "text", title: "Where?", usual: "http://127.0.0.1:1" })
+        assert text.reach(box_id(BOX_ANSWER))
+        typed_into(mut text, "23")
+        text.key(.Enter)
+        assert deeds(mut text) == [.Say { text: "http://127.0.0.1:123" }]
+
+        let value = asks(bloodline.Form { kind: "value", title: "What goes into x?", options: two.clone(), usual: "total" })
+        assert value.reach(box_id(BOX_ANSWER))
+        value.key(.Enter)
+        assert deeds(mut value) == [.Say { text: "" }]
+        typed_into(mut value, "cust")
+        // Only the second is left.
+        assert press_on(mut value, ask_id().child("list").index(0)) == [.Say { text: "2" }]
+        assert press_on(mut value, ask_id().child("do").child("same")) == [.Say { text: "=cust" }]
+        assert press_on(mut value, ask_id().child("do").child("nothing")) == [.Say { text: "-" }]
+
+        let rules = asks(bloodline.Form { kind: "rules", title: "What x will get", options: [bloodline.Pickable { say: "1", name: "a", near: true }, bloodline.Pickable { say: "2", name: "b", alert: true }] })
+        // What is missing comes first.
+        assert press_on(mut rules, ask_id().child("list").index(0)) == [.Say { text: "2" }]
+        assert press_on(mut rules, ask_id().child("right")) == [.Say { text: "" }]
+
+        // The apps begin ticked as the form says, and it takes two.
+        let apps = asks(bloodline.Form { kind: "apps", title: "Which?", options: [bloodline.Pickable { say: "1", name: "shop", near: true }, bloodline.Pickable { say: "2", name: "crm", near: true }, bloodline.Pickable { say: "3", name: "old" }], usual: "2", free: "Add another folder" })
+        assert press_on(mut apps, ask_id().child("list").index(2)).is_empty() && apps.s.join.ticked.len() == 3
+        assert press_on(mut apps, ask_id().child("list").index(0)).is_empty()
+        assert press_on(mut apps, ask_id().child("go")) == [.Say { text: "2 3" }]
+
+        let ideas = asks(bloodline.Form { kind: "ideas", title: "What I would connect", options: [bloodline.Pickable { say: "1", name: "a to b", note: "An order becomes a parcel\nNobody types it twice.", parts: ["a", "b", "order", "parcel"] }, bloodline.Pickable { say: "2", name: "a to c", note: "An order becomes an invoice", parts: ["a", "c", "order", "invoice"] }], free: "Or say" })
+        assert press_on(mut ideas, ideas.s.join.first_stop()) == [.Say { text: "1" }]
+        // To press another is to look at it, and then the same button takes it.
+        assert press_on(mut ideas, ask_id().child("list").index(1)).is_empty() && ideas.s.join.aim == 1
+        assert press_on(mut ideas, ask_id().child("take")) == [.Say { text: "2" }]
+        assert press_on(mut ideas, ask_id().child("do").child("two link").child("two")) == [.Say { text: "two" }]
+
+        // What is typed names an option, or goes out as it is; what didn't do comes back.
+        let named = asks(bloodline.Form { kind: "value", title: "What goes into x?", options: [bloodline.Pickable { say: "=ECO", name: "Always ECO" }, bloodline.Pickable { say: "paidAt", name: "paidAt" }] })
+        assert named.reach(box_id(BOX_ANSWER))
+        typed_into(mut named, "eco")
+        named.key(.Enter)
+        assert deeds(mut named) == [.Say { text: "=ECO" }]
+        named.s.join.answered()
+        assert named.s.join.typed(BOX_ANSWER).is_empty()
+        named.s.join.hear(["? There's no value named eco.", "${bloodline.MARK}${std.json.encode(bloodline.Form { kind: "value", title: "What goes into x?" })}"])
+        assert named.s.join.typed(BOX_ANSWER) == "eco"
+
+        let done = asks(bloodline.Form { kind: "done", title: "x", usual: "start" })
+        assert press_on(mut done, done.s.join.first_stop()) == [.Start { line: line_none() }]
+    }
+}
+
+test "a password never shows, and stays whole" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let k = asks(bloodline.Form { kind: "secret", title: "The key" })
+        assert k.reach(box_id(BOX_ANSWER))
+        typed_into(mut k, "s3cr3t")
+        assert k.s.join.on_show(BOX_ANSWER).value == "******"
+        k.key(.Enter)
+        assert deeds(mut k) == [.Say { text: "s3cr3t" }]
+        k.s.join.answered()
+        assert k.s.join.typed(BOX_ANSWER).is_empty()
+    }
+}
+
+test "folders are found while one types, and a new integration never takes one that's there" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        std.r#test.with_temp_dir("bloodline-city") { root =>
+            for d in ["shop/src", "shop/node_modules", "Shelf", "crm", "home/shop-to-crm"] { std.sys.Fs.make_dir_all("$root/$d")? }
+            std.sys.write_text("$root/shut.txt", "")?
+            assert folders_like("$root/sh") == ["$root/Shelf", "$root/shop"] && folders_like("$root/shop/") == ["$root/shop/src"]
+            assert folders_like("shop").is_empty() && is_folder("$root/crm") && !is_folder("$root/shut.txt") && !is_folder("")
+            assert neat("  \"C:\\apps\\shop\\\" ") == "C:/apps/shop" && neat("/") == "/"
+            assert bloodline.free_folder("$root/home", "$root/shop/", "$root/crm") == "$root/home/shop-to-crm-2"
+            // Integrations elsewhere are remembered once.
+            std.sys.Fs.make_dir_all("$root/old")?
+            std.sys.write_text("$root/old/contract.json", "{}")?
+            assert bloodline.known("$root/home").is_empty()
+            remember("$root/home", "$root/old")
+            remember("$root/home", "$root/old")
+            assert bloodline.known("$root/home") == ["$root/old"]
+        }?
+    }
+}
+
+priv fn says(f: bloodline.Form) -> str { "${bloodline.MARK}${std.json.encode(f)}" }
+
+test "what is only told moves the page on and asks nothing" {
+    let j = Join { stage: .Talk }
+    assert !j.hear([says(bloodline.Form { kind: "step", title: "apps" }), says(bloodline.Form { kind: "found", title: "", options: [bloodline.Pickable { say: "", name: "shop" }] }), says(bloodline.Form { kind: "into", title: "/home/x" })])
+    assert j.step == "apps" && j.found.len() == 1 && j.dir == "/home/x" && j.form is .None && j.said.is_empty()
+    assert goes_out("    13 - const a = 1;") && !goes_out("    13 + const a = 1;") && !goes_out("  a - b")
+    assert time_said(59) == "59 s" && time_said(125) == "2 min 5 s"
+}
+
+priv fn app(name: str, records: Vec<str>, sizes: Vec<u64>) -> bloodline.Pickable { bloodline.Pickable { say: name.clone(), name: name.clone(), near: true, parts: records.clone(), sizes: sizes.clone() } }
+
+test "the city beside the page has the apps that count, and then only the two that are connected" {
+    let s = State { world: World {}, city: City.new(World {}) }
+    s.join = Join { stage: .Talk }
+    s.join.hear([says(bloodline.Form { kind: "found", title: "", options: [app("shop", ["order", "customer"], [9, 4])] })])
+    assert s.redraw() && !s.redraw() && s.scene.world.towns.len() == 1 && s.lit() == .Nothing
+    assert [h.floors.len() for h in s.scene.world.towns[0].houses] == [9, 4]
+
+    s.join.hear([says(bloodline.Form { kind: "apps", title: "", options: [app("shop", ["order", "customer"], [9, 4]), app("depot", ["parcel"], [6]), app("old", [], [])] })])
+    assert s.redraw() && s.scene.world.towns.len() == 3 && s.scene.world.towns[2].houses.len() == 1
+    s.join.ticked = ["shop", "depot"]
+    assert s.redraw() && [t.name.clone() for t in s.scene.world.towns] == ["shop", "depot"]
+    s.join.keep_to("shop depot")
+    s.join.answered()
+    assert !s.redraw()
+
+    let ideas: Vec<bloodline.Pickable> = [bloodline.Pickable { say: "1", name: "", parts: ["shop", "depot", "order", "parcel"], sizes: [9, 6] }, bloodline.Pickable { say: "2", name: "", parts: ["depot", "shop", "stock", "customer"], sizes: [0, 4] }]
+    s.join.hear([says(bloodline.Form { kind: "ideas", title: "", options: ideas })])
+    assert s.redraw() && s.scene.world.lines.len() == 2 && s.lit() == .Line(0)
+    // A record that wasn't found with its app gets a building too.
+    assert s.scene.world.towns[1].houses.len() == 2
+    s.join.aim = 1
+    assert !s.redraw() && s.lit() == .Line(1)
+    s.join.keep_to("2")
+    s.join.answered()
+    assert s.redraw() && s.scene.world.lines.len() == 1 && s.lit() == .Line(0)
+
+    // What the wizard finds out later fills in what wasn't known, and a value that is missing shuts the gate.
+    s.join.hear([says(bloodline.Form { kind: "route", title: "", options: [bloodline.Pickable { say: "", name: "", parts: ["depot-api", "shop", "Stock", "Customer"], sizes: [7, 5] }] }), says(bloodline.Form { kind: "rules", title: "", options: [bloodline.Pickable { say: "1", name: "a", alert: true }] })])
+    assert s.redraw() && gate_count(s.scene.world.lines[0]) == 1 && s.scene.world.towns.len() == 2
+    assert s.scene.world.towns[0].name != "depot-api" && s.join.routes[0].sizes == [7, 5]
+
+    // An integration that is there stands in the real city.
+    s.world = fixture()
+    s.join = Join { stage: .Talk, dir: s.world.lines[0].dir.clone() }
+    assert s.redraw() && s.as_built() && s.lit() == .Line(0) && s.scene.world.towns.is_empty()
+    s.join = shut()
+    assert !s.redraw()
+}
+
+test "two folders stand in the city as soon as they are found, and a small window has no city" {
+    let s = State { world: World {}, city: City.new(World {}), join: Join {} }
+    s.join.write(BOX_FROM, "/apps/shop/")
+    s.join.fine_from = true
+    s.join.write(BOX_TO, "/apps/dep")
+    assert s.redraw() && [t.name.clone() for t in s.scene.world.towns] == ["shop"]
+    s.join.write(BOX_TO, "/apps/depot")
+    s.join.fine_to = true
+    assert s.redraw() && s.scene.world.towns.len() == 2 && s.lit() == .Line(0)
+    assert desk_width(1360.0) == 544.0 && desk_width(700.0) == 700.0
+}
