@@ -1,0 +1,133 @@
+namespace bloodline
+
+fn end_with(headers: Vec<str>, sign: str, auth: str) -> End { End { app: "b", type: "B", method: "POST", url: "https://h.example.com/a/b?c=1", headers: headers.clone(), sign: sign.clone(), auth: auth.clone() } }
+
+fn faults_of(to: End) -> str {
+    let c = deal([rule("a", "a", [])])
+    c.to = End { url: "https://h.example.com/a", ..to.clone() }
+    std.text.join(problems(c), "\n")
+}
+
+test "more headers, with the secrets and the time in their places" {
+    assert more_header("X-Key: {key}", "one\ntwo", 5) == .Some(("X-Key", "one")) && more_header("X-B: a{key2}b{time}", "one\ntwo", 5) == .Some(("X-B", "atwob5"))
+    // A secret is never read as a place.
+    assert more_header("X: {key}{key2}", "{key2}\n{time}", 5) == .Some(("X", "{key2}{time}"))
+    for bad in ["", "X", "X:", ": 1", "A B: 1", "Host: x", "content-type: x", "Idempotency-Key: x", "X: {user}", "X: a\nY: b"] { assert more_header(bad, "k", 0) is .None }
+    assert faults_of(end_with(["organization-id: 12", "X-Key: {key}"], "", "")).is_empty()
+    assert faults_of(end_with(["authorization: x"], "", "Authorization: Bearer {key}")).contains("twice") && faults_of(end_with(["Host: x"], "", "")).contains("isn't a header")
+}
+
+test "a request is signed over a closed list of things" {
+    let p = sign_plan("X-Signature: t={time},v1={hex time.body}") ?? SignPlan { header: "", before: "", after: "", base64: false, parts: [] }
+    let part = SignedPart { now: 12, method: "POST", url: "https://h.example.com/a/b?c=1", id: "k", body: "{}" }
+    let sum = hex(std.crypto.hmac_sha256(std.bytes.of_str("s"), std.bytes.of_str("12.{}")))
+    assert p.header_for("s", part) == ("X-Signature", "t=12,v1=$sum")
+    let all = sign_plan("Sig: {base64 method\npath\ntime\nid+body}") ?? p
+    let whole = std.enc.base64_str(std.crypto.hmac_sha256(std.bytes.of_str("s"), std.bytes.of_str("POST\n/a/b?c=1\n12\nk{}")), .Standard)
+    assert all.header_for("s", part) == ("Sig", whole)
+    // RFC 4231, test case 2.
+    assert (sign_plan("S: {hex body}") ?? p).header_for("Jefe", SignedPart { body: "what do ya want for nothing?", ..part }) == ("S", "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    for bad in ["", "S: x", "S: {hex }", "S: {hex body.}", "S: {hex key}", "S: {hex body}{hex body}", "S: {hex body}{base64 body}", "S: {hex body env}", "S: {key}{hex body}", "{hex body}", "Host: {hex body}"] { assert sign_plan(bad) is .None }
+    assert faults_of(end_with([], "S: {hex shell}", "")).contains("to.sign must be")
+}
+
+test "two secrets stand on two lines, and one that's missing is asked for" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        let both = end_with([], "S: {hex body}", "X-Key: {key}")
+        let one = end_with([], "S: {hex body}", "")
+        std.sys.write_text("/l/key", " a \r\nb\n")?
+        assert both.secret_in("/l") == "a\nb" && both.lacks_key("/l").is_empty() && !one.lacks_key("/l").is_empty()
+        std.sys.write_text("/l/key", "a\n")?
+        assert both.lacks_key("/l").contains("two secrets") && one.lacks_key("/l").is_empty() && one.secret_in("/l") == "a"
+        assert end_with(["X: 1"], "", "").lacks_key("/gone").is_empty()
+    }
+}
+
+test "a record as a form" {
+    let v = std.json.Value.parse(r#"{"a":"x y&","n":1.50,"no":null,"tags":["p","q"],"card":{"number":"4 2","ok":true},"lines":[{"sku":"S"}]}"#)?
+    assert form_text(v, true) == "a=x%20y%26&n=1.50&tags%5B0%5D=p&tags%5B1%5D=q&card%5Bnumber%5D=4%202&card%5Bok%5D=true&lines%5B0%5D%5Bsku%5D=S"
+    assert form_text(v, false) == "a=x%20y%26&n=1.50&tags=p&tags=q&card=%7B%22number%22%3A%224%202%22%2C%22ok%22%3Atrue%7D&lines=%7B%22sku%22%3A%22S%22%7D"
+    assert faults_of(End { body: "xml", ..end_with([], "", "") }).contains("to.body") && faults_of(End { body: "application/vnd.api+json", ..end_with([], "", "") }).is_empty()
+}
+
+fn asks_for(value: str, now: i64) -> i64 {
+    let r = http.ClientRequest.get("http://h").with_header("Retry-After", value) catch { e => return if "$e".is_empty() { -1 } else { -2 } }
+    rest_in(r.headers.entries(), now)
+}
+
+test "how long to rest, in seconds or as a date" {
+    assert asks_for("120", 0) == 120000 && asks_for("0", 0) == 0 && asks_for("soon", 0) == 0 && asks_for("99999999999999999999", 0) == LONGEST_REST_MS
+    assert asks_for("Fri, 31 Dec 1999 23:59:59 GMT", 946684740000) == 59000 && asks_for("Fri, 31 Dec 1999 23:59:59 GMT", 946684800000) == 0
+}
+
+test "too many requests make everybody wait, and cost no try" {
+    let r = Rest { }
+    let many = Reached { status: 429, why: "", rest_ms: 20000 }
+    assert r.after(many, after(429, 1), 1000) == (Next.Again { wait_ms: 20000 }, false)
+    assert r.holds(1000) && r.holds(20999) && !r.holds(21000) && !r.holds(999)
+    // A shorter one that was on its way doesn't cut it short.
+    let _ = r.after(Reached { rest_ms: 1000, ..many.clone() }, after(429, 1), 2000)
+    assert r.holds(20999)
+    // Without a time, longer each time; and no event by itself waits longer than the queue knows.
+    let bare = Rest { }
+    let waits = [bare.after(Reached { status: 429, why: "" }, .Failed, 0).0 for _ in 0..12]
+    assert waits[0] == .Again { wait_ms: 1000 } && waits[3] == .Again { wait_ms: 8000 } && waits[11] == .Again { wait_ms: LONGEST_WAIT_MS }
+    let long = Rest { }
+    assert long.after(Reached { rest_ms: 7200000, ..many.clone() }, .Failed, 0).0 == .Again { wait_ms: LONGEST_WAIT_MS }
+    assert r.after(Reached { status: 200, why: "" }, .Sent, 30000) == (Next.Sent, true) && r.slow == 0
+}
+
+test "a server that is down for a while spends tries, and a refusal stays one" {
+    let r = Rest { }
+    assert r.after(Reached { status: 503, why: "", rest_ms: 30000 }, .Again { wait_ms: 1000 }, 0) == (Next.Again { wait_ms: 30000 }, true) && r.slow == 0
+    assert r.after(Reached { status: 422, why: "", rest_ms: 30000 }, .Failed, 0) == (Next.Failed, true)
+    assert Reached { status: 429, why: "slow\nraw", rest_ms: 61000 }.rested() == "slow. It asks to be left alone for 61 seconds\nraw" && Reached { status: 429, why: "slow" }.rested() == "slow" && Reached { status: 422, why: "no", rest_ms: 9000 }.rested() == "no"
+    // GitHub says too many with 403, and a time.
+    assert r.after(Reached { status: 403, why: "", rest_ms: 1000 }, .Failed, 0) == (Next.Again { wait_ms: 1000 }, false) && r.after(Reached { status: 403, why: "" }, .Failed, 0).0 == .Failed
+}
+
+test "a service that says no with 200 has said no" {
+    let slack = answered_service(200, std.bytes.of_str(r#"{"ok":false,"error":"channel_not_found"}"#))
+    assert slack.counts == 422 && slack.why.starts_with("the destination refused it: channel_not_found\n") && !slack.who
+    assert answered_service(200, std.bytes.of_str(r#"{"ok":false,"error":"token_expired"}"#)).who
+    for yes in [r#"{"ok":true}"#, r#"{"id":1}"#, "", "[]", "done"] { assert answered_service(200, std.bytes.of_str(yes)).counts == 0 }
+    assert answered_service(400, std.bytes.of_str(r#"{"ok":false}"#)).counts == 0
+}
+
+test "a lookup asks as the destination is asked, and only there" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/key", "s3cret\nother\n")?
+        let c = deal([rule("a", "a", [])])
+        c.to = End { method: "PUT", ..end_with(["X-Client: {key2}", "Api-Version: 2"], "X-Sign: {hex method}", "X-Key: {key}") }
+        http.ClientStubCtrl.on_get("/customers", 200, r#"{"id":7}"#)
+        let door = std.sync.Mutex.new(Pass { })
+        for host in ["https://h.example.com", "https://elsewhere.example.com"] {
+            let found: std.json.Value = .Null
+            let got = ask_signed(door, c, "/l", Lookup { name: "x", url: "$host/customers" }, "$host/customers", mut found)
+            assert got.why == "" && found.encode() == r#"{"id":7}"#
+        }
+        let asked = http.ClientStubCtrl.requests()
+        assert asked[0].headers.get("X-Key") == .Some("s3cret") && asked[0].headers.get("X-Client") == .Some("other") && asked[0].headers.get("Api-Version") == .Some("2")
+        // A lookup is a GET, whatever the record goes with.
+        assert asked[0].headers.get("X-Sign") == .Some(hex(std.crypto.hmac_sha256(std.bytes.of_str("other"), std.bytes.of_str("GET"))))
+        for h in ["X-Key", "X-Client", "Api-Version", "X-Sign"] { assert asked[1].headers.get(h) is .None }
+        let _ = std.sync.Mutex.into_inner(move door)
+    }
+}
+
+test "too many lookups let everybody wait, and spend no try" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Clock.sleep(std.time.seconds(5000))
+        let c = deal([rule("a", "@x.id", [])])
+        c.lookup = [Lookup { name: "x", url: "https://h.example.com/customers" }]
+        http.ClientStubCtrl.on_get("/customers", 429, "slow down")
+        let desk = std.sync.Mutex.new(Desk { force: InForce { contract: c.clone() } })
+        let door = std.sync.Mutex.new(Pass { })
+        let a = attempt(Errand { contract: c, key: "1", record: "1", body: r#"{"a":1}"#, used: "", tries: MAX_TRIES - 1, again: false }, [], mut Looks { }, "/l/events.db", desk, door)
+        assert a.next is .Again { .. } && a.tries == MAX_TRIES - 1
+        assert std.sync.Mutex.into_inner(move desk).rest.holds(now_ms())
+        let _ = std.sync.Mutex.into_inner(move door)
+    }
+}

@@ -35,6 +35,7 @@ fn start_problems(c: Contract) -> Vec<str> {
     if !s.since.is_empty() && start_since(s.since) is .None { out.push("start.since must be a parameter and the value that goes in it, such as updated_since=updatedAt") }
     let own = c.start_side()
     if !own.to.auth.is_empty() && header_of(own.to.auth, "x") is .None { out.push("from.auth must be a header with the place of the key, such as \"Authorization: Bearer {key}\"") }
+    for w in service_problems(own) { out.push(w.replace("to.", "from.")) }
     for w in login_problems(own) { out.push(w.replace("to.auth", "from.auth").replace("to.login", "from.login")) }
     out
 }

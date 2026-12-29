@@ -215,7 +215,7 @@ fn start_apps() needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "without a place to send from, one question has Bloodline read the list that the code has" {
-    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         start_apps()?
         typed(["", "", "", "", "", "", "", "", "", "n"])
         let _ = guided(("/shop", "/depot"), "/link", Options { })?
@@ -236,7 +236,7 @@ test "without a place to send from, one question has Bloodline read the list tha
 }
 
 test "messages are asked for by how they're signed" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         start_apps()?
         typed(["", "", "", "", "webhook", "md5", "stripe", "", "type = sale.paid, sale.changed", "", "n"])
         let _ = guided(("/shop", "/depot"), "/link", Options { })?
@@ -272,7 +272,7 @@ test "the list is found in NestJS, Django REST and Express" {
 }
 
 test "whoever turns the lines down is asked whether Bloodline should read the list" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         start_apps()?
         let placed = "$START_SHOP\n\ndef create_sale(db, code: str) -> Sale:\n    sale = Sale(code=code)\n    db.add(sale)\n    db.commit()\n    db.refresh(sale)\n    return sale\n"
         std.sys.write_text("/shop/main.py", placed)?
@@ -290,7 +290,7 @@ test "whoever turns the lines down is asked whether Bloodline should read the li
 }
 
 test "a no to the lines and then Enter leaves the sender where it was" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         start_apps()?
         std.sys.write_text("/shop/main.py", "$START_SHOP\n\ndef create_sale(db, code: str) -> Sale:\n    sale = Sale(code=code)\n    db.add(sale)\n    db.commit()\n    db.refresh(sale)\n    return sale\n")?
         typed(["", "", "", "", "n", ""])

@@ -8,8 +8,8 @@ const REFUSED_MS: i64 = 300000
 const YOUNG_MS: i64 = 60000
 
 /// What the tasks that deliver share about being let in. `of` tells which sign-in and which password it comes from, `until` when a new
-/// token is needed, or 0 when only the destination knows. `no` is why there's none, and holds until `hold`.
-struct Pass { token: str = "", got: i64 = 0, until: i64 = 0, worked: bool = false, of: str = "", hold: i64 = 0, no: Reached = Reached { status: 0, why: "" } }
+/// token is needed, or 0 when only the destination knows. `no` is why there's none, and holds until `hold`. `kept` is what OAuth 2 gave: see `oauth.blood`.
+struct Pass { token: str = "", got: i64 = 0, until: i64 = 0, worked: bool = false, of: str = "", hold: i64 = 0, no: Reached = Reached { status: 0, why: "" }, kept: OauthKept = OauthKept { } }
 
 /// A token, or why there's none.
 struct Leave { token: str, no: Reached }
@@ -29,14 +29,16 @@ fn login_in(dir: str, l: Login) -> (str, str) needs { std.sys.Fs } {
 /// What a person still has to write in the file `key`, or nothing.
 fn lacks(dir: str, c: Contract) -> str needs { std.sys.Fs } {
     if c.to.login is .Some(l) {
+        if !l.kind.is_empty() { return oauth_lacks(dir, c, l) }
         if !login_in(dir, l).1.is_empty() { return "" }
         return if l.send.contains("{user}") { "${c.to.app} wants a name and a password: write them in $dir/key, on a line each" } else { "${c.to.app} wants a password: write it in $dir/key" }
     }
-    if !c.to.auth.is_empty() && key_in(dir).is_empty() { "${c.to.app} wants a key: write it in $dir/key" } else { "" }
+    c.to.lacks_key(dir)
 }
 
 fn login_problems(c: Contract) -> Vec<str> {
     let .Some(l) = c.to.login else { return [] }
+    if !l.kind.is_empty() { return oauth_problems(c, l) }
     let out: Vec<str> = []
     if !is_url(l.url) || !holes(l.url).is_empty() { out.push("to.login.url must be the full address where one signs in, not \"${l.url}\"") }
     if c.to.auth.is_empty() { out.push("to.auth must say in which header the token goes, such as \"Authorization: Bearer {key}\"") }
@@ -67,6 +69,7 @@ fn hushed(why: str, l: Login, password: str) -> str {
 /// The token to send with, fetched first if there's none that can still be good.
 fn Pass.enter(mut p: Pass, c: Contract, dir: str) -> Leave needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let .Some(l) = c.to.login else { return Leave { token: "", no: Reached { status: 0, why: "to.login is missing" } } }
+    if !l.kind.is_empty() { return p.enter_oauth(c, l, dir) }
     let (user, password) = login_in(dir, l)
     if password.is_empty() { return Leave { token: "", no: Reached { status: 0, why: lacks(dir, c) } } }
     let of = digest("${std.json.encode(l)}\n$user\n$password")
@@ -108,7 +111,8 @@ fn send_as(door: std.sync.Mutex<Pass>, c: Contract, dir: str, url: str, key: str
     let first = door.with { mut p => p.enter(c, dir) }
     if first.token.is_empty() { return first.no }
     let got = send(c.to, url, key, first.token, body, more)
-    if got.who {
+    // With OAuth 2 a 403 is about what the token may do, and another one may do no more.
+    if got.who && !(got.status == 403 && c.to.login is .Some(l) && !l.kind.is_empty()) {
         let next = door.with { mut p => p.renew(c, dir, first.token) }
         if next.token.is_empty() { return next.no }
         if next.token == first.token { return got }

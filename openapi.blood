@@ -1,0 +1,574 @@
+/// Reads the description that a service gives of itself, OpenAPI 3 or Swagger 2, into the same `App` that reading code gives. So whatever
+/// works on two apps works on a service too, without a catalogue of connectors. What isn't about types is in `App.service`.
+namespace bloodline
+
+/// Something that a request must bring beside its body: a header, or a part of the address after `?`. `usual` is what the description sends when nobody says.
+@derive(Eq)
+pub struct ServiceNeed { place: str, name: str, usual: str = "", like: str = "", doc: str = "" }
+
+/// One way to get a token: `client_credentials`, `authorization_code` or `password`, as OAuth 2 calls them. `start` is where a person says yes.
+@derive(Eq)
+pub struct ServiceFlow { kind: str, start: str = "", token: str = "", scopes: Vec<str> = [] }
+
+/// A way of being let in. `kind` is `key`, `basic`, `bearer`, `oauth`, `openid` or `other`; a key goes in `place` (`header`, `query` or `cookie`) under `header`.
+@derive(Eq)
+pub struct ServiceKey { name: str, kind: str, place: str = "", header: str = "", flows: Vec<ServiceFlow> = [], find: str = "", doc: str = "" }
+
+/// What one of `ServiceCall.keys` asks for: the name of a `ServiceKey`, and the rights it must give.
+@derive(Eq)
+pub struct ServiceDoor { key: str, scopes: Vec<str> = [] }
+
+/// One request that the service answers. `takes` and `gives` are names of types, `body` how what it takes is written: see `End.body`.
+/// `keys` are the ways in, each all that has to be shown together. `repeats` when it knows a repeated request by its `Idempotency-Key`.
+/// `base` is where it answers, when that isn't where the others do. One that gives many records says of which type in `lists`, and in `items` where they
+/// are in the answer; `asks` are the names of what may stand after `?`.
+@derive(Eq)
+pub struct ServiceCall { verb: str, path: str, line: u64, name: str, takes: str = "", gives: str = "", body: str = "", needs: Vec<ServiceNeed> = [], keys: Vec<Vec<ServiceDoor>> = [], repeats: bool = false, old: bool = false, base: str = "", lists: str = "", items: str = "", asks: Vec<str> = [] }
+
+/// `base` is where it answers, or nothing when it doesn't say. `notes` are what a person should know of what couldn't be read.
+pub struct Service { title: str = "", about: str = "", version: str = "", base: str = "", calls: Vec<ServiceCall> = [], keys: Vec<ServiceKey> = [], notes: Vec<str> = [] }
+
+/// A longer description is somebody's mistake.
+const MAX_DESCRIPTION: u64 = 100000000
+
+/// What making types may cost, in bytes. The largest real descriptions take a small part of it; one made to never end stops here.
+const OAS_FUEL: u64 = 500000000
+
+/// What the types are made from. `place` tells which declaration a part of the description became, `refs` where a `$ref` leads, `far` the
+/// other files that it leads to, `taken` the names that types have, and `left` what may still be spent.
+struct OasMake { app: App, file: str, old: bool, place: Map<u64, u64>, refs: Map<str, u64>, far: Set<str>, taken: Set<str>, dotted: u64 = 0, left: u64 = OAS_FUEL }
+
+/// The app that the description `src` stands for. `file` is what its places are called, and `from` its address or path, which a relative address in it goes by.
+fn oas_app(src: str, file: str, from: str) -> App fails { OasBad } {
+    let p = oas_tree(src)?
+    let version = p.said(p.root, "openapi")
+    let old = version.is_empty()
+    if old { version = p.said(p.root, "swagger") }
+    if !(old && version.starts_with("2") || !old && version.starts_with("3")) {
+        fail OasBad { line: 0, why: if version.is_empty() { "it says neither openapi nor swagger at its top, so it isn't the description of a service" } else { "it's written for ${if old { "Swagger" } else { "OpenAPI" }} ${clean(version, 20)}, and I read OpenAPI 3 and Swagger 2" } }
+    }
+    let m = OasMake { app: App.new(), file: file.clone(), old, place: Map.new(), refs: Map.new(), far: Set.new(), taken: Set.new() }
+    m.app.files.push(file.clone())
+    let s = Service { title: clean(p.said(p.at(p.root, "info"), "title"), 100), about: clean(p.said(p.at(p.root, "info"), "description"), 200), version: clean(p.said(p.at(p.root, "info"), "version"), 60), base: oas_base(p, p.root, from, old), keys: oas_keys(p, mut m, from) }
+    // All of them are known before any is read, since they lead to each other.
+    let all = p.at(if old { p.root } else { p.at(p.root, "components") }, if old { "definitions" } else { "schemas" })
+    let named: Vec<(u64, u64)> = []
+    for k in p.kids(all) {
+        let name = m.fresh(oas_name(p.nodes[k].key))
+        named.push((k, m.app.decls.len()))
+        m.place.insert(p.real(k), m.app.decls.len())
+        m.refs.insert("${if old { "#/definitions/" } else { "#/components/schemas/" }}${p.nodes[k].key}", p.real(k))
+        m.app.add(Decl { name, file: file.clone(), line: p.nodes[k].line })
+    }
+    for x in named { oas_fill(p, mut m, x.0, x.1, 0) }
+    for path in p.kids(p.at(p.root, "paths")) { oas_calls(p, mut m, path, from, mut s) }
+    if m.far.len() > 0 { s.notes.push("Parts of it are in other files, such as ${clean(m.far.items_view()[0], 100)}, which I don't read: what they describe is missing here. Put them into one file first, for instance with `npx @redocly/cli bundle`") }
+    if m.dotted > 0 { s.notes.push("${m.dotted} value${if m.dotted == 1 { " has a name" } else { "s have names" }} with a point or a bracket in ${if m.dotted == 1 { "it" } else { "them" }}, which a rule can't name, so ${if m.dotted == 1 { "it is" } else { "they are" }} left out") }
+    m.app.service = .Some(s)
+    move m.app
+}
+
+/// A name as one word that can stand in a contract and at a terminal.
+fn oas_name(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b is '_' | '-' | '.' { out.push(s[i..i + 1]) } else if !out.is_empty() && !out.ends_with("_") { out.push("_") }
+    }
+    while out.ends_with("_") || out.ends_with(".") { out = out[0..out.len() - 1].clone() }
+    while out.starts_with(".") || out.starts_with("-") { out = out[1..out.len()].clone() }
+    if out.is_empty() { "Unnamed" } else { out }
+}
+
+fn OasMake.fresh(mut m: OasMake, name: str) -> str {
+    let out = name.clone()
+    let n: u64 = 2
+    while !m.taken.insert(out.clone()) {
+        out = "${name}_$n"
+        n += 1
+    }
+    out
+}
+
+/// What `#/components/schemas/Order` stands for, or 0 when it isn't in this file.
+fn OasMake.point(mut m: OasMake, p: OasPaper, to: str) -> u64 {
+    if m.refs.lookup(to) is .Some(k) { return k }
+    let at: u64 = 0
+    if to.starts_with("#/") {
+        at = p.root
+        for part in to[2..to.len()].clone().split("/") {
+            let name = oas_unescaped(part)
+            if p.nodes[p.real(at)].kind == .List {
+                let all = p.kids(at)
+                let n = std.num.parse_u64(name) ?? all.len()
+                at = if n < all.len() { p.real(all[n]) } else { 0 }
+            } else { at = p.at(at, name) }
+            if at == 0 { break }
+        }
+    } else if to != "#" { m.far.insert(to.split("#")[0].clone()) }
+    m.refs.insert(to.clone(), at)
+    at
+}
+
+/// `~1` is a slash and `~0` a `~` in a pointer, which may be escaped as in an address on top of that.
+fn oas_unescaped(s: str) -> str { oas_percent(s).replace("~1", "/").replace("~0", "~") }
+
+/// `%7B` and the like as what they stand for.
+fn oas_percent(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() && std.text.is_ascii_hexdigit(s.byte(i + 1)) && std.text.is_ascii_hexdigit(s.byte(i + 2)) {
+            for b in std.text.from_hex(s[i + 1..i + 3]) ?? [] { bytes.push(b) }
+            i += 3
+        } else {
+            bytes.push(s.byte(i))
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// The thing itself, where only a `$ref` to it stands.
+fn OasMake.whole(mut m: OasMake, p: OasPaper, i: u64) -> u64 {
+    let at = p.real(i)
+    for _ in 0..20 {
+        let to = p.said(at, "$$ref")
+        if to.is_empty() { return at }
+        at = m.point(p, to)
+    }
+    0
+}
+
+// Types. They become the words that `shape.blood` follows: `#7:9999` is declaration 7.
+
+const OAS_LOOSE: u64 = 9999
+
+/// The type that the schema `i` stands for.
+fn oas_ty(p: OasPaper, mut m: OasMake, i: u64, deep: u64) -> str {
+    let n = p.real(i)
+    if deep > OAS_DEEPEST || p.nodes[n].kind != .Map || m.left == 0 { return "unknown" }
+    let to = p.said(n, "$$ref")
+    if !to.is_empty() {
+        let at = m.point(p, to)
+        return if at == 0 { "unknown" } else { oas_held(p, mut m, at, deep) }
+    }
+    let ty = oas_own_ty(p, mut m, n, deep)
+    m.left -= std.num.min(m.left, ty.len() + 100)
+    if (p.is_true(n, "nullable") || p.is_true(n, "x-nullable")) && !may_be_null(ty) { "${whole(ty)} | null" } else { ty }
+}
+
+/// The declaration made from the schema `n`, by its number.
+fn oas_held(p: OasPaper, mut m: OasMake, n: u64, deep: u64) -> str {
+    if m.place.lookup(n) is .Some(k) { return "#$k:$OAS_LOOSE" }
+    let k = m.app.decls.len()
+    m.place.insert(n, k)
+    // Without a name nobody is offered it by itself.
+    m.app.decls.push(Decl { name: "", file: m.file.clone(), line: p.nodes[n].line })
+    oas_fill(p, mut m, n, k, deep + 1)
+    "#$k:$OAS_LOOSE"
+}
+
+fn oas_own_ty(p: OasPaper, mut m: OasMake, n: u64, deep: u64) -> str {
+    let choices = oas_choices(p, n)
+    if !choices.is_empty() {
+        let out = if choices.len() > MOST_CHOICES { "'choice" } else { std.text.join([quoted(c) for c in choices], " | ") }
+        return if oas_has_null(p, n) { "$out | null" } else { out }
+    }
+    let props = !p.kids(p.at(n, "properties")).is_empty()
+    let parts = p.kids(p.at(n, "allOf"))
+    let ways = oas_ways(p, n)
+    // `allOf` with one thing in it is how OpenAPI 3.0 says something more about a `$ref`.
+    if !props && ways.is_empty() && parts.len() == 1 && !p.holds(n, "required") { return oas_ty(p, mut m, parts[0], deep + 1) }
+    if props || !parts.is_empty() { return oas_held(p, mut m, n, deep) }
+    if !ways.is_empty() { return oas_either(p, mut m, ways, deep) }
+    let kinds = oas_kinds(p, n)
+    let out: Vec<str> = []
+    for k in kinds {
+        let one = match k {
+            "string" => if p.said(n, "format") is "date-time" | "date" | "datetime" { "Date" } else if p.said(n, "format") == "binary" { "unknown" } else { "string" }
+            "integer" | "number" => "number"
+            "boolean" => "boolean"
+            "null" => "null"
+            "array" => if p.holds(n, "items") { "${whole(oas_ty(p, mut m, p.at(n, "items"), deep + 1))} [ ]" } else { "unknown [ ]" }
+            "object" => "object"
+            _ => "unknown"
+        }
+        if !out.contains(one) { out.push(one) }
+    }
+    if out.is_empty() { "unknown" } else { std.text.join(out, " | ") }
+}
+
+/// What `type` says, which may be a list since OpenAPI 3.1, or what the rest gives away.
+fn oas_kinds(p: OasPaper, n: u64) -> Vec<str> {
+    let said = p.said(n, "type")
+    if !said.is_empty() { return [said] }
+    let all = p.words(n, "type")
+    if !all.is_empty() { return all }
+    if p.holds(n, "items") { return ["array"] }
+    if p.holds(n, "additionalProperties") { return ["object"] }
+    if p.holds(n, "enum") {
+        let first = p.kids(p.at(n, "enum"))
+        return if first.is_empty() || p.nodes[p.real(first[0])].text is "true" | "false" { ["boolean"] } else { ["number"] }
+    }
+    []
+}
+
+/// The schemas of which a value fits one, or some.
+fn oas_ways(p: OasPaper, n: u64) -> Vec<u64> {
+    let out = p.kids(p.at(n, "oneOf"))
+    for k in p.kids(p.at(n, "anyOf")) { out.push(k) }
+    out
+}
+
+fn oas_either(p: OasPaper, mut m: OasMake, ways: Vec<u64>, deep: u64) -> str {
+    let out: Vec<str> = []
+    for w in ways {
+        // Stripe's way to say that a value may be emptied: no choice that anybody would take.
+        let ty = if p.words(p.real(w), "enum") == [""] { "null" } else { whole(oas_ty(p, mut m, w, deep + 1)) }
+        if !out.contains(ty) { out.push(ty) }
+    }
+    std.text.join(out, " | ")
+}
+
+fn oas_has_null(p: OasPaper, n: u64) -> bool { p.kids(p.at(n, "enum")).any({ k => p.nodes[p.real(k)].kind == .Null }) || p.words(n, "type").contains("null") }
+
+/// The texts that a value may be. Numbers to choose from are numbers.
+fn oas_choices(p: OasPaper, n: u64) -> Vec<str> {
+    let kinds = p.words(n, "type")
+    let said = p.said(n, "type")
+    if !said.is_empty() && said != "string" || !kinds.is_empty() && !kinds.contains("string") { return [] }
+    let told = !said.is_empty() || !kinds.is_empty()
+    let out: Vec<str> = []
+    let all = p.kids(p.at(n, "enum"))
+    if p.holds(n, "const") { all.push(p.at(n, "const")) }
+    for k in all {
+        let v = p.real(k)
+        if p.nodes[v].kind == .Null { continue }
+        // In YAML a choice has no quotes, and `404` is one only where the type says so.
+        if !(p.nodes[v].kind == .Text || p.nodes[v].kind == .Bare && (told || !oas_is_value(p.nodes[v].text))) { return [] }
+        if !p.nodes[v].text.is_empty() && !out.contains(p.nodes[v].text) { out.push(p.nodes[v].text.clone()) }
+    }
+    out
+}
+
+/// Whether a text without quotes is a number, true or false.
+fn oas_is_value(s: str) -> bool { s is "true" | "false" || Decimal.parse(s) is .Some(_) }
+
+fn oas_doc(p: OasPaper, n: u64) -> str {
+    let said = p.said(n, "description")
+    plain(if said.trim().is_empty() { p.said(n, "title") } else { said })
+}
+
+/// Fills declaration `k` with what the schema `i` says.
+fn oas_fill(p: OasPaper, mut m: OasMake, i: u64, k: u64, deep: u64) {
+    let n = p.real(i)
+    let d = Decl { doc: oas_doc(p, n), ..m.app.decls[k].clone() }
+    let choices = oas_choices(p, n)
+    let props = p.kids(p.at(n, "properties"))
+    let parts = p.kids(p.at(n, "allOf"))
+    if !p.said(n, "$$ref").is_empty() || props.is_empty() && parts.is_empty() && choices.is_empty() {
+        d.alias = oas_ty(p, mut m, n, deep + 1)
+    } else if !choices.is_empty() {
+        d.choice = true
+        d.choices = choices
+    } else {
+        let must = Set.new<str>()
+        for r in p.words(n, "required") { must.insert(r.clone()) }
+        let own = Set.new<str>()
+        for f in props {
+            let name = p.nodes[f].key
+            own.insert(name.clone())
+            if name.is_empty() || !is_sound(name) || name.contains(".") {
+                m.dotted += 1
+                continue
+            }
+            let v = p.real(f)
+            d.fields.push(Field { name: name.clone(), ty: oas_ty(p, mut m, f, deep + 1), file: m.file.clone(), line: p.nodes[f].line, doc: oas_doc(p, v), optional: !must.contains(name), example: oas_example(p, v), shown: p.is_true(v, "readOnly") })
+        }
+        // `required` may stand beside the part that has the value, or in a part of its own.
+        let needs: Vec<str> = [r.clone() for r in p.words(n, "required") if !own.contains(r)]
+        let from: Vec<str> = []
+        let there = [m.whole(p, x) for x in parts]
+        for at in 0..parts.len() {
+            from.push(whole(oas_ty(p, mut m, parts[at], deep + 1)))
+            let has = p.at(there[at], "properties")
+            for r in p.words(there[at], "required") {
+                for f in mut d.fields { if f.name == r { f.optional = false } }
+                // What one part requires, another may have, or say again without a word about that.
+                if !own.contains(r) && (!p.holds(has, r) || there.count({ o => p.holds(p.at(o, "properties"), r) }) > 1) && !needs.contains(r) { needs.push(r.clone()) }
+            }
+        }
+        let ways = oas_ways(p, n)
+        if !ways.is_empty() { from.push("( ${oas_either(p, mut m, ways, deep + 1)} )") }
+        let both = std.text.join(from, " & ")
+        if !needs.is_empty() && !from.is_empty() { both = "Required < ( $both ) , ${std.text.join([quoted(r) for r in needs], " | ")} >" }
+        let gone = p.is_true(n, "nullable") || p.is_true(n, "x-nullable") || p.words(n, "type").contains("null")
+        d.alias = if !gone { both } else if both.is_empty() { "unknown | null" } else { "( $both ) | null" }
+    }
+    m.app.decls[k] = move d
+}
+
+/// A text that the description gives as an example. A day shows how a day is written, which is not how a moment is.
+fn oas_example(p: OasPaper, n: u64) -> str {
+    let said = p.said(n, "example")
+    if said.is_empty() { said = (p.words(n, "examples").get(0)) ?? "" }
+    if p.said(n, "format") == "date" { return if is_iso_day(said) { said } else { ISO_DAY.clone() } }
+    if said.len() > 100 { "" } else { plain(said) }
+}
+
+/// The day that stands for how days are written when nothing better is known.
+const ISO_DAY: str = "2026-12-31"
+
+fn is_iso_day(s: str) -> bool { s.len() == 10 && (try std.time.parse_date(s)) is .Ok(_) }
+
+// Where it answers, and what lets one in.
+
+/// The address that the service says it answers at, without a `/` at its end; nothing when it doesn't say.
+fn oas_base(p: OasPaper, at: u64, from: str, old: bool) -> str {
+    let out = ""
+    if old {
+        let host = p.said(p.root, "host")
+        let ways = p.words(p.root, "schemes")
+        let way = if ways.is_empty() || ways.contains("https") { "https" } else { "http" }
+        out = "${if host.is_empty() { origin_of(from) } else { "$way://$host" }}${p.said(p.root, "basePath")}"
+    } else {
+        let all = p.kids(p.at(at, "servers"))
+        if all.is_empty() { return if at == p.root { origin_of(from) } else { "" } }
+        out = p.said(all[0], "url")
+        for v in p.kids(p.at(all[0], "variables")) { out = out.replace("{${p.nodes[v].key}}", p.said(v, "default")) }
+        if !out.contains("://") {
+            // Next to the description, or from the root of where that is.
+            let near = if origin_of(from).is_empty() { "" } else { from.split("?")[0].clone() }
+            let folder = if (try std.text.rfind(near, "/")) is .Ok(i) { near[0..i].clone() } else { near }
+            out = if out.starts_with("/") || out.is_empty() { "${origin_of(from)}$out" } else { "$folder/$out" }
+        }
+    }
+    // Only the path is told, as for something that anybody can run for themselves: then perhaps it's here.
+    if out.len() > 1 && out.starts_with("/") { out = "$DEFAULT_BASE$out" }
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    if is_base(out) { out } else { "" }
+}
+
+/// `https://api.example.com` for an address there, or nothing for a path.
+fn origin_of(url: str) -> str { if is_remote(url) { std.text.join(url.split("/").slice(0, 3), "/") } else { "" } }
+
+fn oas_keys(p: OasPaper, mut m: OasMake, from: str) -> Vec<ServiceKey> {
+    let out: Vec<ServiceKey> = []
+    let old = m.old
+    for x in p.kids(if old { p.at(p.root, "securityDefinitions") } else { p.at(p.at(p.root, "components"), "securitySchemes") }) {
+        let k = m.whole(p, x)
+        let key = ServiceKey { name: p.nodes[x].key.clone(), kind: "other", doc: clean(p.said(k, "description"), 300) }
+        match p.said(k, "type") {
+            "apiKey" => {
+                key.kind = "key"
+                key.place = p.said(k, "in")
+                key.header = p.said(k, "name")
+            }
+            "basic" => { key.kind = "basic" }
+            "http" => { key.kind = if p.said(k, "scheme").lower() is "basic" | "bearer" { p.said(k, "scheme").lower() } else { "other" } }
+            "openIdConnect" => {
+                key.kind = "openid"
+                key.find = p.said(k, "openIdConnectUrl")
+            }
+            "oauth2" => {
+                key.kind = "oauth"
+                if old { key.flows.push(oas_flow(p, k, p.said(k, "flow"), from)) } else { for f in p.kids(p.at(k, "flows")) { key.flows.push(oas_flow(p, f, p.nodes[f].key, from)) } }
+                key.flows.retain { f => !f.kind.is_empty() }
+            }
+            _ => ()
+        }
+        out.push(key)
+    }
+    out
+}
+
+/// One of the ways that OAuth 2 has. `implicit` gives a token that lasts for a while and can't be renewed, so it's none.
+fn oas_flow(p: OasPaper, k: u64, name: str, from: str) -> ServiceFlow {
+    let kind = match name {
+        "clientCredentials" | "application" => "client_credentials"
+        "authorizationCode" | "accessCode" => "authorization_code"
+        "password" => "password"
+        _ => ""
+    }
+
+    ServiceFlow { kind, start: oas_full(p.said(k, "authorizationUrl"), from), token: oas_full(p.said(k, "tokenUrl"), from), scopes: [p.nodes[s].key.clone() for s in p.kids(p.at(k, "scopes"))] }
+}
+
+fn oas_doors(p: OasPaper, at: u64) -> Vec<Vec<ServiceDoor>> {
+    let out: Vec<Vec<ServiceDoor>> = []
+    for way in p.kids(at) { out.push([ServiceDoor { key: p.nodes[k].key.clone(), scopes: [p.nodes[p.real(s)].text.clone() for s in p.kids(k)] } for k in p.kids(way)]) }
+    out
+}
+
+// Requests.
+
+fn oas_calls(p: OasPaper, mut m: OasMake, path: u64, from: str, mut s: Service) {
+    let item = m.whole(p, path)
+    let shared = p.kids(p.at(item, "parameters"))
+    for named in p.kids(item) {
+        let verb = p.nodes[named].key
+        let op = if verb is "get" | "post" | "put" | "patch" | "delete" | "head" | "options" { m.whole(p, named) } else { 0 }
+        if op == 0 { continue }
+        let c = ServiceCall { verb: verb.clone(), path: p.nodes[path].key.clone(), line: p.nodes[named].line, name: oas_name(p.said(op, "operationId")), old: p.is_true(op, "deprecated") }
+        if !p.holds(op, "operationId") { c.name = oas_name("$verb ${c.path}") }
+        c.keys = oas_doors(p, if p.holds(op, "security") { p.at(op, "security") } else { p.at(p.root, "security") })
+        c.base = oas_base(p, if p.holds(op, "servers") { op } else { item }, from, false)
+        if m.old || c.base == s.base { c.base = "" }
+        // What the request says of a parameter wins over what its path says.
+        let all: Vec<u64> = []
+        for x in p.kids(p.at(op, "parameters")) { all.push(m.whole(p, x)) }
+        for x in shared {
+            let k = m.whole(p, x)
+            if !all.any({ a => p.said(a, "name") == p.said(k, "name") && p.said(a, "in") == p.said(k, "in") }) { all.push(k) }
+        }
+        let schema: u64 = 0
+        let form: Vec<u64> = []
+        for x in all {
+            let name = p.said(x, "name")
+            match p.said(x, "in") {
+                "header" => if name.lower() == "idempotency-key" { c.repeats = true } else if p.is_true(x, "required") && !(name.lower() is "accept" | "content-type" | "authorization") { c.needs.push(oas_need(p, mut m, x, "header")) }
+                "query" => {
+                    c.asks.push(name.clone())
+                    if p.is_true(x, "required") { c.needs.push(oas_need(p, mut m, x, "query")) }
+                }
+                "body" => { schema = p.at(x, "schema") }
+                "formData" => form.push(x)
+                _ => ()
+            }
+        }
+        if m.old {
+            let kinds = if p.holds(op, "consumes") { p.words(op, "consumes") } else { p.words(p.root, "consumes") }
+            c.body = oas_body_of(kinds, false) ?? ""
+            if schema == 0 && !form.is_empty() && !form.any({ f => p.said(f, "type") == "file" }) && kinds.any({ k => k.contains("urlencoded") }) {
+                c.takes = oas_form(p, mut m, c, form)
+                c.body = "form"
+            }
+        } else {
+            let content = p.at(m.whole(p, p.at(op, "requestBody")), "content")
+            let kinds = p.kids(content)
+            if oas_body_of([p.nodes[k].key.clone() for k in kinds], true) is .Some(how) {
+                for k in kinds {
+                    if oas_body_of([p.nodes[k].key.clone()], true) != .Some(how.clone()) { continue }
+                    schema = p.at(k, "schema")
+                    c.body = how.clone()
+                    // `a[b]=c`, for what lies deeper.
+                    if how == "form" && p.kids(p.at(k, "encoding")).any({ e => p.said(e, "style") == "deepObject" }) { c.body = "brackets" }
+                    break
+                }
+            }
+        }
+        if schema != 0 && c.takes.is_empty() { c.takes = oas_one(p, mut m, schema, c.name) }
+        oas_answer(p, mut m, op, mut c)
+        m.app.routes.push(Route { verb: verb.clone(), path: c.path.clone(), file: m.file.clone(), line: c.line })
+        if !c.takes.is_empty() { m.app.uses.push(Use { out: false, ty: c.takes.clone(), file: m.file.clone(), line: c.line }) }
+        s.calls.push(c)
+    }
+}
+
+/// How a body is written, of the kinds that a request takes: JSON where there's a choice. `None` for files and the like, which can't be sent.
+fn oas_body_of(kinds: Vec<str>, told: bool) -> Option<str> {
+    if kinds.is_empty() && !told { return .Some("") }
+    let own = ""
+    let form = false
+    for k in kinds {
+        let kind = k.lower().split(";")[0].trim()
+        if kind is "application/json" | "*/*" | "application/*" | "text/json" { return .Some("") }
+        // Of a change in JSON there are several kinds; the one that's a list of steps isn't a record.
+        if kind.ends_with("+json") && !(kind is "application/json-patch+json" | "application/problem+json") && own.is_empty() { own = kind.clone() }
+        if kind == "application/x-www-form-urlencoded" { form = true }
+    }
+    if !own.is_empty() { .Some(own) } else if form { .Some("form") } else { .None }
+}
+
+fn oas_need(p: OasPaper, mut m: OasMake, x: u64, place: str) -> ServiceNeed {
+    let v = if m.old { x } else { m.whole(p, p.at(x, "schema")) }
+    let all = oas_choices(p, v)
+    let usual = p.said(v, "default")
+    if usual.is_empty() && all.len() == 1 { usual = all[0].clone() }
+    let like = p.said(x, "example")
+    if like.is_empty() { like = oas_example(p, v) }
+    if all.len() > 1 { like = std.text.join(all.slice(0, std.num.min(all.len(), 6)), ", ") }
+    ServiceNeed { place: place.clone(), name: p.said(x, "name"), usual, like, doc: oas_doc(p, x) }
+}
+
+/// The name of the type that a body is, given its schema: one record, not a list. An object described on the spot gets the name of its request.
+fn oas_one(p: OasPaper, mut m: OasMake, schema: u64, name: str) -> str {
+    let n = m.whole(p, schema)
+    if n == 0 || oas_is_list(p, n) { return "" }
+    // Of an object or a list of names, only the object is a record.
+    let ways = oas_ways(p, n)
+    let some = [w for w in ways if !oas_is_list(p, m.whole(p, w)) && !(p.said(m.whole(p, w), "type") is "string" | "integer" | "number" | "boolean")]
+    let alone = some.len() < ways.len() && !p.holds(n, "properties") && !p.holds(n, "allOf")
+    let ty = if alone { oas_either(p, mut m, some, 0) } else { oas_ty(p, mut m, schema, 0) }
+    let k = m.number(ty)
+    if k == m.app.decls.len() {
+        // `oneOf` several records, or an object that says nothing about itself.
+        if !ty.contains("#") { return "" }
+        k = m.app.decls.len()
+        m.app.decls.push(Decl { name: "", file: m.file.clone(), line: p.nodes[n].line, alias: ty })
+    }
+    if m.app.decls[k].name.is_empty() {
+        m.app.decls[k].name = m.fresh(name)
+        m.app.by_name.push_entry(m.app.decls[k].name.clone(), k)
+    }
+    m.app.decls[k].name.clone()
+}
+
+fn oas_is_list(p: OasPaper, n: u64) -> bool { p.said(n, "type") == "array" || p.holds(n, "items") }
+
+/// The declaration that `#7:9999` names, or one more than there are.
+fn OasMake.number(m: OasMake, ty: str) -> u64 { if ty.starts_with("#") && !ty.contains(" ") { std.num.parse_u64(ty[1..ty.len()].clone().split(":")[0]) ?? m.app.decls.len() } else { m.app.decls.len() } }
+
+/// Several fields of a form, as Swagger 2 lists them, are one type.
+fn oas_form(p: OasPaper, mut m: OasMake, c: ServiceCall, form: Vec<u64>) -> str {
+    let name = m.fresh(c.name)
+    let d = Decl { name: name.clone(), file: m.file.clone(), line: c.line }
+    for f in form {
+        let called = p.said(f, "name")
+        if is_sound(called) && !called.contains(".") { d.fields.push(Field { name: called, ty: oas_ty(p, mut m, f, 0), file: m.file.clone(), line: p.nodes[f].line, doc: oas_doc(p, f), optional: !p.is_true(f, "required"), example: oas_example(p, f) }) } else { m.dotted += 1 }
+    }
+    m.app.add(d)
+    name
+}
+
+/// Notes the type of the answer when all goes well. The records in a list, or in a page of them, are what the service gives too.
+fn oas_answer(p: OasPaper, mut m: OasMake, op: u64, mut c: ServiceCall) {
+    let name = c.name.clone()
+    for r in p.kids(p.at(op, "responses")) {
+        if !p.nodes[r].key.starts_with("2") { continue }
+        let answer = m.whole(p, r)
+        let schema = if m.old { p.at(answer, "schema") } else { 0 }
+        if !m.old { for k in p.kids(p.at(answer, "content")) { if schema == 0 && p.nodes[k].key.contains("json") || p.nodes[k].key == "*/*" { schema = p.at(k, "schema") } } }
+        if schema == 0 { continue }
+        let n = m.whole(p, schema)
+        let items = p.at(n, "items")
+        if items != 0 {
+            let one = oas_one(p, mut m, items, "${name}Item")
+            if !one.is_empty() { m.app.uses.push(Use { out: true, ty: one.clone(), file: m.file.clone(), line: p.nodes[op].line }) }
+            c.lists = one
+            return
+        }
+        let one = oas_one(p, mut m, schema, "${name}Response")
+        if one.is_empty() { return }
+        // `{ data: [..], next: .. }`
+        let held = ""
+        for f in p.kids(p.at(n, "properties")) {
+            let list = m.whole(p, f)
+            if p.holds(list, "items") && !p.said(p.at(list, "items"), "$$ref").is_empty() {
+                held = if held.is_empty() { oas_one(p, mut m, p.at(list, "items"), "${name}Item") } else { "?" }
+                c.items = p.nodes[f].key.clone()
+            }
+        }
+        let page = !held.is_empty() && held != "?" && p.kids(p.at(n, "properties")).len() <= 6
+        if page { c.lists = held.clone() } else { c.items = "" }
+        m.app.uses.push(Use { out: true, ty: if page { held } else { one.clone() }, file: m.file.clone(), line: p.nodes[op].line })
+        c.gives = one
+        return
+    }
+}
+
+fn oas_full(u: str, from: str) -> str { if u.starts_with("/") { "${origin_of(from)}$u" } else { u.clone() } }
+
+fn is_remote(root: str) -> bool { root.starts_with("https://") || root.starts_with("http://") }

@@ -47,6 +47,7 @@ jobs:
       - run: node demo/test-graphql.mjs
       - run: node demo/test-login.mjs
       - run: node demo/test-changes.mjs
+      - run: node demo/test-openapi.mjs
       - run: node demo/test-back.mjs
       - run: node demo/test-start.mjs
       - run: node demo/test-logic.mjs

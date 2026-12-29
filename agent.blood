@@ -2,8 +2,8 @@
 /// It only proposes: every answer is checked against the source files before it changes a link.
 namespace bloodline
 
-/// One end of a connection. `place` is where the type is declared.
-pub struct Side { root: str, spec: str, place: str, leaves: Vec<Leaf> }
+/// One end of a connection. `place` is where the type is declared, and `seat` the folder with its files when that isn't `root`: see `files_of`.
+pub struct Side { root: str, spec: str, place: str, leaves: Vec<Leaf>, seat: str = "" }
 
 
 /// How far from the cited line a quote may be, and how many lines it may take.
@@ -134,7 +134,10 @@ pub fn ask_agent(from: Side, to: Side, links: Vec<Link>, by: str) -> Vec<Link> n
 }
 
 /// The same with the full path, so that a folder named like an option stays a folder.
-fn Side.settled(s: Side) -> Side needs { std.sys.Fs } { Side { root: std.sys.Fs.resolve(s.root) ?? s.root.clone(), ..s.clone() } }
+fn Side.settled(s: Side) -> Side needs { std.sys.Fs } {
+    let at = if s.seat.is_empty() { s.root } else { s.seat }
+    Side { root: std.sys.Fs.resolve(at) ?? at.clone(), ..s.clone() }
+}
 
 /// Paths of simple lists count with or without the final `[]`.
 fn bare(path: str) -> str { (std.text.strip_suffix(path, "[]") ?? path).clone() }

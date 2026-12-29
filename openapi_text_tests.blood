@@ -1,0 +1,111 @@
+namespace bloodline
+
+/// The tree as JSON, to compare it at a glance.
+fn oas_shown(p: OasPaper, i: u64) -> str {
+    let k = p.real(i)
+    match p.nodes[k].kind {
+        .Null => "null"
+        .Bare => p.nodes[k].text.clone()
+        .Text | .Same => std.json.encode(p.nodes[k].text)
+        .List => "[${std.text.join([oas_shown(p, x) for x in p.kids(k)], ",")}]"
+        .Map => "{${std.text.join(["${std.json.encode(p.nodes[x].key)}:${oas_shown(p, x)}" for x in p.kids(k)], ",")}}"
+    }
+}
+
+fn oas_read(src: str) -> str {
+    let p = oas_tree(src) catch { OasBad { line, why } => return "$line: $why" }
+    oas_shown(p, p.root)
+}
+
+test "JSON is read as it is" {
+    assert oas_read("{\"a\": [1, -2.5e3, true, null, \"x\\n\\u00e8\\ud83d\\ude00\\\"\"],\n\t\"b\": {}, \"c\": []}") == "{\"a\":[1,-2.5e3,true,null,\"x\\nè\u{1f600}\\\"\"],\"b\":{},\"c\":[]}"
+    for bad in ["{\"a\": 1", "{\"a\" 1}", "[1 2", "{\"a\": \"x}", "{} {}", "", "  \n"] { assert !oas_read(bad).starts_with("{") && !oas_read(bad).starts_with("[") }
+}
+
+test "mappings and lists are told apart by how they are indented" {
+    let src = """
+    # a comment
+    openapi: 3.0.3   # and another
+    info:
+      title: "Parcels: all of them"
+      version: '1.0'
+    paths:
+      /a/{id}:
+        get:
+          tags:
+          - one
+          - two
+          responses:
+            '200': {description: OK, x: [a, 'b c', "d,e"]}
+            404:
+    list:
+      - name: x
+        in: query
+      - - 1
+        - 2
+      -
+        name: y
+      - plain text
+    last: http://a.example.com/x#y
+    """
+    assert oas_read(src) == "{\"openapi\":3.0.3,\"info\":{\"title\":\"Parcels: all of them\",\"version\":\"1.0\"},\"paths\":{\"/a/{id}\":{\"get\":{\"tags\":[one,two],\"responses\":{\"200\":{\"description\":OK,\"x\":[a,\"b c\",\"d,e\"]},\"404\":null}}}},\"list\":[{\"name\":x,\"in\":query},[1,2],{\"name\":y},plain text],\"last\":http://a.example.com/x#y}"
+}
+
+test "texts over several lines" {
+    let src = """
+    a: |
+      one
+        two
+
+      three
+    b: >-
+      one
+      two
+
+      three
+        kept
+      four
+    c: goes
+      on
+
+      here
+    d: "in quotes
+      too \\
+      long"
+    e: |2-
+        far
+      in
+    f: ''
+    g: 'it''s'
+    h: |
+
+    i: 1
+    """
+    let p = oas_tree(src)?
+    assert p.said(p.root, "a") == "one\n  two\n\nthree\n"
+    assert p.said(p.root, "b") == "one two\nthree\n  kept\nfour"
+    assert p.said(p.root, "c") == "goes on\nhere" && p.said(p.root, "d") == "in quotes too long" && p.said(p.root, "e") == "  far\nin"
+    assert p.said(p.root, "f") == "" && p.holds(p.root, "f") && p.said(p.root, "g") == "it's" && p.said(p.root, "h") == "" && p.said(p.root, "i") == "1"
+    assert p.nodes[p.at(p.root, "i")].line == 27
+}
+
+test "a value can be named once and used again" {
+    assert oas_read("a: &x\n  b: 1\nc: *x\nd: [*x, &y 2, *y]\n") == "{\"a\":{\"b\":1},\"c\":{\"b\":1},\"d\":[{\"b\":1},2,2]}"
+}
+
+test "what isn't understood is refused, with its line" {
+    assert oas_read("a: 1\nb: !!str 2\n").starts_with("2: a tag")
+    assert oas_read("a: 1\n---\nb: 2\n").starts_with("2: a second document")
+    assert oas_read("a:\n  <<: *x\n").starts_with("2: ")
+    assert oas_read("a:\n\tb: 1\n").contains("tabs")
+    assert oas_read("a: b: c\n").starts_with("1: a : in the middle")
+    assert oas_read("a: 1\n   b: 2\n").starts_with("2: ")
+    assert oas_read("a: *no\n").contains("*no") && oas_read("a: 'x\nb: 1\n").starts_with("1: ")
+    assert oas_read("a:\n  - 1\n b: 2\n").starts_with("3: ")
+    assert oas_read("[".repeat(400)).contains("too deep") && oas_read("- ".repeat(400)).contains("too deep")
+}
+
+test "a file may start with ---, a byte order mark, and end its lines as Windows does" {
+    assert oas_read("\u{feff}---\r\na: 1\r\nb: |\r\n  x\r\n  y\r\n...\r\n") == "{\"a\":1,\"b\":\"x\\ny\\n\"}"
+    assert oas_read("%YAML 1.2\n---\n? long name\n: x: 1\n  y: 2\n'it''s: b': 2") == "{\"long name\":{\"x\":1,\"y\":2},\"it's: b\":2}"
+}

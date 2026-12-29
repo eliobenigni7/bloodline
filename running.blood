@@ -67,10 +67,10 @@ fn health_of(dir: str, port: u16) -> Health needs { std.sys.Clock, std.sys.Fs } 
         let n = counts_in(db.query("select state, n from tally")?)
         h.pending = n.pending
         h.stopped = n.failed
-        let down = db.query("select since from alarm where kind = 'down' and over = 0")?
-        if !down.is_empty() && n.pending > 0 {
+        let down = out_of_reach(mut db, now_ms())?
+        if down > 0 && n.pending > 0 {
             h.able = false
-            h.why.push("the destination hasn't taken anything since ${moment_text(number_at(down, 0, 0))}")
+            h.why.push("the destination hasn't taken anything since ${moment_text(down)}")
         }
         let blind = db.query("select since from alarm where kind = 'source' and over = 0")?
         if !blind.is_empty() && is_polled(dir) {
@@ -96,10 +96,10 @@ fn Health.with_back(mut h: Health, dir: str) needs { std.sys.Clock, std.sys.Fs }
         defer bsqlite.Database.close(move db)
         let n = counts_in(db.query("select state, n from tally")?)
         h.back = .Some(HealthBack { pending: n.pending, stopped: n.failed })
-        let down = db.query("select since from alarm where kind = 'down' and over = 0")?
-        if !down.is_empty() && n.pending > 0 {
+        let down = out_of_reach(mut db, now_ms())?
+        if down > 0 && n.pending > 0 {
             h.able = false
-            h.why.push("the source hasn't taken anything that comes back since ${moment_text(number_at(down, 0, 0))}")
+            h.why.push("the source hasn't taken anything that comes back since ${moment_text(down)}")
         }
     } catch {
         e => {
@@ -164,7 +164,7 @@ fn metrics(path: str, name: str, now: i64, polled: bool = true, way: str = "") -
     let oldest = number_at(db.query("select received from events where state = 'pending' and sent is null order by id limit 1")?, 0, 0)
     metrics_head(mut out, "oldest_waiting_seconds", "gauge", "Age of the oldest event that waits, 0 when none does.")
     out.push("bloodline_oldest_waiting_seconds{$me} ${if oldest == 0 { 0 } else { std.num.max(now - oldest, 0) / 1000 }}\n")
-    let down = !db.query("select 1 from alarm where kind = 'down' and over = 0")?.is_empty()
+    let down = out_of_reach(mut db, now)? > 0
     metrics_head(mut out, "destination_reachable", "gauge", "0 while the last tries got no clear answer.")
     out.push("bloodline_destination_reachable{$me} ${if down { "0" } else { "1" }}\n")
     let blind = polled && !db.query("select 1 from alarm where kind = 'source' and over = 0")?.is_empty()

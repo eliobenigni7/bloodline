@@ -1,0 +1,325 @@
+/// A service as one end of an integration, known only by its description: where that is kept, what it's called, and what in it the other parts ask for.
+namespace bloodline
+
+/// What Bloodline does out in the world while it connects: reading a description at its address, and signing in. A service of its own, so
+/// that everything else that asks questions can be tried without a network.
+pub service Abroad {
+    /// The text at an address, or why it can't be had.
+    fn text(url: str) -> Result<str, str>;
+    /// A first token for an app that signs in as itself, or with a refresh token.
+    fn enter(l: Login, k: OauthKeys) -> OauthGot;
+    /// The tokens that a person gives by saying yes in the browser.
+    fn consent(l: Login, k: OauthKeys) -> OauthGot;
+}
+
+pub layer Abroad.Live: Abroad needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    fn text(url: str) -> Result<str, str> { fetched(url) }
+    fn enter(l: Login, k: OauthKeys) -> OauthGot { oauth_ask(l, k, if l.kind == "refresh_token" { [("grant_type", "refresh_token"), ("refresh_token", k.refresh.clone())] } else { oauth_first(l) }) }
+    fn consent(l: Login, k: OauthKeys) -> OauthGot { oauth_consent(l, k) }
+}
+
+/// Nothing can be reached.
+pub layer Abroad.Nowhere: Abroad {
+    fn text(_url: str) -> Result<str, str> { .Err("there's no network here") }
+    fn enter(_l: Login, _k: OauthKeys) -> OauthGot { oauth_no("there's no network here") }
+    fn consent(_l: Login, _k: OauthKeys) -> OauthGot { oauth_no("there's no network here") }
+}
+
+/// Whether `root` is the description of a service and not the folder of an app: a file in JSON or YAML, or an address.
+pub fn is_service(root: str) -> bool {
+    let low = root.lower()
+    is_remote(root) || low.ends_with(".json") || low.ends_with(".yaml") || low.ends_with(".yml")
+}
+
+/// What's wrong with the address of a description, or nothing. It ends up in the contract, so nothing secret may be in it.
+pub fn address_fault(url: str) -> str {
+    if !is_url(url.split("?")[0]) || url.contains(" ") { return "that isn't a full address, such as https://api.example.com/openapi.json" }
+    if url.split("/")[2].contains("@") { return "an address with a name or a password in it would put them into the contract: download the description, and give me the file" }
+    if !url.starts_with("https://") && !is_here(url) { return "only https addresses, or those on this computer: anybody on the way could change what I read" }
+    if url.contains("?") { for p in url[(url.find("?") ?? 0) + 1..url.len()].clone().split("&") { if names_secret(p.split("=")[0]) { return "${p.split("=")[0]} in the address may be a secret, and the address goes into the contract: download the description, and give me the file" } } }
+    ""
+}
+
+/// The text at an address. Redirects aren't followed: the address in the contract has to be the one that answers.
+fn fetched(url: str) -> Result<str, str> needs { http.Client } {
+    let wrong = address_fault(url)
+    if !wrong.is_empty() { return .Err(wrong) }
+    let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: 4 * REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
+    let ask = http.ClientRequest.new(http.Method.Get, url).with_header("Accept", "application/json, application/yaml, */*") catch { _ => return .Err("it can't be asked for") }
+    try {
+        let r = http.Client.execute(ask.with_timeout(limit).with_max_response_bytes(MAX_DESCRIPTION))?
+        if r.status >= 300 && r.status < 400 { return .Err("it's somewhere else now${if r.header("Location") is .Some(to) { ", at ${clean(to.split("?")[0], 300)}" } else { "" }}: give me that address") }
+        if r.status is 401 | 403 { return .Err("it answered ${r.status}, so it's only for those who sign in: download the description, and give me the file") }
+        if r.status != 200 { return .Err("it answered ${r.status}") }
+        match try r.body.to_str() {
+            .Ok(t) => .Ok(t)
+            .Err(_) => .Err("what's there isn't text in UTF-8")
+        }
+    } catch {
+        http.ClientError.Response { status, .. } => .Err("it answered $status, with more than I can take in")
+        http.ClientError.Request { kind, .. } => .Err(clean("no answer: $kind", 297))
+    }
+}
+
+/// The name of a description as a file: the one it has, with the ending that fits what's in it.
+fn described_as(root: str, src: str) -> str {
+    let last = root.replace("\\", "/").split("?")[0].split("/")
+    let name = oas_name(last[last.len() - 1])
+    let low = name.lower()
+    if low.ends_with(".json") || low.ends_with(".yaml") || low.ends_with(".yml") { return name }
+    "$name${if src.trim_start().starts_with("{") { ".json" } else { ".yaml" }}"
+}
+
+/// The app that a description stands for. Why it can't be read is in the path of the error, which is what is said of it.
+fn described(root: str, src: str) -> App fails { std.sys.IoError } {
+    oas_app(src, described_as(root, src), root) catch { OasBad { line, why } => fail std.sys.IoError { path: "$root: ${if line == 0 { "" } else { "line $line: " }}$why", kind: .Invalid } }
+}
+
+/// What the description at `root` says now: a file, or an address.
+fn description_now(root: str) -> str needs { Abroad, std.sys.Fs } fails { std.sys.IoError } {
+    if !is_remote(root) { return description_in(root)? }
+    match Abroad.text(root) {
+        .Ok(t) => t
+        .Err(why) => fail std.sys.IoError { path: "$root: $why", kind: .Invalid }
+    }
+}
+
+fn description_in(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded(path, MAX_DESCRIPTION)?
+    raw.to_str() catch { std.Malformed { .. } => fail std.sys.IoError { path: "$path: it isn't text in UTF-8", kind: .Invalid } }
+}
+
+/// The app at `root`, whether that's a folder of code or a description, as it is now.
+fn read_any(root: str) -> App needs { Abroad, std.sys.Fs } fails { std.sys.IoError } { if is_service(root) { described(root, description_now(root)?)? } else { read_app(root)? } }
+
+/// The folder of an integration that holds its copy of a description. It's a folder of its own, so that whatever reads an app's files finds
+/// there the one that a service has.
+fn copy_folder(dir: str, takes: bool) -> str { "$dir/${if takes { "to" } else { "from" }}" }
+
+/// The copy that was made when the integration was, or nothing.
+fn copy_in(folder: str) -> str needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(folder) ?? [] { if e.kind == .File && is_service(e.name) { return "$folder/${e.name}" } }
+    ""
+}
+
+/// Keeps a copy in `folder`, in place of the one before.
+fn keep_copy(folder: str, root: str, src: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let old = copy_in(folder)
+    let new = "$folder/${described_as(root, src)}"
+    std.sys.Fs.write_durable(new, std.bytes.of_str(src), .Stable)?
+    if !old.is_empty() && old != new { std.sys.Fs.remove(old)? }
+}
+
+/// The service at `root` as the integration in `dir` knows it: from the copy, or from the file itself while there's none.
+fn read_copy(dir: str, root: str, takes: bool) -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    let copy = copy_in(copy_folder(dir, takes))
+    if copy.is_empty() && is_remote(root) { fail std.sys.IoError { path: "the copy of $root in ${copy_folder(dir, takes)}: connect the two again", kind: .NotFound } }
+    described(root, description_in(if copy.is_empty() { root } else { copy })?)?
+}
+
+/// The app at one end while it's being connected. What a service says is fetched once and kept: going on later, or with an AI, everything is about the same text.
+fn first_look(dir: str, root: str, takes: bool) -> App needs { Abroad, std.sys.Fs } fails { std.sys.IoError } {
+    if is_service(root) && !((std.sys.Fs.exists("$dir/contract.json") ?? false) && !copy_in(copy_folder(dir, takes)).is_empty()) {
+        let src = description_now(root)?
+        let app = described(root, src)?
+        keep_copy(copy_folder(dir, takes), root, src)?
+        return app
+    }
+    read_end(dir, root, takes)?
+}
+
+/// Where an app's files are: its folder, or the one with the copy of a service's description.
+fn files_of(dir: str, root: str, takes: bool) -> str { if is_service(root) { copy_folder(dir, takes) } else { root.clone() } }
+
+/// What a service is called: after its address, `github` for `https://api.github.com/openapi.json`, or after its file.
+fn described_name(root: str) -> str {
+    let plain = root.replace("\\", "/").split("?")[0].clone()
+    let steps = [s.clone() for s in plain.split("/") if !s.is_empty()]
+    if is_remote(root) && steps.len() > 1 {
+        let host = steps[1].split(":")[0].lower()
+        if is_here(root) {
+            let own = (std.text.strip_suffix(described_as(root, ""), ".yaml") ?? std.text.strip_suffix(described_as(root, ""), ".json") ?? "").clone()
+            return if steps.len() < 3 || own.is_empty() || is_any_name(own) { "service-${port_of(root) ?? 80u16}" } else { own }
+        }
+        // Where many keep their files, whose they are says more.
+        if (host.contains("github") || host.contains("gitlab")) && host != "api.github.com" && steps.len() > 3 { return steps[2].clone() }
+        let labels = host.split(".")
+        while labels.len() > 1 && (labels[0] is "api" | "www" | "docs" | "developer" | "developers" | "rest" | "open") { labels = labels.slice(1, labels.len()) }
+        while labels.len() > 1 && (labels[labels.len() - 1].len() <= 3 || labels.len() > 2) { if labels[labels.len() - 1].len() <= 3 { labels.truncate(labels.len() - 1) } else { labels = labels.slice(1, labels.len()) } }
+        return labels[labels.len() - 1].clone()
+    }
+    let last = if steps.is_empty() { plain } else { steps[steps.len() - 1].clone() }
+    let stem = if (try std.text.rfind(last, ".")) is .Ok(i) { last[0..i].clone() } else { last }
+    if steps.len() > 1 && is_any_name(stem) && !(steps[steps.len() - 2] is "." | "..") { steps[steps.len() - 2].clone() } else { stem }
+}
+
+/// A file name that says nothing of the service.
+fn is_any_name(stem: str) -> bool { stem.lower() is "openapi" | "swagger" | "api" | "spec" | "schema" | "api-docs" | "openapi3" | "index" }
+
+// What the parts that know apps by their code ask of a service instead.
+
+/// The requests that make something of the type `spec`, the likeliest first.
+fn Service.ways(s: Service, spec: str) -> Vec<Way> {
+    let name = type_name(spec)
+    let all = [c.clone() for c in s.calls if c.takes == name && c.verb is "post" | "put" | "patch"]
+    let new = [c.clone() for c in all if c.verb == "post"]
+    // One that names the record at its end changes it.
+    let good = [c.clone() for c in (if new.is_empty() { all } else { new }) if c.verb != "patch" && !c.path.ends_with("}")]
+    good.sort_by { a, b => if a.old != b.old { if a.old { Ordering.Greater } else { Ordering.Less } } else if holes(a.path).len() != holes(b.path).len() { holes(a.path).len().cmp(holes(b.path).len()) } else { a.path.len().cmp(b.path.len()) } }
+    [Way { method: std.text.upper(c.verb), path: c.path.clone(), body: c.body.clone() } for c in good]
+}
+
+/// What a person has to add to a contract that was made without questions.
+fn Service.left_to_say(s: Service, w: Way) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(c) = s.call_at(w.method, w.path) else { return out }
+    for n in c.needs { out.push("each request needs ${if n.place == "header" { "the header ${n.name}: add it to to.headers" } else { "${n.name} in its address: add ?${n.name}=.. to to.url" }}${if n.usual.is_empty() { "" } else { ", as ${clean(n.usual, 60)}" }}") }
+    if !c.doors().is_empty() { out.push("the service lets one in with ${clean(c.doors(), 200)}: say so in to.auth or to.login, or let `bloodline connect` ask for it") }
+    out
+}
+
+/// The requests that list the records of `from`, those that need nothing filled in first, with what their parameters tell of pages and changes.
+fn Service.start_ways(s: Service, app: App, from: Side) -> Vec<StartWay> {
+    let out: Vec<StartWay> = []
+    for c in s.calls {
+        if c.verb != "get" || c.lists != type_name(from.spec) || c.old { continue }
+        let w = (StartWay { path: c.path.clone(), place: "${app.files[0]}:${c.line}", items: c.items.clone() }).reads(std.text.join(c.asks, " "), from)
+        if w.pages.is_empty() { for a in c.asks { if plain_name(a) is "pagetoken" | "nextpagetoken" | "nexttoken" | "pagecursor" { w.pages = "cursor $a" } } }
+        out.push(w)
+    }
+    out.sort_by { a, b => if holes(a.path).len() != holes(b.path).len() { holes(a.path).len().cmp(holes(b.path).len()) } else { a.path.len().cmp(b.path.len()) } }
+    out
+}
+
+/// Whether the address `url` is that of `path`, whose `{..}` stand for one step each.
+fn fits_path(url: str, path: str) -> bool {
+    let a = url.split("?")[0].split("/")
+    let b = [p.clone() for p in path.split("?")[0].split("/") if !p.is_empty()]
+    while !a.is_empty() && a[a.len() - 1].is_empty() { a.truncate(a.len() - 1) }
+    if b.len() > a.len() { return false }
+    for i in 0..b.len() {
+        let step = a[a.len() - b.len() + i]
+        if b[i] != step && !(b[i].contains("{") && !step.is_empty()) { return false }
+    }
+    true
+}
+
+/// The request that `method url` is, with its own words before one that leaves more open.
+fn Service.call_at(s: Service, method: str, url: str) -> Option<ServiceCall> {
+    let best: Option<ServiceCall> = .None
+    let most: i64 = -1000
+    for c in s.calls {
+        if std.text.upper(c.verb) != method || !fits_path(url, c.path) { continue }
+        let score = 2 * c.path.split("/").len().to_i64() - holes(c.path).len().to_i64()
+        if score > most {
+            most = score
+            best = .Some(c.clone())
+        }
+    }
+    best
+}
+
+/// The requests that change what `POST path` makes: at the same path, with one variable step after it. Some services do that with POST too.
+fn Service.change_ways(s: Service, app: App, path: str) -> Vec<ChangeWay> {
+    let out: Vec<ChangeWay> = []
+    for verb in ["patch", "put", "post"] {
+        for c in s.calls {
+            if c.verb != verb || c.takes.is_empty() || c.old { continue }
+            let steps = [p.clone() for p in c.path.split("/") if !p.is_empty()]
+            if steps.is_empty() { continue }
+            // Only what a record is called is known: see `below`. A POST with more after the id does something else than change it.
+            if path.starts_with("*") {
+                let hole = below(c.path, path)
+                if !hole.is_empty() && (verb != "post" || c.path.ends_with("}")) { out.push(ChangeWay { method: std.text.upper(verb), path: c.path.clone(), hole, type: named_in(app, c.takes, app.files[0]) }) }
+                continue
+            }
+            let last = steps[steps.len() - 1]
+            // Steps such as `{id}.json` have more in them than the id.
+            if !last.starts_with("{") || !last.ends_with("}") || holes(last).len() != 1 { continue }
+            let front = std.text.join(steps.slice(0, steps.len() - 1), "/")
+            if !fits_path(path, "/$front") || path.split("?")[0].split("/").count({ p => !p.is_empty() }) < steps.len() - 1 { continue }
+            out.push(ChangeWay { method: std.text.upper(verb), path: c.path.clone(), hole: last[1..last.len() - 1].clone(), type: named_in(app, c.takes, app.files[0]) })
+        }
+    }
+    out
+}
+
+/// Where the answer to a new record has what the path calls `hole`, when that isn't one of the usual names for an id.
+fn Service.id_place(s: Service, app: App, method: str, path: str, hole: str) -> str {
+    let .Some(c) = s.call_at(method, path) else { return "" }
+    if c.gives.is_empty() { return "" }
+    let has = [l.path.clone() for l in leaves(app, "${app.files[0]}:${c.gives}")]
+    for i in IDS.split(" ") { if has.contains(i) { return "" } }
+    if has.contains(hole) { return hole.clone() }
+    // `{ data: { id } }` is found without being told; `{ parcel: { id } }` beside other things isn't.
+    for p in has { let steps = p.split("."); if steps.len() == 2 && !p.contains("[]") && (is_one(steps[1], IDS) || steps[1] == hole) && !(is_one(steps[0].lower(), WRAPS) && is_one(steps[1], IDS)) { return p.clone() } }
+    ""
+}
+
+// What changed.
+
+/// How a request lets one in, in words that can be compared.
+fn ServiceCall.doors(c: ServiceCall) -> str {
+    let all = [std.text.join([d.key.clone() for d in way], " with ") for way in c.keys]
+    all.sort_by { a, b => a.cmp(b) }
+    std.text.join(all, " or ")
+}
+
+/// What the service changed beside the values, which `check_to` compares: the request itself, how it's written, what goes along, who is let
+/// in, and the choices that a value has.
+fn check_service(c: Contract, was: App, now: App) -> Finding {
+    let out = Finding { }
+    let .Some(new) = now.service else { return out }
+    let old = was.service ?? Service { }
+    check_call(c.to, "", old, new, mut out)
+    if c.to.change is .Some(l) { check_call(End { method: l.method.clone(), url: l.url.replace(ITS_ID, "x"), ..c.to.clone() }, " for changes", old, new, mut out) }
+    if !old.base.is_empty() && !new.base.is_empty() && old.base != new.base { out.unsure.push("to: it answers at ${new.base} now, not at ${old.base}, and to.url has ${origin_of(c.to.url)}") }
+    let before = taken(was, c.to.type)
+    let after_it = taken(now, c.to.type)
+    for r in c.fields {
+        if r.status == "empty" { continue }
+        let .Here(l) = standing(after_it, r.to) else { continue }
+        let .Here(o) = standing(before, r.to) else { continue }
+        let gone = [x.clone() for x in o.choices if !l.choices.contains(x)]
+        if l.choices.is_empty() { continue }
+        let sent: Vec<str> = []
+        for s in r.steps { if s.op == "map" { for k in s.cases { sent.push(k.then.clone()) } } else if s.op is "const" | "default" { sent.push((std.json.Value.parse(s.arg) ?? .Null).as_str() ?? "") } }
+        for x in gone { if sent.contains(x) {
+            out.breaks.push("to ${r.to} can't be $x any more, and a rule sends that${l.at()}")
+            out.fixable += 1
+        } else if sent.is_empty() { out.unsure.push("to ${r.to} can't be $x any more, and it's sent as ${few(r.sources())} has it: can that be $x?${l.at()}") } }
+        let more = [x.clone() for x in l.choices if !o.choices.contains(x)]
+        if !more.is_empty() && !o.choices.is_empty() { out.news.push("to ${r.to} can also be ${few(more)}${l.at()}") }
+    }
+    out
+}
+
+fn check_call(to: End, about: str, old: Service, new: Service, mut out: Finding) {
+    let what = "${to.method} ${to.url[origin_of(to.url).len()..to.url.len()]}"
+    let .Some(n) = new.call_at(to.method, to.url) else {
+        if old.call_at(to.method, to.url) is .Some(_) {
+            out.breaks.push("to $what$about isn't in the description any more")
+            out.fixable += 1
+        } else { out.unsure.push("to $what$about isn't in the description, and wasn't before") }
+        return
+    }
+    let o = old.call_at(to.method, to.url) ?? n.clone()
+    let at = " (line ${n.line})"
+    if n.old && !o.old { out.unsure.push("to $what$about is to go away: the description calls it deprecated$at") }
+    if n.body != to.body && n.body != o.body {
+        out.breaks.push("to $what$about wants its body as ${body_said(n.body)} now, and to.body says ${body_said(to.body)}$at")
+        out.fixable += 1
+    }
+    for x in n.needs {
+        if o.needs.any({ y => y.name == x.name && y.place == x.place }) { continue }
+        let there = if x.place == "header" { to.headers.any({ h => h.lower().starts_with("${x.name.lower()}:") }) || to.auth.lower().starts_with("${x.name.lower()}:") } else { to.url.contains("${x.name}=") }
+        if !there {
+            out.breaks.push("to $what$about needs ${if x.place == "header" { "the header ${x.name}" } else { "${x.name} in its address" }} now$at")
+            out.fixable += 1
+        }
+    }
+    if n.doors() != o.doors() { out.unsure.push("to $what$about lets one in by ${if n.doors().is_empty() { "nothing" } else { n.doors() }} now, and before by ${if o.doors().is_empty() { "nothing" } else { o.doors() }}$at") }
+}
+
+fn body_said(b: str) -> str { match b { "" => "JSON", "form" => "a form", "brackets" => "a form with a[b]=c", _ => b.clone() } }

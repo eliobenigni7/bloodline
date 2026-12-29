@@ -238,7 +238,7 @@ fn gathered(c: Contract, event: std.json.Value, spots: Vec<Spot>, tries: i64, mu
         if !c.needs(l.name) { continue }
         match looks.find(c, l, g.event, spots, door, dir)? {
             .Got(v) => { g.event = with_looked(g.event, l.name, v)? }
-            .No(r) => return Gathered { next: .Some(after(if r.counts == 0 { r.status } else { r.counts }, tries)), log: if r.why.starts_with("can't sign in") { "not signed in" } else { "lookup ${l.name}: ${if r.status == 0 { "no answer" } else { "${r.status}" }}" }, got: r, ..g }
+            .No(r) => return Gathered { next: .Some(after(if r.counts == 0 { r.status } else { r.counts }, tries)), log: if r.why.starts_with("can't sign in") { no_way_in(r.why) } else { "lookup ${l.name}: ${if r.status == 0 { "no answer" } else if is_too_many(r) { TOO_MANY } else { "${r.status}" }}" }, got: r, ..g }
         }
     }
     if left_out(c, g.event, spots, true)? is .Some(t) { return Gathered { next: .Some(.Left), log: "left out", why: t.plainly(), ..g } }

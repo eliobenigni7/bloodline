@@ -51,19 +51,19 @@ test "an idea counts only if the code shows it, and is gone once it's taken" {
         let from = SeenType { name: "Sale", file: "src/sales.ts", line: 1, quote: "" }
         let nothing = SeenType { name: "Nope", file: "main.py", line: 1, quote: "nothing like this" }
         let way = SeenRoute { method: "post", path: "/x/{id}", file: "main.py", line: 1, quote: "nothing like this" }
-        assert idea_of(Thought { title: "t", why: "w", from: nothing.clone(), to: from.clone(), route: way.clone() }, a, b) is .None
-        assert idea_of(Thought { title: "t", why: "w", from: from.clone(), to: nothing.clone(), route: way.clone() }, a, b) is .None
+        assert idea_of("/h", Thought { title: "t", why: "w", from: nothing.clone(), to: from.clone(), route: way.clone() }, a, b) is .None
+        assert idea_of("/h", Thought { title: "t", why: "w", from: from.clone(), to: nothing.clone(), route: way.clone() }, a, b) is .None
         let body = candidates(b.1, false, "")[0].spec.clone()
         let to = SeenType { name: type_name(body), file: body[0..body.len() - type_name(body).len() - 1].clone(), line: 1, quote: "" }
-        let seen = idea_of(Thought { title: "t", why: "w", from: from.clone(), to: to.clone(), route: way.clone() }, a, b)
+        let seen = idea_of("/h", Thought { title: "t", why: "w", from: from.clone(), to: to.clone(), route: way.clone() }, a, b)
         assert seen is .Some(_)
         let i = seen ?? Idea { title: "", why: "", from: "", to: "" }
         assert i.body == body && i.method == "POST" && i.path == "/x/{id}" && i.place.is_empty()
-        assert offer_of(i) is .Some(_)
+        assert offer_of("/h", i) is .Some(_)
 
         keep_discovery("/me/Bloodline", Discovery { apps: [a.0.clone(), b.0.clone()], ideas: [i.clone(), Idea { from: "/me/gone", ..i.clone() }] })?
         assert ideas_left("/me/Bloodline") == [i.clone()]
-        let brief = ideas_brief([a, b], "", [("/me/work/shop", "x:Sale", "/me/work/depot", "y:In")])
+        let brief = ideas_brief("/h", [a, b], "", [("/me/work/shop", "x:Sale", "/me/work/depot", "y:In")])
         assert brief.contains("shop x:Sale to depot y:In") && brief.contains("They leave it to you.") && brief.contains("# App depot")
     }
 }
