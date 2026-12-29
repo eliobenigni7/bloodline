@@ -58,9 +58,11 @@ The other integration in the window, `demo/invoicing`, isn't finished on purpose
 
 ## Explore the city
 
-[![An order travels from the storefront to the warehouse. Two orders have stopped at one gate. The other route needs 18 approvals and three missing rules.](docs/city.png)](docs/city.png)
+[![Two orders have stopped at the gate between the storefront and the warehouse. The other route needs 18 approvals and three missing rules.](docs/city.png)](docs/city.png)
 
 Select an artery to see both endpoints and the counts reported by the runtime. A drop waits before the gate until Bloodline observes an outcome. A destination that doesn't answer gets another attempt automatically. A refusal needs a decision. A burst of events can share a count.
+
+The page beside the city opens with the one thing that matters now, in a sentence, and one button in amber that is the usual answer. The route, the numbers and the rest follow. **More** has what you don't need every day.
 
 [![The selected Order to ShipmentIn route and its delivery history](docs/route.png)](docs/route.png)
 
@@ -73,6 +75,23 @@ Select an artery to see both endpoints and the counts reported by the runtime. A
 |---|---|
 | [![The service rule has no case for express, with three orders stopped](docs/stopped.png)](docs/stopped.png) | [![The recovered order brings the delivered count to seven. Two unrelated orders still need attention.](docs/recovered.png)](docs/recovered.png) |
 | In a copy of the demo we removed the `express` case. After correcting the rule we chose **Retry event** for that order alone. | The retry put the order back in the queue. The delivered count rose from six to seven when the warehouse accepted it. |
+
+[![An order goes from the shop to the warehouse and on to the accounts. One has stopped at the first gate, and one on its way back. The page says why, who has it already, and offers to send it again. Beside them run a test and a live integration, a folder of files and a database.](docs/chain.png)](docs/chain.png)
+
+Whatever an integration has shows in the same language, and what it doesn't use isn't mentioned. **City key**, below the list, names what your city has:
+
+| In the city | What it is | On the page |
+|---|---|---|
+| An artery that goes on from the second building | [More than two apps](#more-than-two-apps). Each stretch has a gate, and a drop waits at the one where its record stopped | One stop below the other, and beside a stopped event who has it already |
+| A pale lane the other way | [What comes back](#what-comes-back) | Its own numbers, and its own stopped events |
+| A dial or a hatch at the source | Bloodline looks there every so often, or messages are posted | How they come, and when it looks next |
+| A tank at the source | [Old records](#what-was-there-before) on their way | How many and how far, with **Pause**, **Go on** and **Call off the rest** |
+| A drain before the gate | [Conditions](#only-some-records-looked-up-values-a-record-per-item): what they leave out falls in | How many were left out, or given up by a person |
+| Drums, sheets or an envelope on the roof | A database, files or a mailbox. A service is a closed block | |
+| Water instead of blood, and a sign | [A test](#test-and-live), beside its live one | **TEST** or **LIVE** beside the name, and how many changes aren't in live yet |
+| An amber gate | Something needs you: an event stopped, a key is missing, a server lets nobody in or offers no encryption, an app has been away for long. An amber **!** at the source: its list can't be read, or nothing has come for too long | What it is, since when, and what to do |
+
+Press a number to see the latest events behind it, and **What happened to it** for all the tries of one event, with what the destination said. **Give it up** asks why, and the log keeps the reason. Under **More** are what happened lately, the versions with who changed what, each with the way back to it, the rules, the keys, who is told, the records from before, and the test. Whatever changes something shows what it will do and asks first, and is in the [trail](#who-did-what).
 
 | Control | Action |
 |---|---|
@@ -102,7 +121,7 @@ The ideas that you didn't take wait under **See ideas**, at no further cost. Wit
 
 [![The shop and the warehouse with the artery between them. Its gate is shut, with a 1 on it: of what the warehouse will get, listed beside the city, one required value is still missing.](docs/connect.png)](docs/connect.png)
 
-The window asks the same questions as the command below and writes the same files, into `~/Bloodline`. An integration then has its own buttons: **Start** and **Stop**, **Change rules**, **Check the apps**, **Try a record** to see what the destination would get without sending it, and **Bring the sender up to date**. Close the window halfway and **Go on connecting** picks up from there. **Open an integration from a folder** adds one made elsewhere.
+The window asks the same questions as the command below and writes the same files, into `~/Bloodline`. An integration then has its own page, with **Start** and **Stop**, and under **More** also **The rules**, **Check the apps**, **Try a record** to see what the destination would get without sending it, and **The lines in the apps**, which brings the sender up to date. Close the window halfway and **Go on connecting** picks up from there. **Open an integration from a folder** adds one made elsewhere.
 
 What you start in the window runs while the window is open.
 
@@ -491,7 +510,7 @@ Without such an endpoint, `connect` says so in one line. For an integration that
 
 What stands between a record and the rules is set on the page of the rules in `connect`, in the window too, or in `contract.json`. All of it is data from closed lists, like the rules. `demo/test-logic.mjs` goes through it with real processes.
 
-**Only some records.** Write `only status is paid` on that page, or press **Which ones** in the window. With an AI your wish can say it: "only paid orders" becomes a condition, which stands on the page like a rule and does nothing before your yes. A condition that the code doesn't bear out is told and left out.
+**Only some records.** Write `only status is paid` on that page, or in the window press **Send only some, or look a value up first** and then **Which ones**. With an AI your wish can say it: "only paid orders" becomes a condition, which stands on the page like a rule and does nothing before your yes. A condition that the code doesn't bear out is told and left out.
 
 ```json
 "only": [{"value": "status", "is": "one_of", "arg": "paid, shipped"}, {"value": "total", "is": "greater", "arg": "100"}]
@@ -851,20 +870,20 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - The values that the rules use wait in a folder of the integration's own, inside `bloodline-unsent` of the source app, until Bloodline has them, readable by whoever can read that folder. What an early sender, which sent the whole record, has already put in the queue stays whole, until 30 days after its delivery or, for an event that stopped, until you decide about it.
 - A rule that uses a whole object, such as `customer`, sends all that is in it.
 - `check` compares names, kinds and what may be missing. It doesn't see a value that keeps its name and changes meaning. It sees a new choice, such as a status that no `map` names, only in the description of a service.
-- `connect` proposes a record per item and conditions, but no lookups: those are yours to add. `check` doesn't look at whether the address of a lookup is still in the destination's code. The window counts a record that was left out nowhere, and doesn't try a rule that reads a looked up value on the last event: `status` and `try` say more.
+- `connect` proposes a record per item and conditions, but no lookups: those are yours to add. `check` doesn't look at whether the address of a lookup is still in the destination's code. The window doesn't try a rule that reads a looked up value on the last event: `status` and `try` say more.
 - It listens on `127.0.0.1` only, unless you [say otherwise for the control interface](#several-people-one-bloodline). Any program on the same computer can hand it a record.
 - The [control interface](#several-people-one-bloodline) was tried with a proxy with TLS made for the test, not with nginx, and the commands themselves over `https` only as far as refusing a certificate that nobody vouches for. It does one command at a time. Whoever may only look can still keep it busy with long logs.
-- The [trail](#who-did-what) has no end: it isn't cleaned up with the log. The window writes into it, but doesn't show it, nor who may do what.
+- The [trail](#who-did-what) has no end: it isn't cleaned up with the log. The window shows it under **Versions**. Who may do what, in the [control interface](#several-people-one-bloodline), is for the command line only.
 - `promote` can't see an address inside a rule, such as a constant with a link in it: that goes live as it is, and so does the sender of mail in `to.url`.
 - A chain goes through its destinations one after the other and can't branch. Nothing is undone when a later one refuses. Of a GraphQL mutation's answer no value can be read. An address can only use values that the rules fill, so to write back into the source by its id, a rule has to send that id too. With an AI, `connect` asks it how the record fits each further app too, but what goes in from an answer is proposed by the fixed rules only.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
 - An endpoint isn't found when its handler doesn't declare what it takes in, when the body is written inside the call (`body: z.object({ .. })`), or with oRPC. You can always type it.
 - Integrations that the window started stop when it closes. Records wait in the source app until it's open again. For a server, see [leave it running](#leave-it-running).
-- The window shows neither the log, the messages nor the versions yet, and calls an event that you dropped neither delivered nor stopped.
+- The window shows only the integrations on this computer: not those of a Bloodline elsewhere, which the commands reach with `--at`. It sends stopped events again one by one or all together, and searches the log neither by time nor by text: `retry` and `log` do.
 - Messages go to addresses only, not to a command. Slack and Teams were tested only for the form of what they get, not with a real account.
 - `service` was tested with a stand-in for `systemctl`, and the unit with systemd's own check.
-- The window has been used on Windows 11 and, on a virtual display only, on Ubuntu 24.04. The page that connects two apps has been clicked through only on the second, where **Browse folders...** has no system dialog to open: type the path or press one of the folders shown. On Ubuntu every pull request and every push to `main` also runs all the tests and the demos below, with real processes.
+- The window has been used on Windows 11 and, on a virtual display only, on Ubuntu 24.04. The page that connects two apps and what an integration's page shows of chains, versions and the rest have been used only on the second, where **Browse folders...** has no system dialog to open: type the path or press one of the folders shown. On Ubuntu every pull request and every push to `main` also runs all the tests and the demos below, with real processes.
 
 ## Commands
 
@@ -913,7 +932,7 @@ CI runs these and all the demos below. `node demo/test-ai.mjs` plays the three A
 
 `node demo/test-data.mjs` goes through files, SQLite, mail to a stand-in and, with `POSTGRES_URL`, PostgreSQL, while it kills whatever runs; it needs Node 22.18 or later, and with names after it, such as `mail`, goes through only those parts.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-openapi.mjs` connects a shop to three services known only by their descriptions, and one of them to another, with OAuth 2 whose tokens run out, too many requests, a signature, a way back to a service, versions put back, and processes that are killed; it needs `city-check` and uses ports 8005, 8006 and 8786. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-start.mjs` connects a shop that nobody changes: it reads its list page by page while processes are killed and the shop is off, then posts signed, forged and stale messages; it uses ports 8005 and 8006. `node demo/test-logic.mjs` connects a shop to a depot so that every line of a paid order becomes a record, with its customer looked up; the lookup fails for a while, Bloodline is killed halfway through an order and lines are changed, added and taken out; it uses port 8005. `node demo/test-chain.mjs` takes an order through three apps: Bloodline is killed between them, the third is away for a while and refuses an order, and an order changes while it's halfway. Then the third is an online service with OAuth 2 and forms, which asks to wait and takes its yes back, while changes in the depot come back to the shop; it needs only Node and uses ports 8021 to 8024 and 8786. `node demo/test-operations.mjs` turns a destination off, stops, drops and repeats events, puts a rule back under load, ends Bloodline in the middle of its requests, and turns off a source that is read; it needs only Node and takes free ports. `node demo/test-governance.mjs` takes a rule from test to live, lets three people with the three roles use a Bloodline through its control interface, takes a token back, plays an attacker and a web page, and changes the audit trail; it needs Node, `openssl` for the proxy, and takes free ports. `node demo/test-back.mjs` lets shipments leave and checks that each order says so, with the processes killed in between, and that no change goes round, which it does once the senders' mark is taken out, until Bloodline stops it; it uses ports 3001, 8001, 8005 and 8006. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-desk.mjs` goes through an operator's day at the window by pressing the words on its pages: a chain with a way back, a list, a folder, a database, a service that posts, what stops, versions, old records, alerts, and a test that goes live. It needs `city-check`, but neither Python nor another program, and uses ports 8031 to 8037 and those from 8787 on. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-openapi.mjs` connects a shop to three services known only by their descriptions, and one of them to another, with OAuth 2 whose tokens run out, too many requests, a signature, a way back to a service, versions put back, and processes that are killed; it needs `city-check` and uses ports 8005, 8006 and 8786. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-start.mjs` connects a shop that nobody changes: it reads its list page by page while processes are killed and the shop is off, then posts signed, forged and stale messages; it uses ports 8005 and 8006. `node demo/test-logic.mjs` connects a shop to a depot so that every line of a paid order becomes a record, with its customer looked up; the lookup fails for a while, Bloodline is killed halfway through an order and lines are changed, added and taken out; it uses port 8005. `node demo/test-chain.mjs` takes an order through three apps: Bloodline is killed between them, the third is away for a while and refuses an order, and an order changes while it's halfway. Then the third is an online service with OAuth 2 and forms, which asks to wait and takes its yes back, while changes in the depot come back to the shop; it needs only Node and uses ports 8021 to 8024 and 8786. `node demo/test-operations.mjs` turns a destination off, stops, drops and repeats events, puts a rule back under load, ends Bloodline in the middle of its requests, and turns off a source that is read; it needs only Node and takes free ports. `node demo/test-governance.mjs` takes a rule from test to live, lets three people with the three roles use a Bloodline through its control interface, takes a token back, plays an attacker and a web page, and changes the audit trail; it needs Node, `openssl` for the proxy, and takes free ports. `node demo/test-back.mjs` lets shipments leave and checks that each order says so, with the processes killed in between, and that no change goes round, which it does once the senders' mark is taken out, until Bloodline stops it; it uses ports 3001, 8001, 8005 and 8006. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 
@@ -923,7 +942,7 @@ The root package stays graphics-free and can run on a server. [The window](city/
 - [Inspection](city/inspection.blood) uses the field order from each type and the source and target paths from the contract. The [exploded view](city/plates.blood) draws the same plate geometry used for hit testing. Its conduit shows a field mapping even when the integration is offline.
 - [Painting](city/paint.blood) budgets for the Windows backend's 4,096 triangles per window frame. It culls objects outside the view and spends spare triangles on selected buildings first. Dense views switch to stroke paths and endpoint markers. Very large maps simplify bends and omit secondary labels.
 - [The scene](city/scene.blood) lays out the same kind of city for the pages that connect, from what `connect --forms` and `discover --forms` tell: apps found, connections proposed, required values still missing. In a window narrower than 880 points the page has it to itself.
-- [The feed](city/feed.blood) reads changes from the integration folders. [Motion](city/motion.blood) tracks arrivals and outcomes by event key. An idle city polls for changes without rendering a decorative loop. [Showcase](city/showcase.blood) supplies scripted events to the same renderer.
+- [The feed](city/feed.blood) reads changes from the integration folders, and [more](city/more.blood) what else there is: chains, old records, keys, outages. [What stands at the ports](city/supply.blood) and [what needs a person](city/trouble.blood) are drawn and said from that. [The story](city/story.blood) reads the log and the versions only while the page shows them. [Motion](city/motion.blood) tracks arrivals and outcomes by event key. An idle city polls for changes without rendering a decorative loop. [Showcase](city/showcase.blood) supplies scripted events to the same renderer.
 
 Run `blood test -k "stress worlds"` to check the encoded city at 1, 2, 10, 50 and 100 routes, including a type with 1,000 fields.
 
@@ -942,6 +961,16 @@ One instrumented run on a Ryzen 5 5600X with Blood 0.0.25. We forced 50 redraws 
 | 100 routes | 5.40 ms | 2,478 KiB | 918 | 348 | 539 |
 
 These are headless measurements of `draw_city` through the UI command encoder with outline text. They exclude initial layout, the inspector, GPU rendering and presentation. Allocation measures cumulative heap bytes during the run divided by 50. The 100-route view uses simplified paths, which explains the drop in stroke count.
+
+Chains, ways back, dials, tanks and signs of tests came later. The cities above still encode the same triangles, strokes and quads. With all of that in them, where every other route goes on to a third app and has a way back, they come to this, in one run of the same test on a Linux container, beside the time of the plain city there:
+
+| Scene | Mean CPU time per draw | Plain city there | Triangles | Strokes | Quads |
+|---|---:|---:|---:|---:|---:|
+| 1 route | 1.01 ms | 0.89 ms | 2,358 | 183 | 28 |
+| 2 routes | 1.39 ms | 1.15 ms | 3,188 | 240 | 43 |
+| 10 routes | 1.45 ms | 0.74 ms | 970 | 651 | 157 |
+| 50 routes | 2.69 ms | 1.57 ms | 510 | 2,855 | 579 |
+| 100 routes | 3.14 ms | 1.91 ms | 918 | 511 | 796 |
 
 </details>
 
