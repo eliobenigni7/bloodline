@@ -232,3 +232,61 @@ test "a polled record that was left out is stored again only when it changed or 
         assert taken_in(path, c, polled("cancelled", "n")?)? == 0 && next_key(path)? == ""
     }
 }
+
+test "at the first look only what already meets the conditions counts as there before" {
+    let paid = asks("status", "is", "paid")
+    let c = logic_of([paid.clone()], [], "", "")
+    assert surely_out(c, polled("open", "n")?) && !surely_out(c, polled("paid", "n")?) && !surely_out(logic_of([], [], "", ""), polled("open", "n")?)
+    // What only a lookup tells isn't sure, unless another condition is.
+    let who: Vec<Lookup> = [found_at("who", "http://h/x")]
+    let gold = asks("@who.tier", "is", "gold")
+    assert !surely_out(logic_of([gold.clone()], who, "", ""), polled("open", "n")?) && surely_out(logic_of([gold.clone(), paid.clone()], who, "", ""), polled("open", "n")?) && !surely_out(logic_of([gold, paid.clone()], who, "", ""), polled("paid", "n")?)
+    // Nor is one that can't be held against the record.
+    assert !surely_out(logic_of([asks("status", "greater", "1")], [], "", ""), polled("open", "n")?)
+    // With a record per item, every item has to be out.
+    let two = std.json.Value.parse(r#"{"lines":[{"id":1,"sku":"A"},{"id":2,"sku":"B"}]}"#)?
+    assert !surely_out(logic_of([asks("lines[].sku", "is", "A")], [], "lines[]", ""), two) && surely_out(logic_of([asks("lines[].sku", "is", "C")], [], "lines[]", ""), two)
+    assert !surely_out(logic_of([paid], [], "lines[]", ""), std.json.Value.parse("{\"status\":\"open\"}")?)
+}
+
+test "what the first look left out goes as new when it meets the conditions, and costs little until then" {
+    let path = "events.db"
+    let ok = Reached { status: 200, why: "" }
+    let c = logic_of([asks("status", "is", "paid")], [], "", "")
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        let r = StartRecord.new("o", polled("open", "n")?, c.used())
+        let was = StartRecord.new("b", polled("paid", "n")?, c.used())
+        for _ in 0..2 { start_keep(path, StartState { of: "id" }, [was.bare()], c.used().encode(), [r.bare(), r.bare(), was.bare()])? }
+        assert queue(path, "'pending', 'left'")?.latest.len() == 1 && queue(path, "'left'")?.counts.left == .Some(1) && queue(path, "'left'")?.counts.pending == 0
+        {
+            let db = open(path, 1)?
+            defer bsqlite.Database.close(move db)
+            assert db.query("select 1 from news")?.is_empty() && db.query("select 1 from events where body <> ''")?.is_empty()
+        }
+        assert taken_in(path, c, polled("open", "m")?)? == 0 && next_key(path)? == ""
+        // The rules read more now, and the condition would let it through: still as it was, so nobody asked for it.
+        let more = logic_of([asks("note", "is", "m")], [], "", "")
+        assert taken_in(path, more, polled("open", "m")?)? == 0 && next_key(path)? == ""
+        assert taken_in(path, c, polled("paid", "n")?)? == 1
+        assert next_due(path, c, [])? is .Some(e) && e.key == "o#2" && !e.again && e.body.contains("paid")
+        settle(path, "o#2", .Sent, 1, ok)?
+        assert queue(path, "'left'")?.counts.left is .None
+        // One that met them at the first look is from before, whatever changes in it.
+        let b = StartRecord.new("b", polled("cancelled", "n")?, c.used())
+        assert start_store(path, [b], c.used())? == 1 && next_key(path)? == ""
+    }
+}
+
+test "a record that was left out and forgotten gets its body back when a sender brings it with more values" {
+    let path = "events.db"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        let _ = store(path, "o", "{\"a\":1}", 1, "{\"a\":true}")?
+        settle(path, "o", .Left, 1, Reached { status: 0, why: "" })?
+        std.sys.Clock.Test.advance(std.time.seconds(31 * 86400))
+        let _ = sweep(path, 30, now_ms())?
+        assert body_of(path, "o")? == "" && store(path, "o", "{\"a\":1}", 2, "{\"a\":true,\"b\":true}")? is .Same
+        assert next_due(path, logic_of([], [], "", ""), [])? is .Some(e) && e.body == "{\"a\":1}"
+    }
+}
