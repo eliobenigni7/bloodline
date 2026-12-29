@@ -123,6 +123,7 @@ The other integration in the window, `demo/invoicing`, isn't finished on purpose
 | look at the window | [Explore the city](docs/city.md) |
 | need the name of a command | [Commands](docs/commands.md) |
 | decide whether to trust it | [What it promises, and where it stops](docs/promises.md), [How well it works](docs/evidence.md) |
+| want to help, with code or without | [Help build Bloodline](CONTRIBUTING.md) |
 | change Bloodline itself | [How it's built](docs/architecture.md), [Development](docs/development.md) |
 
 ## License
