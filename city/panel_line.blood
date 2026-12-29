@@ -478,7 +478,7 @@ priv fn draw_stopped(l: Line, i: u64, back: bool, first: bool, d: Desk, mut v: u
                 space(mut v, "all under", 8.0)
             }
             draw_reasons(l, i, false, back, first, "events", d, mut v)
-            if l.failed > stopped.to_i64() {
+            if l.failed > stopped.to_i64() && (!first || d.open.contains("events rest")) {
                 space(mut v, "older gap", 16.0)
                 v.text_box("older", "Listed here: the latest $stopped of ${grouped(l.failed)}.", .Fill, .Hug, d.quiet)
             }
@@ -501,7 +501,9 @@ priv fn draw_reasons(l: Line, i: u64, waiting: bool, back: bool, first: bool, wh
     let groups = l.by_reason(waiting)
     let all: u64 = 0
     for g in groups { all += g.len() }
-    let drawn = d.batch(what, all)
+    // At the head of the page one stands for all, or the rest of the page would be far below.
+    let short = first && all > 1 && !d.open.contains("$what rest")
+    let drawn = if short { 1u64 } else { d.batch(what, all) }
     let n: u64 = 0
     for g in 0..groups.len() {
         if n >= drawn { break }
@@ -536,6 +538,11 @@ priv fn draw_reasons(l: Line, i: u64, waiting: bool, back: bool, first: bool, wh
             draw_event(l, i, l.stuck[k], n, back, first && l.failed == 1, d, mut v)
             n += 1
         }
+    }
+    if short {
+        space(mut v, "rest gap", 16.0)
+        link(mut v, d, "rest", if l.failed > all.to_i64() { "Show the latest $all" } else if all == 2 { "Show the other one" } else { "Show the other ${all - 1}" }, "stopped events", 0u8, .Unfold { what: "$what rest" })
+        return
     }
     more(mut v, d, what, drawn, all)
 }

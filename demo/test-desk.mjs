@@ -173,7 +173,9 @@ try {
   await turn('shop-to-warehouse');
   await shows('RUNNING', '3 DELIVERED', '2 left out');
   await order('Nobody'); await order('Nowhere');
-  let text = await shows('2 STOPPED', '2 events stopped', 'Stopped before warehouse, so nobody has it.', 'Stopped before accounts. warehouse has it, and it goes on from here.');
+  let text = await shows('2 STOPPED', '2 events stopped', 'Stopped before accounts. warehouse has it, and it goes on from here.');
+  await press('Show the other one');
+  await shows('Stopped before warehouse, so nobody has it.');
   assert.deepEqual((await rows(8033, 'invoices')).map((r) => r.customer).sort(), ['Neri', 'Rossi', 'Verdi']);
   said('seven orders: three went through all apps, two are left out, and the page says of the other two where they stopped and who has them');
 
