@@ -169,6 +169,7 @@ fn Talk.ask_condition(mut t: Talk, c: Contract, p: Pair, old: bool) -> str needs
 }
 
 fn Talk.change_each(mut t: Talk, mut c: Contract, p: Pair, rest: str) needs { std.sys.Stdio } fails { std.sys.IoError, Gone, NotNow } {
+    if c.back is .Some(_) { fail NotNow { why: "changes come back to each ${type_name(c.from.type)}, which one of its items can't stand for: take back out of contract.json first" } }
     let all: Vec<str> = []
     for l in p.from.leaves { for x in lists(l.path) { if !all.contains(x) { all.push(x.clone()) } } }
     if all.is_empty() { fail NotNow { why: "${type_name(c.from.type)} has no list" } }
@@ -191,7 +192,7 @@ fn Talk.change_each(mut t: Talk, mut c: Contract, p: Pair, rest: str) needs { st
 
 /// Proposes a record per item where the destination takes one thing at a time, and the values it needs are in a list of the source's.
 fn Talk.offer_each(mut t: Talk, mut c: Contract, p: Pair) needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
-    if !c.each.is_empty() || c.fields.any({ r => depth(r.to) > 0 || r.status == "ok" && r.from.any({ p => depth(p) > 0 }) }) { return }
+    if !c.each.is_empty() || c.back is .Some(_) || c.fields.any({ r => depth(r.to) > 0 || r.status == "ok" && r.from.any({ p => depth(p) > 0 }) }) { return }
     let list = ""
     for r in c.fields { if list.is_empty() && r.required && r.status != "ok" && !r.from.is_empty() && !r.reduces() { list = list_of_path(r.from[0]) } }
     if list.is_empty() { return }

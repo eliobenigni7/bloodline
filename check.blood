@@ -187,8 +187,8 @@ fn check_to(c: Contract, was: Vec<Leaf>, now: Vec<Leaf>) -> Finding {
     out
 }
 
-/// The same, told of what a change sends.
-fn Finding.about_changes(f: Finding) -> Finding { Finding { breaks: ["change $b" for b in f.breaks], unsure: ["change $u" for u in f.unsure], news: ["change $n" for n in f.news], ..f.clone() } }
+/// The same, told of what a `change` sends or of what comes `back`.
+fn Finding.about(f: Finding, what: str) -> Finding { Finding { breaks: ["$what $b" for b in f.breaks], unsure: ["$what $u" for u in f.unsure], news: ["$what $n" for n in f.news], ..f.clone() } }
 
 fn Finding.add(mut f: Finding, move more: Finding) {
     let Finding { breaks, fixable, unsure, news } = move more
@@ -221,11 +221,14 @@ fn read_shapes(text: str, end: str) -> Vec<Leaf> {
     out
 }
 
-fn write_shapes(dir: str, from: Vec<Leaf>, to: Vec<Leaf>, change: Vec<Leaf> = []) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_shapes(dir: str, from: Vec<Leaf>, to: Vec<Leaf>, change: Vec<Leaf> = [], news: Vec<Leaf> = [], back: Vec<Leaf> = []) needs { std.sys.Fs } fails { std.sys.IoError } {
     let lines: Vec<str> = ["# What the two apps looked like when this contract was agreed. `bloodline check` compares with it; `--accept` writes it again."]
     lines.append_move(shape_lines("from", from))
     lines.append_move(shape_lines("to", to))
     lines.append_move(shape_lines("change", change))
+    // What the destination hands over when it changes, and what the source takes in for it.
+    lines.append_move(shape_lines("news", news))
+    lines.append_move(shape_lines("back", back))
     std.sys.write_text("$dir/$SHAPES", "${std.text.join(lines, "\n")}\n")?
 }
 
@@ -240,6 +243,9 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
     let now_to = was_to.clone()
     let was_change = read_shapes(text, "change")
     let now_change = was_change.clone()
+    let now_news = read_shapes(text, "news")
+    let now_back = read_shapes(text, "back")
+    let way_back = c.returning()
     let f = Finding {}
     let both = from.is_empty() && to.is_empty()
     if both || !from.is_empty() {
@@ -254,6 +260,13 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
             f.add(check_senders(root, app.files, c, dir))
         } else { f.add(start_check(c, was_from, s.leaves, app, root)) }
         now_from = s.leaves.clone()
+        if way_back is .Some(r) {
+            let its = goal_of(app, root, r.to.type)
+            if its.leaves.is_empty() { return not_found(its) }
+            f.add(check_to(r, now_back, its.leaves).about("back"))
+            if is_service(root) { f.add(check_service(r, read_copy(dir, root, false) ?? App.new(), app).about("back")) }
+            now_back = its.leaves.clone()
+        }
     }
     if both || !to.is_empty() {
         let root = if to.is_empty() { c.to.app } else { to }
@@ -271,8 +284,16 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
         if c.to.change is .Some(l) && !l.type.is_empty() {
             let its = goal_of(app, root, l.type)
             if its.leaves.is_empty() { return not_found(its) }
-            f.add(check_to(c.for_change(""), was_change, its.leaves).about_changes())
+            f.add(check_to(c.for_change(""), was_change, its.leaves).about("change"))
             now_change = its.leaves.clone()
+        }
+        if way_back is .Some(r) {
+            let its = side_of(app, root, r.from.type)
+            if its.leaves.is_empty() { return not_found(its) }
+            f.add(check_from(r, now_news, its.leaves).about("back"))
+            f.add(check_senders(back_dir(dir), SENDERS, r, dir))
+            f.add(check_senders(root, app.files, r, dir))
+            now_news = its.leaves.clone()
         }
     }
     for b in f.breaks { say("! $b")? }
@@ -289,7 +310,7 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
     }
     if is_service(c.from.app) && (both || !from.is_empty()) { keep_copy(copy_folder(dir, false), c.from.app, description_now(if from.is_empty() { c.from.app } else { from })?)? }
     if is_service(c.to.app) && (both || !to.is_empty()) { keep_copy(copy_folder(dir, true), c.to.app, description_now(if to.is_empty() { c.to.app } else { to })?)? }
-    write_shapes(dir, now_from, now_to, now_change)?
+    write_shapes(dir, now_from, now_to, now_change, now_news, now_back)?
     say("accepted: wrote $dir/$SHAPES")?
     0
 }

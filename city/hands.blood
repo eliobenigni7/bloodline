@@ -29,7 +29,7 @@ struct Hands { exe: str, talk: Vec<std.sys.IoChild> = [], got: Vec<u8> = [], run
 
 /// The program was started for one of these: `None` when it is to be the window. A running integration ends with the window, which
 /// holds its input.
-fn as_helper(args: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+fn as_helper(args: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     if args.len() < 2 || args[0] != "--helper" { return .None }
     let rest = args.slice(1, args.len())
     if rest[0] != "run" { return .Some(bloodline.cli(rest)) }

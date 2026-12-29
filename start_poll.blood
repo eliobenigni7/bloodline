@@ -49,6 +49,7 @@ fn start_keep(path: str, s: StartState, before: Vec<StartRecord>, used: str, out
     }
     let _ = db.exec_params("insert or replace into start(id, of, asked, mark, begun, seen, tries, again, error) values (1, ?, ?, ?, ?, ?, ?, ?, ?)", [
         bsqlite.OwnedVal.text(s.of), bsqlite.OwnedVal.text(s.asked), bsqlite.OwnedVal.text(s.mark), bsqlite.OwnedVal.Int(s.begun), bsqlite.OwnedVal.Int(if s.seen { 1 } else { 0 }), bsqlite.OwnedVal.Int(s.tries), bsqlite.OwnedVal.Int(s.again), bsqlite.OwnedVal.text(s.error)])?
+    alarm_source(mut db, s.tries > 0, now_ms())?
     let _ = db.exec("commit")?
 }
 
@@ -90,8 +91,9 @@ fn start_judge(mut db: bsqlite.Database, r: StartRecord, used: std.json.Value, u
     let same = text_at(old, 0, 1) == r.sum
     // One that a sender brought may be written in another way, or hold more than the rules use.
     if !same && !text_at(old, 0, 0).is_empty() { same = start_only(std.json.Value.parse(text_at(old, 0, 0)) ?? .Null, used).encode() == r.text }
-    // One that was left out and whose body is gone counts as over too: while it doesn't change, nobody asked for it.
-    let sent = text_at(old, 0, 3) == "sent" || text_at(old, 0, 3) == "left" && text_at(old, 0, 0).is_empty()
+    // One that was left out and whose body is gone counts as over too, as does one that a person dropped: while it doesn't change, nobody
+    // asked for it.
+    let sent = text_at(old, 0, 3) is "sent" | "dropped" || text_at(old, 0, 3) == "left" && text_at(old, 0, 0).is_empty()
     if same && (sent || text_at(old, 0, 2) == used_text || text_at(old, 0, 1) != r.sum) || sent && r.was(text_at(old, 0, 2), text_at(old, 0, 1)) { return .Known }
     .Send { version: std.num.max(if r.at > 0 { r.at } else { now }, version + 1), change: false }
 }
@@ -115,6 +117,8 @@ fn start_store(path: str, all: Vec<StartRecord>, used: std.json.Value) -> u64 ne
         // Another message about the same record may have come in between.
         for _ in 0..10 {
             let .Send { version, change } = v else { break }
+            // No sender marks what Bloodline itself wrote in the source.
+            if is_own_write(std.text.strip_suffix(path, "/events.db") ?? ".", r.key, r.text)? && is_no_news(path, r.key, r.text, version, change, text)? { break }
             let got = store(path, r.key, r.text, version, text, change)?
             if got is .New | .Alone { news += 1 }
             if got is .Old {
@@ -158,7 +162,7 @@ fn start_ask(from: End, url: str, secret: str) -> StartAnswer needs { http.Clien
         if r.status >= 200 && r.status < 300 { return StartAnswer { link: r.header("Link") ?? "", body: r.body } }
         Reached { rest_ms: rest_in(r.headers.entries(), now_ms()), ..answered(r.status, r.body) }
     } catch {
-        http.ClientError.Response { status, body, .. } => if status >= 200 && status < 300 { Reached { status, why: "its answer broke off, or is too long" } } else { answered(status, body) }
+        http.ClientError.Response { status, headers, body, .. } => if status >= 200 && status < 300 { Reached { status, why: "its answer broke off, or is too long" } } else { Reached { rest_ms: rest_in(headers.entries(), now_ms()), ..answered(status, body) } }
         http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
     }
     let why = said.why.split("\n")[0].replace("the destination answered", "it answered")
@@ -182,10 +186,10 @@ fn start_fetch(mut pass: Pass, own: Contract, dir: str, url: str) -> StartAnswer
     got
 }
 
-/// What came of one time through the pages. `left` are those of the first look that don't meet the conditions. `why` holds when it broke off, and `odd` when some of it can't be right.
-struct StartRound { news: u64 = 0, pages: u64 = 0, records: u64 = 0, mark: str = "", before: Vec<StartRecord> = [], left: Vec<StartRecord> = [], why: str = "", odd: str = "", rest_ms: i64 = 0 }
+/// What came of one time through the pages. `left` are those of the first look that don't meet the conditions. `why` holds when it broke off, `cut` when the process was told to stop, and `odd` when some of it can't be right.
+struct StartRound { news: u64 = 0, pages: u64 = 0, records: u64 = 0, mark: str = "", before: Vec<StartRecord> = [], left: Vec<StartRecord> = [], why: str = "", odd: str = "", cut: bool = false, rest_ms: i64 = 0 }
 
-fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str, note_only: bool, mut pass: Pass) -> StartRound needs { http.Client, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str, note_only: bool, mut pass: Pass, stop: std.sync.Atomic<bool>) -> StartRound needs { http.Client, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let out = StartRound { mark: mark.clone() }
     let own = c.start_side()
     let used = c.used()
@@ -193,6 +197,12 @@ fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str
     let at = first.clone()
     let last = ""
     while !at.is_empty() {
+        // The next start does this look again, and the queue knows what it has. The first look isn't cut short: what turns up before it's done
+        // again would pass for a record that was there before.
+        if !note_only && stop.load(.Acquire) {
+            out.cut = true
+            return out
+        }
         let got = start_fetch(mut pass, own, dir, at)
         out.why = got.why.clone()
         out.rest_ms = got.rest_ms
@@ -245,7 +255,7 @@ fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str
 }
 
 /// One whole look. The first notes what is there already, unless that should go too.
-fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mut pass: Pass) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mut pass: Pass, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     let begun = now_ms()
     let asked = "${s.url} ${s.since}"
     if st.asked != asked || st.of != s.key {
@@ -258,12 +268,13 @@ fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mu
     let news: u64 = 0
     let got = StartRound { }
     for _ in 0..START_ROUNDS {
-        got = start_round(path, dir, c, s, url, st.mark, note_only, mut pass)?
+        got = start_round(path, dir, c, s, url, st.mark, note_only, mut pass, stop)?
         news += got.news
         // While this one read, a record may have moved to a page that it had behind it.
-        if !got.why.is_empty() || got.news == 0 || got.pages < 2 || !start_shifts(s.pages) { break }
+        if got.cut || !got.why.is_empty() || got.news == 0 || got.pages < 2 || !start_shifts(s.pages) { break }
     }
     if news > 0 { note("${c.name}: $news new or changed at ${start_shown(s.url)}") }
+    if got.cut { return }
     let now = now_ms()
     if !got.why.is_empty() {
         st.tries += 1
@@ -297,14 +308,14 @@ fn StartState.due(st: StartState, s: Start, now: i64) -> i64 {
     start_next(s.every, std.num.min(st.begun, now)) ?? now + DAY_MS
 }
 
-/// Looks whenever it's time, with the contract as it is on disk, until it's cancelled. It waits quietly while nothing is to be polled.
-fn start_polling(first: Contract, dir: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+/// Looks whenever it's time, with the contract as it is on disk, until it's cancelled or told to stop. It waits quietly while nothing is to be polled.
+fn start_polling(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let path = "$dir/events.db"
     let c = first.clone()
     let seen: Option<Stamp> = .None
     let held: Option<StartState> = .None
     let pass = Pass { }
-    loop {
+    while !stop.load(.Acquire) {
         let now = stamp("$dir/contract.json")
         if now is .None || now != seen {
             // The task that delivers tells what is wrong with it.
@@ -315,7 +326,7 @@ fn start_polling(first: Contract, dir: str) needs { http.Client, std.sys.Clock, 
         if c.start is .Some(s) && s.by == "poll" {
             try {
                 let st = held ?? start_read(path)?
-                if st.due(s, now_ms()) <= now_ms() { start_look(path, dir, c, s, mut st, mut pass)? }
+                if st.due(s, now_ms()) <= now_ms() { start_look(path, dir, c, s, mut st, mut pass, stop)? }
                 held = .Some(st)
             } catch { e => {
                 held = .None

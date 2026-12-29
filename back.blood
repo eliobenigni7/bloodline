@@ -1,0 +1,527 @@
+/// The way back: when a record that Bloodline delivered changes in the destination, the source's record changes too. A return is a
+/// contract with its ends swapped, so that rules, sender, checks and deliveries are those of any other.
+/// It can't go round in circles: each request says which sender it isn't news for. The sender marks what the app saves while it answers
+/// one, and Bloodline notes how the record is now and sends it nowhere. Where two apps lose that mark, `goes_round` stops it.
+namespace bloodline
+
+/// Stands for the key that the source app gave a record, which is how its sender calls it.
+const ITS_KEY: str = "{@key}"
+
+/// How long news of a record that isn't known is kept, in case the answer to its delivery is only late. That is tried for a day.
+const LATE_MS: i64 = 172800000
+
+/// How many workers bring changes back.
+const BACK_WORKERS: u64 = 4
+
+/// How often one record may turn round within how long: a turn is a delivery one way after one the other way. Changes on one side only
+/// never turn, and what Bloodline is told not to take for news isn't delivered, so it never counts. Two people would have to change the
+/// same record ten times each, in turn, within the hour. Apps that answer each other are stopped after 20 requests, if each takes less
+/// than three minutes on average; a request that a crash made Bloodline repeat may start a second round, which stops at the same count.
+const MOST_ROUND: u64 = 20
+const TURNS_MS: i64 = 3600000
+
+/// How the reason begins that a record going round is stopped with. An event that has it and is pending was put back by a person.
+const ROUND: str = "going round: "
+
+/// The way back as a contract of its own, from the destination to the source.
+fn Contract.returning(c: Contract) -> Option<Contract> {
+    let .Some(b) = c.back else { return .None }
+    .Some(Contract {
+        name: "${c.name}$BACK", scope: slug("${c.name}$BACK"), start: .None, back: .None, only: [], lookup: [], each: "", each_key: "", tell: [], fields: [r.clone() for r in b.fields], from: End { app: c.to.app.clone(), type: b.from.clone() }
+        to: End { app: c.from.app.clone(), type: b.type.clone(), method: b.method.clone(), url: b.url.clone(), auth: b.auth.clone(), login: b.login.clone(), headers: b.headers.clone(), body: b.body.clone(), sign: b.sign.clone() }, ..c.clone()
+    })
+}
+
+const BACK: str = " back"
+
+/// What the log and the alerts say of a record that `goes_round` stopped: `status` has the rest.
+const GOING_ROUND: str = "the two apps keep changing it for each other"
+
+/// Whether it is the way back of another one: only that calls a record by the key of the source.
+fn Contract.is_return(c: Contract) -> bool { c.to.url.contains(ITS_KEY) }
+
+/// Where the sender hands over what changed.
+fn Contract.door(c: Contract) -> str { if c.is_return() { "/back" } else { "/events" } }
+
+/// Where the way back keeps what is only its own: the key to the source, and the sender for the destination.
+fn back_dir(dir: str) -> str { "$dir/back" }
+
+fn is_back_queue(path: str) -> bool { path.ends_with("/back.db") }
+
+/// Where the answer to a new record has its id, as far as somebody needs it.
+fn Contract.id_wanted(c: Contract) -> Option<str> { if c.to.change is .Some(l) { .Some(l.id.clone()) } else if c.back is .Some(b) { .Some(b.id.clone()) } else { .None } }
+
+fn back_problems(c: Contract) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(b) = c.back else { return out }
+    if !c.to.mutation.is_empty() { return ["back doesn't work with a GraphQL mutation, whose answer has no id"] }
+    if is_service(c.to.app) { return ["back needs lines in the code of ${c.to.app}, which say when a record changes there, and of a service there's only a description. Take back out of the contract"] }
+    if !c.each.is_empty() { return ["back doesn't work with each: one record became several there, and none of them tells how the whole of it is. Take back or each out of the contract"] }
+    if !b.only.is_empty() { out.push("back can't have conditions: take only out of back, and let ${c.to.app} send only what should come back") }
+    if !b.lookup.is_empty() || b.fields.any({ r => r.status == "ok" && r.from.any({ p => looked_up(p) is .Some(_) }) }) { out.push("back can't look values up: use only what ${c.to.app} hands over, and take lookup and the rules with @ out of back") }
+    if b.from.is_empty() { out.push("back.from must be the type that ${c.to.app} hands over when it changes") }
+    if !b.url.contains(ITS_KEY) { out.push("back.url must name the record, as in http://host/orders/$ITS_KEY") }
+    if !b.id.is_empty() && !is_sound(b.id) { out.push("back.id: \"${b.id}\" is not a path") }
+    if c.to.change is .Some(l) && l.id != b.id { out.push("back.id must be the same as to.change.id: both are the id that ${c.to.app} gave the record") }
+    let own = c.returning() ?? return out
+    own.to.url = own.to.url.replace(ITS_KEY, "x")
+    for p in problems(own) { if !p.contains("there is no lookup called") { out.push(if p.starts_with("to.") { "back.${p[3..p.len()]}" } else { "back: $p" }) } }
+    out
+}
+
+/// What a person still has to write down before both ways can go.
+fn lacks_any(dir: str, c: Contract) -> str needs { std.sys.Fs } {
+    let first = lacks(dir, c)
+    if !first.is_empty() { return first }
+    if c.returning() is .Some(r) { lacks(back_dir(dir), r) } else { "" }
+}
+
+/// Whether what an app saved while it answered Bloodline is no news: only a new record in it is. Of another, how it is now is noted, or
+/// taking the change back by hand would pass for a record that never changed.
+fn is_no_news(path: str, key: str, body: str, version: i64, change: bool, used: str = "") -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("begin immediate")?
+    let last = db.query_params("select key, version from events where record = ? order by version desc, id desc limit 1", [bsqlite.OwnedVal.text(key)])?
+    if last.is_empty() { return change }
+    if version > number_at(last, 0, 1) {
+        let _ = db.exec_params("update events set digest = ? where key = ?", [bsqlite.OwnedVal.text(digest(body)), bsqlite.OwnedVal.text(text_at(last, 0, 0))])?
+        // What still has to go out goes as it was.
+        let _ = db.exec_params("update events set body = ?, used = ? where key = ? and (state = 'sent' or state = 'left' and body <> '')", [bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.text(used), bsqlite.OwnedVal.text(text_at(last, 0, 0))])?
+        let _ = db.exec("commit")?
+    }
+    true
+}
+
+// Finding the source's record.
+
+/// An id as senders write it in a header, in one spelling: each language leaves other signs as they are.
+fn one_spelling(key: str) -> str { escaped(as_written(key)) }
+
+/// The text that a sender made fit for a header.
+fn as_written(key: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode(mut out, key) catch { std.Malformed { .. } => return key.clone() }
+    out
+}
+
+/// The key of the source's record that became the one which the destination calls `id`, or nothing when Bloodline knows of none.
+fn source_of(dir: str, id: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open("$dir/events.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("select record, key from events where made = ? and made <> '' order by id desc limit 1", [bsqlite.OwnedVal.text(as_written(id))])?
+    if text_at(rows, 0, 0).is_empty() { text_at(rows, 0, 1) } else { text_at(rows, 0, 0) }
+}
+
+/// Puts the news of `id` that came too early in the queue, if by now it's known which record it is about.
+/// Whoever stores such news asks this afterwards, and so does whoever notes an id: whichever comes second finds what the first left.
+fn welcome(dir: str, id: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if source_of(dir, id)?.is_empty() { return false }
+    let db = open("$dir/back.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("begin immediate")?
+    let early = db.query_params("select body, version, used from alone where record = ? and body <> ''", [bsqlite.OwnedVal.text(id)])?
+    if early.is_empty() { return false }
+    let now = bsqlite.OwnedVal.Int(now_ms())
+    let body = text_at(early, 0, 0)
+    let _ = db.exec_params("insert into events(key, body, due, received, record, version, digest, used) values (?, ?, ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(body), now.clone(), now, bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(number_at(early, 0, 1)), bsqlite.OwnedVal.text(digest(body)), bsqlite.OwnedVal.text(text_at(early, 0, 2))])?
+    let _ = db.exec_params("delete from alone where record = ?", [bsqlite.OwnedVal.text(id)])?
+    let _ = db.exec("commit")?
+    true
+}
+
+/// `calm` says from when on the turns of a record count again, by the destination's id.
+fn set_up_back(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    set_up("$dir/back.db")?
+    let db = open("$dir/back.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("create table if not exists calm(record text primary key, since integer not null) without rowid")?
+}
+
+/// Makes the queue of the way back ready, and looks again at all the news that came too early: the last process may have stopped
+/// between an answer and `welcome`.
+fn open_back(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    set_up_back(dir)?
+    let ids: Vec<str> = []
+    {
+        let db = open("$dir/back.db", LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("select record from alone where body <> ''")?
+        for i in 0..rows.len() { ids.push(text_at(rows, i, 0)) }
+    }
+    for id in ids { let _ = welcome(dir, id)? }
+}
+
+/// Takes in what changed in the destination.
+fn receive_back(dir: str, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    // One that can't be read now may well have a way back: what comes is kept.
+    let now: Option<Contract> = try load(dir)
+    if now is .Some(c) && c.back is .None { return http.Response.text(200, "left alone: contract.json has no way back") }
+    if !((try std.sys.Fs.lstat("$dir/back.db")) is .Ok) { set_up_back(dir)? }
+    receive("$dir/back.db", req)?
+}
+
+/// The event of the way back with the address of the source's record in it.
+fn Errand.addressed(j: Errand, dir: str) -> Errand needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let to = End { url: j.contract.to.url.replace(ITS_KEY, one_spelling(source_of(dir, j.record)?)), ..j.contract.to.clone() }
+    // Every one is a change, and says how the record is now: there's no first one that makes it.
+    Errand { again: false, contract: Contract { to, ..j.contract.clone() }, ..j.clone() }
+}
+
+/// What `status` says of the way back, or nothing when there is none.
+fn back_status(dir: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let path = "$dir/back.db"
+    if !((try std.sys.Fs.lstat(path)) is .Ok) { return "" }
+    let q = queue(path, "'failed'")?
+    let out = "\nback: ${q.counts.pending} pending, ${q.counts.sent} sent, ${q.counts.failed} failed"
+    let n = left_alone(path)?
+    if n > 0 { out.push("\n$n ${if n == 1 { "record" } else { "records" }} changed there that Bloodline didn't deliver, and ${if n == 1 { "was" } else { "were" }} left alone") }
+    for r in q.latest { out.push("\nback ${shown(r.key)}: ${shown(r.error.split("\n")[0])}") }
+    out
+}
+
+// Finding where the source takes a change in, and what may come back.
+
+/// The variable that names one record in `path`, at its end or before one last word as in `/orders/{id}/status`, when what stands before
+/// it is about `about`.
+fn below_any(path: str, about: str) -> str {
+    let parts = [p.clone() for p in path.split("/") if !p.is_empty()]
+    for last in 1..3u64 {
+        if parts.len() <= last { break }
+        let at = parts.len() - last
+        let hole = parts[at]
+        if (hole.starts_with("{") || hole.starts_with(":")) && !(parts[at - 1].starts_with("{") || parts[at - 1].starts_with(":")) { return if stem(parts[at - 1]) == about { word_from(hole, 1) } else { "" } }
+    }
+    ""
+}
+
+/// The endpoints where the source changes a record that it knows by its key. Those that need more in their address are left out.
+fn back_ways(app: App, root: str, spec: str) -> Vec<ChangeWay> needs { std.sys.Fs } {
+    let about = stem(type_name(spec))
+    let out: Vec<ChangeWay> = []
+    if about.is_empty() { return out }
+    let s = Shelf { root: root.clone(), files: [f.clone() for f in app.files if !"/$f".contains("/test")], read: Map.new() }
+    for w in change_ways(app, root, spec, "*$about") {
+        let low = std.text.lower(w.hole)
+        if !(is_one(low, IDS) || low.ends_with("id")) || !w.id.is_empty() && !is_one(w.id, IDS) || w.type.is_empty() { continue }
+        let path = if w.file.ends_with(".py") { tidy("${fastapi_front(mut s, w.file, "", 6)}${w.path}") } else { w.path.clone() }
+        let steps = [if p == "{${w.hole}}" || p == ":${w.hole}" { ITS_KEY.clone() } else { p.clone() } for p in path.split("/")]
+        if steps.any({ p => p != ITS_KEY && (p.contains("{") || p.starts_with(":")) }) || out.any({ o => o.path == std.text.join(steps, "/") }) { continue }
+        out.push(ChangeWay { path: std.text.join(steps, "/"), ..w.clone() })
+    }
+    out
+}
+
+/// The type of the record that the destination has once it took in what the contract sends: the one that its endpoint gives back.
+fn kept_type(app: App, c: Contract) -> str {
+    let name = type_name(c.to.type)
+    let best = ""
+    for u in app.uses {
+        if u.out || !best.is_empty() || !u.ty.split_whitespace().contains(name) { continue }
+        // The answer is declared right before what comes in or, as with FastAPI and Express, somewhere under the same route.
+        let from: u64 = 0
+        let end = u64.MAX
+        for r in app.routes {
+            if r.file != u.file { continue }
+            if r.line <= u.line && r.line > from { from = r.line }
+            if r.line > u.line && r.line < end { end = r.line }
+        }
+        let near: u64 = 0
+        for o in app.uses {
+            if !o.out || o.file != u.file || o.line < from || o.line >= end || !best.is_empty() && (o.line > u.line || o.line < near) { continue }
+            let ty = named_in(app, o.ty, o.file)
+            if ty.is_empty() || key_name(leaves(app, ty)).is_empty() { continue }
+            best = ty
+            near = o.line
+        }
+    }
+    if best.is_empty() { c.to.type.clone() } else { best }
+}
+
+/// What may come back: only what the destination alone knows. What it got from the source it may have shortened or put together.
+fn back_rules(c: Contract, p: Pair) -> Vec<Rule> {
+    let sent = [no_lists(r.to) for r in c.every() if r.status == "ok"]
+    let out: Vec<Rule> = []
+    for i in 0..p.to.leaves.len() {
+        let l = p.to.leaves[i]
+        let r = draft_rule(p.links[i], l, p.from.leaves)
+        let low = std.text.lower(l.path).replace("_", "")
+        if r.from.any({ f => sent.contains(no_lists(f)) }) {
+            r = Rule { status: "empty", from: [], steps: [], why: "it comes from ${short_name(c.from.app)} itself: ${std.text.join(r.from, ", ")}", ..r }
+        } else if is_one(low, "$IDS createdat updatedat") { r = Rule { status: "empty", from: [], steps: [], why: "${short_name(c.from.app)} keeps it by itself", ..r } }
+        out.push(r)
+    }
+    out
+}
+
+fn is_good(r: Rule) -> bool { r.status != "empty" && works(r) && !is_weak(r) }
+
+/// Offers that a change in the destination changes the source's record, if the source has an endpoint for it.
+fn Talk.back(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
+    if c.back is .Some(_) || !c.to.mutation.is_empty() || !c.each.is_empty() || !is_url(c.to.url) { return }
+    let source = short_name(c.from.app)
+    let target = short_name(c.to.app)
+    if to_app.service is .Some(_) {
+        say("")?
+        say("Nothing comes back from $target: that needs lines in its code, and of a service there's only a description.")?
+        return
+    }
+    let what = type_name(c.from.type)
+    let from = side_of(to_app, c.to.app, kept_type(to_app, c))
+    // The way whose values the destination knows best. One that wants something nobody can give isn't a way.
+    let best: Option<(ChangeWay, Pair, Vec<Rule>)> = .None
+    let most: u64 = 0
+    for w in back_ways(from_app, c.from.app, c.from.type) {
+        let to = goal_of(from_app, c.from.app, w.type)
+        if to.leaves.is_empty() { continue }
+        let p = Pair { from: from.clone(), to: to.clone(), links: propose(from.leaves, from.spec, to.leaves, to.spec) }
+        let rules = back_rules(c, p)
+        if rules.any({ r => r.required && r.status == "empty" }) { continue }
+        let n = rules.count({ r => is_good(r) })
+        if best is .None || n > most {
+            best = .Some((w.clone(), move p, move rules))
+            most = n
+        }
+    }
+    say("")?
+    let .Some(b) = best else {
+        say("Nothing comes back from $target: I found no endpoint of $source that changes one ${stem(what)} by its id.")?
+        return
+    }
+    let (w, p, rules) = move b
+    let news = type_name(from.spec)
+    let brings = [r.to.clone() for r in rules if is_good(r)]
+    say("$source can take changes back, at ${w.method} ${w.path}.${if brings.is_empty() { " I see nothing that only $target knows and that it takes in." } else { " $target knows its ${few(brings)}." }}")?
+    if !t.yes("When a $news of $target changes, should its $what in $source change too?", !brings.is_empty())? { return }
+    let own = Contract { name: "${c.name}$BACK", from: End { app: c.to.app.clone(), type: from.spec.clone() }, to: End { app: c.from.app.clone(), type: w.type.clone(), method: w.method.clone() }, fields: rules, back: .None, ..c.clone() }
+    t.rules("", mut own, p, false, " when a $news changes")?
+    if !own.only.is_empty() || !own.lookup.is_empty() || !own.each.is_empty() {
+        say("? Conditions, looked up values and a record per item don't work on the way back, so those are left out.")?
+        for i in 0..own.fields.len() { if own.fields[i].from.any({ f => looked_up(f) is .Some(_) }) { own.fields[i].status = "empty" } }
+    }
+    for r in mut own.fields { if r.status != "ok" { r = Rule { status: "empty", from: [], steps: [], ..r.clone() } } }
+    if own.active().is_empty() {
+        say("  Nothing is left that would come back, so $source stays as it is.")?
+        return
+    }
+    let likely = "${base_of(c.from.app, from_app)}${w.path}"
+    while own.to.url.is_empty() || !is_url(own.to.url) || !own.to.url.contains(ITS_KEY) {
+        if !own.to.url.is_empty() { say("${if t.forms { "? " } else { "  " }}A full address with $ITS_KEY where the id goes, such as $likely")? }
+        let said = t.put("At which address does $source take that in? Enter for $likely >", text_form("At which address does $source take that in?", likely, "$ITS_KEY is where the id of the record goes."))?
+        own.to.url = if said.is_empty() { likely.clone() } else { said }
+    }
+    std.sys.Fs.make_dir_all(back_dir(dir))?
+    // Before a key is written there.
+    leave_out(dir, ["key", "$TOKENS_FILE*", "back.db*"])?
+    t.entry(back_dir(dir), mut own, from_app, std.text.join(own.to.url.split("/").slice(0, 3), "/"))?
+    let key = key_name(from.leaves)
+    let id = if c.to.change is .Some(l) { l.id.clone() } else if key.is_empty() || is_one(key, IDS) || !is_py(from.place) && !std.text.lower(key).ends_with("id") { "" } else { key }
+    c.back = .Some(Back { from: from.spec.clone(), type: w.type.clone(), method: w.method.clone(), url: own.to.url.clone(), auth: own.to.auth.clone(), login: own.to.login.clone(), headers: own.to.headers.clone(), body: own.to.body.clone(), sign: own.to.sign.clone(), id, fields: own.fields.clone() })
+    write_contract(dir, c)?
+    let noted = if std.sys.Fs.exists("$dir/$SHAPES")? { std.sys.Fs.read_regular_bounded("$dir/$SHAPES", MAX_CONTRACT)?.to_str()? } else { "" }
+    if !noted.is_empty() { write_shapes(dir, read_shapes(noted, "from"), read_shapes(noted, "to"), read_shapes(noted, "change"), from.leaves, p.to.leaves)? }
+}
+
+/// The place with the id that the destination's answers have at `id`, where that isn't the usual one.
+fn Site.known_by(s: Site, id: str) -> Site {
+    if id.is_empty() || !is_word(id) || s.emit.key.ends_with(".$id") { return s.clone() }
+    let key = "${s.emit.record}.$id"
+    let old = last_name(s.emit.key)
+    let lines = [l.replace("String(${s.emit.key})", "String($key)").replace(", \"$old\"", ", \"$id\"") for l in s.lines]
+    Site { lines, emit: Emit { key, call: s.emit.call.replace(", \"$old\"", ", \"$id\""), ..s.emit.clone() }, ..s.clone() }
+}
+
+/// Offers to put the sender for changes into the destination. True when it's done.
+/// It comes after the other pieces are written, since both may go into the same file.
+fn Talk.install_back(mut t: Talk, dir: str, c: Contract) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let r = c.returning() ?? return true
+    let app = read_end(dir, c.to.app, true)?
+    let from = side_of(app, c.to.app, r.from.type)
+    let own = sender(is_py(from.place), r)
+    std.sys.Fs.make_dir_all(back_dir(dir))?
+    std.sys.write_text("${back_dir(dir)}/${own.0}", own.1)?
+    let id = if c.back is .Some(b) { b.id.clone() } else { "" }
+    let at = [s.known_by(id) for s in t.where_changed(app, from, r)?]
+    let target = short_name(c.to.app)
+    let all = if at.is_empty() { Option.None<Vec<Change>> } else { sending(app, c.to.app, at, r) }
+    let .Some(some) = all else {
+        say("The line that sends what changes in $target is yours to add: ${back_dir(dir)}/${own.0} goes there, and says how it is called.")?
+        return false
+    }
+    for s in at { if !s.note.is_empty() || !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line}: ${if s.bad.is_empty() { s.note } else { s.bad }}")? } }
+    if some.is_empty() { return true }
+    say("")?
+    say("For the way back, these lines go into $target:")?
+    for x in some { Change { name: "$target/${x.name}", ..x.clone() }.show()? }
+    if !t.yes("Write them?", true, "", "Write them", "Leave the app as it is")? {
+        say("Left as it is. The sender for $target is in ${back_dir(dir)}.")?
+        return false
+    }
+    if !carry_out(some)? {
+        say("A file changed meanwhile, so nothing was written: ${if t.forms { "go through it again" } else { "run the command again" }}.")?
+        return false
+    }
+    say("Written.")?
+    true
+}
+
+// The brake for apps that answer each other.
+
+/// Why the event `j` must not go: its record went back and forth too often. Nothing when it may. Both queues know when each delivery
+/// arrived, so nothing else is counted, and a restart forgets nothing. After a person put it back, counting begins anew.
+fn goes_round(dir: str, j: Errand, back: bool) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if !back && j.contract.back is .None || !((try std.sys.Fs.lstat("$dir/back.db")) is .Ok) { return "" }
+    let record = if back { source_of(dir, j.record)? } else { j.record.clone() }
+    let id = if back { j.record.clone() } else { id_given(dir, record)? }
+    if record.is_empty() || id.is_empty() { return "" }
+    let now = now_ms()
+    let since = now - TURNS_MS
+    {
+        let db = open("$dir/back.db", LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        // Made by a version that had no brake.
+        if !db.query("select 1 from sqlite_schema where type = 'table' and name = 'calm'")?.is_empty() { since = std.num.max(since, number_at(db.query_params("select since from calm where record = ?", [bsqlite.OwnedVal.text(id)])?, 0, 0)) }
+    }
+    let there = sent_times("$dir/events.db", record, since, now)?
+    let here = sent_times("$dir/back.db", id, since, now)?
+    if turns(there, here, back) < MOST_ROUND { return "" }
+    let path = if back { "$dir/back.db" } else { "$dir/events.db" }
+    {
+        let db = open(path, LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        if !text_at(db.query_params("select error from events where key = ?", [bsqlite.OwnedVal.text(j.key)])?, 0, 0).starts_with(ROUND) {
+            let (source, target) = if back { (j.contract.to.app.clone(), j.contract.from.app.clone()) } else { (j.contract.from.app.clone(), j.contract.to.app.clone()) }
+            let a = restless("$dir/events.db", record)?
+            let b = restless("$dir/back.db", id)?
+            let what: Vec<str> = []
+            if !a.is_empty() { what.push("${few(a)} of ${short_name(source)}") }
+            if !b.is_empty() { what.push("${few(b)} of ${short_name(target)}") }
+            return "$ROUND${as_written(record)} of ${short_name(source)} and ${as_written(id)} of ${short_name(target)} changed each other $MOST_ROUND times within an hour, so it stops here.${if what.is_empty() { "" } else { " What keeps changing: ${std.text.join(what, ", ")}." }} Take the rules that use it out of contract.json, or let the apps keep Bloodline's mark where they save after answering, as the README says under What comes back. Then send this again"
+        }
+    }
+    let db = open("$dir/back.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("create table if not exists calm(record text primary key, since integer not null) without rowid")?
+    let _ = db.exec_params("insert or replace into calm(record, since) values (?, ?)", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(now)])?
+    ""
+}
+
+/// The id that the destination gave the source's record, as `back.db` writes it.
+fn id_given(dir: str, record: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open("$dir/events.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    escaped(text_at(db.query_params("select made from events where record = ? and made <> '' order by id desc limit 1", [bsqlite.OwnedVal.text(record)])?, 0, 0))
+}
+
+/// When the versions of a record arrived, after `since`. A time to come means that the computer's clock was put back.
+fn sent_times(path: str, record: str, since: i64, now: i64) -> Vec<i64> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("select sent from events where record = ? and sent > $since and sent <= $now order by sent", [bsqlite.OwnedVal.text(record)])?
+    [number_at(rows, i, 0) for i in 0..rows.len()]
+}
+
+/// How often the direction changes in these deliveries, both in order of time, when one more goes `back` or not.
+fn turns(there: Vec<i64>, here: Vec<i64>, back: bool) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    let k: u64 = 0
+    let last: Option<bool> = .None
+    while i < there.len() || k < here.len() {
+        let is_back = i == there.len() || k < here.len() && here[k] < there[i]
+        if is_back { k += 1 } else { i += 1 }
+        if last is .Some(l) && l != is_back { n += 1 }
+        last = .Some(is_back)
+    }
+    if last is .Some(l) && l != back { n + 1 } else { n }
+}
+
+/// The names of the values that differ between the last two versions of a record: never what they hold.
+fn restless(path: str, record: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("select body from events where record = ? and body <> '' order by id desc limit 2", [bsqlite.OwnedVal.text(record)])?
+    let out: Vec<str> = []
+    if rows.len() == 2 { differing(std.json.Value.parse(text_at(rows, 0, 0)) ?? .Null, std.json.Value.parse(text_at(rows, 1, 0)) ?? .Null, "", mut out) }
+    out
+}
+
+fn differing(a: std.json.Value, b: std.json.Value, path: str, mut out: Vec<str>) {
+    if a.encode() == b.encode() { return }
+    if a is .Object { keys, .. } && b.is_object() {
+        let names: Vec<str> = [k.clone() for k in keys.view_of()]
+        if b is .Object { keys: more, .. } { for k in more.view_of() { if !names.contains(k) { names.push(k.clone()) } } }
+        for k in names { differing(a.get(k) ?? .Null, b.get(k) ?? .Null, if path.is_empty() { k.clone() } else { "$path.$k" }, mut out) }
+    } else if !path.is_empty() { out.push(clean(path, 100)) }
+}
+
+// Sources without a sender, which can't mark anything.
+
+/// Whether a record that was read from the source, or posted by it, differs from the last one only in values that Bloodline wrote there
+/// since: the same value under the same name. Where that can't be told, as when the source changed something else along with it, it's
+/// news, which goes to the destination once and ends there, since that app has a sender.
+fn is_own_write(dir: str, record: str, text: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if !((try std.sys.Fs.lstat("$dir/back.db")) is .Ok) { return false }
+    let c: Option<Contract> = try load(dir)
+    let .Some(all) = c else { return false }
+    let way = all.returning() ?? return false
+    let id = id_given(dir, record)?
+    if id.is_empty() { return false }
+    let since: i64 = 0
+    let was = ""
+    {
+        let db = open("$dir/events.db", LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        let last = db.query_params("select body, received from events where record = ? order by version desc, id desc limit 1", [bsqlite.OwnedVal.text(record)])?
+        was = text_at(last, 0, 0)
+        since = number_at(last, 0, 1)
+    }
+    if was.is_empty() { return false }
+    let now = std.json.Value.parse(text) ?? .Null
+    let paths: Vec<str> = []
+    differing(now, std.json.Value.parse(was) ?? .Null, "", mut paths)
+    if paths.is_empty() { return false }
+    let db = open("$dir/back.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    // One on its way may be there already.
+    let written = db.query_params("select body from events where record = ? and body <> '' and (state = 'pending' or sent >= $since) order by id desc limit 5", [bsqlite.OwnedVal.text(id)])?
+    for i in 0..written.len() {
+        let event = std.json.Value.parse(text_at(written, i, 0)) ?? continue
+        let body: Option<std.json.Value> = try transform(way, event)
+        if body is .Some(b) && paths.all({ p => start_at(now, p) is .Some(v) && says(b, last_name(p), v.encode()) }) { return true }
+    }
+    false
+}
+
+/// Whether `v`, or an object in it, has the value `text` under this name.
+fn says(v: std.json.Value, name: str, text: str) -> bool {
+    let .Object { keys, values } = v else { return false }
+    for i in 0..keys.len() { if plain_name(keys[i]) == plain_name(name) && values[i].encode() == text || says(values[i], name, text) { return true } }
+    false
+}
+
+/// The values that the destination's sender lets out, for whoever compares two contracts.
+fn used_back(c: Contract) -> str { if c.returning() is .Some(r) { r.used().encode() } else { "" } }
+
+// The way back in the log, the alerts and the commands.
+
+fn has_back(dir: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat("$dir/back.db")) is .Ok }
+
+fn way_of(path: str) -> str { if is_back_queue(path) { "back" } else { "there" } }
+
+fn Contract.way(c: Contract) -> str { if c.is_return() { "back" } else { "there" } }
+
+/// The name of the integration, whichever way this one is.
+fn Contract.own_name(c: Contract) -> str { if c.is_return() { (std.text.strip_suffix(c.name, BACK) ?? c.name).clone() } else { c.name.clone() } }
+
+/// The key of an event of the way back as a person may write it: `P/1` for `P%2F1`, and `P/1#2` for its second version.
+fn one_key(said: str) -> str {
+    let parts = said.split("#")
+    if parts.len() == 2 && all_digits(parts[1]) && !parts[1].is_empty() { "${one_spelling(parts[0])}#${parts[1]}" } else { one_spelling(said) }
+}
+
+/// What to say when a key isn't in one queue but in the other.
+fn back_hint(dir: str, key: str, back: bool) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if back || !has_back(dir) || event_state("$dir/back.db", one_key(key))?.is_empty() { "" } else { ". There is one on the way back: add --back" }
+}

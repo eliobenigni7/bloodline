@@ -488,7 +488,7 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, given: Pair, by_agent: boo
 fn Side.name(s: Side) -> str { short_name(s.root) }
 
 fn short_name(root: str) -> str {
-    if is_service(root) { return service_name(root) }
+    if is_service(root) { return described_name(root) }
     let p = root.replace("\\", "/")
     while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
     std.path.file_name(p) ?? p
@@ -545,10 +545,14 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
     }
     c.to.method = way.method.clone()
     c.to.url = "$at${way.path}"
-    if app.service is .Some(s) && t.service_rest(dir, mut c, s, at)? {
-        write_contract(dir, c)?
-        return
-    }
+    t.entry(dir, mut c, app, at)?
+    write_contract(dir, c)?
+}
+
+/// What lets a request in at `at`, which the secret in `dir` goes with.
+fn Talk.entry(mut t: Talk, dir: str, mut c: Contract, app: App, at: str) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    if app.service is .Some(s) && t.service_rest(dir, mut c, s, at)? { return }
+    let name = short_name(c.to.app)
     let doors = doors_of(app, c, at)
     if !doors.is_empty() { say("  $name lets people in at ${doors[0].said()}")? }
     loop {
@@ -568,7 +572,6 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
         }
         say("  the name of a header, then : and what comes before the key")?
     }
-    write_contract(dir, c)?
 }
 
 /// Where one signs in, in which header the token goes, and as whom. The name and the password go into the file `key`, nowhere else.
@@ -604,9 +607,9 @@ fn Talk.login(mut t: Talk, dir: str, mut c: Contract, doors: Vec<Door>, base: st
     say("  kept in $dir/key, which git leaves out")?
 }
 
-/// Writes the file `key`, which only its owner can read.
-fn keep_secret(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/key"), .Truncate, 384)?
+/// Writes the file `key`, or another one, which only its owner can read.
+fn keep_secret(dir: str, text: str, file: str = "key") needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/$file"), .Truncate, 384)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
 }
@@ -648,7 +651,7 @@ fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side) ne
         l.fields = own.fields.clone()
         // `bloodline check` compares with it.
         let noted = if std.sys.Fs.exists("$dir/$SHAPES")? { std.sys.Fs.read_regular_bounded("$dir/$SHAPES", MAX_CONTRACT)?.to_str()? } else { "" }
-        if !noted.is_empty() { write_shapes(dir, read_shapes(noted, "from"), read_shapes(noted, "to"), to.leaves)? }
+        if !noted.is_empty() { write_shapes(dir, read_shapes(noted, "from"), read_shapes(noted, "to"), to.leaves, read_shapes(noted, "news"), read_shapes(noted, "back"))? }
     }
     c.to.change = .Some(l)
     write_contract(dir, c)?
@@ -933,7 +936,15 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
                 write_contract(dir, c)?
             }
         }
+        if c.returning() is .Some(r) && r.to.login is .Some(l) && !l.kind.is_empty() && !oauth_lacks(back_dir(dir), r, l).is_empty() {
+            let own = r.clone()
+            if t.signed_in(back_dir(dir), mut own)? && c.back is .Some(b) {
+                c.back = .Some(Back { login: own.to.login.clone(), ..b.clone() })
+                write_contract(dir, c)?
+            }
+        }
         t.changes(dir, mut c, to_app, p.from)?
+        t.back(dir, mut c, from_app, to_app)?
         // The answers decide what the source app sends.
         if c.start_by() == "app" {
             let own = sender(is_py(p.from.place), c)
@@ -941,6 +952,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         }
         t.mark(step_form("code"))?
         let ready = t.start_or_install(dir, mut c, from_app, to_app, p.from, spot)?
+        if c.back is .Some(_) { ready = t.install_back(dir, c)? && ready }
         say("")?
         let wrong = problems(c)
         if !wrong.is_empty() {
@@ -948,14 +960,15 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             say("It can't start yet. ${if t.forms { "What you said is kept: choose Go on when you know more." } else { "To go on from here, run the same command again." }}")?
             return t.over(dir, false)?
         }
-        if !ready || !lacks(dir, c).is_empty() || !start_lacks(dir, c).is_empty() {
+        if !ready || !lacks_any(dir, c).is_empty() || !start_lacks(dir, c).is_empty() {
             say("The integration is in $dir. When that is done${if t.forms { ", start it" } else { ": bloodline run $dir" }}")?
             return t.over(dir, false)?
         }
-        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}. The integration is in $dir.")?
+        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}${if c.back is .Some(_) { ". What changes there comes back" } else { "" }}. The integration is in $dir.")?
         let whom = if to_app.service is .None { "both apps, so that they run" } else { "$source, so that it runs" }
         say("${if c.start_by() == "app" { "Restart $whom the new lines." } else if to_app.service is .None { "Restart $target if lines went into it." } else { "" }} ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
         if t.forms { return t.over(dir, true)? }
+        if c.tell.is_empty() { say("To hear about it when something stops: bloodline tell $dir")? }
         if t.yes("Start it now?", true)? { dir } else { "" }
     } catch {
         Gone { } => {

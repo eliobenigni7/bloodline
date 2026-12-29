@@ -221,7 +221,9 @@ const SEND_TS: str = r#"/* eslint-disable */
 // after a restart. Two processes of the same app can share the folder.
 // When a record changes, `sendToBloodline.change` sends it again: one that never went as a new record is left alone.
 // Bloodline integration: %NAME%
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
@@ -242,6 +244,12 @@ let last = 0;
 const held = new Set<string>();
 const ends = new WeakMap<object, Promise<boolean>>();
 
+// What Bloodline itself changes here must not come back to it as news. Its requests name the sender that this is about, and what the app
+// saves while it answers one of them is marked: Bloodline takes note of it and sends it nowhere.
+const asked = new AsyncLocalStorage<boolean>();
+const requests = channel("http.server.request.start");
+requests.subscribe((message: any) => asked.enterWith(message.request?.headers["bloodline-echo"] === "%FOLDER%"));
+
 /** `trx` is the transaction of Knex, Prisma or TypeORM that saves the record, or a repository inside it, if there is one: the record goes when that is over, and only if it stays. */
 export async function sendToBloodline(record: unknown, key: string, trx?: unknown): Promise<void> {
   await keep(record, key, trx, false);
@@ -256,10 +264,11 @@ async function keep(record: unknown, key: string, trx: unknown, change: boolean)
     return;
   }
   const version = (last = Math.max(Date.now() * 1000, last + 1));
+  const echo = asked.getStore() === true;
   const kept = stays(trx);
   try {
     const all = JSON.stringify(await record, plain());
-    const text = JSON.stringify({ key, version, change, used, record: only(all === undefined ? null : JSON.parse(all), used) });
+    const text = JSON.stringify({ key, version, change, echo, used, record: only(all === undefined ? null : JSON.parse(all), used) });
     // People's data doesn't belong in version control.
     if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
     const file = join(folder, `${version}-${randomUUID()}`);
@@ -489,11 +498,11 @@ async function sendWaiting(): Promise<void> {
     while (again) {
       again = false;
       for (const file of await waiting()) {
-        const { key, version = 0, change, used, record } = JSON.parse(await readFile(file, "utf8"));
+        const { key, version = 0, change, echo, used, record } = JSON.parse(await readFile(file, "utf8"));
         const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:%PORT%/events", {
           method: "POST",
-          headers: { "content-type": "application/json", "bloodline-for": "%FOLDER%", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(change ? { "bloodline-change": "1" } : {}), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
+          headers: { "content-type": "application/json", "bloodline-for": "%FOLDER%", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(change ? { "bloodline-change": "1" } : {}), ...(echo ? { "bloodline-echo": "1" } : {}), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
           body: JSON.stringify(record),
           signal: AbortSignal.timeout(5000),
         });
@@ -529,6 +538,8 @@ const SEND_PY: str = r#"# Hands a record to Bloodline, which delivers it. Made b
 # after a restart. Two processes of the same app can share the folder.
 # When a record changes, `change=True` sends it again: one that never went as a new record is left alone.
 # Bloodline integration: %NAME%
+import contextvars
+import importlib
 import json
 import logging
 import os
@@ -553,10 +564,46 @@ _lock = threading.Lock()
 _last = 0
 _astray = False
 
+# What Bloodline itself changes here must not come back to it as news. Its requests name the sender that this is about, and what the app
+# saves while it answers one of them is marked: Bloodline takes note of it and sends it nowhere.
+_asked = contextvars.ContextVar("bloodline_asked", default="")
+
+
+def _listen(module, name):
+    # FastAPI and Starlette, and Django with an ASGI server.
+    try:
+        app = getattr(importlib.import_module(module), name)
+    except Exception:
+        return  # This app isn't made with it.
+    answer = app.__call__
+
+    async def call(self, scope, receive, send):
+        _asked.set(dict(scope.get("headers") or []).get(b"bloodline-echo", b"").decode("latin-1"))
+        return await answer(self, scope, receive, send)
+
+    app.__call__ = call
+
+
+def _started(environ=None, **_):
+    if environ is not None:
+        _asked.set(environ.get("HTTP_BLOODLINE_ECHO", ""))
+
+
+_listen("starlette.applications", "Starlette")
+_listen("django.core.handlers.asgi", "ASGIHandler")
+try:
+    # Django with a WSGI server.
+    from django.core.signals import request_started
+
+    request_started.connect(_started, weak=False)
+except ImportError:
+    pass
+
 
 def send_to_bloodline(record, key, serializer=None, context=None, change=False):
     # `record` is a Pydantic model or anything `json.dumps` takes, and `key` tells it from the others. A record of a database comes with
     # its `serializer`, a Pydantic model or one of Django REST; then `key` is the name of what identifies it.
+    echo = _asked.get() == "%FOLDER%"
     try:
         if serializer is not None:
             key = str(getattr(record, key))
@@ -565,14 +612,14 @@ def send_to_bloodline(record, key, serializer=None, context=None, change=False):
         elif hasattr(serializer, "from_orm"):
             record = json.loads(serializer.from_orm(record).json())
         elif hasattr(serializer, "to_representation"):
-            return _keep_later(record, key, serializer, context or {}, change)
-        _keep(record, key, change)
+            return _keep_later(record, key, serializer, context or {}, change, echo)
+        _keep(record, key, change, echo)
     except Exception:
         # The record is saved already, so the app goes on: its own work must not fail for this.
         logging.exception("Bloodline couldn't read %s, so it was NOT sent", key)
 
 
-def _keep_later(record, key, serializer, context, change):
+def _keep_later(record, key, serializer, context, change, echo):
     # Read again once the transaction is over: complete, and never when it was undone or deleted.
     from django.db import transaction
     from rest_framework.utils.encoders import JSONEncoder
@@ -584,7 +631,7 @@ def _keep_later(record, key, serializer, context, change):
             saved = rows.filter(pk=pk).first()
             if saved is not None:
                 data = serializer(saved, context=context).data
-                _keep(json.loads(json.dumps(data, cls=JSONEncoder)), key, change)
+                _keep(json.loads(json.dumps(data, cls=JSONEncoder)), key, change, echo)
         except Exception:
             logging.exception("Bloodline couldn't read %s, so it was NOT sent", key)
 
@@ -600,7 +647,7 @@ def _only(value, form):
     return {name: _only(value[name], form[name]) for name in form if name in value} if isinstance(value, dict) else None
 
 
-def _keep(record, key, change):
+def _keep(record, key, change, echo):
     global _last
     with _lock:
         version = _last = max(time.time_ns() // 1000, _last + 1)
@@ -613,7 +660,7 @@ def _keep(record, key, change):
     file = os.path.join(FOLDER, f"{version}-{uuid.uuid4()}")
     part = f"{file}.part"
     with open(part, "w", encoding="utf-8") as out:
-        json.dump({"key": str(key), "version": version, "change": change, "used": _used, "record": _only(record, _used)}, out)
+        json.dump({"key": str(key), "version": version, "change": change, "echo": echo, "used": _used, "record": _only(record, _used)}, out)
         out.flush()
         os.fsync(out.fileno())
     os.replace(part, f"{file}.event")
@@ -642,6 +689,7 @@ def _send_waiting():
                 "idempotency-key": urllib.parse.quote(event["key"], safe=""),
                 "bloodline-version": str(event.get("version", 0)),
                 **({"bloodline-change": "1"} if event.get("change") else {}),
+                **({"bloodline-echo": "1"} if event.get("echo") else {}),
                 **({"bloodline-used": sent} if event.get("used") and len(sent) < 6000 else {}),
             },
             method="POST",
@@ -797,6 +845,7 @@ fn guide(d: Draft, from: Side, to: Side, django: bool) -> str {
     } else { out.push("4. Bloodline may repeat a request after a crash, always with the same `Idempotency-Key` header. If the destination app doesn't recognise it by itself, copy `once-per-key.ts` next to the file that starts it, and add `app.use(oncePerKey());` right after the app is made, or `app.addHook(\"onRequest\", oncePerKey());` with Fastify.\n") }
     out.push("5. If the destination asks for a key, say in which header in `contract.json`, as `\"auth\": \"Authorization: Bearer {key}\"` inside `to`, and write the key in a file named `key` here. Git leaves it out.\n")
     out.push("6. `bloodline run DIR`, and `bloodline status DIR` to see what happened.\n")
+    out.push("   If changes in the destination should come back, `bloodline connect` on the same two apps looks for where the source takes them in, and writes `back` in `contract.json`. The sender for the destination is then in the folder `back`, and goes where that app changes a record. `bloodline try DIR record.json --back` shows what comes back.\n")
     out.push("7. Keep `contract.json` and `shapes.txt` in version control, and run `bloodline check DIR` when either app changes: it says which rules no longer fit the code.\n")
     out
 }
@@ -871,6 +920,9 @@ fn drafted(from: Side, to: Side, way: Way, dir: str, base: str, model: str) -> D
     if model.is_empty() { Draft { contract: move c } } else { plan(c, from, to, base, model) }
 }
 
+/// The key to the destination and people's data don't belong in version control.
+const UNTRACKED: str = "key\ntokens*\nevents.db*\nback.db*\n*.lock\ntell\ntell-*\nversions/\n"
+
 /// Everything that the folder of an integration holds.
 fn write_folder(dir: str, d: Draft, from: Side, to: Side) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     std.sys.Fs.make_dir_all(dir)?
@@ -878,8 +930,7 @@ fn write_folder(dir: str, d: Draft, from: Side, to: Side) needs { std.sys.Fs } f
     write_shapes(dir, from.leaves, to.leaves)?
     let send = sender(is_py(from.place), d.contract)
     std.sys.write_text("$dir/${send.0}", send.1)?
-    // The key to the destination and people's data don't belong in version control.
-    std.sys.write_text("$dir/.gitignore", "key\n$TOKENS_FILE*\nevents.db*\n*.lock\n")?
+    std.sys.write_text("$dir/.gitignore", UNTRACKED)?
     let django = is_py(to.place) && !django_module(to.root, to.place.split(":")[0]).is_empty()
     if is_service(to.root) {} else if is_py(to.place) { std.sys.write_text("$dir/once_per_key.py", if django { ONCE_DJANGO } else { ONCE_PY })? } else { std.sys.write_text("$dir/once-per-key.ts", ONCE_TS)? }
     std.sys.write_text("$dir/README.md", guide(d, from, to, django))?

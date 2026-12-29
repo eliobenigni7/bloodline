@@ -1,0 +1,12 @@
+.git
+.blood
+docs
+measurements
+demo
+bloodline
+bloodline-city
+city-check
+**/*.db*
+**/key
+**/tokens*
+**/tell

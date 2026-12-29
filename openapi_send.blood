@@ -223,6 +223,8 @@ struct Rest { from: i64 = 0, until: i64 = 0, slow: u64 = 0 }
 /// Whether it isn't time yet. A clock that was put back ends the wait, or it could last for ever.
 fn Rest.holds(r: Rest, now: i64) -> bool { now >= r.from && now < r.until }
 
+const TOO_MANY: str = "too many requests"
+
 /// Whether the answer says that there were too many requests, which isn't the record's fault. GitHub says it with 403 too.
 fn is_too_many(got: Reached) -> bool { got.status == 429 || got.counts == 429 || got.status == 403 && got.rest_ms > 0 }
 

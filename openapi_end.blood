@@ -133,7 +133,7 @@ fn first_look(dir: str, root: str, takes: bool) -> App needs { Abroad, std.sys.F
 fn files_of(dir: str, root: str, takes: bool) -> str { if is_service(root) { copy_folder(dir, takes) } else { root.clone() } }
 
 /// What a service is called: after its address, `github` for `https://api.github.com/openapi.json`, or after its file.
-fn service_name(root: str) -> str {
+fn described_name(root: str) -> str {
     let plain = root.replace("\\", "/").split("?")[0].clone()
     let steps = [s.clone() for s in plain.split("/") if !s.is_empty()]
     if is_remote(root) && steps.len() > 1 {
@@ -228,6 +228,12 @@ fn Service.change_ways(s: Service, app: App, path: str) -> Vec<ChangeWay> {
             if c.verb != verb || c.takes.is_empty() || c.old { continue }
             let steps = [p.clone() for p in c.path.split("/") if !p.is_empty()]
             if steps.is_empty() { continue }
+            // Only what a record is called is known: see `below`. A POST with more after the id does something else than change it.
+            if path.starts_with("*") {
+                let hole = below(c.path, path)
+                if !hole.is_empty() && (verb != "post" || c.path.ends_with("}")) { out.push(ChangeWay { method: std.text.upper(verb), path: c.path.clone(), hole, type: named_in(app, c.takes, app.files[0]) }) }
+                continue
+            }
             let last = steps[steps.len() - 1]
             // Steps such as `{id}.json` have more in them than the id.
             if !last.starts_with("{") || !last.ends_with("}") || holes(last).len() != 1 { continue }

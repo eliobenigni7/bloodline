@@ -311,3 +311,14 @@ fn open_page(url: str) needs { std.sys.Process } {
         }
     }
 }
+
+/// What the log and the alerts say when only a person can help: `status` has the rest.
+const SIGN_AGAIN: str = "a person has to sign in again"
+
+/// Whether Bloodline can't go on by itself, by the reason that `enter_oauth` gives.
+fn wants_person(why: str) -> bool { why.starts_with("can't sign in") && (why.contains("wants you to sign in, in the browser") || why.contains("when the file `key` changes")) }
+
+/// The same reason for the log, without what the service said.
+fn no_way_in(why: str) -> str { if wants_person(why) { "$NOT_IN: $SIGN_AGAIN" } else { NOT_IN.clone() } }
+
+const NOT_IN: str = "not signed in"
