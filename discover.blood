@@ -57,7 +57,8 @@ pub const ALSO: str = "opened.txt"
 
 /// A folder for the integration that isn't there yet.
 pub fn free_folder(home: str, from: str, to: str) -> str needs { std.sys.Fs } {
-    let name = "${short_name(from)}-to-${short_name(to)}"
+    // An address goes by what the contract calls it: who signs in there has no place in the name of a folder.
+    let name = "${short_name(data_root(from))}-to-${short_name(data_root(to))}"
     let out = "$home/$name"
     let n: u64 = 2
     while std.sys.Fs.exists(out) ?? true {

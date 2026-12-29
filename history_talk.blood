@@ -61,8 +61,8 @@ fn history_missing(c: Contract) -> str {
     let source = short_name(c.from.app)
     match c.start_by() {
         "poll" => ""
-        "webhook" => "What is in $source already stays there: messages only bring what happens from now on. For the rest Bloodline lacks a list to read, which start in contract.json would name"
-        _ => "What is in $source already stays there: its code only hands over what it saves from now on. For the rest Bloodline lacks a list to read, which start in contract.json would name"
+        "webhook" => "What is in $source already stays there: messages only bring what happens from now on. For the rest Bloodline lacks a list to read"
+        _ => "What is in $source already stays there: its code only hands over what it saves from now on. For the rest Bloodline lacks a list to read"
     }
 }
 

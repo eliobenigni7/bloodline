@@ -644,7 +644,7 @@ fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, ke
     }
     let w = ways[0]
     say("$target can change it later too, at ${w.method} ${w.path}.${if w.method == "PUT" { " With PUT it may empty there what the rules don't fill." } else { "" }}")?
-    if !t.yes("When a $what of ${short_name(c.from.app)} changes, should it change there?", true)? { return }
+    if !t.yes("When ${with_a(what)} of ${short_name(c.from.app)} changes, should it change there?", true)? { return }
     let place = if w.id.is_empty() { id_place(app, path, w.hole) } else { w.id.clone() }
     let end = if w.path.ends_with("/") { "/" } else { "" }
     let l = Later { method: w.method.clone(), url: "${std.text.strip_suffix(whole, "/") ?? whole}/$ITS_ID$end${c.to.url[whole.len()..c.to.url.len()]}", id: place }
@@ -654,7 +654,7 @@ fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, ke
         let p = Pair { from: from.clone(), to: to.clone(), links: propose(from.leaves, from.spec, to.leaves, to.spec) }
         let own = Contract { to: End { type: w.type.clone(), ..c.to.clone() }, fields: rules_of_change(c, p), ..c.clone() }
         let more = own.fields.any({ r => !c.fields.any({ o => o.to == r.to }) && (r.required || r.status != "empty" && works(r) && !is_weak(r)) })
-        if more { t.rules("", mut own, p, false, " when a $what changes")? }
+        if more { t.rules("", mut own, p, false, " when ${with_a(what)} changes")? }
         for r in mut own.fields { if r.status != "ok" { r = Rule { status: "empty", from: [], steps: [], ..r.clone() } } }
         if own.active().is_empty() {
             say("  ${type_name(w.type)} takes none of the values that the rules fill, so only new records go")?
@@ -679,7 +679,7 @@ fn Talk.where_changed(mut t: Talk, app: App, from: Side, c: Contract) -> Vec<Sit
     let out: Vec<Site> = []
     if good.len() > 1 {
         say("")?
-        say("$source changes a $name in more than one place:")?
+        say("$source changes ${with_a(name)} in more than one place:")?
         for i in 0..std.num.min(good.len(), 2 * SCREEN) { t.list("  ${i + 1}  ${good[i].emit.file}:${good[i].emit.line}  ${clean(good[i].saved, 100)}")? }
         if good.len() > 2 * SCREEN { t.list("  and ${good.len() - 2 * SCREEN} more")? }
         loop {
@@ -700,8 +700,8 @@ fn Talk.where_changed(mut t: Talk, app: App, from: Side, c: Contract) -> Vec<Sit
             if !out.is_empty() { break }
         }
     } else { out = good.clone() }
-    if all.is_empty() { say("? The code doesn't tell me where $source changes a $name. Where it does, add ${if is_py(from.place) { "send_to_bloodline(.., change=True)" } else { "sendToBloodline.change(..)" }}, with the same arguments as for a new one.")? }
-    for s in all { if !good.any({ g => g.emit.file == s.emit.file && g.emit.line == s.emit.line }) { say("? ${s.emit.file}:${s.emit.line} changes a $name too, and nothing sends that: ${if s.bad.is_empty() { "I can't put a line there safely" } else { s.bad }}.")? } }
+    if all.is_empty() { say("? The code doesn't tell me where $source changes ${with_a(name)}. Where it does, add ${if is_py(from.place) { "send_to_bloodline(.., change=True)" } else { "sendToBloodline.change(..)" }}, with the same arguments as for a new one.")? }
+    for s in all { if !good.any({ g => g.emit.file == s.emit.file && g.emit.line == s.emit.line }) { say("? ${s.emit.file}:${s.emit.line} changes ${with_a(name)} too, and nothing sends that: ${if s.bad.is_empty() { "I can't put a line there safely" } else { s.bad }}.")? } }
     for i in 0..out.len() {
         let gone = not_saved(app, from, c, out[i])
         out[i] = with_related(app, with_relations(app, from, out[i], gone), c, gone)
@@ -891,7 +891,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             to = goal_of(to_app, to_root, c.to.type)
         } else {
             t.mark(step_form("ideas"))?
-            if offer is .Some(x) { say("${type_name(x.from)} of $source becomes ${type_name(x.to)} of $target${if x.only.is_empty() { "" } else { ", only those${which_go(x.only)}" }}.")? } else {
+            if offer is .Some(x) { say("${type_plain(x.from)} of $source becomes ${type_plain(x.to)} of $target${if x.only.is_empty() { "" } else { ", only those${which_go(x.only)}" }}.")? } else {
                 if by.is_empty() && o.model != NO_HELPER { by = t.helper()? }
                 if !by.is_empty() { offer = t.offered((files_of(dir, from_root, false), source.clone()), mut from_app, (files_of(dir, to_root, true), target.clone()), mut to_app, by, wish)? }
                 if offer is .None {
@@ -909,7 +909,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
                 let b = if ways.len() == 1 { ways[0].spec.clone() } else { t.pick("What does ${type_name(a)} become in $target?", to_app, ways, { w => targets(from_app, a, to_app, w) })? }
                 to = goal_of(to_app, to_root, b)
                 say("")?
-                say("${type_name(a)} of $source becomes ${type_name(b)} of $target.")?
+                say("${type_plain(a)} of $source becomes ${type_plain(b)} of $target.")?
             }
         }
         if from.leaves.is_empty() || to.leaves.is_empty() {
@@ -1001,7 +1001,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             if t.forms { t.lies_in(dir, "When that is done, start it.")? } else { say("The integration is in $dir. When that is done: bloodline run $dir")? }
             return t.over(dir, false)?
         }
-        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${c.onward()}${if c.to.change is .Some(_) || data_takes_changes(c.to) { ", and what changes in it later too" } else { "" }}${if comes { ". What changes there comes back" } else { "" }}.${if t.forms { "" } else { " The integration is in $dir." }}")?
+        say("Done: every new ${type_plain(c.from.type)} of $source${c.which()} goes to $target${c.onward()}${if c.to.change is .Some(_) || data_takes_changes(c.to) { ", and what changes in it later too" } else { "" }}${if comes { ". What changes there comes back" } else { "" }}.${if t.forms { "" } else { " The integration is in $dir." }}")?
         if t.forms { t.lies_in(dir, "")? }
         let whom = if !c.then.is_empty() { "the apps, so that they run" } else if to_app.service is .None { "both apps, so that they run" } else { "$source, so that it runs" }
         say("${if c.start_by() == "app" { "Restart $whom the new lines." } else if to_app.service is .None { "Restart $target if lines went into it." } else { "" }} ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
@@ -1016,3 +1016,9 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         _ => ?
     }
 }
+
+/// What a person calls one record of this type. One in a file has the name of its file or its folder, and is a row of that.
+fn type_plain(t: str) -> str { if t.starts_with("csv.json:") || t.starts_with("lines.json:") { "row" } else { type_name(t) } }
+
+/// The name of a type with its article: an Order, a Shipment. A U is mostly said as in User.
+fn with_a(name: str) -> str { if !name.is_empty() && "AEIOaeio".contains(name[0..1]) { "an $name" } else { "a $name" } }

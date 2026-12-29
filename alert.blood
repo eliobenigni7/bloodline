@@ -64,7 +64,7 @@ fn Alert.text(a: Alert, c: Contract, now: i64) -> str {
         "unreachable" => if a.over { "$me is well again: ${if c.then.is_empty() { "the destination of $to" } else { "every destination" }} answers, and what waited is on its way." } else { "$me: ${if a.who.is_empty() { "the destination of $to" } else { a.who }} hasn't taken anything for $long${if a.why.is_empty() { "" } else { " (${a.why})" }}. ${a.n} ${if a.n == 1 { "event waits" } else { "events wait" }}; Bloodline goes on trying by itself." }
         // What the source said may have anything in it, so that stays in `status`.
         "unreadable" => if a.over { "$me is well again: the list of $from can be read." } else { "$me: the list of $from can't be read for $long. ${if a.why.is_empty() { "Bloodline goes on trying by itself" } else { "It lets nobody in: ${a.why}" }}. To see why: bloodline status." }
-        _ => if a.over { "$me is well again: events come in." } else { "$me: ${match c.start_by() { "poll" => "nothing new or changed was in the list of $from", "webhook" => "no message with a $from has come", _ => "no $from has come from the source app" }} for $long, longer than expected." }
+        _ => if a.over { "$me is well again: events come in." } else { "$me: ${match c.start_by() { "poll" => "nothing new or changed was in the list of $from", "webhook" => "no message with ${with_a(from)} has come", _ => "no $from has come from the source app" }} for $long, longer than expected." }
     }
 }
 
@@ -253,7 +253,7 @@ fn alert_form(url: str) -> str {
 /// Asks who should hear of a stopped event. Nobody is the usual answer, since only a person knows such an address.
 fn Talk.alerts(mut t: Talk, dir: str, mut c: Contract) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     loop {
-        let said = t.put("Who should hear of it when an event stops, or the destination stays away? The address of a webhook, as Slack and Teams give one, or Enter for nobody >", text_form("Who should hear of it when something needs you?", "", "The address of a webhook, as Slack and Teams give one. Leave it empty for nobody."))?
+        let said = t.put("Who should hear of it when an event stops, or the destination stays away? The address of a webhook, as Slack and Teams give one, or Enter for nobody >", Form { kind: "secret", title: "Who should hear of it when something needs you?", note: "The address of a webhook, as Slack and Teams give one. Leave it empty for nobody." })?
         if said.is_empty() || std.text.lower(said) is "n" | "no" { return false }
         if !is_url(said) || !holes(said).is_empty() {
             say("  a full address, such as https://hooks.slack.com/services/...")?
@@ -300,7 +300,7 @@ fn tell_command(dir: str, forms: bool) -> u8 needs { http.Client, std.sys.Clock,
         for x in c.tell {
             let url = alert_address(dir, x.file)
             let wrong = if url.is_empty() { "there's no address in $dir/${x.file}" } else { alert_send(url, alert_body(x.form, Alert { what: "test", over: true, since: now_ms() }, c, now_ms())) }
-            if wrong.is_empty() { say("A first message has arrived at the address in ${x.file}.")? } else {
+            if wrong.is_empty() { say(if forms { "A first message has arrived there." } else { "A first message has arrived at the address in ${x.file}." })? } else {
                 say("! The first message to the address in ${x.file} didn't arrive: $wrong")?
                 good = false
             }
