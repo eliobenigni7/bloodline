@@ -393,7 +393,8 @@ fn draw_row(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
             let number = letters(mut v, 14.0, MONO, if l.live { HOT } else { QUIET })
             v.text("ref", "#${serial(i)}", number)
             seat_plate(mut v, l.more.seat)
-            v.text_box("state", std.text.upper(l.state()).replace(", ", " / "), .Fill, .Hug, state)
+            // Beside a plate there is no room for the number too, which the page has.
+            v.text_box("state", if l.more.seat == .Alone || !l.live { std.text.upper(l.state()).replace(", ", " / ") } else { "RUNNING" }, .Fill, .Hug, state)
             v.canvas_static("go", ui.Size { w: 18.0, h: 14.0 }) { mut c =>
                 let ink = ui.canvas.StrokeStyle { width: 1.6, ink: hex(INK) }
                 c.line(ui.canvas.Pt.new(1.0, 7.0), ui.canvas.Pt.new(16.0, 7.0), ink)
@@ -494,12 +495,24 @@ fn city_key(w: World, d: Desk, mut v: ui.View<Msg>) {
             types += t.houses.len().to_i64()
             for h in t.houses { fields += h.floors.len().to_i64() }
         }
-        let tally: Vec<str> = [many(w.towns.len().to_i64(), "app", "apps"), many(types, "type", "types"), many(fields, "field", "fields")]
+        let tally: Vec<str> = [many(w.towns.len().to_i64(), "district", "districts"), many(types, "type", "types"), many(fields, "field", "fields")]
         v.text_box("total", std.text.join(tally, "   /   "), .Fill, .Hug, d.code)
         if !d.open.contains("legend") { return }
-        let names = ["District", "Building", "Artery", "Amber gate"]
-        let meaning = ["One application", "A type, one floor per field", "A route with event drops", "Needs your attention"]
-        for k in 0..4 {
+        // What is nowhere in this city isn't in its key.
+        let some = [
+            (0u64, "District", if w.towns.any({ t => t.sort != .App }) { "An app, or where rows, files or mail are" } else { "One application" }, true)
+            (1, "Building", "A type, one floor per field", true)
+            (2, "Artery", "A route with event drops", true)
+            (3, "Amber gate", "Needs your attention", true)
+            (4, "Pale lane", "What changes there comes back", w.lines.any({ l => !l.back.is_empty() }))
+            (5, "Water", "A test: nothing real goes through", w.lines.any({ l => l.more.seat == .Test }))
+            (6, "Dial", "Looked at every so often", w.lines.any({ l => l.contract.start_by() == "poll" }))
+            (7, "Hatch", "Messages are posted there", w.lines.any({ l => l.contract.start_by() == "webhook" }))
+            (8, "Tank", "Old records on their way", w.lines.any({ l => l.more.old.goes() }))
+            (9, "Drain", "What conditions leave out", w.lines.any({ l => !l.contract.only.is_empty() || l.contract.then.any({ t => !t.only.is_empty() }) }))
+        ]
+        for (k, name, meaning, there) in some {
+            if !there { continue }
             v.row_ix(k, ui.Box { gap: 10.0, align: .Center }) { mut v =>
                 v.canvas_static("icon", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
                     let s = ui.canvas.StrokeStyle { width: 1.5, ink: hex(QUIET), caps: 1 }
@@ -519,7 +532,7 @@ fn city_key(w: World, d: Desk, mut v: ui.View<Msg>) {
                         let st = ui.canvas.StrokeStyle { width: 2.5, ink: hex(HOT), caps: 1 }
                         c.line(ui.canvas.Pt.new(1.5, 9.0), ui.canvas.Pt.new(16.5, 9.0), st)
                         c.arc(ui.canvas.Pt.new(9.0, 9.0), 2.5, 0.0, std.f32.TAU, st)
-                    } else {
+                    } else if k > 3 { key_mark(k, mut c) } else {
                         let st = ui.canvas.StrokeStyle { width: 2.0, ink: hex(WORKS), caps: 1 }
                         c.line(ui.canvas.Pt.new(3.0, 15.0), ui.canvas.Pt.new(3.0, 5.0), st)
                         c.line(ui.canvas.Pt.new(15.0, 15.0), ui.canvas.Pt.new(15.0, 5.0), st)
@@ -527,10 +540,38 @@ fn city_key(w: World, d: Desk, mut v: ui.View<Msg>) {
                     }
                 }
                 v.decorative()
-                v.text_box("name", names[k], .Fixed(82.0), .Hug, d.strong)
-                v.text_box("meaning", meaning[k], .Fill, .Hug, d.quiet)
+                v.text_box("name", name, .Fixed(82.0), .Hug, d.strong)
+                v.text_box("meaning", meaning, .Fill, .Hug, d.quiet)
             }
         }
+    }
+}
+
+priv fn key_pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+/// The marks of the key that only some cities have, as they stand beside the arteries.
+priv fn key_mark(k: u64, mut c: ui.canvas.Ctx) {
+    let s = ui.canvas.StrokeStyle { width: 1.5, ink: hex(INK), caps: 1 }
+    if k == 4 {
+        c.line(key_pt(1.5, 9.0), key_pt(16.5, 9.0), s)
+        c.line(key_pt(1.5, 9.0), key_pt(6.0, 5.0), s)
+        c.line(key_pt(1.5, 9.0), key_pt(6.0, 13.0), s)
+    } else if k == 5 { c.line(key_pt(1.5, 9.0), key_pt(16.5, 9.0), ui.canvas.StrokeStyle { width: 3.5, ink: hex(WATER), caps: 1 }) }
+    else if k == 6 {
+        c.arc(key_pt(9.0, 9.0), 6.5, 0.0, std.f32.TAU, s)
+        c.line(key_pt(9.0, 9.0), key_pt(9.0, 5.0), s)
+        c.line(key_pt(9.0, 9.0), key_pt(12.0, 9.0), s)
+    } else if k == 7 {
+        c.line(key_pt(1.5, 12.0), key_pt(6.0, 12.0), s)
+        c.line(key_pt(12.0, 12.0), key_pt(16.5, 12.0), s)
+        c.line(key_pt(9.0, 2.0), key_pt(9.0, 14.0), s)
+        c.line(key_pt(6.0, 10.5), key_pt(9.0, 14.0), s)
+        c.line(key_pt(12.0, 10.5), key_pt(9.0, 14.0), s)
+    } else if k == 9 { for i in 0..3 { let y = 5.0 + 4.0 * i.to_f32(); c.line(key_pt(4.0, y + 1.5), key_pt(14.0, y - 1.5), s) } }
+    else {
+        c.line(key_pt(5.0, 2.0), key_pt(13.0, 2.0), s); c.line(key_pt(13.0, 2.0), key_pt(13.0, 16.0), s)
+        c.line(key_pt(13.0, 16.0), key_pt(5.0, 16.0), s); c.line(key_pt(5.0, 16.0), key_pt(5.0, 2.0), s)
+        c.line(key_pt(9.0, 14.0), key_pt(9.0, 8.0), ui.canvas.StrokeStyle { width: 5.0, ink: hex(HOT) })
     }
 }
 
@@ -554,8 +595,9 @@ fn draw_all(w: World, d: Desk, mut v: ui.View<Msg>) {
             counts(mut v, d, ["Running", "Offline", "Attention"], [running, w.lines.len().to_i64() - running, waiting.len().to_i64()])
         }
         if !w.demo {
+            // New ideas can wait while something needs a person.
             v.row("do", ui.Box { gap: 12.0 }) { mut v =>
-                press(mut v, d, "discover", if w.ideas > 0 { "See ${many(w.ideas.to_i64(), "idea", "ideas")}" } else { "Find ideas" }, "what your apps could do together", d.works, .Discover)
+                press(mut v, d, "discover", if w.ideas > 0 { "See ${many(w.ideas.to_i64(), "idea", "ideas")}" } else { "Find ideas" }, "what your apps could do together", if waiting.is_empty() { d.works } else { d.act }, .Discover)
                 press(mut v, d, "connect", "Connect two apps", "", d.act, .Connect)
             }
             link(mut v, d, "open", "Open an integration from a folder", "", 0u8, .OpenOne)

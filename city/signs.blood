@@ -102,8 +102,18 @@ fn signs(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick,
     for i in gates {
         let t = c.near.tubes[i]
         if t.link > 0 || w.lines[t.line].more.seat == .Alone { continue }
-        let at = t.point(std.num.min(t.gate + 2.0, t.far[t.far.len() - 1] * 0.8)).0
-        put(mut out, busy, cam.show(size, seen(at.x, at.y, at.z + TUBE_R)), if w.lines[t.line].more.seat == .Test { "TEST" } else { "LIVE" }, .Seat, .Line(t.line), size, true)
+        // Anywhere along the artery will do, so it stands where its pole is the shortest: far up it would seem to name something else.
+        let best: Option<Sign> = .None
+        for part in [0.62f32, 0.3, 0.85] {
+            let at = t.point(t.far[t.far.len() - 1] * part).0
+            let some = out.clone()
+            put(mut some, busy, cam.show(size, seen(at.x, at.y, at.z + TUBE_R)), if w.lines[t.line].more.seat == .Test { "TEST" } else { "LIVE" }, .Seat, .Line(t.line), size, true)
+            if some.len() == out.len() { continue }
+            let s = some[out.len()].clone()
+            if best is .Some(b) && (b.foot.y - b.y).abs() <= (s.foot.y - s.y).abs() + 8.0 { continue }
+            best = .Some(move s)
+        }
+        if best is .Some(s) { out.push(s.clone()) }
     }
     // The projected stencil identifies the type. Only active inspections
     // need a floating board with the exact spelling from the source code.

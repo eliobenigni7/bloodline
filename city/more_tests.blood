@@ -209,3 +209,22 @@ test "the test and the live one of a pair stand beside each other and know which
         assert w.lines[0].more.ahead == 1
     }
 }
+
+test "what waits for a person isn't pushed out of the list by what is tried again" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/link"
+        lay_queue(dir, chained())?
+        for i in 0..MAX_STUCK + 12 { let _ = bloodline.store("$dir/events.db", "k$i", "{\"id\":$i}", 0)? }
+        {
+            let db = bloodline.open("$dir/events.db", 5)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("update events set tries = 1, due = ${bloodline.now_ms() + 600000}")?
+            let _ = db.exec("update events set state = 'failed' where id <= 3")?
+        }
+        let l = open_world([dir.clone()]).lines[0].clone()
+        assert l.stuck.len() == MAX_STUCK && [s.key.clone() for s in l.stuck if !s.waiting] == ["k2", "k1", "k0"]
+        assert l.stuck[0].key == "k${MAX_STUCK + 11}"
+    }
+}

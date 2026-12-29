@@ -42,7 +42,7 @@ fn draw_line(w: World, i: u64, d: Desk, mut v: ui.View<Msg>) {
 /// The name, which of two places it is, whether it runs, and the button that changes that unless it stands below.
 priv fn draw_head(w: World, l: Line, i: u64, lead: Lead, d: Desk, mut v: ui.View<Msg>) {
     v.col("head", ui.Box { gap: 6.0, pad: ui.Insets { left: SIDE, top: 12.0, right: SIDE, bottom: 0.0 } }) { mut v =>
-        heading(mut v, "title", l.route_name(), d.title)
+        heading(mut v, "title", at_slashes(l.route_name(), 23, "-"), d.title)
         if l.contract.from.app.is_empty() { return }
         let status = if !l.live { if w.mine.contains(l.dir) { "Starting" } else { "Not running" } } else if l.slow { "Running   /   Waiting for an answer" } else { "Running" }
         v.row("run", ui.Box { gap: 10.0, align: .Center }) { mut v =>
@@ -282,7 +282,7 @@ priv fn draw_old(l: Line, i: u64, lead: Lead, d: Desk, mut v: ui.View<Msg>) {
             v.row("bar", ui.Box { style: track, h: .Fixed(6.0) }) { mut v => if far > 0.0 { v.rect("done", ui.Box { w: .Fixed(std.num.max(far * (panel_width(v.width()) - 2.0 * SIDE), 2.0)), h: .Fill, style: done }) } }
             space(mut v, "gap 2", 8.0)
             let all = "${if o.state == .Reading { "about " } else { "" }}${grouped(o.all)}"
-            v.text_box("far", "${grouped(o.sent)} of $all delivered${if o.failed > 0 { ", ${grouped(o.failed)} stopped" } else { "" }}. ${if o.stuck { "Their list can't be read now." } else if o.held { "What is new still goes." } else { "They go behind whatever is new." }}", .Fill, .Hug, d.body)
+            v.text_box("far", "${grouped(o.sent)} of $all delivered${if o.failed > 0 { ", ${grouped(o.failed)} stopped" } else { "" }}. ${if o.stuck { "Their list can't be read now." } else if !l.live { "Nothing goes while it doesn't run." } else if o.held { "What is new still goes." } else { "They go behind whatever is new." }}", .Fill, .Hug, d.body)
             space(mut v, "gap 3", 12.0)
             v.row("do", ui.Box { gap: 18.0, align: .Center }) { mut v =>
                 press(mut v, d, "hold", if o.held { "Go on" } else { "Pause" }, "the old records", if o.held && lead == .Calm { d.works } else { d.act }, .Hold { line: i, on: !o.held })
@@ -726,7 +726,7 @@ priv fn transfer(mut v: ui.View<Msg>, d: Desk, stage: str, text: str, first: boo
             if !output { v.rect("out", ui.Box { w: .Fixed(1.0), h: .Fill, style: track }) }
         }
         v.row("words", ui.Box { gap: 8.0, align: .Baseline, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: if output { 0.0 } else { 5.0 } } }) { mut v =>
-            v.text_box("label", std.text.upper(stage), .Fixed(49.0), .Hug, d.meta)
+            v.text_box("label", std.text.upper(stage), .Fixed(60.0), .Hug, d.meta)
             v.col("value", ui.Box {}) { mut v => wordy(mut v, d, "text", text, 400, if source || output { d.code } else { d.strong }, stage) }
         }
     }

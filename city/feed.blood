@@ -472,25 +472,34 @@ fn Line.read_stuck(mut l: Line, mut db: bsqlite.Database) -> bool needs { std.sy
     let start = std.sys.Clock.now()
     let rows = db.query("select id, key, state, error, tries, received from events indexed by events_stuck where state = 'failed' or state = 'pending' and tries > 0 order by id desc limit $MAX_STUCK")?
     let out: Vec<Stuck> = []
-    for i in 0..rows.len() {
-        let id = bloodline.number_at(rows, i, 0)
-        let key = bloodline.text_at(rows, i, 1)
-        let body = ""
-        let name = ""
-        // A body never changes, and may be long.
-        if l.stuck.find_index({ s => s.id == id && s.key == key && !s.body.is_empty() }) is .Some(k) {
-            body = l.stuck[k].body.clone()
-            name = l.stuck[k].name.clone()
-        } else if std.sys.Clock.now() - start < BODIES_NS {
-            body = cut_at(bloodline.text_at(db.query("select substr(body, 1, ${BODY_SHOWN + 1}) from events where id = $id")?, 0, 0), BODY_SHOWN)
-            name = called(l.contract, body)
-        } else { l.look.again = true }
-        let (link, why) = l.stopped_where(bloodline.text_at(rows, i, 3))
-        out.push(Stuck { id, key, body, name, link, why, tries: bloodline.number_at(rows, i, 4), received_ms: bloodline.number_at(rows, i, 5), waiting: bloodline.text_at(rows, i, 2) == "pending" })
+    for i in 0..rows.len() { l.read_one(mut db, rows, i, start, mut out)? }
+    // While a destination is away, those that are tried again may fill the list. What waits for a person keeps a place in it.
+    if l.failed > 0 && out.all({ s => s.waiting }) {
+        let few = db.query("select id, key, state, error, tries, received from events indexed by events_stuck where (state = 'failed' or state = 'pending' and tries > 0) and state = 'failed' order by id desc limit ${MAX_STUCK / 5}")?
+        out.truncate(MAX_STUCK - std.num.min(few.len(), MAX_STUCK))
+        for i in 0..few.len() { l.read_one(mut db, few, i, start, mut out)? }
     }
     if out == l.stuck { return false }
     l.stuck = move out
     true
+}
+
+/// One row of those that wait, with its body as far as there is time to read it.
+priv fn Line.read_one(mut l: Line, mut db: bsqlite.Database, rows: bsqlite.RowSet, i: u64, start: u64, mut out: Vec<Stuck>) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let id = bloodline.number_at(rows, i, 0)
+    let key = bloodline.text_at(rows, i, 1)
+    let body = ""
+    let name = ""
+    // A body never changes, and may be long.
+    if l.stuck.find_index({ s => s.id == id && s.key == key && !s.body.is_empty() }) is .Some(k) {
+        body = l.stuck[k].body.clone()
+        name = l.stuck[k].name.clone()
+    } else if std.sys.Clock.now() - start < BODIES_NS {
+        body = cut_at(bloodline.text_at(db.query("select substr(body, 1, ${BODY_SHOWN + 1}) from events where id = $id")?, 0, 0), BODY_SHOWN)
+        name = called(l.contract, body)
+    } else { l.look.again = true }
+    let (link, why) = l.stopped_where(bloodline.text_at(rows, i, 3))
+    out.push(Stuck { id, key, body, name, link, why, tries: bloodline.number_at(rows, i, 4), received_ms: bloodline.number_at(rows, i, 5), waiting: bloodline.text_at(rows, i, 2) == "pending" })
 }
 
 /// What people call an event: the first value that a rule copies as it is and whose name says that it's a number or a reference.

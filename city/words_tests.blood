@@ -91,4 +91,5 @@ test "a path breaks after a slash and never inside a name" {
     assert at_slashes("/home/ada/Bloodline/shop-to-warehouse", 24) == "/home/ada/Bloodline/\nshop-to-warehouse"
     assert at_slashes("/short", 24) == "/short" && at_slashes("a-name-that-is-longer-than-a-line", 10) == "a-name-that-is-longer-than-a-line"
     assert at_slashes("/a/a-name-that-is-longer-than-a-line/b", 10) == "/a/\na-name-that-is-longer-than-a-line/\nb"
+    assert at_slashes("orders-of-the-shop-to-warehouse", 20, "-") == "orders-of-the-shop-\nto-warehouse"
 }

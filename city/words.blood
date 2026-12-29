@@ -127,14 +127,14 @@ fn Line.issue_title(l: Line) -> str {
 }
 
 /// A path or an address in lines of at most `wide` letters that end after a `/`, so that no name in it is cut in two. A name that is longer
-/// than a line by itself is left to the page.
-fn at_slashes(text: str, wide: u64) -> str {
-    if text.len() <= wide || !text.contains("/") { return text.clone() }
+/// than a line by itself is left to the page. A name breaks after its hyphens in the same way, with that as the `mark`.
+fn at_slashes(text: str, wide: u64, mark: str = "/") -> str {
+    if text.len() <= wide || !text.contains(mark) { return text.clone() }
     let out = ""
     let line: u64 = 0
-    let steps = text.split("/")
+    let steps = text.split(mark)
     for i in 0..steps.len() {
-        let step = if i + 1 == steps.len() { steps[i].clone() } else { "${steps[i]}/" }
+        let step = if i + 1 == steps.len() { steps[i].clone() } else { "${steps[i]}$mark" }
         if line > 0 && line + step.len() > wide {
             out.push("\n")
             line = 0

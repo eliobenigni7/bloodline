@@ -61,6 +61,8 @@ fn lanes(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick,
 fn supplies(c: City, w: World, cam: Camera, size: ui.Size, mut v: ui.View<Msg>) {
     if cam.zoom < 9.0 { return }
     let z = cam.zoom
+    let marks: Vec<P2> = []
+    let tanks: Vec<P2> = []
     for i in 0..c.near.tubes.len() {
         let t = c.near.tubes[i]
         let l = w.lines[t.line]
@@ -68,10 +70,20 @@ fn supplies(c: City, w: World, cam: Camera, size: ui.Size, mut v: ui.View<Msg>) 
         if conditions > 0 { drain(t, cam, size, i, mut v) }
         if t.link > 0 { continue }
         let by = l.contract.start_by()
+        if l.more.old.goes() {
+            let at = t.point(t.tank_at()).0
+            let q = cam.show(size, seen(at.x, at.y, at.z))
+            // Where several fetch old records from one building, a row of tanks would be a heap: the pages tell them apart.
+            if !tanks.any({ o => flat_distance(o, q) < 1.1 * z }) { tank(l.more.old, t, cam, size, mut v) }
+            tanks.push(q)
+        }
         if by != "app" {
             let p = t.point(std.num.min(1.15, t.gate * 0.4)).0
             let q = cam.show(size, seen(p.x, p.y, p.z + TUBE_R + 0.42))
             let r = 0.40 * z
+            // A test and a live one leave the same building side by side: one mark is enough for both.
+            if marks.any({ m => flat_distance(m, q) < 1.6 * z }) { continue }
+            marks.push(q)
             v.canvas_static("intake$i", size) { mut x =>
                 let foot = cam.show(size, p.seen())
                 x.line(ui.canvas.Pt.new(q.x, q.y), ui.canvas.Pt.new(foot.x, foot.y), ui.canvas.StrokeStyle { width: std.num.max(2.0, 0.16 * z), ink: hex(SHADE) })
@@ -94,7 +106,6 @@ fn supplies(c: City, w: World, cam: Camera, size: ui.Size, mut v: ui.View<Msg>) 
                 }
             }
         }
-        if l.more.old.goes() { tank(l.more.old, t, cam, size, mut v) }
     }
 }
 
@@ -104,10 +115,12 @@ fn Old.goes(o: Old) -> bool { o.state is .Reading | .Sending }
 /// How much of them is still there, from 0 to 1.
 fn Old.left(o: Old) -> f32 { if o.all <= 0 { 1.0 } else { std.f32.clamp(1.0 - (o.sent + o.failed).to_f32() / o.all.to_f32(), 0.0, 1.0) } }
 
+fn Tube.tank_at(t: Tube) -> f32 { std.num.min(2.5, t.gate * 0.7) }
+
 /// The records that were there before stand in a tank beside the port. It empties as they go, and is barred while they're paused.
 priv fn tank(o: Old, t: Tube, cam: Camera, size: ui.Size, mut v: ui.View<Msg>) {
     let z = cam.zoom
-    let p = t.point(std.num.min(2.5, t.gate * 0.7)).0
+    let p = t.point(t.tank_at()).0
     let foot = cam.show(size, seen(p.x, p.y, p.z + TUBE_R))
     let (w, h) = (0.92 * z, 1.55 * z)
     let (x, y) = (foot.x - w * 0.5, foot.y - h - 0.28 * z)
