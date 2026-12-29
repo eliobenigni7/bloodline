@@ -6,7 +6,7 @@
 namespace bloodline
 
 /// Since when there is a trouble, and whether it's `over`; and what each address was told. `down` is the destination out of reach and `source`
-/// the list that can't be read, both noted by whoever finds out.
+/// the list that can't be read, both noted by whoever finds out; `came` is when the last event did.
 const ALARM_TABLES: str = """
 create table if not exists alarm(kind text primary key, since integer not null, over integer not null default 0) without rowid;
 create table if not exists alarm_told(kind text not null, file text not null, n integer not null, at integer not null, primary key(kind, file)) without rowid;
@@ -97,7 +97,7 @@ fn alarm_source(mut db: bsqlite.Database, bad: bool, now: i64) needs { std.sys.F
 
 /// When the source last gave a sign of life: a record that was new, or a message, also one that held nothing new.
 fn alert_heard(mut db: bsqlite.Database, by: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let last = number_at(db.query("select received from events order by id desc limit 1")?, 0, 0)
+    let last = number_at(db.query("select since from alarm where kind = 'came'")?, 0, 0)
     // A queue where nothing ever came counts from when it was made.
     if last == 0 { last = number_at(db.query("select id from origin limit 1")?, 0, 0) / 1000000 }
     if by != "webhook" { return last }

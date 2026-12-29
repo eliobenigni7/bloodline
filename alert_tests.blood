@@ -150,3 +150,29 @@ test "a message that holds nothing new is a sign of life too" {
         assert alert_words(path, t, "webhook")? == "quiet 0"
     }
 }
+
+test "what a first look leaves out is no event that came" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        alert_later(1000)
+        set_up(path)?
+        let t = Tell { quiet: "1h" }
+        let _ = store(path, "a", "1", 0)?
+        alert_later(3000)
+        let v = std.json.Value.parse("{\"n\":1}")?
+        start_keep(path, StartState { seen: true, begun: now_ms() }, [], "true", [StartRecord.new("old", v, .Bool(true))])?
+        assert event_state(path, "old")? == "left" && runlog_rows(path)? == "a came 0 0 0 0 "
+        let m = metrics(path, "s", now_ms())?
+        assert m.contains("events_received_total{integration=\"s\"} 1\n") && m.contains("state=\"left\"} 1\n")
+        let lines: Vec<str> = []
+        let _ = runlog_page(path, RunlogAsk { }, std.i64.MAX, 10, mut lines)?
+        assert lines.len() == 1 && lines[0].contains("  a  ")
+        alert_later(1000)
+        assert alert_words(path, t, "poll")? == "quiet 0"
+        // A restart doesn't take it for one either.
+        set_up(path)?
+        assert alert_words(path, t, "poll")? == ""
+        let _ = store(path, "old", "{\"n\":2}", 9000000000000)?
+        assert alert_words(path, t, "poll")? == "quiet over" && runlog_rows(path)?.ends_with("old#2 came 0 0 0 0 ")
+    }
+}

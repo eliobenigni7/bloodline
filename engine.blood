@@ -805,8 +805,8 @@ fn make_tables(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Er
     // Made before senders said which values they send.
     if !has_column(mut db, "used")? { let _ = db.exec("alter table events add column used text not null default ''")? }
     if !has_column(mut db, "made")? { let _ = db.exec("alter table events add column made text not null default ''")? }
-    let _ = db.exec(RUNLOG_TABLES)?
     let _ = db.exec(ALARM_TABLES)?
+    let _ = db.exec(RUNLOG_TABLES)?
     if db.query("select id from origin limit 1")?.is_empty() { let _ = db.exec_params("insert into origin(id) values (?)", [bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns)])? }
 }
 

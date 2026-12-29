@@ -274,7 +274,6 @@ fn note_left(mut db: bsqlite.Database, r: StartRecord, used: str, now: i64) need
     if !db.query_params("select 1 from events where record = ? limit 1", [bsqlite.OwnedVal.text(r.key)])?.is_empty() || !db.query_params("select 1 from events where key = ?", [bsqlite.OwnedVal.text(r.key)])?.is_empty() { return }
     let _ = db.exec_params("insert into events(key, body, state, tries, due, received, record, version, digest, used) values (?, '', 'left', 0, ?, ?, ?, ?, ?, ?)", [
         bsqlite.OwnedVal.text(r.key), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(r.key), bsqlite.OwnedVal.Int(now * 1000), bsqlite.OwnedVal.text(r.sum), bsqlite.OwnedVal.text(used)])?
-    runlog_note(mut db, r.key, "left", "it was in the list at the first look", now)?
 }
 
 /// Whether a condition, a rule or a later lookup reads `@name`.

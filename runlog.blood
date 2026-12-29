@@ -6,6 +6,8 @@ namespace bloodline
 /// the queue), `dropped` and `replaced` (a later version of the record arrived first), `left` (the conditions left it out). `version` is that of the contract it left with: see
 /// `versions.blood`. What isn't a try the triggers write, whoever makes it happen, the window too.
 /// `meter` counts them since the queue was made, for the metrics: `le` holds the tries that took up to `top` milliseconds.
+/// What the conditions left out at the first look at a list is in `events` without a body and without a try. Nothing happened to it, so it
+/// isn't here, and `alarm` doesn't have it as the last that `came` either.
 /// Where every item of a list is a record, `item` says which one a row is about; the row of the event itself then has no number as `try`,
 /// since the tries were those of its items.
 const RUNLOG_TABLES: str = """
@@ -16,8 +18,10 @@ create index if not exists events_waiting on events(id) where state = 'pending' 
 create table if not exists meter(name text not null, top integer not null default 0, n integer not null default 0, primary key(name, top)) without rowid;
 insert or ignore into meter(name, top) values ('came', 0), ('sent', 0), ('waits', 0), ('stopped', 0), ('back', 0), ('dropped', 0), ('replaced', 0), ('left', 0), ('ms', 0), ('le', 50), ('le', 100), ('le', 250), ('le', 500), ('le', 1000), ('le', 2500), ('le', 5000), ('le', 10000), ('le', 30000);
 insert or ignore into tally values ('dropped', 0);
-create trigger if not exists runlog_came after insert on events begin
+insert or ignore into alarm(kind, since) select 'came', received from events where state <> 'left' or tries > 0 order by id desc limit 1;
+create trigger if not exists runlog_came after insert on events when new.body <> '' begin
     insert into runlog(at, key, what) values (new.received, new.key, 'came');
+    insert or replace into alarm(kind, since) values ('came', new.received);
 end;
 create trigger if not exists runlog_back after update of state on events when new.state = 'pending' and old.state <> 'pending' begin
     insert into runlog(at, key, what) values (new.due, new.key, 'back');
@@ -236,7 +240,7 @@ fn runlog_page(path: str, ask: RunlogAsk, before: i64, page: u64, mut out: Vec<s
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     let state = if ask.state.is_empty() { "" } else { " and state = '${ask.state}'" }
-    let rows = db.query("select id, key, record, state, received, tries, answer from events where id < $before$state and received >= ${ask.since} and received <= ${ask.until} order by id desc limit $page")?
+    let rows = db.query("select id, key, record, state, received, tries, answer from events where id < $before$state and (state <> 'left' or tries > 0) and received >= ${ask.since} and received <= ${ask.until} order by id desc limit $page")?
     let last = before
     for i in 0..rows.len() {
         last = number_at(rows, i, 0)
