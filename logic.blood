@@ -254,6 +254,28 @@ fn left_out(c: Contract, event: std.json.Value, spots: Vec<Spot>, looked: bool) 
     .None
 }
 
+/// Whether the conditions surely leave the whole record out as it is now, with every item of it. What only a lookup could tell, and what
+/// can't be told at all, isn't sure.
+fn surely_out(c: Contract, event: std.json.Value) -> bool {
+    if c.only.is_empty() { return false }
+    let all: Vec<Vec<Spot>> = [[]]
+    if !c.each.is_empty() {
+        let items = items_of(c, event) catch { Unfit { .. } => return false }
+        if !items.is_empty() { all = [p.spots.clone() for p in items] }
+    }
+    for spots in all { if (left_out(c, event, spots, false) catch { Unfit { .. } => return false }) is .None { return false } }
+    true
+}
+
+/// Notes a record of the first look that the conditions leave out: settled as `left`, so that it goes as a new one when it meets them. Only
+/// its digest is kept, since nobody sends it as it was then. Not one that is known already, from another time or from another page.
+fn note_left(mut db: bsqlite.Database, r: StartRecord, used: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !db.query_params("select 1 from start_before where record = ?", [bsqlite.OwnedVal.text(r.key)])?.is_empty() { return }
+    if !db.query_params("select 1 from events where record = ? limit 1", [bsqlite.OwnedVal.text(r.key)])?.is_empty() || !db.query_params("select 1 from events where key = ?", [bsqlite.OwnedVal.text(r.key)])?.is_empty() { return }
+    let _ = db.exec_params("insert into events(key, body, state, tries, due, received, record, version, digest, used) values (?, '', 'left', 0, ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(r.key), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(r.key), bsqlite.OwnedVal.Int(now * 1000), bsqlite.OwnedVal.text(r.sum), bsqlite.OwnedVal.text(used)])?
+}
+
 /// Whether a condition, a rule or a later lookup reads `@name`.
 fn Contract.needs(c: Contract, name: str) -> bool {
     let mine = Option.Some(name.clone())

@@ -34,12 +34,19 @@ fn start_read(path: str) -> StartState needs { std.sys.Clock, std.sys.Fs } fails
     StartState { of: text_at(r, 0, 0), asked: text_at(r, 0, 1), mark: text_at(r, 0, 2), begun: number_at(r, 0, 3), seen: number_at(r, 0, 4) == 1, tries: number_at(r, 0, 5), again: number_at(r, 0, 6), error: text_at(r, 0, 7) }
 }
 
-/// Keeps how far the looks have come, with the records that were there `before` the first one: both or neither.
-fn start_keep(path: str, s: StartState, before: Vec<StartRecord>, used: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+/// Keeps how far the looks have come, with the records that were there `before` the first one, and those that the conditions left `out`
+/// then: all of it or nothing.
+fn start_keep(path: str, s: StartState, before: Vec<StartRecord>, used: str, out: Vec<StartRecord> = []) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = start_open(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("begin immediate")?
     for r in before { let _ = db.exec_params("insert or replace into start_before(record, digest, used) values (?, ?, ?)", [bsqlite.OwnedVal.text(r.key), bsqlite.OwnedVal.text(r.sum), bsqlite.OwnedVal.text(used)])? }
+    if !out.is_empty() {
+        let last = number_at(db.query("select id from news order by id desc limit 1")?, 0, 0)
+        for r in out { note_left(mut db, r, used, now_ms())? }
+        // Nothing happened to them that a window should show.
+        let _ = db.exec("delete from news where id > $last")?
+    }
     let _ = db.exec_params("insert or replace into start(id, of, asked, mark, begun, seen, tries, again, error) values (1, ?, ?, ?, ?, ?, ?, ?, ?)", [
         bsqlite.OwnedVal.text(s.of), bsqlite.OwnedVal.text(s.asked), bsqlite.OwnedVal.text(s.mark), bsqlite.OwnedVal.Int(s.begun), bsqlite.OwnedVal.Int(if s.seen { 1 } else { 0 }), bsqlite.OwnedVal.Int(s.tries), bsqlite.OwnedVal.Int(s.again), bsqlite.OwnedVal.text(s.error)])?
     let _ = db.exec("commit")?
@@ -55,6 +62,9 @@ fn StartRecord.new(key: str, whole: std.json.Value, used: std.json.Value) -> Sta
     let text = start_only(whole, used).encode()
     StartRecord { key: key.clone(), whole: whole.clone(), sum: digest(text), text }
 }
+
+/// Only what tells it again: a first look may read a long list.
+fn StartRecord.bare(r: StartRecord) -> StartRecord { StartRecord { key: r.key.clone(), whole: .Null, text: "", sum: r.sum.clone() } }
 
 /// What to do with a record: nothing, or `store` it with this version, as a `change` when it was there before the integration.
 @derive(Copy, Eq, Show)
@@ -80,7 +90,8 @@ fn start_judge(mut db: bsqlite.Database, r: StartRecord, used: std.json.Value, u
     let same = text_at(old, 0, 1) == r.sum
     // One that a sender brought may be written in another way, or hold more than the rules use.
     if !same && !text_at(old, 0, 0).is_empty() { same = start_only(std.json.Value.parse(text_at(old, 0, 0)) ?? .Null, used).encode() == r.text }
-    let sent = text_at(old, 0, 3) == "sent"
+    // One that was left out and whose body is gone counts as over too: while it doesn't change, nobody asked for it.
+    let sent = text_at(old, 0, 3) == "sent" || text_at(old, 0, 3) == "left" && text_at(old, 0, 0).is_empty()
     if same && (sent || text_at(old, 0, 2) == used_text || text_at(old, 0, 1) != r.sum) || sent && r.was(text_at(old, 0, 2), text_at(old, 0, 1)) { return .Known }
     .Send { version: std.num.max(if r.at > 0 { r.at } else { now }, version + 1), change: false }
 }
@@ -166,8 +177,8 @@ fn start_fetch(mut pass: Pass, own: Contract, dir: str, url: str) -> StartAnswer
     got
 }
 
-/// What came of one time through the pages. `why` holds when it broke off, and `odd` when some of it can't be right.
-struct StartRound { news: u64 = 0, pages: u64 = 0, records: u64 = 0, mark: str = "", before: Vec<StartRecord> = [], why: str = "", odd: str = "" }
+/// What came of one time through the pages. `left` are those of the first look that don't meet the conditions. `why` holds when it broke off, and `odd` when some of it can't be right.
+struct StartRound { news: u64 = 0, pages: u64 = 0, records: u64 = 0, mark: str = "", before: Vec<StartRecord> = [], left: Vec<StartRecord> = [], why: str = "", odd: str = "" }
 
 fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str, note_only: bool, mut pass: Pass) -> StartRound needs { http.Client, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let out = StartRound { mark: mark.clone() }
@@ -214,7 +225,7 @@ fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str
             if !moment.is_empty() { out.mark = start_later(out.mark, start_text(start_at(x, moment)), now_ms()) }
             batch.push(r)
         }
-        if note_only { out.before.append_move(move batch) } else { out.news += start_store(path, batch, used)? }
+        if note_only { for r in batch { if surely_out(c, r.whole) { out.left.push(r.bare()) } else { out.before.push(r.bare()) } } } else { out.news += start_store(path, batch, used)? }
         let next = start_after(s.pages, first, at, v, got.link, items.len(), out.pages, out.records)
         out.why = next.why.clone()
         if !out.why.is_empty() { return out }
@@ -257,7 +268,7 @@ fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mu
         note("${c.name}: can't read ${start_shown(s.url)}, trying again in ${wait_ms / 1000} s: ${got.why}")
         return start_keep(path, st, [], "")?
     }
-    if note_only { note("${c.name}: ${got.before.len()} records were at ${start_shown(s.url)} already and stay out: only those that come from now on go") }
+    if note_only { note("${c.name}: ${got.before.len()} records were at ${start_shown(s.url)} already and stay out: only those that come from now on go${if got.left.is_empty() { "" } else { ", and ${got.left.len()} more when they meet the conditions" }}") }
     if !got.odd.is_empty() && got.odd != st.error { note("${c.name}: ${start_shown(s.url)}: ${got.odd}") }
     // What was wrong with a record may be put right without a trace in what changed since.
     if got.odd.is_empty() { st.mark = got.mark.clone() }
@@ -266,7 +277,7 @@ fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mu
     st.seen = true
     st.tries = 0
     st.error = got.odd.clone()
-    start_keep(path, st, got.before, c.used().encode())?
+    start_keep(path, st, got.before, c.used().encode(), got.left)?
 }
 
 /// When to look next, in milliseconds.
