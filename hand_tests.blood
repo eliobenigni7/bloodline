@@ -1,0 +1,94 @@
+namespace bloodline
+
+/// What is read from `files`, whose first has the routes: `verb path`, then the type of the body.
+priv fn hand_read(files: Vec<(str, str)>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        std.sys.Fs.make_dir_all("/h/${folder(f.0)}")?
+        std.sys.write_text("/h/${f.0}", f.1)?
+    }
+    let app = read_app("/h")?
+    let out: Vec<str> = []
+    for r in app.routes {
+        let ty = ""
+        for u in app.uses { if !u.out && u.file == r.file && u.line == r.line { ty = " ${u.ty}" } }
+        out.push("${r.verb} ${r.path}$ty")
+    }
+    out
+}
+
+/// The routes of a handler with this body.
+priv fn handled(body: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    hand_read([("server.ts", "import { createServer } from 'node:http';\ncreateServer(async (req, res) => {\n  const { pathname } = new URL(req.url ?? '/', 'http://x');\n$body\n});\n")])?
+}
+
+test "routes written by hand, with the body that another file's function says" {
+    provide { std.sys.MemFs } {
+        let server = """
+import { parseChange } from './check.ts';
+import { changeOrder, createOrder } from './orders.ts';
+
+async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const { pathname } = new URL(req.url ?? '/', 'http://127.0.0.1');
+  if (req.method === 'GET' && pathname === '/health') return send(res, 200, {});
+  if (req.method === 'POST' && pathname === '/orders') {
+    return send(res, 201, await createOrder(await readJson(req)));
+  }
+  const match = pathname.match(/^\\/orders\\/([\\w-]+)$/);
+  if (req.method === 'PATCH' && match) {
+    const order = await changeOrder(match[1], parseChange(await readJson(req)));
+    return send(res, 200, order);
+  }
+}
+"""
+        let types = "export interface Order { id: string; status: string; }\nexport interface OrderChange { status: string; }\n"
+        let check = "import type { OrderChange } from './types.ts';\nexport function parseChange(input: unknown): OrderChange { return input as any; }\n"
+        let orders = "import type { Order, OrderChange } from './types.ts';\nexport async function createOrder(order: Order): Promise<Order> { return order; }\nexport const changeOrder = async (id: string, change: OrderChange): Promise<Order> => save(id, change);\n"
+        assert hand_read([("src/server.ts", server), ("src/types.ts", types), ("src/check.ts", check), ("src/orders.ts", orders)])? == ["get /health", "post /orders Order", "patch /orders/{id} OrderChange"]
+        assert back_ways(read_app("/h")?, "/h", "src/types.ts:Order").len() == 1
+    }
+}
+
+test "the forms of a route written by hand" {
+    provide { std.sys.MemFs } {
+        // One condition in the other, texts first, and an expression right in the condition.
+        assert handled("  if (pathname === '/a') {\n    if ('POST' === req.method) return 1;\n    if (req.method == 'GET') return 2;\n  }")? == ["post /a", "get /a"]
+        assert handled("  if (req.method === 'DELETE' && /^\\/a\\/(\\d+)\\/b$/.test(pathname)) return 1;")? == ["delete /a/{1}/b"]
+        assert handled("  const m = /^\\/a\\/(?<code>[^/]+)\\/?$/.exec(req.url);\n  if (m && req.method === 'GET') return 1;")? == ["get /a/{code}"]
+        assert handled("  const m = pathname.match(/^\\/a\\/([^\\/]+)\\/b\\/([a-z0-9-]+)$/);\n  if (req.method === 'PUT' && m) {\n    const [, a, b] = m;\n  }")? == ["put /a/{a}/b/{b}"]
+        assert handled("  const m = pathname.match(/^\\/a\\/([^/]+)$/);\n  if (req.method === 'PUT' && m) {\n    const key = decodeURIComponent(m[1]!);\n  }")? == ["put /a/{key}"]
+        assert handled("  const { method } = req;\n  if (method === 'POST' && pathname === '/a') return 1;")? == ["post /a"]
+    }
+}
+
+test "the type of a body, only where it is said" {
+    provide { std.sys.MemFs } {
+        for x in [("(await read(req)) as T", " T"), ("await read<T>(req)", " T"), ("await req.json() as T", " T"), ("req.body as T", " T"), ("await read(req)", ""), ("await read(req) as Unheard", "")] {
+            assert handled("  interface T { a: string }\n  if (req.method === 'POST' && pathname === '/a') {\n    const x = ${x.0};\n  }")? == ["post /a${x.1}"]
+        }
+        assert handled("  interface T { a: string }\n  if (req.method === 'POST' && pathname === '/a') {\n    const x: T = await read(req);\n  }")? == ["post /a T"]
+    }
+}
+
+test "what isn't surely a route isn't one" {
+    provide { std.sys.MemFs } {
+        for body in [
+            "  if (req.method === 'POST' || pathname === '/a') return 1;"
+            "  if (req.method === 'POST' && (pathname === '/a' || pathname === '/b')) return 1;"
+            "  if (req.method !== 'POST' && pathname === '/a') return 1;"
+            "  if (req.method === 'POST' && pathname !== '/a') return 1;"
+            "  if (req.method === 'POST' && pathname.startsWith('/a')) return 1;"
+            "  if (init.method === 'POST' && pathname === '/a') return 1;"
+            "  if (method === 'POST' && pathname === '/a') return 1;"
+            "  if (req.method === 'POST' && name === '/a') return 1;"
+            "  if (req.method === verb && pathname === '/a') return 1;"
+            "  if (pathname === '/a') return 1;\n  if (req.method === 'POST') return 2;"
+            "  const m = pathname.match(/^\\/a\\/([^/]+)$/);\n  if (req.method === 'POST' && !m) return 1;"
+            "  let m = pathname.match(/^\\/a\\/([^/]+)$/);\n  if (req.method === 'POST' && m) return 1;"
+            "  function f() {\n    const m = pathname.match(/^\\/a\\/([^/]+)$/);\n  }\n  if (req.method === 'POST' && m) return 1;"
+            "  const m = other.match(/^\\/a\\/([^/]+)$/);\n  if (req.method === 'POST' && m) return 1;"
+        ] { assert handled(body)? == [] }
+        // Expressions that aren't one whole path, or whose groups may be more than one step of it.
+        for e in ["/orders/", "^/orders", "/orders$", "^/orders/(.+)$", "^/orders/(.*)$", "^/orders/([^?]+)$", "^/orders/([\\S]+)$", "^/orders/([\\w-]*)$", "^/orders/([\\w-]+)?$", "^/orders/a([\\w-]+)$", "^/orders/([\\w-]+)a$", "^/orders?$", "^/(orders|carts)$", "^/orders/([!-~]+)$", "^/orders/(?:a)$", "^/a|/b$"] { assert hand_path(e) is .None }
+        assert hand_path("^\\/v1\\.0\\/([A-Za-z0-9_-]+)\\/lines$") == .Some("/v1.0/{1}/lines")
+    }
+}

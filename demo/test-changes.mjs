@@ -170,6 +170,8 @@ try {
   assert(/^Done: every/m.test(talk), talk);
   assert.match(talk, /depot can change it later too, at PATCH \/v1\/parcels\/\{parcel_code/, talk);
   assert.match(talk, /and what changes in it later too/, talk);
+  // The shop has no endpoint for what the depot might bring back: that is one line, and no question.
+  assert.match(talk, /^Nothing comes back from depot: I found no endpoint of shop that changes one order by its id\.$/m, talk);
   const c = contract();
   assert.equal(c.to.change.url, DEPOT + '/v1/parcels/{@id}');
   assert.equal(c.to.change.id, 'parcel_code');

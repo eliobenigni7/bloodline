@@ -40,6 +40,11 @@ pub struct Join {
     apps: Vec<bloodline.Pickable> = []
     routes: Vec<bloodline.Pickable> = []
     aim: u64 = 0
+    /// Whether the integration takes in a new contract by this, so that one that runs has to begin anew; and whether the page goes away by itself
+    /// when all went well, with one line as `farewell`.
+    renews: bool = false
+    brief: bool = false
+    farewell: str = ""
 }
 
 fn three_boxes() -> Vec<ui.TextField> { [ui.TextField {}, ui.TextField {}, ui.TextField {}] }
@@ -317,7 +322,7 @@ fn draw_folders(j: Join, d: Desk, mut v: ui.View<Msg>) {
         heading(mut v, "title", j.title, d.title)
         space(mut v, "gap", 6.0)
         let what = match j.stage {
-            .Folders => "Choose the folders that hold their code. Nothing in them changes before you have seen every line and said yes."
+            .Folders => "Choose the folder that holds the code of each. It can also be a service, by the file or the https address of its OpenAPI description, a folder of files, or a database or a mail server, by its address. Nothing changes before you have seen every line and said yes."
             .Open => "Choose the folder of an integration that was made with bloodline connect or bloodline make: the one that holds contract.json."
             _ => "Choose a JSON file with one record as the source app has it. You see what the destination would get, and nothing is sent."
         }
@@ -331,7 +336,7 @@ fn draw_folders(j: Join, d: Desk, mut v: ui.View<Msg>) {
             v.row("do $box", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 press(mut v, d, "browse", if j.stage == .Record { "Browse files..." } else { "Browse folders..." }, label, d.act, .Do(.Browse { box }))
                 let fine = if box == BOX_FROM { j.fine_from } else { j.fine_to }
-                if two && !j.typed(box).is_empty() { v.text("fine", if fine { "Found" } else { "No such folder yet" }, if fine { d.quiet } else { d.amber }) }
+                if two && !j.typed(box).is_empty() { v.text("fine", if fine { if bloodline.data_is_far(j.typed(box)) { if tells_password(j.typed(box)) { "Without the password: it's asked for next" } else { "An address" } } else { "Found" } } else if bloodline.is_remote(j.typed(box)) { "Not an https address yet" } else { "No such folder yet" }, if fine { d.quiet } else { d.amber }) }
             }
             if j.stage != .Record && (j.at == box || j.typed(box).is_empty()) {
                 let some = j.like[box.to_u64()]
@@ -376,9 +381,11 @@ fn draw_said(said: Vec<str>, plain: ui.StyleId, d: Desk, mut v: ui.View<Msg>) {
     let i: u64 = 0
     while i < said.len() {
         let end = i
-        while end < said.len() && (said[end].starts_with("  ") || said[end].contains("  ←  ")) { end += 1 }
+        while end < said.len() && is_code(said[end]) { end += 1 }
         if end > i {
-            v.col("code $i", ui.Box { gap: 2.0, style: slab }) { mut v => for k in i..end { v.text_box("l $k", if said[k].starts_with("  ") { said[k][2..said[k].len()] } else { said[k] }, .Fill, .Hug, if goes_out(said[k]) { d.meta } else if said[k].starts_with("    ") { d.code } else { d.strong }) } }
+            // A record keeps its steps, which say what lies within what.
+            let record = said[i] is "{" | "["
+            v.col("code $i", ui.Box { gap: 2.0, style: slab }) { mut v => for k in i..end { v.text_box("l $k", if record { stepped(said[k]) } else { laid_line(said[k]) }, .Fill, .Hug, if record { d.code } else if goes_out(said[k]) { d.meta } else if said[k].starts_with("    ") { d.code } else { d.strong }) } }
             i = end
         } else {
             let odd = said[i].starts_with("? ") || said[i].starts_with("! ")
@@ -388,6 +395,15 @@ fn draw_said(said: Vec<str>, plain: ui.StyleId, d: Desk, mut v: ui.View<Msg>) {
         }
         space(mut v, "after said $i", 8.0)
     }
+}
+
+/// Whether a line belongs in the slab: code, a rule, or a record laid out as JSON.
+fn is_code(line: str) -> bool { line.starts_with("  ") || line.contains("  ←  ") || line is "{" | "}" | "[" | "]" }
+
+/// A line of the slab. One that is only a path may be broken after a `/`.
+fn laid_line(line: str) -> str {
+    let l = if line.starts_with("  ") { line[2..line.len()].clone() } else { line.clone() }
+    if l.contains(" ") { l } else { at_slashes(l, 56) }
 }
 
 /// Whether it's a line of code that is taken out: `13 - const ..`.
@@ -562,7 +578,7 @@ fn draw_talk(j: Join, busy: bool, d: Desk, mut v: ui.View<Msg>) {
             if j.over == .Some(false) && !j.check { v.text_box("failed", if j.said.is_empty() { "That stopped without a word." } else { "It stopped here." }, .Fill, .Hug, d.amber) }
             space(mut v, "gap", 14.0)
             v.row("do", ui.Box { gap: 12.0 }) { mut v =>
-                press(mut v, d, "close", "Back to the integrations", "", d.works, .Leave)
+                press(mut v, d, "close", if j.dir.is_empty() { "Back to the integrations" } else { "Back to it" }, "", d.works, .Leave)
                 if j.check && j.over == .Some(false) { press(mut v, d, "accept", "Take the types as they are now", "after you have looked at what changed", d.act, .Do(.Tool { line: line_none(), what: "accept" })) }
             }
         }
@@ -625,7 +641,10 @@ fn draw_one(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     typing(mut v, d, j, BOX_ANSWER, f.free, .Send)
     space(mut v, "gap 4", 10.0)
     let empty = j.typed(BOX_ANSWER).is_empty()
-    press(mut v, d, "go", if f.free.starts_with("Look for") { "Look" } else { "Use this" }, f.free, if empty { d.done } else { d.act }, .Send, empty)
+    v.row("free", ui.Box { gap: 12.0 }) { mut v =>
+        if f.free.starts_with("The folder") { press(mut v, d, "browse", "Browse folders...", f.free, d.act, .Do(.Browse { box: BOX_ANSWER })) }
+        press(mut v, d, "go", if f.free.starts_with("Look for") { "Look" } else { "Use this" }, f.free, if empty { d.done } else { d.act }, .Send, empty)
+    }
 }
 
 fn draw_many(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
@@ -666,7 +685,7 @@ fn draw_value(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     more(mut v, d, "values", n, some.len())
     space(mut v, "gap 5", 16.0)
     fold(mut v, d, "how", Fold { what: "how rules", show: "What a rule can be", hide: "Less about rules", about: "" })
-    if d.open.contains("how rules") { v.text_box("rules", "a + b, a - b and a * b work on two values. sum list[].x adds up a list, count and first work on one too. upper a and lower a change the letters. a or =text sends the text when a is empty.", .Fill, .Hug, d.body) }
+    if d.open.contains("how rules") { v.text_box("rules", "a + b, a - b and a * b work on two values. sum list[].x adds up a list, count and first work on one too. upper a and lower a change the letters. a or =text sends the text when a is empty. After a | come steps, one after the other: code | split - | item 2, note | substring 1-30, or list[].price | filter kind is gift | sum.", .Fill, .Hug, d.body) }
 }
 
 /// A value to choose, with what it is beside it. The likely ones, and those that the destination names itself, are raised.
@@ -695,9 +714,10 @@ fn draw_rules(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
         space(mut v, "gap 5", 12.0)
     }
     let all = matching(f, typed)
+    draw_whole([o.clone() for o in all if o.whole], !typed.is_empty(), d, mut v)
     let some = [o.clone() for o in all if o.alert]
-    for o in all { if o.near && !o.alert { some.push(o.clone()) } }
-    let idle = [o.clone() for o in all if !o.near && !o.alert]
+    for o in all { if o.near && !o.alert && !o.whole { some.push(o.clone()) } }
+    let idle = [o.clone() for o in all if !o.near && !o.alert && !o.whole]
     let n = d.batch("rules", some.len())
     if !f.usual.is_empty() {
         v.row("heads", ui.Box { gap: 16.0, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
@@ -720,6 +740,27 @@ fn draw_rules(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     let m = d.batch("idle", idle.len())
     v.col("others", ui.Box {}) { mut v => for k in 0..m { rule_row(mut v, d, k, idle[k]) } }
     more(mut v, d, "idle", m, idle.len())
+}
+
+/// What is about all of a record: which ones go, how many each becomes, what is looked up first. Only what is set stands there, the rest is
+/// behind one line.
+fn draw_whole(all: Vec<bloodline.Pickable>, looking: bool, d: Desk, mut v: ui.View<Msg>) {
+    if all.is_empty() { return }
+    let set = [o.clone() for o in all if o.near]
+    if !set.is_empty() {
+        v.text_box("whole head", "The record as a whole", .Fill, .Hug, d.meta)
+        space(mut v, "whole gap", 4.0)
+        v.col("whole", ui.Box {}) { mut v => for k in 0..set.len() { rule_row(mut v, d, k, set[k]) } }
+        space(mut v, "whole gap 2", 10.0)
+    }
+    let rest = [o.clone() for o in all if !o.near]
+    if rest.is_empty() { return }
+    if !looking { fold(mut v, d, "whole more", Fold { what: "whole more", show: if set.is_empty() { "Send only some, or look a value up first" } else { "Add to that" }, hide: "Hide that", about: "the record as a whole" }) }
+    if looking || d.open.contains("whole more") {
+        space(mut v, "whole gap 3", 6.0)
+        v.col("whole rest", ui.Box {}) { mut v => for k in 0..rest.len() { rule_row(mut v, d, k, rest[k]) } }
+    }
+    space(mut v, "whole gap 4", 18.0)
 }
 
 const NAME_W: f32 = 178.0

@@ -68,7 +68,7 @@ create index if not exists events_stuck on events(id) where state = 'failed' or 
 create table if not exists tally(state text primary key, n integer not null);
 delete from tally;
 insert into tally select state, count(*) from events group by state;
-insert or ignore into tally values ('pending', 0), ('sent', 0), ('failed', 0);
+insert or ignore into tally values ('pending', 0), ('sent', 0), ('failed', 0), ('left', 0);
 create table if not exists news(id integer primary key, state text not null, key text not null);
 create trigger if not exists events_new after insert on events begin
     update tally set n = n + 1 where state = new.state;
@@ -225,11 +225,18 @@ fn under(path: str, stop: str) -> bool {
 
 fn Rule.has(r: Rule, op: str) -> bool { r.steps.any { s => s.op == op } }
 
-/// Whether it makes one value of a whole list, the innermost of its source.
-fn Rule.reduces(r: Rule) -> bool { r.has("first") || r.has("count") || r.has("sum") || r.has("join") && r.from.len() == 1 }
+/// Whether it works on a whole list, the innermost of its source, and not on each item by itself.
+fn Rule.reduces(r: Rule) -> bool {
+    for s in r.steps {
+        // From here on the list is one that the rule made itself.
+        if s.op == "split" { return false }
+        if s.op is "first" | "count" | "sum" | "item" | "filter" | "sort" || s.op == "join" && r.from.len() == 1 { return true }
+    }
+    false
+}
 
 /// Whether the step makes one number of all the sources.
-fn is_sum(op: str) -> bool { op is "add" | "subtract" | "multiply" }
+fn is_sum(op: str) -> bool { op is "add" | "subtract" | "multiply" | "divide" }
 
 /// The sources it reads: only `join` and the arithmetic take more than the first.
 fn Rule.sources(r: Rule) -> Vec<str> { if r.has("join") || r.steps.any({ s => is_sum(s.op) }) { r.from.clone() } else { r.from.slice(0, std.num.min(r.from.len(), 1)) } }
@@ -242,6 +249,11 @@ fn feeders(rules: Vec<Rule>, list: str) -> Vec<str> {
     for r in rules {
         if !under(r.to, list) { continue }
         let deeper = depth(r.to) - depth(list)
+        if r.spreads() {
+            // The steps make the last list themselves.
+            if deeper == 0 { continue }
+            deeper -= 1
+        }
         for path in r.sources() {
             let from = lists(path)
             if r.reduces() { from.truncate(std.num.max(from.len(), 1) - 1) }
@@ -266,7 +278,7 @@ pub fn problems(c: Contract) -> Vec<str> {
     if c.format != 1 { out.push("unknown contract format ${c.format}: this version reads format 1") }
     if c.port == 0 { out.push("port must not be 0") }
     if c.scope != slug(c.scope) && !c.scope.is_empty() { out.push("scope can only have small letters, digits and -") }
-    if !is_url(c.to.url) { out.push("to.url must be a full http:// or https:// address") }
+    if !is_address(c.to.url) { out.push("to.url must be a full http:// or https:// address") }
     if !c.to.auth.is_empty() && header_of(c.to.auth, "x") is .None { out.push("to.auth must be a header with the place of the key, such as \"Authorization: Bearer {key}\"") }
     if c.at_once == 0 || c.at_once > MAX_AT_ONCE { out.push("at_once must be between 1 and $MAX_AT_ONCE") }
     if c.keep_days > MAX_KEEP_DAYS { out.push("keep_days must be $MAX_KEEP_DAYS at most, or 0 to keep everything") }
@@ -277,8 +289,17 @@ pub fn problems(c: Contract) -> Vec<str> {
         for name in tops(c.active()) { if !takes(c.to.mutation, name) { out.push("to.mutation has no variable \u{24}$name, which a rule fills") } }
     }
     for r in c.fields { if r.required && r.status != "ok" { out.push("${r.to} is required but its rule is \"${r.status}\", not \"ok\"") } }
+    if c.log_days > RUNLOG_MOST_DAYS { out.push("log_days must be $RUNLOG_MOST_DAYS at most, or 0 to keep everything") }
+    for w in tell_problems(c) { out.push(w.clone()) }
     for w in login_problems(c) { out.push(w.clone()) }
+    for w in service_problems(c) { out.push(w.clone()) }
     for w in change_problems(c) { out.push(w.clone()) }
+    for w in back_problems(c) { out.push(w.clone()) }
+    for w in chain_problems(c) { out.push(w.clone()) }
+    for w in logic_problems(c) { out.push(w.clone()) }
+    for w in start_problems(c) { out.push(w.clone()) }
+    for w in batch_problems(c) { out.push(w.clone()) }
+    for w in data_problems(c) { out.push(w.clone()) }
     let rules = c.active()
     if rules.is_empty() { out.push("no rule is \"ok\", so there is nothing to send") }
     for name in holes(c.to.url) { if !rules.any({ r => r.to == name && depth(name) == 0 }) { out.push("to.url needs $name, but no rule that is \"ok\" makes it a single value") } }
@@ -291,14 +312,14 @@ pub fn problems(c: Contract) -> Vec<str> {
             continue
         }
         if !is_one(r.kind, "text number flag moment choice unknown") { out.push("${r.to}: unknown kind \"${r.kind}\"") }
-        if r.from.is_empty() && !r.has("const") && !r.has("default") { out.push("${r.to} has neither a source nor a constant") }
+        if r.from.is_empty() && !r.has("const") && !r.has("default") && !r.has("default_when") { out.push("${r.to} has neither a source nor a constant") }
         if r.from.len() > r.sources().len() { out.push("${r.to} has ${r.from.len()} sources but no step that puts them together") }
         for i in 0..r.steps.len() {
             if is_sum(r.steps[i].op) && (i > 0 || r.from.len() < 2) { out.push("${r.to}: step ${r.steps[i].op} comes first and needs two sources or more") }
         }
         for s in r.steps { if s.problem() is .Some(why) { out.push("${r.to}: $why") } }
         if depth(r.to) == 0 && !r.reduces() && !r.has("join") {
-            for p in r.sources() { if depth(p) > 0 { out.push("${r.to} is one value but $p is a list: add first, join, count or sum") } }
+            for p in r.sources() { if c.depth_of(p) > 0 { out.push("${r.to} is one value but $p is a list: add first, join, count or sum") } }
         }
         for j in 0..i {
             let other = rules[j].to
@@ -434,7 +455,7 @@ fn Step.problem(s: Step) -> Option<str> {
         "unix_to_iso" | "iso_to_unix" => s.arg == "s" || s.arg == "ms"
         "map" => !s.cases.is_empty()
         "text" | "number" | "trim" | "lower" | "upper" | "join" | "first_word" | "rest_words" | "first" | "count" | "sum" | "add" | "subtract" | "multiply" => true
-        _ => return .Some("unknown step \"${s.op}\"")
+        _ => return s.fault()
     }
     if good { .None } else if s.op == "map" { .Some("step map has no cases") } else { .Some("step ${s.op} can't use \"${s.arg}\"") }
 }
@@ -445,8 +466,8 @@ fn Step.problem(s: Step) -> Option<str> {
 struct Spot { list: str, at: u64 }
 
 /// The destination's JSON for this event.
-pub fn transform(c: Contract, event: std.json.Value) -> std.json.Value fails { Unfit } {
-    build(c.active(), "", [], event)? ?? std.json.object().finish()
+pub fn transform(c: Contract, event: std.json.Value, spots: Vec<Spot> = []) -> std.json.Value fails { Unfit } {
+    build(c.active(), "", spots, event)? ?? std.json.object().finish()
 }
 
 /// What the rules put at `stop`, or `None` for nothing.
@@ -494,7 +515,8 @@ fn build_list(rules: Vec<Rule>, list: str, spots: Vec<Spot>, event: std.json.Val
         if places.is_empty() { return .None }
     }
     let items: Vec<std.json.Value> = []
-    for place in places { if build(rules, list, place, event)? is .Some(v) { items.push(v.clone()) } }
+    let whole = rules.any { r => r.to == list && r.spreads() }
+    for place in places { if build(rules, list, place, event)? is .Some(v) { if whole && v is .List { items: more } { for m in more.view_of() { items.push(m.clone()) } } else { items.push(v.clone()) } } }
     // Without a source list there is one item at most, and an empty one is left out like any other parent.
     if source.is_empty() && items.is_empty() { .None } else { .Some(list_of(move items)) }
 }
@@ -533,7 +555,18 @@ fn made_by(r: Rule, spots: Vec<Spot>, event: std.json.Value) -> Option<std.json.
         found.push(look(event, stops(p), 0, [s.clone() for s in spots if s.list != own], r.to)?)
     }
     let v: std.json.Value = if found.len() == 1 { found.pop() ?? .Null } else if found.is_empty() { .Null } else { list_of(move found) }
-    for s in r.steps { v = s.apply(v, r.to)? }
+    v = r.worked(v, spots, event)?
+    if r.spreads() && v is .List { items } {
+        let out: Vec<std.json.Value> = []
+        for i in items.view_of() { if r.fitted(i)? is .Some(x) { out.push(x.clone()) } }
+        return .Some(list_of(move out))
+    }
+    r.fitted(v)?
+}
+
+/// The value if it's what the destination takes there, `None` when it's optional and there's none.
+fn Rule.fitted(r: Rule, given: std.json.Value) -> Option<std.json.Value> fails { Unfit } {
+    let v = given.clone()
     if v is .Null {
         if r.required { fail Unfit { to: r.to.clone(), why: if r.from.is_empty() { "it has no value" } else { "${std.text.join(r.sources(), " and ")} is missing in the event" } } }
         return .None
@@ -601,6 +634,7 @@ fn Step.apply(s: Step, v: std.json.Value, to: str) -> std.json.Value fails { Unf
         return std.json.Value.parse(s.arg) ?? fail Unfit { to: to.clone(), why: "step ${s.op} has no JSON value" }
     }
     if v is .Null { return .Null }
+    if s.is_new() { return s.work(v, to)? }
     if s.op == "join" {
         let parts = texts_in(v, to)?
         return if parts.is_empty() { .Null } else { .Str(std.text.join(parts, s.arg)) }
@@ -640,7 +674,7 @@ fn Step.apply(s: Step, v: std.json.Value, to: str) -> std.json.Value fails { Unf
         "map" => {
             let t = text_of(v, to)?
             let hit = s.cases.find_index({ c => c.is == t }) ?? s.cases.find_index({ c => c.is == "*" }) ?? fail Unfit { to: to.clone(), why: "no case for \"${clean(t, 60)}\"" }
-            return .Str(s.cases[hit].then.clone())
+            return if s.cases[hit].is_left() { .Null } else { .Str(s.cases[hit].then.clone()) }
         }
         "fixed" => return .Str(exact(decimal_in(v), to)?.fixed(std.num.parse_u64(s.arg) ?? 0))
         "scale" | "round" | "unix_to_iso" => {
@@ -772,9 +806,16 @@ fn make_tables(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Er
     defer bsqlite.Database.close(move db)
     if !db.query("select 1 from sqlite_schema where type = 'table' and name = 'events'")?.is_empty() && !has_column(mut db, "record")? { let _ = db.exec(NEW_COLUMNS)? }
     let _ = db.exec(TABLES)?
+    let _ = db.exec(ITEMS)?
+    let _ = db.exec(CHAIN_TABLES)?
     // Made before senders said which values they send.
     if !has_column(mut db, "used")? { let _ = db.exec("alter table events add column used text not null default ''")? }
     if !has_column(mut db, "made")? { let _ = db.exec("alter table events add column made text not null default ''")? }
+    // To tell which record came back.
+    let _ = db.exec("create index if not exists events_made on events(made) where made <> ''")?
+    let _ = db.exec(ALARM_TABLES)?
+    let _ = db.exec(RUNLOG_TABLES)?
+    history_set_up(mut db)?
     if db.query("select id from origin limit 1")?.is_empty() { let _ = db.exec_params("insert into origin(id) values (?)", [bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns)])? }
 }
 
@@ -799,11 +840,14 @@ fn digest(body: str) -> str { hex(std.crypto.sha256(std.bytes.of_str(body))) }
 /// the body holds, in the form of `Contract.used`, and is empty for all of it.
 /// A `change` of a record that never came as a new one was there before the integration: it makes nothing in the destination, which may
 /// have it from elsewhere. It's kept apart for a day, in case the new one is only late.
-fn store(path: str, key: str, body: str, version: i64, used: str = "", change: bool = false) -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+/// With a `wave` it's from the history, and goes behind the day's: see `history.blood`.
+fn store(path: str, key: str, body: str, version: i64, used: str = "", change: bool = false, wave: i64 = 0) -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     // Nobody may write between the look and the insert. Closing without a commit takes everything back.
     let _ = db.exec("begin immediate")?
+    // Called off since its page was read, which may hold thousands: the rest of them stays where it is.
+    if wave > 0 && !db.query("select 1 from history where state = 'off' and began = $wave")?.is_empty() { return .Same }
     let sum = digest(body)
     let name = key.clone()
     let old = db.query_params("select body, digest, version, key, used, state from events where record = ? order by version desc, id desc limit 1", [bsqlite.OwnedVal.text(key)])?
@@ -811,20 +855,26 @@ fn store(path: str, key: str, body: str, version: i64, used: str = "", change: b
     if old.is_empty() { old = db.query_params("select body, digest, version, key, used, state from events where key = ?", [bsqlite.OwnedVal.text(key)])? }
     if !old.is_empty() {
         if if text_at(old, 0, 1).is_empty() { text_at(old, 0, 0) == body } else { text_at(old, 0, 1) == sum } {
-            // The same values from a sender that now sends others too, which the record hasn't: that may be all a rule waited for.
-            if text_at(old, 0, 4) != used && text_at(old, 0, 5) != "sent" {
-                let _ = db.exec_params("update events set state = 'pending', tries = 0, due = ?, used = ? where key = ?", [bsqlite.OwnedVal.Int(now_ms()), bsqlite.OwnedVal.text(used), bsqlite.OwnedVal.text(text_at(old, 0, 3))])?
+            // The same values from a sender that now sends others too, which the record hasn't: that may be all a rule waited for. The body may be forgotten there.
+            if text_at(old, 0, 4) != used && !(text_at(old, 0, 5) is "sent" | "dropped") {
+                let _ = db.exec_params("update events set state = 'pending', tries = 0, due = ?, used = ?, body = ? where key = ?", [bsqlite.OwnedVal.Int(now_ms()), bsqlite.OwnedVal.text(used), bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.text(text_at(old, 0, 3))])?
                 let _ = db.exec("commit")?
             }
             return .Same
         }
         if version == 0 { return .Other }
         if version <= number_at(old, 0, 2) { return .Old }
+        if history_overtaken(mut db, text_at(old, 0, 3), body, sum, version, used, wave)? {
+            let _ = db.exec("commit")?
+            return .New
+        }
         let n: u64 = 2
         while !db.query_params("select 1 from events where key = ?", [bsqlite.OwnedVal.text("$key#$n")])?.is_empty() { n += 1 }
         name = "$key#$n"
     }
     let now = bsqlite.OwnedVal.Int(now_ms())
+    let behind = wave > 0 && old.is_empty()
+    let heard = if behind { number_at(db.query("select since from alarm where kind = 'came'")?, 0, 0) } else { 0 }
     if old.is_empty() {
         let early = db.query_params("select body, version, used from alone where record = ?", [bsqlite.OwnedVal.text(key)])?
         let later = !early.is_empty() && number_at(early, 0, 1) > version
@@ -838,18 +888,20 @@ fn store(path: str, key: str, body: str, version: i64, used: str = "", change: b
             let text = text_at(early, 0, 0)
             let _ = db.exec_params("insert into events(key, body, due, received, record, version, digest, used) values (?, ?, ?, ?, ?, ?, ?, ?)", [
                 bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(text), now.clone(), now, bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.Int(number_at(early, 0, 1)), bsqlite.OwnedVal.text(digest(text)), bsqlite.OwnedVal.text(text_at(early, 0, 2))])?
+            if behind { history_mark(mut db, key, wave, heard)? }
             let _ = db.exec("commit")?
             return .New
         }
     }
     let _ = db.exec_params("insert into events(key, body, due, received, record, version, digest, used) values (?, ?, ?, ?, ?, ?, ?, ?)", [
         bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(body), now.clone(), now, bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.Int(version), bsqlite.OwnedVal.text(sum), bsqlite.OwnedVal.text(used)])?
+    if behind { history_mark(mut db, key, wave, heard)? }
     let _ = db.exec("commit")?
     .New
 }
 
 @derive(std.Json, Copy)
-struct Counts { pending: i64 = 0, sent: i64 = 0, failed: i64 = 0 }
+struct Counts { pending: i64 = 0, sent: i64 = 0, failed: i64 = 0, @std.Json(omit_empty) left: Option<i64> = .None }
 
 @derive(std.Json)
 struct Row { key: str, state: str, tries: i64, error: str }
@@ -864,7 +916,10 @@ fn counts_in(sums: bsqlite.RowSet) -> Counts {
         match text_at(sums, i, 0) {
             "pending" => { out.pending = n }
             "sent" => { out.sent = n }
-            _ => { out.failed = n }
+            "left" => { out.left = if n > 0 { .Some(n) } else { .None } }
+            "failed" => { out.failed = n }
+            // What isn't on its way and needs nobody, as those that a person dropped.
+            _ => {}
         }
     }
     out
@@ -888,31 +943,40 @@ fn queue(path: str, states: str) -> Queue needs { std.sys.Clock, std.sys.Fs } fa
 
 // Receiving.
 
-/// What `/status` answers. `folder` tells which integration this is; `contract` is empty when the one on disk is in force.
+/// What `/status` answers. `folder` tells which integration this is; `contract` is empty when the one on disk is in force, and `start` when the source app sends.
 @derive(std.Json)
-struct Status { name: str, folder: str, contract: str, counts: Counts, latest: Vec<Row> }
+struct Status { name: str, folder: str, contract: str, start: str, @std.Json(omit_empty) history: str, counts: Counts, latest: Vec<Row>, back: Option<Queue> }
 
-layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.sys.Clock, std.sys.Fs } {
+layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Post, "/events", 1u32)?
         b.add(http.Method.Get, "/status", 2u32)?
+        b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+        b.add(http.Method.Get, "/ready", ROUTE_READY)?
+        b.add(http.Method.Get, "/metrics", ROUTE_METRICS)?
+        b.add(http.Method.Post, "$START_HOOKS{name}", 3u32)?
+        b.add(http.Method.Post, "/back", 4u32)?
     }
     fn handle(mut req: http.Request) -> http.Response {
+        // What comes from outside, through a proxy, asks for another name: its signature tells who it is.
+        if req.route_id == 3 { return start_hooked(dir, port, req) catch { e => http.Response.text(503, "the queue can't be used now: ${bsqlite.error_text(e)}") } }
         // A web page can point its own name at this computer; the name it asks for gives it away.
         let host = (req.header("Host") ?? "").lower()
         if host != "127.0.0.1:$port" && host != "localhost:$port" { return http.Response.text(403, "wrong Host") }
         try {
             match req.route_id {
-                1 => {
+                1 | 4 => {
+                    let own = slug(if req.route_id == 4 { "$name$BACK" } else { name })
                     // Two integrations on one port: whoever answers there must not take what is meant for the other. Older senders don't say.
                     let meant = req.header("Bloodline-For") ?? ""
-                    if !meant.is_empty() && meant != slug(name) { return http.Response.text(421, "port $port is answered by the integration ${slug(name)}, not by $meant") }
-                    receive("$dir/events.db", req)?
+                    if !meant.is_empty() && meant != own { return http.Response.text(421, "port $port is answered by the integration $own, not by $meant") }
+                    if req.route_id == 4 { receive_back(dir, req)? } else { receive("$dir/events.db", req)? }
                 }
                 2 => {
                     let q = queue("$dir/events.db", "'pending', 'sent', 'failed'")?
-                    http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), counts: q.counts, latest: q.latest.clone() })
+                    http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), start: start_status(dir)?, history: history_said(dir)?, counts: q.counts, latest: q.latest.clone(), back: if (try std.sys.Fs.lstat("$dir/back.db")) is .Ok { .Some(queue("$dir/back.db", "'pending', 'sent', 'failed'")?) } else { .None } })
                 }
+                ROUTE_HEALTH | ROUTE_READY | ROUTE_METRICS => running_answer(req.route_id, name, dir, port)?
                 _ => if req.match_status == 405 { http.Response.wrong_method(req.allow) } else { http.Response.status(req.match_status) }
             }
         } catch { e => http.Response.text(503, "the queue can't be used now: ${bsqlite.error_text(e)}") }
@@ -931,11 +995,17 @@ fn receive(path: str, req: http.Request) -> http.Response needs { std.sys.Clock,
     if (try std.json.Value.parse(body)) is .Err { return http.Response.text(400, "the body isn't valid JSON") }
     let used = req.header("Bloodline-Used") ?? ""
     if !used.is_empty() && (try std.json.Value.parse(used)) is .Err { return http.Response.text(400, "Bloodline-Used must be JSON") }
-    match store(path, key, body, version, used, req.header("Bloodline-Change") == .Some("1"))? {
+    let back = is_back_queue(path)
+    if back { key = one_spelling(key) }
+    let change = back || req.header("Bloodline-Change") == .Some("1")
+    if req.header("Bloodline-Echo") == .Some("1") && is_no_news(path, key, body, version, change, used)? { return http.Response.text(200, "noted: Bloodline made this change") }
+    let got = store(path, key, body, version, used, change)?
+    if back && got is .Alone && welcome(std.text.strip_suffix(path, "/back.db") ?? path, key)? { got = .New }
+    match got {
         .New => http.Response.text(202, "accepted")
         .Same => http.Response.text(200, "already accepted")
         .Old => http.Response.text(200, "a later version is already here")
-        .Alone => http.Response.text(200, "left alone: this record never came as a new one")
+        .Alone => http.Response.text(200, if back { "left alone, unless it turns out to be a record that Bloodline is delivering now" } else { "left alone: this record never came as a new one" })
         .Other => http.Response.text(409, "this Idempotency-Key was used with another body, and without a Bloodline-Version it can't be told which is the later one")
     }
 }
@@ -943,7 +1013,7 @@ fn receive(path: str, req: http.Request) -> http.Response needs { std.sys.Clock,
 // Delivering.
 
 @derive(Copy, Eq, Show)
-enum Next { Sent, Again { wait_ms: i64 }, Failed }
+enum Next { Sent, Again { wait_ms: i64 }, Failed, Left }
 
 /// What follows try number `tries`, answered with `status`, or 0 when no answer came.
 fn after(status: u16, tries: i64) -> Next {
@@ -956,8 +1026,9 @@ fn after(status: u16, tries: i64) -> Next {
 
 /// `why` is one line for a person. When that leaves out part of what the destination wrote, its own words are on a second one.
 /// `counts` is what the answer comes down to where that isn't its status, else 0: a GraphQL server also says no with 200.
-/// `who` holds when it's about who asks, not about what. `made` is the id that the destination gave a new record.
-struct Reached { status: u16, why: str, counts: u16 = 0, who: bool = false, made: str = "" }
+/// `who` holds when it's about who asks, not about what. `made` is the id that the destination gave a new record, and `rest_ms` how long it asks
+/// to be left alone. `said` is the whole answer, where somebody asked for it, `kept` is what later links of a chain use of the answer, and `names` those in it when it lacks some of that.
+struct Reached { status: u16, why: str, counts: u16 = 0, who: bool = false, made: str = "", rest_ms: i64 = 0, kept: str = "", names: str = "", said: str = "" }
 
 /// A longer answer isn't looked into, and of a list of faults only the first ones are told.
 const MAX_ANSWER: u64 = 100000
@@ -1068,8 +1139,12 @@ fn fault(x: std.json.Value) -> str {
     "${if path.is_empty() { "" } else { "${clean(path, 100)}: " }}$said$got"
 }
 
+/// What a request needs besides the record: `echo` is the sender that what it changes isn't news for, `id` where the answer has the id, and `keep` the form
+/// of what is kept of it. With `whole` all of the answer is wanted, since it tells of many records.
+struct Aside { echo: str = "", id: Option<str> = .None, keep: Option<std.json.Value> = .None, whole: bool = false }
+
 /// One request; redirects aren't followed.
-fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reached needs { http.Client } {
+fn send(to: End, url: str, key: str, secret: str, body: std.json.Value, more: Aside) -> Reached needs { http.Client, std.sys.Clock } {
     let method = match to.method {
         "PUT" => http.Method.Put
         "PATCH" => http.Method.Patch
@@ -1077,83 +1152,169 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reach
     }
     let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
     let request = http.ClientRequest.new(method, url).with_header("Idempotency-Key", key) catch { e => return Reached { status: 0, why: "the key can't be sent: $e" } }
-    if !to.auth.is_empty() {
-        let .Some(h) = header_of(to.auth, secret) else { return Reached { status: 0, why: "to.auth can't be used" } }
-        if secret.is_empty() { return Reached { status: 0, why: "the destination wants a key, and there's none in the file `key` beside contract.json" } }
-        request = request.with_header(h.0, h.1) catch { e => return Reached { status: 0, why: "the key for the destination can't be sent: $e" } }
-    }
+    if !more.echo.is_empty() { request = request.with_header("Bloodline-Echo", more.echo) catch { e => return Reached { status: 0, why: "the request can't be sent: $e" } } }
     let graph = !to.mutation.is_empty()
     // This is also how the guards against repeats know that they have to look into the answer.
     if graph { request = request.with_header("Accept", "application/graphql-response+json, application/json") catch { e => return Reached { status: 0, why: "the request can't be sent: $e" } } }
-    let text = if graph { "{\"query\":${std.json.encode(to.mutation)},\"variables\":${body.encode()}}" } else { body.encode() }
-    try {
-        let r = http.Client.execute(request.with_json_body(text).with_timeout(limit))?
-        let got = if graph { answered_graph(r.status, r.body) } else { answered(r.status, r.body) }
-        if to.change is .Some(l) { got.made = id_in(r.body, [(h.name.clone(), std.text.from_utf8_lossy(h.value.view_of())) for h in r.headers.entries()], l.id) }
+    let text = if graph { "{\"query\":${std.json.encode(to.mutation)},\"variables\":${body.encode()}}" } else if to.body is "form" | "brackets" { form_text(body, to.body == "brackets") } else { body.encode() }
+    let ready = match move to.dressed(request, key, secret, text) {
+        .Ok(r) => r
+        .Err(why) => return Reached { status: 0, why }
+    }
+    let done = try {
+        let r = http.Client.execute(ready.with_timeout(limit))?
+        let got = if graph { answered_graph(r.status, r.body) } else if is_service(to.app) { answered_service(r.status, r.body) } else { answered(r.status, r.body) }
+        if more.id is .Some(place) { got.made = id_in(r.body, [(h.name.clone(), std.text.from_utf8_lossy(h.value.view_of())) for h in r.headers.entries()], place) }
+        if more.keep is .Some(shape) {
+            let (kept, names) = chain_kept(r.body, shape)
+            got.kept = kept
+            got.names = names
+        }
+        got.rest_ms = rest_in(r.headers.entries(), now_ms())
+        if more.whole { got.said = oauth_hushed(std.text.from_utf8_lossy(r.body.view_of()), secret.split("\n")) }
         got
     } catch {
-        http.ClientError.Response { status, body: said, .. } => answered(status, said)
+        http.ClientError.Response { status, headers, body: said, .. } => Reached { rest_ms: rest_in(headers.entries(), now_ms()), said: if more.whole { oauth_hushed(std.text.from_utf8_lossy(said.view_of()), secret.split("\n")) } else { "" }, ..answered(status, said) }
         http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
     }
+    // A destination may write back what it was shown.
+    done.why = oauth_hushed(done.rested(), secret.split("\n"))
+    done
 }
 
 /// An event on its way out. `again` holds when an earlier version of the same record may already have made something there, and `made` is
-/// the id that this got.
-struct Errand { contract: Contract, key: str, record: str, body: str, used: str, tries: i64, again: bool, made: str = "" }
+/// the id that this got. Where every item of a list is a record, `print` tells what the item was like when it arrived.
+/// `stop` is why it must not go at all. `version` says which of the contracts that were in force this one is. `linked` holds when some link of a chain
+/// has had this record; for one link of it, `link` is its name, `echo` the sender that must not take it for news and `keep` what is kept of its answer.
+/// `list` are others that go in the same request, `sent` that request if it went out before, and `alone` holds for one that mustn't go with others.
+struct Errand { contract: Contract, key: str, record: str, body: str, used: str, tries: i64, again: bool, made: str = "", print: str = "", version: i64 = 0, stop: str = "", linked: bool = false, link: str = "", echo: str = "", keep: Option<std.json.Value> = .None, list: Vec<Errand> = [], sent: Option<BatchSent> = .None, alone: bool = false }
 
 /// What the tasks that deliver share: the contract in force, the records that one of them has in hand, until when there was nothing to
-/// do and when the bodies of old events were last looked at.
-struct Desk { force: InForce, busy: Vec<str> = [], idle_until: i64 = 0, swept: i64 = 0 }
+/// do, when the bodies of old events were last looked at and whether the destination asked for some rest: `at` is who asked. `rests` has that of the
+/// further destinations, by name.
+/// `back` holds for those that bring changes back, whose queue is made ready when the contract first asks for it. `old` are records from the
+/// history, and `extra` those that go along in a list with another.
+struct Desk { force: InForce, busy: Vec<str> = [], old: Vec<str> = [], extra: u64 = 0, idle_until: i64 = 0, swept: i64 = 0, back: bool = false, ready: bool = false, rest: Rest = Rest { }, rests: Map<str, Rest> = Map.new(), at: str = "" }
 
 /// The event to send next, now in hand, or `None` when none is due or enough are under way.
 fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
-    let path = "$dir/events.db"
+    let path = if d.back { "$dir/back.db" } else { "$dir/events.db" }
     let now = now_ms()
     // One look for all of them. A time further off means that the computer's clock was put back.
     if d.idle_until > now && d.idle_until <= now + IDLE_MS { return .None }
     d.force.look_again(dir, port)
-    let c = d.force.contract
-    if d.busy.len() >= c.at_once { return .None }
+    let c = d.force.contract.clone()
+    if d.back {
+        c = c.returning() ?? {
+            d.idle_until = now + IDLE_MS
+            return .None
+        }
+        if !d.ready {
+            open_back(dir)?
+            d.ready = true
+        }
+    }
+    // Whoever asked for rest isn't who gets the records now.
+    if c.ends() != d.at {
+        chain_calm(path, c)?
+        d.rest = Rest { }
+        d.rests = Map.new()
+        d.at = c.ends()
+    }
+    if d.busy.len() - d.extra >= c.at_once || d.resting(now) { return .None }
     if now - d.swept >= SWEEP_MS || now < d.swept {
         // Whatever is left goes at the next look, so that nobody waits long.
-        let s = sweep(path, c.keep_days, now)?
+        let s = sweep(path, c.keep_days, now, c.log_days, if d.back { LATE_MS } else { DAY_MS })?
         if !s.more {
             d.swept = now
             // Deliveries matter more than room: what fails here is tried again tomorrow.
-            if s.loose { try { compact(path)? } catch { e => note("can't take what was forgotten out of events.db, trying again tomorrow: ${bsqlite.error_text(e)}") } }
+            if s.loose { try { compact(path)? } catch { e => note("can't take what was forgotten out of $path, trying again tomorrow: ${bsqlite.error_text(e)}") } }
         }
     }
-    let job = next_due(path, c, d.busy)?
-    if job is .Some(j) { d.busy.push(j.record.clone()) } else { d.idle_until = now + IDLE_MS }
-    job
+    let job = d.next(path, c, now)?
+    let .Some(j) = job else {
+        // While old records are on their way there may be more of them, which only wait for one to be over.
+        if d.old.is_empty() { d.idle_until = now + IDLE_MS }
+        return .None
+    }
+    // The desk of the way there keeps the versions, and this one looks its number up.
+    if d.back && d.force.version == 0 { d.force.version = version_now(dir, d.force.contract) }
+    let ready = Errand { version: d.force.version, stop: goes_round(dir, j, d.back)?, ..if d.back { j.addressed(dir)? } else { j.clone() } }
+    // Last, since what fails above has to leave the record free.
+    d.hand_out(j)
+    .Some(ready)
 }
 
-/// Sends one event and notes what came of it.
-fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.Mutex<Pass>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+/// Sends one record, the event itself or the item of it that `spots` are at, unless the conditions leave it out.
+fn attempt(j: Errand, spots: Vec<Spot>, mut looks: Looks, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.Mutex<Pass>) -> Attempt needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let print = ""
+    let left_why = ""
+    let asked = false
+    let busy = false
     let tries = j.tries + 1
+    let began = std.sys.Clock.now()
     let next = Next.Failed
     let got = Reached { status: 0, why: "" }
     let log = ""
+    let back = is_back_queue(path)
+    let dir = std.text.strip_suffix(path, if back { "/back.db" } else { "/events.db" }) ?? path
+    let more = Aside { keep: j.keep.clone(), echo: if !j.link.is_empty() { j.echo.clone() } else if back { slug(std.text.strip_suffix(j.contract.name, BACK) ?? j.contract.name) } else if j.contract.back is .Some(_) { slug("${j.contract.name}$BACK") } else { "" }, id: if j.again && j.contract.to.change is .Some(_) { .None } else { j.contract.id_wanted() } }
+    if data_wrong(j.body) is .Some(bad) { return Attempt { next, tries, log: "a row that can't be read", why: bad.clone(), got: Reached { status: 0, why: bad } } }
+    if !j.stop.is_empty() { return Attempt { next, tries, log: GOING_ROUND, why: GOING_ROUND, got: Reached { status: 0, why: j.stop.clone() } } }
     try {
         let changes = j.again && j.contract.to.change is .Some(_)
         let c = if changes { j.contract.for_change(j.made) } else { j.contract.clone() }
         let to = c.to
         let to_scope = c.scope
-        unsent(if changes { c } else { c.for_new() }, j.used, std.text.strip_suffix(path, "/events.db") ?? path)?
-        let body = transform(c, std.json.Value.parse(j.body)?)?
-        if changes && j.made.is_empty() && (if j.contract.to.change is .Some(l) { l.url.contains(ITS_ID) } else { false }) {
+        unsent(if changes { c } else { c.for_new() }, j.used, dir)?
+        if back {
+            let silent = c.says_nothing(std.json.Value.parse(j.body)?)?
+            if !silent.is_empty() { return Attempt { next: .Left, tries, log: "left alone", why: silent, got } }
+            // The way there doesn't wait for this key, so it may still be missing.
+            let missing = lacks(back_dir(dir), c)
+            if !missing.is_empty() { return Attempt { next: after(0, tries), tries, log: "no key", why: missing.clone(), got: Reached { status: 0, why: missing } } }
+        }
+        let g = gathered(c, std.json.Value.parse(j.body)?, spots, tries, mut looks, door, chain_dir(dir, j.link))?
+        let body: std.json.Value = if g.next is .None { transform(c, g.event, spots)? } else { .Null }
+        if g.next is .None && (!spots.is_empty() || !j.link.is_empty()) { print = footprint(j.contract, changes, g.event, spots, body) }
+        if g.next is .Some(n) {
+            next = n
+            got = g.got.clone()
+            log = g.log.clone()
+            left_why = g.why.clone()
+            // Too many lookups are no fault of the record's either.
+            if !(n is .Left) && !desk.with({ mut d =>
+                let (then, counts) = d.after(j.link, got, n, now_ms())
+                next = then
+                counts
+            }) {
+                tries -= 1
+                busy = true
+            }
+        } else if !j.print.is_empty() && print == j.print {
+            next = .Sent
+            log = AS_BEFORE
+        } else if changes && j.made.is_empty() && (if j.contract.to.change is .Some(l) { l.url.contains(ITS_ID) } else { false }) {
             got.why = "this record changed, but ${c.to.app} never told which id it gave it, so there's no telling which one to change: change it there by hand. If its answer to a new record has the id, say where in to.change.id"
             log = "changed, id unknown"
+        } else if j.again && !changes && !data_stays(to).is_empty() {
+            next = .Left
+            left_why = data_stays(to)
         } else if j.again && !changes && to.method == "POST" {
             got.why = if to.mutation.is_empty() { "this record changed after it was delivered, and POST would make a second one: give contract.json a to.change, which says how to change it there, as `bloodline connect` does by itself" } else { "this record changed after it was delivered, and the mutation would make a second one: change it there by hand" }
             log = "changed after delivery"
         } else {
-            let dir = std.text.strip_suffix(path, "/events.db") ?? path
             let own = if to_scope.is_empty() { j.key.clone() } else { "$to_scope:${j.key}" }
             let there = address(to.url, body)?
-            got = if to.login is .None { send(to, there, own, key_in(dir), body) } else { send_as(door, c, dir, there, own, body) }
+            let keys = if back { back_dir(dir) } else { chain_dir(dir, j.link) }
+            asked = true
+            got = if to.login is .None { send(to, there, own, to.secret_in(keys), body, more) } else { send_as(door, c, keys, there, own, body, more) }
             next = after(if got.counts == 0 { got.status } else { got.counts }, tries)
-            log = if got.why.starts_with("can't sign in") { "not signed in" } else if got.status == 0 { "no answer" } else { "${got.status}${if got.counts == 0 { "" } else { " but refused" }}" }
+            let (then, counts) = desk.with { mut d => d.after(j.link, got, next, now_ms()) }
+            next = then
+            if !counts { tries -= 1 }
+            busy = !counts
+            log = if !counts { TOO_MANY.clone() } else if got.why.starts_with("can't sign in") { no_way_in(got.why) } else if got.status == 0 { "no answer" } else { "${got.status}${if got.counts == 0 { "" } else { " but refused" }}" }
         }
     } catch {
         Unfit { to, why } => {
@@ -1162,34 +1323,54 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.
         }
         std.json.Bad { .. } => { got.why = "the body isn't valid JSON" }
     }
+    Attempt { next, tries, print, asked, busy, why: if next is .Left { left_why } else { runlog_why(j.contract, log, got) }, took_ms: ((std.sys.Clock.now() - began) / 1000000).to_i64(), got, log }
+}
+
+/// Sends one event and notes what came of it. With `stop`, one whose items are records of their own ends after the item under way, and one with
+/// several destinations after the link under way. `gates` are for the further destinations what `door` is for the first.
+fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.Mutex<Pass>, gates: Vec<std.sync.Mutex<Pass>>, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let dir = std.text.strip_suffix(path, if is_back_queue(path) { "/back.db" } else { "/events.db" }) ?? path
+    if !j.list.is_empty() { return batch_deliver(j, path, desk, door, stop) }
+    // Also where the further destinations were taken out while it was halfway: what arrived must not go again.
+    let bad = data_wrong(j.body) is .Some(_)
+    let linked = !bad && j.contract.each.is_empty() && !is_back_queue(path) && (j.linked || !j.contract.then.is_empty())
+    let a = if linked { attempt_chain(j, path, desk, door, gates, stop) ?? return } else if bad || j.contract.each.is_empty() { attempt(j, [], mut Looks { }, path, desk, door) } else { attempt_each(j, path, desk, door, stop) ?? return }
+    let (next, got, log, tries) = (a.next, a.got.clone(), a.log.clone(), a.tries)
+    let run = RunlogTry { why: a.why.clone(), took_ms: a.took_ms, version: j.version, asked: a.asked, busy: a.busy, whole: linked || !j.contract.each.is_empty(), linked, items: [i.clone() for i in a.items] }
     // Delivery is at least once: if this process dies between the answer and the note below, the event goes out again at the
     // next start. The destination can tell by its Idempotency-Key, which never changes.
     loop {
         // One at a time, so that the tasks of this process don't wait for each other's locks.
-        let noted = desk.with { mut _d => try settle(path, j.key, next, tries, got) }
+        let noted = desk.with { mut _d => try settle(path, j.key, next, tries, got, run) }
         if noted is .Err(e) { note("can't note what happened to ${j.key}, trying again: ${bsqlite.error_text(e)}") } else { break }
         // Going on without the note would send it over and over.
         std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return }
+    }
+    if next is .Sent && !got.made.is_empty() && j.contract.back is .Some(_) {
+        // News of the record may be here already, and waits for this.
+        if !welcomed(dir, got.made, j.key) { return }
     }
     // Several integrations may share this output, and give their records the same keys.
     note("${j.contract.name}: ${match next {
         .Sent => "sent ${j.key} ($log, try $tries)"
         .Again { wait_ms } => "retry ${j.key} in ${wait_ms / 1000} s ($log, try $tries)"
         .Failed => "failed ${j.key} ($log, try $tries)"
+        .Left => "left out ${j.key}"
     }}")
 }
 
 fn note(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(shown(s)) }
 
 /// The pending event whose time comes first, if it has come. The versions of one record go in order and one at a time: one waits while
-/// an earlier one is pending or in `busy` hands.
-fn next_due(path: str, c: Contract, busy: Vec<str>) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+/// an earlier one is pending or in `busy` hands. `lane` is 0 for the day's events, 1 and 2 for those from the history. With `gather`, those that
+/// could go in a list wait for others.
+fn next_due(path: str, c: Contract, busy: Vec<str>, version: i64 = 0, lane: i64 = 0, gather: bool = false) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     let now = now_ms()
     for page in 0..DUE_PAGES {
         // Sorting by `id` too would read every pending row.
-        let rows = db.query("select id, key, record, tries, due from events where state = 'pending' order by due limit $DUE_PAGE offset ${page * DUE_PAGE}")?
+        let rows = db.query("select id, key, record, tries, due, alone from events where state = 'pending' and past = $lane order by due limit $DUE_PAGE offset ${page * DUE_PAGE}")?
         for i in 0..rows.len() {
             // No wait is longer than LONGEST_WAIT_MS: a later time means that the computer's clock was put back.
             let wait_ms = number_at(rows, i, 4) - now
@@ -1199,13 +1380,16 @@ fn next_due(path: str, c: Contract, busy: Vec<str>) -> Option<Errand> needs { st
             let record = text_at(rows, i, 2)
             if record.is_empty() { record = key.clone() }
             if busy.contains(record) { continue }
+            let alone = number_at(rows, i, 5) == 1 || number_at(rows, i, 3) > 0 || key != record || lane == 2
+            if gather && !alone || batch_has(mut db, key)? { continue }
             let mine = bsqlite.OwnedVal.text(record)
             if !db.query_params("select 1 from events where record = ? and state = 'pending' and id < $id limit 1", [mine.clone()])?.is_empty() { continue }
-            // One given up after a day without a clear answer may have arrived.
-            let again = !db.query_params("select 1 from events where record = ? and id < $id and (state = 'sent' or tries >= $MAX_TRIES) limit 1", [mine])?.is_empty()
+            // One given up after a day without a clear answer may have arrived. One with a time in `sent` did, whatever came of sending it again.
+            let again = !db.query_params("select 1 from events where record = ? and id < $id and (state = 'sent' or sent is not null or tries >= $MAX_TRIES) limit 1", [mine])?.is_empty()
             let held = db.query("select body, used from events where id = $id")?
             let made = if again && c.to.change is .Some(_) { text_at(db.query_params("select made from events where record = ? and made <> '' order by id desc limit 1", [bsqlite.OwnedVal.text(record)])?, 0, 0) } else { "" }
-            return .Some(Errand { made, contract: c.clone(), key, record, body: text_at(held, 0, 0), used: text_at(held, 0, 1), tries: number_at(rows, i, 3), again })
+            let linked = !db.query_params("select 1 from chain where record = ? limit 1", [bsqlite.OwnedVal.text(record)])?.is_empty()
+            return .Some(Errand { linked, made, contract: c.clone(), key, record, body: text_at(held, 0, 0), used: text_at(held, 0, 1), tries: number_at(rows, i, 3), again, version, alone: alone || linked })
         }
         if rows.len().to_i64() < DUE_PAGE { break }
     }
@@ -1213,32 +1397,47 @@ fn next_due(path: str, c: Contract, busy: Vec<str>) -> Option<Errand> needs { st
 }
 
 /// By key and not by id: SQLite gives the id of an event deleted by hand to the next one, which would pass for sent.
-/// A record that has arrived leaves behind what didn't get through of its earlier versions: sending that now would undo it.
-fn settle(path: str, key: str, next: Next, tries: i64, got: Reached) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+/// `sent` and `made` stay when a delivered event is sent again and that fails: the record is there all the same.
+/// A record that has arrived leaves behind what didn't get through of its earlier versions: sending that now would undo it. So does one
+/// that the conditions leave out, but for a version given up without a clear answer, which may have arrived.
+fn settle(path: str, key: str, next: Next, tries: i64, got: Reached, run: RunlogTry = RunlogTry { }) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
-    let now = now_ms()
+    let _ = db.exec("begin immediate")?
+    settle_in(mut db, key, next, tries, got, run, now_ms())?
+    let _ = db.exec("commit")?
+}
+
+/// The same in a write that somebody else has begun.
+fn settle_in(mut db: bsqlite.Database, key: str, next: Next, tries: i64, got: Reached, run: RunlogTry, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let state = match next {
         .Sent => "sent"
         .Again { .. } => "pending"
         .Failed => "failed"
+        .Left => "left"
     }
-    let _ = db.exec("begin immediate")?
-    let _ = db.exec_params("update events set state = ?, tries = ?, due = ?, error = ?, answer = ?, sent = ?, made = ? where key = ?", [
+    let _ = db.exec_params("update events set state = ?, tries = ?, due = ?, error = ?, answer = ?, sent = coalesce(?, sent), made = coalesce(nullif(?, ''), made) where key = ?", [
         bsqlite.OwnedVal.text(state), bsqlite.OwnedVal.Int(tries), bsqlite.OwnedVal.Int(if next is .Again { wait_ms } { now + wait_ms } else { now }),
         bsqlite.OwnedVal.text(got.why), if got.status == 0 { .Null } else { .Int(got.status.to_i64()) },
         if next is .Sent { .Int(now) } else { .Null }, bsqlite.OwnedVal.text(if next is .Sent { got.made } else { "" }), bsqlite.OwnedVal.text(key)])?
-    if next is .Sent {
-        let me = db.query_params("select id, record from events where key = ?", [bsqlite.OwnedVal.text(key)])?
-        if !text_at(me, 0, 1).is_empty() {
-            let past = db.query_params("select id, key from events where record = ? and id < ${number_at(me, 0, 0)} and state <> 'sent'", [bsqlite.OwnedVal.text(text_at(me, 0, 1))])?
-            for i in 0..past.len() {
-                let _ = db.exec("delete from events where id = ${number_at(past, i, 0)}")?
-                let _ = db.exec_params("insert into news(state, key) values ('gone', ?)", [bsqlite.OwnedVal.text(text_at(past, i, 1))])?
-            }
-        }
+    runlog_tried(mut db, key, next, tries, got, run, now)?
+    if next is .Sent | .Left {
+        let _ = db.exec_params("update events set state = 'sent' where key = ? and record <> '' and sent is not null and state <> 'sent'", [bsqlite.OwnedVal.text(key)])?
+        overtake(mut db, key, next is .Left, now)?
     }
-    let _ = db.exec("commit")?
+}
+
+/// Leaves behind the earlier versions of the record that `key` is one of: see `settle`. `left` holds when its conditions left it out.
+fn overtake(mut db: bsqlite.Database, key: str, left: bool, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let me = db.query_params("select id, record from events where key = ?", [bsqlite.OwnedVal.text(key)])?
+    if text_at(me, 0, 1).is_empty() { return }
+    let _ = db.exec_params("update events set state = 'sent' where record = ? and id < ${number_at(me, 0, 0)} and sent is not null and state <> 'sent'", [bsqlite.OwnedVal.text(text_at(me, 0, 1))])?
+    let past = db.query_params("select id, key from events where record = ? and id < ${number_at(me, 0, 0)} and state not in ('sent', 'dropped')${if left { " and tries < $MAX_TRIES" } else { "" }}", [bsqlite.OwnedVal.text(text_at(me, 0, 1))])?
+    for i in 0..past.len() {
+        let _ = db.exec("delete from events where id = ${number_at(past, i, 0)}")?
+        let _ = db.exec_params("insert into news(state, key) values ('gone', ?)", [bsqlite.OwnedVal.text(text_at(past, i, 1))])?
+        runlog_note(mut db, text_at(past, i, 1), "replaced", "", now)?
+    }
 }
 
 @derive(Copy)
@@ -1254,7 +1453,7 @@ fn compact(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error 
 
 /// Forgets the bodies of events delivered more than `days` ago, a part at a time; 0 keeps them.
 /// The key and the digest stay, or an event sent twice would pass for a new one.
-fn sweep(path: str, days: u64, now: i64) -> Swept needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+fn sweep(path: str, days: u64, now: i64, log_days: u64 = 0, hold: i64 = DAY_MS) -> Swept needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     let last = number_at(db.query("select id from news order by id desc limit 1")?, 0, 0)
@@ -1262,14 +1461,20 @@ fn sweep(path: str, days: u64, now: i64) -> Swept needs { std.sys.Clock, std.sys
     let upto = std.num.min(last - NEWS_KEPT, first + 10 * SWEEP_AT_ONCE)
     if upto > first { let _ = db.exec("delete from news where id < $upto")? }
     let more = upto > first && upto < last - NEWS_KEPT
-    // The day is over in which the new record might still have come.
-    if !db.query("select 1 from alone where body <> '' and received < ${now - DAY_MS} limit 1")?.is_empty() {
-        let _ = db.exec("update alone set body = '' where received < ${now - DAY_MS}")?
+    if runlog_sweep(mut db, log_days, now)? { more = true }
+    // The time is over in which the new record might still have come.
+    if !db.query("select 1 from alone where body <> '' and received < ${now - hold} limit 1")?.is_empty() {
+        let _ = db.exec("update alone set body = '' where received < ${now - hold}")?
         let _ = db.exec("update origin set loose = 1")?
     }
     let loose = number_at(db.query("select loose from origin limit 1")?, 0, 0) == 1
     if days == 0 { return Swept { more, loose } }
+    if chain_sweep(mut db, now - days.to_i64() * DAY_MS)? {
+        let _ = db.exec("update origin set loose = 1")?
+        loose = true
+    }
     let old = db.query("select id, body, digest from events where state = 'sent' and body <> '' and due < ${now - days.to_i64() * DAY_MS} order by due limit $SWEEP_AT_ONCE")?
+    if old.is_empty() { old = db.query("select id, body, digest from events where state = 'left' and body <> '' and due < ${now - days.to_i64() * DAY_MS} order by due limit $SWEEP_AT_ONCE")? }
     if old.is_empty() { return Swept { more, loose } }
     let _ = db.exec("begin immediate")?
     for i in 0..old.len() {
@@ -1284,22 +1489,32 @@ fn sweep(path: str, days: u64, now: i64) -> Swept needs { std.sys.Clock, std.sys
 }
 
 /// Sends what is due, several events at a time, each with the contract as it is on disk when it leaves. One that can't be used changes
-/// nothing.
-fn deliver(first: Contract, dir: str, port: u16) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let path = "$dir/events.db"
-    let desk = std.sync.Mutex.new(Desk { force: InForce { contract: first.clone() } })
+/// nothing. With `stop` no more leave, and it ends when those under way have. With `back` it does the same for what comes back.
+fn deliver(first: Contract, dir: str, port: u16, stop: std.sync.Atomic<bool>, back: bool = false) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let path = if back { "$dir/back.db" } else { "$dir/events.db" }
+    let desk = std.sync.Mutex.new(Desk { back, force: InForce { contract: first.clone(), version: if back { 0 } else { keep_version(dir, first) }, quiet: back } })
     let door = std.sync.Mutex.new(Pass { })
+    let gates = Vec.new_linear<std.sync.Mutex<Pass>>()
+    if !back { for _ in 0..CHAIN_MOST { gates.push_linear(std.sync.Mutex.new(Pass { })) } }
     // Now rather than with the first record, so that whoever just wrote the password sees whether it's right.
-    if first.to.login is .Some(l) {
-        let e = door.with { mut p => p.enter(first, dir) }
-        note("${first.name}: ${if e.token.is_empty() { e.no.why.split("\n")[0].clone() } else { "signed in at ${l.url}" }}")
+    let own = if back { first.returning() ?? Contract { to: End { login: .None, ..first.to.clone() }, ..first.clone() } } else { first.clone() }
+    if own.to.login is .Some(l) {
+        let e = door.with { mut p => p.enter(own, if back { back_dir(dir) } else { dir }) }
+        note("${own.name}: ${if e.token.is_empty() { e.no.why.split("\n")[0].clone() } else { "signed in at ${l.url}" }}")
     }
-    std.tasks.for_n_unordered(MAX_AT_ONCE, MAX_AT_ONCE) { _i =>
-        loop {
+    if !back { for i in 1..=std.num.min(first.then.len(), CHAIN_MOST) {
+        let link = first.link(i)
+        let .Some(l) = link.to.login else { continue }
+        let e = gates[i - 1].with { mut p => p.enter(link, chain_dir(dir, first.link_name(i))) }
+        note("${first.name}: ${first.link_said(i)}: ${if e.token.is_empty() { e.no.why.split("\n")[0].clone() } else { "signed in at ${l.url}" }}")
+    } }
+    let workers = if back { BACK_WORKERS } else { MAX_AT_ONCE }
+    std.tasks.for_n_unordered(workers, workers) { _i =>
+        while !stop.load(.Acquire) {
             let got = desk.with { mut d => try d.take(dir, port) }
             let more = match got {
                 .Ok(.Some(j)) => {
-                    deliver_one(j, path, desk, door)
+                    deliver_one(j, path, desk, door, gates, stop)
                     desk.with { mut d => d.busy.retain { r => r != j.record } }
                     true
                 }
@@ -1314,25 +1529,29 @@ fn deliver(first: Contract, dir: str, port: u16) needs { http.Client, std.sys.Cl
     }
     let _ = std.sync.Mutex.into_inner(move desk)
     let _ = std.sync.Mutex.into_inner(move door)
+    gates.drain_with { move g => { let _ = std.sync.Mutex.into_inner(move g) } }
 }
 
 /// The contract that events leave with. `seen` tells the file it comes from, and is `None` when that has to be read again; `said` is
-/// the last remark.
-struct InForce { contract: Contract, seen: Option<Stamp> = .None, said: str = "" }
+/// the last remark. A `quiet` one leaves it to another to say so, and to keep the version. `told` holds once the audit trail has it.
+struct InForce { contract: Contract, version: i64 = 0, seen: Option<Stamp> = .None, said: str = "", quiet: bool = false, told: bool = true }
 
 /// Takes the contract on disk if it's another one and can be used. A file that couldn't be read, or was half written, is read again
 /// at the next turn even if it looks the same: its writer may have kept it closed for a moment.
 fn InForce.look_again(mut f: InForce, dir: str, port: u16) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !f.told { f.told = audit_seen(dir, f.contract, f.version) }
     let now = stamp("$dir/contract.json")
     if now == f.seen && !(now is .None) { return }
     let next = try usable(dir)
     f.seen = if next is .Ok { settled(now) } else { .None }
     if next is .Ok(c) && c != f.contract {
         f.contract = c.clone()
-        note("${c.name}: contract.json changed: from now on the new one is used")
+        f.version = if f.quiet { 0 } else { keep_version(dir, c) }
+        f.told = f.quiet
+        if !f.quiet { note("${c.name}: contract.json changed: from now on the new one is used") }
     }
     let why = remark(dir, port)
-    if why != f.said && !why.is_empty() { note("${f.contract.name}: $why") }
+    if why != f.said && !why.is_empty() && !f.quiet { note("${f.contract.name}: $why") }
     f.said = why
 }
 
@@ -1360,8 +1579,10 @@ fn usable(dir: str) -> Contract needs { std.sys.Fs } fails { Unusable } {
         std.json.Bad { .. } | std.Malformed { .. } => fail Unusable { why: "$dir/contract.json isn't a contract" }
     }
     let wrong = problems(c)
-    let missing = lacks(dir, c)
+    let missing = lacks_any(dir, c)
     if !missing.is_empty() { wrong.push(missing) }
+    let wanting = start_lacks(dir, c)
+    if !wanting.is_empty() { wrong.push(wanting) }
     if !wrong.is_empty() { fail Unusable { why: std.text.join(wrong, "\n") } }
     c
 }
@@ -1379,7 +1600,10 @@ fn load(dir: str) -> Contract needs { std.sys.Fs } fails { std.sys.IoError, std.
 }
 
 /// Runs the integration in `dir` until it's stopped.
-pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } { serve_all([dir.clone()]) }
+
+/// The same until `stop` says so. Gives back 0 only when it was told to stop.
+fn serve_one(dir: str, stop: std.sync.Atomic<bool>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     let path = "$dir/events.db"
     let c = try { usable(dir)? } catch {
         Unusable { why } => {
@@ -1409,11 +1633,17 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std
     defer std.sys.Net.close_quiet(move listener)
     try {
         set_up(path)?
+        batch_wake(path)?
         std.sys.Fs.truncate(held, 0)?
         let _ = std.sys.Fs.write_at(held, 0, "${c.port}")?
         note("${c.name}: ${c.from.app} ${c.from.type} -> ${c.to.app} ${c.to.type}, listening on 127.0.0.1:${c.port}")
         for r in c.fields { if r.status != "ok" { note("${c.name}: left out: ${r.to} (${r.status})") } }
+        for i in 1..=c.then.len() { note("${c.name}: then ${c.link_said(i)} ${c.then[i - 1].to.type}, at ${c.then[i - 1].to.method} ${c.then[i - 1].to.url}") }
+        if c.back is .Some(b) { note("${c.name}: what changes in it there comes back to ${c.from.app}, at ${b.method} ${b.url}") }
+        let missing = back_missing(dir, c, c.to.app)?
+        if !missing.is_empty() { note("${c.name}: $missing") }
         note("${c.name}: ${queue(path, "'pending'")?.counts.pending} pending")
+        audit_process(dir, c, "running")
     } catch {
         std.sys.IoError { .. } => {
             note("cannot write in $dir")
@@ -1424,25 +1654,50 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std
     let folder = std.sys.Fs.resolve(dir) ?? dir.clone()
     // The destination is the person's own choice, and may well be on this computer.
     let net = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { http.DnsLookup, http.ClientFetch(net), Intake(c.name, dir, folder, c.port) } {
+    let code: u8 = 1
+    provide { http.DnsLookup, http.ClientFetch(net), DataEnds(dir), Intake(c.name, dir, folder, c.port) } {
         scope {
-            let t = fork { deliver(c, dir, c.port) }
-            try { http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_BODY } }, |_ms: u64| -> http.TickAction { .Continue })? } catch {
+            let t = fork { deliver(c, dir, c.port, stop) }
+            let r = fork { deliver(c, dir, c.port, stop, true) }
+            let p = fork { start_polling(c, dir, stop) }
+            let u = fork { keep_telling(c, dir, stop) }
+            let h = fork { history_reading(c, dir, stop) }
+            try { http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_BODY }, tick_ms: .Some(STOP_LOOK_MS.to_u64()) }, |_ms: u64| -> http.TickAction { if stop.load(.Acquire) { .Stop } else { .Continue } })? } catch {
                 std.sys.IoError { kind, .. } => note("the server stopped: $kind")
                 e => note("the server stopped: $e")
             }
-            std.tasks.Task.cancel(move t)
+            // Told to stop, they end by themselves, after what is under way.
+            if stop.load(.Acquire) {
+                std.tasks.Task.join_ok(move t)
+                std.tasks.Task.join_ok(move r)
+                std.tasks.Task.join_ok(move p)
+                std.tasks.Task.join_ok(move u)
+                std.tasks.Task.join_ok(move h)
+                code = 0
+            } else {
+                std.tasks.Task.cancel(move t)
+                std.tasks.Task.cancel(move r)
+                std.tasks.Task.cancel(move p)
+                std.tasks.Task.cancel(move u)
+                std.tasks.Task.cancel(move h)
+            }
         }
     }
-    1
+    if code == 0 {
+        audit_process(dir, c, "stopped")
+        note("${c.name}: stopped")
+    }
+    code
 }
 
 /// Runs several integrations until they are stopped. One that can't start doesn't keep the others from running.
-fn serve_all(dirs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
-    if dirs.len() < 2 { return serve(if dirs.is_empty() { "" } else { dirs[0] }) }
-    let ends = std.tasks.for_n_bounded(dirs.len(), dirs.len()) { i => serve(dirs[i]) }
-    for n in ends { if n != 0 { return n } }
-    0
+fn serve_all(dirs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    until_told { stop =>
+        if dirs.len() < 2 { return serve_one(if dirs.is_empty() { "" } else { dirs[0] }, stop) }
+        let ends = std.tasks.for_n_bounded(dirs.len(), dirs.len()) { i => serve_one(dirs[i], stop) }
+        for n in ends { if n != 0 { return n } }
+        0
+    }
 }
 
 /// The ports, among those that integrations get, that something listens on now.
@@ -1524,10 +1779,13 @@ pub fn retry(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } 
     try {
         let until = now_ms()
         let n: i64 = 0
-        loop {
-            let some = put_back(path, "", until, LOCK_TRIES)?
-            n += some
-            if some < BACK_AT_ONCE { break }
+        for p in [path.clone(), "$dir/back.db"] {
+            if !((try std.sys.Fs.lstat(p)) is .Ok) { continue }
+            loop {
+                let some = put_back(p, "", until, LOCK_TRIES)?
+                n += some
+                if some < BACK_AT_ONCE { break }
+            }
         }
         report("$n failed events are pending again")
     } catch { e => refused(path, e) }
@@ -1540,9 +1798,20 @@ pub fn status(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     try {
         let q = queue(path, "'failed'")?
         let out = "${q.counts.pending} pending, ${q.counts.sent} sent, ${q.counts.failed} failed"
+        out.push(left_said(path, q.counts.left ?? 0)?)
+        out.push(chain_status(path)?)
         let old = left_alone(path)?
         if old > 0 { out.push("\n$old ${if old == 1 { "record" } else { "records" }} from before the integration changed, and ${if old == 1 { "was" } else { "were" }} left alone") }
+        let start = start_status(dir)?
+        if !start.is_empty() { out.push("\n${shown(start)}") }
+        let old_ones = history_said(dir)?
+        if !old_ones.is_empty() { out.push("\n$old_ones") }
         for r in q.latest { out.push("\n${shown(r.key)}: ${shown(r.error.split("\n")[0])}") }
+        out.push(back_status(dir)?)
+        let now: Option<Contract> = try load(dir)
+        if now is .Some(c) { out.push(data_waits(path, c)?) }
+        let missing = if now is .Some(c) { back_missing(dir, c, c.to.app)? } else { "" }
+        if !missing.is_empty() { out.push("\n${shown(missing)}") }
         report(out)
     } catch { e => refused(path, e) }
 }

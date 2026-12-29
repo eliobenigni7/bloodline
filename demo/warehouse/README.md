@@ -19,6 +19,7 @@ Listens on http://127.0.0.1:8001, interactive docs at `/docs`.
 - `POST /shipments` takes in a shipment. 201 with the stored shipment, 422 if the data is wrong.
 - `GET /shipments` latest first; filters `site_code`, `client_reference`, `limit`.
 - `GET /shipments/{id}`
+- `POST /shipments/{id}/ship` marks a shipment as shipped, once the driver has taken it.
 - `GET /health`
 
 Every field is described in `models.py` and in `/docs`. Unknown fields are refused.

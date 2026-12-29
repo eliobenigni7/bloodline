@@ -1,0 +1,285 @@
+/// What `connect` asks about a service: only what its description leaves open. How one is let in comes from there too, so that nobody has to
+/// know what a grant or a header is.
+namespace bloodline
+
+/// One way of being let in, as a person may choose it. `kind` is `key` for secrets that go along as they are, `basic`, `none`, or an OAuth 2 grant.
+/// `asks` are the secrets to ask for, `headers`, `auth` and `sign` what the contract gets, and `flow` where tokens are given.
+struct ServiceWay { label: str, kind: str, auth: str = "", headers: Vec<str> = [], sign: str = "", asks: Vec<str> = [], flow: ServiceFlow = ServiceFlow { kind: "" }, scopes: Vec<str> = [] }
+
+const BEARER: str = "Authorization: Bearer {key}"
+
+/// Whether a key is no key but a signature, which is another one for each request.
+fn ServiceKey.signs(k: ServiceKey) -> bool { k.kind == "key" && (plain_name(k.header).contains("signature") || plain_name(k.header).contains("hmac") || k.doc.lower().contains("hmac")) }
+
+/// The ways that `call` offers and Bloodline can go, and why it can't go the others.
+fn Service.ways_in(s: Service, call: ServiceCall) -> (Vec<ServiceWay>, Vec<str>) {
+    let out: Vec<ServiceWay> = []
+    let no: Vec<str> = []
+    for way in call.keys {
+        if way.is_empty() {
+            out.push(ServiceWay { label: "Nothing: it lets anybody in", kind: "none" })
+            continue
+        }
+        let w = ServiceWay { label: "", kind: "key" }
+        let bad = ""
+        for d in way {
+            let .Some(at) = s.keys.find_index({ k => k.name == d.key }) else {
+                bad = "${clean(d.key, 60)}, which it doesn't describe"
+                break
+            }
+            let k = s.keys[at]
+            if k.kind is "oauth" | "openid" {
+                if way.len() > 1 { bad = "OAuth 2 together with something else" } else { for f in k.flows { out.push(ServiceWay { label: grant_said(f.kind), kind: f.kind.clone(), auth: BEARER, flow: f.clone(), scopes: if d.scopes.is_empty() && f.scopes.len() == 1 { f.scopes.clone() } else { d.scopes.clone() } }) } }
+                if k.flows.is_empty() && bad.is_empty() { bad = "a sign-in that only works in a browser, for a short while" }
+                w.kind = ""
+            } else if k.signs() {
+                w.sign = "${k.header}: {hex body}"
+                w.asks.push("The secret to sign requests with")
+                w.label.push("${if w.label.is_empty() { "A" } else { ", and a" }} signature in ${k.header}")
+            } else if k.kind == "key" && k.place == "query" {
+                bad = "a key in the address, as ${clean(k.header, 60)}=.., where it would end up in logs"
+            } else if k.kind is "key" | "bearer" | "basic" {
+                let name = if k.kind == "key" { k.header.clone() } else { "Authorization" }
+                if k.kind == "basic" && way.len() > 1 { bad = "a name and a password together with something else" }
+                if k.kind == "basic" { w.kind = "basic" }
+                let value = if k.kind == "bearer" || k.kind == "key" && name.lower() == "authorization" && k.doc.lower().contains("bearer") { "Bearer {key}" } else if k.kind == "basic" { "Basic {key}" } else if k.place == "cookie" { "$name={key}" } else { "{key}" }
+                let head = if k.place == "cookie" { "Cookie" } else { name.clone() }
+                if w.auth.is_empty() { w.auth = "$head: $value" } else { w.headers.push("$head: ${value.replace("{key}", "{key2}")}") }
+                w.asks.push(if k.kind == "bearer" { "The token" } else if head == "Authorization" && value == "{key}" { "The key, with the word before it if there is one, such as Token abc" } else { "The key for $name" })
+                w.label.push("${if w.label.is_empty() { "A" } else { ", and a" }}${if k.kind == "basic" { " name and a password" } else if k.kind == "bearer" { " key or token" } else { " key in $name" }}")
+            } else { bad = "${clean(k.name, 60)}, which I don't know" }
+        }
+        if w.asks.len() > 2 { bad = "more than two secrets" }
+        // A second key is shown, so it can't sign as well.
+        if !w.sign.is_empty() && !w.headers.is_empty() { bad = "two keys and a signature" }
+        if bad.is_empty() && !w.kind.is_empty() { out.push(w) } else if !bad.is_empty() && !no.contains(bad) { no.push(bad) }
+    }
+    let each: Vec<ServiceWay> = []
+    // What works without a person comes first, and nothing at all last.
+    for kinds in ["client_credentials", "key", "basic", "authorization_code password", "none"] { for w in out { if is_one(w.kind, kinds) && !each.any({ e => e.label == w.label }) { each.push(w.clone()) } } }
+    (each, no)
+}
+
+fn grant_said(kind: str) -> str {
+    match kind {
+        "client_credentials" => "OAuth 2: Bloodline signs in as an app of its own"
+        "authorization_code" => "OAuth 2: you say yes once in the browser"
+        _ => "A name and a password, for a token"
+    }
+}
+
+/// The two addresses that a service with OpenID Connect gives at one place.
+fn openid_flows(text: str) -> Vec<ServiceFlow> {
+    let v = std.json.Value.parse(text) ?? return []
+    let (start, token) = (text_under(v, "authorization_endpoint"), text_under(v, "token_endpoint"))
+    let grants: Vec<str> = []
+    if v.get_view("grant_types_supported") is .Some(g) { for i in 0..g.len() { if g.at_view(i) is .Some(x) { grants.push(x.as_str() ?? "") } } }
+    let out: Vec<ServiceFlow> = []
+    if token.is_empty() { return out }
+    if grants.contains("client_credentials") { out.push(ServiceFlow { kind: "client_credentials", token: token.clone() }) }
+    if !start.is_empty() && (grants.is_empty() || grants.contains("authorization_code")) { out.push(ServiceFlow { kind: "authorization_code", start, token }) }
+    out
+}
+
+/// What a request to the service needs beside the record: how the body is written, headers and parts of the address that are always there, and what
+/// lets it in. True when the last is settled; if not, the usual question about keys comes next.
+fn Talk.service_rest(mut t: Talk, dir: str, mut c: Contract, s: Service, at: str) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let name = short_name(c.to.app)
+    let .Some(call) = s.call_at(c.to.method, c.to.url) else {
+        say("? The description of $name has no ${c.to.method} ${c.to.url[at.len()..c.to.url.len()]}, so I can't tell what else it wants.")?
+        return false
+    }
+    c.to.body = call.body.clone()
+    for n in call.needs {
+        if names_secret(n.name) && n.usual.is_empty() {
+            // Some describe their key like any other header.
+            if n.place == "header" && c.to.auth.is_empty() {
+                c.to.auth = "${n.name}: {key}"
+                t.secrets(dir, ["The key for ${n.name}"])?
+            } else { say("? $name wants ${n.name} ${if n.place == "header" { "in a header" } else { "in the address, where it would end up in logs, so I don't send it" }}. ${if n.place == "header" { "Add it to to.headers in $dir/contract.json" } else { "Ask whether it takes that in a header" }}.")? }
+            continue
+        }
+        let value = n.usual.clone()
+        while value.is_empty() {
+            value = t.put("$name wants ${n.name}${if n.doc.is_empty() { "" } else { ": ${clean(n.doc, 160)}" }}${if n.like.is_empty() { "" } else { " Such as ${clean(n.like, 120)}." }} The same for every record >", text_form("What is ${n.name}?", "", "${clean(n.doc, 200)}${if n.like.is_empty() { "" } else { " Such as ${clean(n.like, 120)}." }} It's the same for every record."))?
+            if n.place == "header" && more_header("${n.name}: $value", "", 0) is .None { value = "" }
+        }
+        if n.place == "header" { c.to.headers.push("${n.name}: $value") } else { c.to.url.push("${if c.to.url.contains("?") { "&" } else { "?" }}${escaped(n.name)}=${escaped(value)}") }
+        if !n.usual.is_empty() { say("  Each request says ${n.name}: ${clean(value, 100)}, as the description has it.")? }
+    }
+    if !c.to.auth.is_empty() || call.keys.is_empty() { return !c.to.auth.is_empty() }
+    let known = Service { keys: [ServiceKey { flows: if k.kind == "openid" && call.keys.any({ w => w.any({ d => d.key == k.name }) }) { openid_flows(Abroad.text(k.find).ok() ?? "") } else { k.flows.clone() }, ..k.clone() } for k in s.keys] }
+    let (ways, no) = known.ways_in(call)
+    if ways.is_empty() {
+        say("? $name lets one in with ${std.text.join(no, ", or ")}: that I can't do.")?
+        return false
+    }
+    let w = if ways.len() == 1 { ways[0].clone() } else { t.one_way(name, ways)? }
+    if ways.len() == 1 { say("  $name wants ${if w.kind == "none" { "no key" } else { if w.label.starts_with("A ") { "a${w.label[1..w.label.len()]}" } else { w.label.clone() } }}, as its description says.")? }
+    c.to.auth = w.auth.clone()
+    c.to.sign = w.sign.clone()
+    for h in w.headers { c.to.headers.push(h.clone()) }
+    if !w.sign.is_empty() { t.how_signed(mut c)? }
+    match w.kind {
+        "none" => ()
+        "key" => t.secrets(dir, w.asks)?
+        "basic" => t.basic(dir, name)?
+        "password" => t.login(dir, mut c, [Door { login: Login { url: token_place(w.flow.token, at), send: "grant_type=password&username={user}&password={password}${if w.scopes.is_empty() { "" } else { "&scope=${escaped(std.text.join(w.scopes, " "))}" }}" }, path: "POST ${token_place(w.flow.token, at)}", user: "username", password: "password" }], at)?
+        _ => {
+            let l = Login { url: token_place(w.flow.token, at), kind: w.kind.clone(), start: if w.kind == "authorization_code" { token_place(w.flow.start, at) } else { "" } }
+            let wrong = oauth_problems(c, l)
+            if !wrong.is_empty() {
+                say("? The description of $name leads to a sign-in that I don't trust: ${wrong[0]}.")?
+                c.to.auth = ""
+                return false
+            }
+            l.scope = t.scopes(name, w)?
+            c.to.login = .Some(l)
+            t.enter(dir, mut c)?
+        }
+    }
+    true
+}
+
+/// An address that the description gives without its host is on the service's own.
+fn token_place(u: str, at: str) -> str { if u.contains("://") { u.clone() } else { "${origin_of(at)}${if u.starts_with("/") { "" } else { "/" }}$u" } }
+
+fn Talk.one_way(mut t: Talk, name: str, ways: Vec<ServiceWay>) -> ServiceWay needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    for i in 0..ways.len() { t.list("  ${i + 1}  ${ways[i].label}")? }
+    loop {
+        let said = t.put("How does $name let you in? Enter for 1, or a number >", Form { kind: "one", title: "How does $name let you in?", options: [Pickable { say: "${i + 1}", name: ways[i].label.clone() } for i in 0..ways.len()], usual: "1" })?
+        let k = if said.is_empty() { 1 } else { std.num.parse_u64(said) ?? 0 }
+        if k > 0 && k <= ways.len() { return ways[k - 1].clone() }
+    }
+}
+
+/// Which rights to ask for. The request says which it needs; where it doesn't, only a person knows.
+fn Talk.scopes(mut t: Talk, name: str, w: ServiceWay) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let all = w.scopes.clone()
+    if all.is_empty() && !w.flow.scopes.is_empty() {
+        let some = std.text.join(w.flow.scopes.slice(0, std.num.min(w.flow.scopes.len(), 12)), " ")
+        let said = t.put("Which rights should Bloodline ask $name for? Such as $some. Enter for none >", text_form("Which rights should Bloodline ask $name for?", "", "With a space between them, such as $some. Leave it empty if you don't know."))?
+        all = said.split_whitespace()
+    }
+    // Without it many services let nobody back in when the first token runs out.
+    if w.kind == "authorization_code" { for x in w.flow.scopes { if x is "offline_access" | "offline" && !all.contains(x) { all.push(x.clone()) } } }
+    std.text.join(all, " ")
+}
+
+/// Secrets that go along as they are, a line each in the file `key`.
+fn Talk.secrets(mut t: Talk, dir: str, asks: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let got: Vec<str> = []
+    for a in asks {
+        let said = t.put("$a, which shows as you type. Enter to write it in $dir/key yourself >", Form { kind: "secret", title: a.clone(), note: "It's kept in $dir/key, which git leaves out. Leave it empty to write it there yourself." })?
+        if said.is_empty() {
+            say("  write ${if asks.len() == 1 { "it" } else { "them" }} in $dir/key${if asks.len() == 1 { "" } else { ", on a line each: ${std.text.join([x.lower() for x in asks], ", then ")}" }}. Git leaves that out")?
+            return
+        }
+        got.push(said)
+    }
+    keep_secret(dir, "${std.text.join(got, "\n")}\n")?
+    say("  kept in $dir/key, which git leaves out")?
+}
+
+/// A name and a password in each request, in the one form that HTTP has for it.
+fn Talk.basic(mut t: Talk, dir: str, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let user = t.put("The name to show to $name >", text_form("The name to show to $name", "", "Some services take a key here, and no password."))?
+    let password = t.put("The password, which shows as you type. Enter if there's none >", Form { kind: "secret", title: "The password", note: "It's kept in $dir/key, which git leaves out. Leave it empty if there's none." })?
+    keep_secret(dir, "${std.enc.base64_str(std.bytes.of_str("$user:$password"), .Standard)}\n")?
+    say("  kept in $dir/key, which git leaves out")?
+}
+
+/// A description has no words for what a signature is made of, so that is asked.
+fn Talk.how_signed(mut t: Talk, mut c: Contract) needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    loop {
+        let said = t.put("How are requests signed? Enter for ${c.to.sign}, which is the HMAC-SHA256 of the body, or for instance X-Signature: t={time},v1={hex time.body} >", text_form("How are requests signed?", c.to.sign, "With HMAC-SHA256. {hex body} is that of the body; it can also be {base64 body}, or of more, as {hex time.body}. The service's documentation says which."))?
+        if said.is_empty() { return }
+        if sign_plan(said) is .Some(_) {
+            c.to.sign = said
+            return
+        }
+        say("${if t.forms { "? " } else { "  " }}a header, then a : and {hex ..} or {base64 ..} around what is signed: ${SIGNED.replace(" ", ", ")}")?
+    }
+}
+
+/// Signs in with OAuth 2 for the first time, so that a wrong id or secret comes out now and not with the first record.
+fn Talk.enter(mut t: Talk, dir: str, mut c: Contract) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let name = short_name(c.to.app)
+    let .Some(l) = c.to.login else { return }
+    let person = l.kind == "authorization_code"
+    // The description says so, and not the person: they should see who gets the secret.
+    say("  It gives tokens at ${l.url}.")?
+    if person { say("  Register Bloodline as an app at $name first, if you haven't, with $OAUTH_BACK as the address to come back to.")? }
+    loop {
+        let id = t.put("The client id that $name gave you. Enter to write it in $dir/key yourself, with the client secret on the next line >", text_form("The client id", "", "$name gives it to an app that you register there${if person { ", with $OAUTH_BACK as the address to come back to" } else { "" }}. Leave it empty to write it in $dir/key yourself, with the client secret on the next line."))?
+        if id.is_empty() {
+            say("  git leaves $dir/key out${if person { ". Then run this again to sign in" } else { "" }}")?
+            return
+        }
+        let secret = t.put("The client secret, which shows as you type${if person { ". Enter if there's none" } else { "" }} >", Form { kind: "secret", title: "The client secret", note: "It's kept in $dir/key, which git leaves out.${if person { " Leave it empty if there's none." } else { "" }}" })?
+        if secret.is_empty() && !person { continue }
+        keep_secret(dir, if secret.is_empty() { "$id\n" } else { "$id\n$secret\n" })?
+        if t.signed_in(dir, mut c)? { return }
+        if !t.yes("Try another client id or secret?", true, "It didn't let Bloodline in. Try another client id or secret?", "Try again", "Leave it for later")? { return }
+    }
+}
+
+/// Signs in with what the file `key` has, and keeps the tokens. Says how it went.
+fn Talk.signed_in(t: Talk, dir: str, mut c: Contract) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(told) = c.to.login else { return true }
+    let l = told.clone()
+    let k = oauth_keys(dir, l)
+    if k.id.is_empty() {
+        say("? ${oauth_lacks(dir, c, l)}.")?
+        return false
+    }
+    let got = if l.kind == "authorization_code" { Abroad.consent(l, k) } else { Abroad.enter(l, k) }
+    // A service takes the client's name and secret in a header, or in the form: which of them, few descriptions say.
+    if got.access.is_empty() && got.no.counts == 401 && !got.gone && l.client.is_empty() && !k.secret.is_empty() && l.kind != "authorization_code" {
+        let other = Login { client: "body", ..l.clone() }
+        let again = Abroad.enter(other, k)
+        if !again.access.is_empty() {
+            l = other
+            got = again
+        }
+    }
+    if got.access.is_empty() {
+        say("? ${short_name(c.to.app)} didn't let me in: ${got.no.why.split("\n")[0]}")?
+        return false
+    }
+    c.to.login = .Some(l.clone())
+    oauth_keep(dir, oauth_taken(oauth_of(l, k), got, k.refresh, got.at))?
+    say("  Signed in at ${l.url}. What it gave is in $dir/$TOKENS_FILE, which only you can read and git leaves out.")?
+    if l.kind == "authorization_code" && got.refresh.is_empty() { say("? It gave nothing to renew this with, so you'll have to sign in again${if got.life > 0 { " in ${std.num.max(got.life / 60, 1)} minutes" } else { "" }}. Some services do when asked for offline access: see their documentation.")? }
+    true
+}
+
+/// More values than this aren't read through one by one.
+const MOST_SHOWN: u64 = 60
+
+/// The lines of the page of rules that are worth a look: all of them, unless there are very many. Then those that nobody needs and nothing fills are only counted.
+fn lines_to_show(all: Vec<Rule>) -> Vec<u64> { [i for i in 0..all.len() if all.len() <= MOST_SHOWN || all[i].required || all[i].status != "empty"] }
+
+/// The lines of the values that have `word` in their names.
+fn lines_about(all: Vec<Rule>, word: str) -> Vec<u64> { if word.is_empty() { [] } else { [i for i in 0..all.len() if all[i].to.lower().contains(word.lower())] } }
+
+/// How the records of a service come in: Bloodline reads a list of them, or the service posts them.
+fn Talk.service_start(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let source = short_name(c.from.app)
+    let name = type_name(from.spec)
+    let ways = start_ways(app, c.from.app, from)
+    say("")?
+    if !ways.is_empty() { return t.start_with(dir, mut c, app, from, ways, "5m")? }
+    loop {
+        let said = t.put("The description of $source has no request that lists each $name. The path of one, such as /orders, webhook if $source can post them to Bloodline, or Enter to leave it for later >", Form { kind: "one", title: "How does each new $name of $source come to Bloodline?", note: "Its description has no request that lists them.", options: [Pickable { say: "webhook", name: "$source posts them", note: "a webhook, signed with a secret" }, Pickable { say: "", name: "Leave it for later" }], usual: "webhook", free: "The path of a list, such as /orders" })?
+        if said.is_empty() { return false }
+        if said == "webhook" { return t.start_webhook(dir, mut c, from)? }
+        if said.starts_with("/") && !said.contains(" ") && !said.contains("{") && !start_tells(said) { return t.start_polled(dir, mut c, app, from, StartWay { path: said, place: "" }, "")? }
+    }
+}
+
+/// What a person should know of a service that may get the same record twice.
+fn repeats_said(s: Service, to: End) -> str {
+    let name = short_name(to.app)
+    if s.call_at(to.method, to.url) is .Some(c) && c.repeats { "$name knows a repeated request by its Idempotency-Key, so after a crash nothing is made twice." } else { "? $name doesn't say that it knows a repeated request. Bloodline sends each with an Idempotency-Key, but if that means nothing there, a record that is on its way while something crashes may be made twice." }
+}

@@ -1,0 +1,128 @@
+/// What matters most about an integration now, and what to do about it. The page puts that first, and the city shows it where it is.
+namespace city
+
+/// How long a destination may take nothing before a person hears of it, unless the contract says it: as for the alerts.
+const AWAY_MS: i64 = 600000
+
+/// Whether a destination has been away for so long that somebody should look, as seen at the last look.
+fn Line.long_away(l: Line, link: u64) -> bool {
+    let most = AWAY_MS
+    for t in l.contract.tell { if (bloodline.span_ms(t.down) ?? 0) > 0 { most = bloodline.span_ms(t.down) ?? AWAY_MS } }
+    l.live && l.pending > 0 && l.more.away.any({ a => a.link == link && l.look.since - a.since_ms >= most })
+}
+
+/// Whether events wait since a server offers no encryption: that doesn't pass by itself.
+fn Line.is_plain(l: Line, link: u64) -> bool { !l.plain_why(link).is_empty() }
+
+/// What the engine says of that.
+priv fn Line.plain_why(l: Line, link: u64) -> str {
+    for s in l.stuck { if s.waiting && s.link == link && bloodline.data_unsafe(l.contract.link(std.num.min(link, l.contract.then.len())).to.app, s.why) { return s.why.clone() } }
+    ""
+}
+
+/// Whether signing in was refused, so that only another key helps.
+fn Line.is_locked(l: Line, link: u64) -> bool { l.stuck.any { s => s.link == link && bloodline.wants_person(s.why) } }
+
+/// A gate that is shut for another reason than an event or a rule.
+fn Line.trouble_at(l: Line, link: u64) -> bool {
+    if l.replay() { return false }
+    let name = if link == 0 { "to" } else { l.contract.link_name(std.num.min(link, l.contract.then.len())) }
+    !l.more.lacks.is_empty() && l.more.lacks_of == name || l.is_plain(link) || l.is_locked(link) || l.long_away(link)
+}
+
+/// Something at the source that a person should look at: its list can't be read any more, it wants a key, or nothing comes from it.
+fn Line.source_trouble(l: Line) -> bool {
+    if l.replay() { return false }
+    !l.more.lacks.is_empty() && l.more.lacks_of == "from" || l.live && l.is_blind() || l.more.quiet
+}
+
+fn Line.is_blind(l: Line) -> bool {
+    if l.more.blind_ms == 0 || l.contract.start_by() != "poll" { return false }
+    let most = AWAY_MS
+    for t in l.contract.tell { if (bloodline.span_ms(t.down) ?? 0) > 0 { most = bloodline.span_ms(t.down) ?? AWAY_MS } }
+    bloodline.wants_person(l.more.blind) || l.look.since - l.more.blind_ms >= most
+}
+
+/// One thing that is wrong, in words, and what helps: the label of a button and what it does, or neither when only somebody at the other app can do it.
+struct Trouble { kind: TroubleKind, title: str, text: str, label: str = "", deed: str = "" }
+
+@derive(Copy, Eq)
+enum TroubleKind { Key, Plain, Locked, Blind, Away, Quiet }
+
+/// What the alerts know, whether or not somebody is told, the most urgent first. Events that stopped and rules aren't in it: they have parts of
+/// their own on the page.
+fn Line.troubles(l: Line) -> Vec<Trouble> {
+    let out: Vec<Trouble> = []
+    if l.replay() || l.look.lost || l.contract.from.app.is_empty() { return out }
+    let c = l.contract
+    let source = app_name(c.from.app)
+    if !l.more.lacks.is_empty() {
+        let of = l.more.lacks_of
+        let link = l.link_of(of)
+        let who = if of == "from" { source } else { app_name(c.link(link).to.app) }
+        let browser = l.more.lacks.contains("browser")
+        out.push(Trouble { kind: .Key, title: if browser { "$who wants you to sign in" } else if of == "from" && c.start_by() == "webhook" { "The secret of $who is missing" } else { "The key for $who is missing" }, text: if browser { "You say yes once in the browser, and Bloodline does the rest by itself from then on." } else if of == "from" && c.start_by() == "webhook" { "Its messages are signed, and only the secret tells which are real." } else { "Without it $who lets nobody in. It's kept in a file that only you can read." }, label: if browser { "Sign in" } else if of == "from" && c.start_by() == "webhook" { "Write the secret" } else { "Write the key" }, deed: if browser { "resume" } else { "key $of" } })
+    }
+    for i in 0..=c.then.len() {
+        let end = c.link(i).to
+        let who = app_name(end.app)
+        let of = if i == 0 { "to" } else { c.link_name(i) }
+        if l.is_plain(i) {
+            let why = l.plain_why(i)
+            // A server may offer it with a certificate that nobody vouches for, which is another thing to put right.
+            let bad = why.contains("certificate isn't one") && !why.contains("doesn't offer")
+            let help = if bad { "Its certificate isn't one that this computer trusts for that name, or it is too old for TLS 1.3. That is put right at the server." } else { "Have TLS turned on at the server." }
+            // Only where the engine would take it.
+            let trust = if why.contains("sslmode=disable") { " If the way there is a private network that you trust, write the address again with ?sslmode=disable at its end." } else { "" }
+            out.push(Trouble { kind: .Plain, title: if bad { "$who can't be reached safely" } else { "$who offers no encryption" }, text: "So nothing goes there, neither a name nor a record: ${many(l.pending, "event waits", "events wait")}. $help$trust", label: "Write the address", deed: "key $of" })
+        }
+        if l.is_locked(i) {
+            let browser = l.stuck.any({ s => s.link == i && s.why.contains("in the browser") })
+            out.push(Trouble { kind: .Locked, title: "$who lets nobody in", text: if browser { "It took back your yes. Sign in once more and what waits goes on." } else { "Signing in was refused. Write the name and the password again, then send what stopped once more." }, label: if browser { "Sign in again" } else { "Write the key again" }, deed: if browser { "resume" } else { "key $of" } })
+        }
+    }
+    if l.live && l.is_blind() {
+        let key = bloodline.wants_person(l.more.blind)
+        out.push(Trouble { kind: .Blind, title: "${capital(source)} can't be read", text: bloodline.shown("Since ${moment(l.more.blind_ms)}: ${l.more.blind}. ${if key { "" } else { "Bloodline goes on trying by itself, and nothing is lost. Is $source running?" }}"), label: if key { "Write the key again" } else { "" }, deed: if key { "key from" } else { "" } })
+    }
+    for i in 0..=c.then.len() { if l.long_away(i) && !l.is_plain(i) && !l.is_locked(i) {
+        let who = app_name(c.link(i).to.app)
+        for a in l.more.away { if a.link == i { out.push(Trouble { kind: .Away, title: "$who takes nothing", text: "Since ${moment(a.since_ms)}${if a.busy { ", it only asks to wait" } else { "" }}. ${many(l.pending, "event waits", "events wait")}, and Bloodline goes on trying by itself. ${if a.busy { "Has it a limit that is used up?" } else { "Is $who running?" }}" }) } }
+    } }
+    if l.more.quiet { out.push(Trouble { kind: .Quiet, title: "Nothing has come from $source", text: "Since ${moment(l.more.came_ms)}, which is longer than you expect. ${match c.start_by() { "poll" => "Is something new in it?", "webhook" => "Does it still post its messages here?", _ => "Does it run, with the line that hands them over?" }}" }) }
+    out
+}
+
+/// The place in the chain of what `bloodline key --of` calls `of`.
+priv fn Line.link_of(l: Line, of: str) -> u64 { for i in 1..=l.contract.then.len() { if l.contract.link_name(i) == of { return i } }; 0 }
+
+/// What helps with what stopped, which is the one button that stands out there: change the rule, send again the event that heads the list, or
+/// all of them. To send again helps nothing while the rule that stopped an event is as it was.
+@derive(Copy, Eq, Show)
+enum Cure { Rule, One, All }
+
+fn Line.cure(l: Line) -> Cure {
+    let top = l.stuck.find_index({ s => !s.waiting }) ?? return if l.failed > 1 { .All } else { .One }
+    if l.stuck[top].wants_rule() { .Rule } else if l.failed == 1 || l.stuck.any({ s => s.wants_rule() }) { .One } else { .All }
+}
+
+/// The one thing that the page of an integration puts first.
+@derive(Copy, Eq)
+enum Lead { Broken, Unfinished, Trouble, Stopped, Returned, Review, Start, PutLive, Calm }
+
+fn Line.lead(l: Line) -> Lead {
+    if l.replay() { return if l.failed > 0 { .Stopped } else if l.count("confirm") > 0 { .Review } else { .Calm } }
+    if l.look.lost { return .Broken }
+    let all = l.all_rules()
+    if l.look.wrong.ends_with("go on connecting.") || all.any({ r => is_missing(r.rule) }) { return .Unfinished }
+    if !l.issue.is_empty() { return .Broken }
+    // What stopped because nobody is let in goes on once that is put right.
+    if !l.troubles().is_empty() && !(l.troubles()[0].kind is .Away | .Quiet | .Blind && l.failed > 0) { return .Trouble }
+    if l.failed > 0 { return .Stopped }
+    if !l.back.is_empty() && l.back[0].failed > 0 { return .Returned }
+    if all.any({ r => r.rule.status == "confirm" }) { return .Review }
+    if !bloodline.can_run(l.contract) { return .Unfinished }
+    if !l.live { return .Start }
+    if l.more.seat == .Test && l.more.ahead > 0 { return .PutLive }
+    .Calm
+}

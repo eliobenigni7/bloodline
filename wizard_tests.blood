@@ -64,9 +64,9 @@ fn words_for(to: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.j
 }
 
 test "two folders and a few answers make an integration that can run" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         two_apps()?
-        typed(["sale", "", "speed", "ECO", "", "-", "totalCents", "", "paidAt", "Mars", "Europe/Rome", "1", "code", "", "", "", "", "n"])
+        typed(["sale", "", "speed", "ECO", "", "-", "totalCents", "", "paidAt", "Mars", "Europe/Rome", "1", "code", "", "", "", "", "", "n"])
         assert guided(("/shop", "/depot"), "/link", Options { })? == ""
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("1  Sale  src/sales.ts") && out.contains("Done: every new Sale of shop goes to depot")
@@ -86,22 +86,22 @@ test "two folders and a few answers make an integration that can run" {
         // The answers decide what goes out: not the id, which no rule uses.
         assert std.sys.Fs.read("/shop/src/send-to-bloodline.ts")?.to_str()?.contains(r#"const used = {"code":true,"speed":true,"totalCents":true,"paidAt":true,"email":true};"#)
         assert std.sys.Fs.read("/link/send-to-bloodline.ts")? == std.sys.Fs.read("/shop/src/send-to-bloodline.ts")? && std.sys.Fs.exists("/depot/once_per_key.py")?
-        // A second time there's nothing left to ask or to write.
-        typed(["n"])
+        // A second time there's nothing left to ask but whether it goes on to another app, and nothing to write.
+        typed(["", "n"])
         assert guided(("/shop", "/depot"), "/link", Options { })? == ""
         assert std.sys.Fs.read("/shop/src/sales.ts")?.to_str()? == shop && std.sys.Fs.read("/depot/main.py")?.to_str()? == depot
     }
 }
 
 test "stopping halfway keeps the answers, and nothing goes into the apps unseen" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         two_apps()?
         typed(["sale", "", "=FAST"])
         assert guided(("/shop", "/depot"), "/link", Options { })? == ""
         assert words_for("service")? == "ok always \"FAST\"" && words_for("reference")? == "confirm id" && words_for("value")? == "empty "
         std.sys.Stdio.Capture.clear_stdout()
         // Now the rest: a value left for later, one always the same, a key, and no to the changes.
-        typed(["", "=31/01/2026", "", "", "https://depot.example.com/", "X-Api-Key", "n"])
+        typed(["", "=31/01/2026", "", "", "https://depot.example.com/", "X-Api-Key", "", "n"])
         assert guided(("/shop", "/depot"), "/link", Options { })? == ""
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("Going on with /link: Sale to ParcelIn") && !out.contains("What should shop send")
@@ -112,7 +112,7 @@ test "stopping halfway keeps the answers, and nothing goes into the apps unseen"
 }
 
 test "an answer that can't be carried out is asked again" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         two_apps()?
         let p = read_app("/shop")?
         let from = leaves(p, "Sale")
@@ -206,8 +206,8 @@ test "with the agent's plan there's only a page to say yes to" {
             std.sys.Fs.make_dir_all("$root/depot")?
             std.sys.write_text("$root/shop/src/sales.ts", SHOP_TS)?
             std.sys.write_text("$root/depot/main.py", DEPOT_PY)?
-            provide { std.sys.Process.Planner(reply.clone()), std.sys.Stdio.Capture } {
-                typed(["send each sale", "", "", "", "", "", "n"])
+            provide { std.sys.Process.Planner(reply.clone()), std.sys.Stdio.Capture, Abroad.Nowhere } {
+                typed(["send each sale", "", "", "", "", "", "", "n"])
                 assert guided(("$root/shop", "$root/depot"), "$root/link", Options { model: "sonnet" })? == ""
                 let out = std.sys.Stdio.Capture.stdout_text()?
                 assert out.contains("Sale of shop becomes ParcelIn of depot, at POST /v1/parcels  (the AI shows no line for that).") && out.contains("Each sale is sent out.")
@@ -222,7 +222,7 @@ test "with the agent's plan there's only a page to say yes to" {
 }
 
 test "a required value that a record may lack is pointed out" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         std.sys.Fs.make_dir_all("/a/src")?
         std.sys.Fs.make_dir_all("/b/src")?
         std.sys.write_text("/a/src/account.ts", "export interface Account { id: string; name: string; currency: string | null }\n")?
@@ -250,10 +250,10 @@ test "only one list can go through a list" {
 }
 
 test "a person can point at the line that sends" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         two_apps()?
         std.sys.write_text("/shop/src/sales.ts", SHOP_TS.replace("createSale", "sell"))?
-        typed(["sale", "", "speed", "ECO", "", "-", "totalCents", "", "paidAt", "", "", "", "", "nowhere.ts:3 sale", "src/sales.ts:17 sale", "src/sales.ts:18 sale", "", "n"])
+        typed(["sale", "", "speed", "ECO", "", "-", "totalCents", "", "paidAt", "", "", "", "", "", "nowhere.ts:3 sale", "src/sales.ts:17 sale", "src/sales.ts:18 sale", "", "n"])
         assert guided(("/shop", "/depot"), "/link", Options { })? == ""
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("doesn't tell me where shop has a new Sale") && out.contains("Done: every new Sale")
@@ -265,7 +265,7 @@ test "a person can point at the line that sends" {
 fn port_only() -> Contract { Contract { name: "x", from: End { app: "", type: "" }, to: End { app: "", type: "" }, fields: [] } }
 
 test "a mutation is made with the values, and its path is asked for" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         std.sys.Fs.make_dir_all("/shop/src")?
         std.sys.Fs.make_dir_all("/desk")?
         std.sys.write_text("/shop/src/sales.ts", SHOP_TS)?
@@ -283,7 +283,7 @@ test "a mutation is made with the values, and its path is asked for" {
 }
 
 test "signing in is asked for once, and only the file `key` has the password" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         std.sys.Fs.make_dir_all("/link")?
         std.sys.Fs.make_dir_all("/depot")?
         std.sys.write_text("/depot/main.py", DEPOT_PY)?

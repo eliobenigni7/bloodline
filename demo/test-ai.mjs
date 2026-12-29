@@ -69,8 +69,8 @@ const checkMade = (name, out) => {
   assert.match(out, /Sale of shop becomes CreateTicket of desk, at POST \/api\/tickets {2}\(server\.js:1\)\./);
   assert.match(out, /found these values in its code: subject, requester\.email, level/);
 };
-// The wish, yes to the proposal, the page of rules, the key, the lines in the apps, starting it.
-const YES = ['Open a ticket for each sale', '', '', '', 'n', 'n', 'n'];
+// The wish, yes to the proposal, the page of rules, the key, no third app, the lines in the apps, starting it.
+const YES = ['Open a ticket for each sale', '', '', '', '', 'n', 'n', 'n'];
 
 try {
   const asked = [];

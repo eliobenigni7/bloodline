@@ -1,0 +1,195 @@
+namespace bloodline
+
+/// What there is to tell now, noted as told, as `keep_telling` does.
+priv fn alert_words(path: str, t: Tell, by: str = "app") -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let now = now_ms()
+    let all = alerts_now(path, t, by, now, 0)?
+    for a in all { alert_noted(path, t.file, a, now)? }
+    std.text.join(["${a.what}${if a.over { " over" } else { " ${a.n}" }}" for a in all], ", ")
+}
+
+priv fn alert_later(seconds: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(seconds)) }
+
+test "many stopped events make one alert, and one when it's well again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        alert_later(1000)
+        set_up(path)?
+        let (a, b) = (Tell { }, Tell { file: "tell-b" })
+        assert alert_words(path, a)? == ""
+        for i in 0..20 {
+            let _ = store(path, "k$i", "$i", 0)?
+            settle(path, "k$i", .Failed, 1, Reached { status: 422, why: "no" }, RunlogTry { why: "the destination answered 422" })?
+            if i == 0 { assert alert_words(path, a)? == "" }
+        }
+        alert_later(4)
+        assert alert_words(path, a)? == "stopped 20" && alert_words(path, a)? == "" && alert_words(path, b)? == "stopped 20"
+        let _ = store(path, "more", "1", 0)?
+        settle(path, "more", .Failed, 1, Reached { status: 422, why: "no" })?
+        alert_later(600)
+        assert alert_words(path, a)? == ""
+        alert_later(3600)
+        assert alert_words(path, a)? == "stopped 21" && alert_words(path, a)? == ""
+        // After a restart it still knows what it told.
+        set_up(path)?
+        assert alert_words(path, a)? == ""
+        let _ = put_back(path, "", now_ms(), 1)?
+        assert alert_words(path, a)? == "stopped over" && alert_words(path, a)? == "" && alert_words(path, b)? == "stopped over"
+    }
+}
+
+test "a destination out of reach is told once it has lasted, and once when it's back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        alert_later(1000)
+        set_up(path)?
+        let t = Tell { down: "10m" }
+        for k in ["a", "b", "c"] { let _ = store(path, k, "1", 0)? }
+        settle(path, "a", .Again { wait_ms: 1 }, 1, Reached { status: 0, why: "no answer" })?
+        alert_later(300)
+        // One that gets through in between: the outage begins anew.
+        settle(path, "b", .Sent, 1, Reached { status: 201, why: "" })?
+        settle(path, "a", .Again { wait_ms: 1 }, 2, Reached { status: 503, why: "busy" })?
+        alert_later(400)
+        settle(path, "c", .Again { wait_ms: 1 }, 1, Reached { status: 503, why: "busy" })?
+        assert alert_words(path, t)? == ""
+        alert_later(201)
+        assert alert_words(path, t)? == "unreachable 2" && alert_words(path, t)? == "" && alert_words(path, Tell { file: "tell-b", down: "" })? == ""
+        settle(path, "a", .Again { wait_ms: 1 }, 3, Reached { status: 0, why: "no answer" })?
+        alert_later(5000)
+        assert alert_words(path, t)? == ""
+        // A rule that can't be filled says nothing of the destination; a refusal does.
+        settle(path, "a", .Failed, 4, Reached { status: 0, why: "v: missing" })?
+        assert alert_words(path, t)? == ""
+        settle(path, "c", .Sent, 2, Reached { status: 201, why: "" })?
+        alert_later(4)
+        assert alert_words(path, t)? == "stopped 1, unreachable over"
+    }
+}
+
+test "silence is told when it lasts longer than expected" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        alert_later(1000)
+        set_up(path)?
+        let t = Tell { quiet: "24h" }
+        alert_later(80000)
+        assert alert_words(path, t)? == ""
+        alert_later(6500)
+        assert alert_words(path, t)? == "quiet 0" && alert_words(path, t)? == "" && alert_words(path, Tell { file: "tell-b" })? == ""
+        let _ = store(path, "a", "1", 0)?
+        assert alert_words(path, t)? == "quiet over" && alert_words(path, t)? == ""
+    }
+}
+
+test "an alert in the three forms" {
+    let c = Contract { name: "a<b & c", ..pair([step("join", " ")]) }
+    let a = Alert { what: "stopped", over: false, since: 0, n: 2, why: "the destination answered 422" }
+    let j = std.json.decode<AlertPaper>(alert_body("json", a, c, 5000))?
+    assert j.integration == "a<b & c" && j.what == "stopped" && j.state == "trouble" && j.count == 2 && j.text.contains("2 events have stopped and need you. The last one: the destination answered 422.")
+    let s = std.json.Value.parse(alert_body("slack", a, c, 5000))?
+    assert s.len() == 1 && (s.get("text")?.as_str() ?? "").starts_with("a&lt;b &amp; c: 2 events")
+    let t = std.json.Value.parse(alert_body("teams", a, c, 5000))?
+    assert t.get("attachments")?.at(0)?.get("content")?.get("body")?.at(0)?.get("text")?.as_str() == .Some(j.text)
+    assert t.get("attachments")?.at(0)?.get("content")?.get("\u{24}schema")? == .Str("http://adaptivecards.io/schemas/adaptive-card.json")
+    assert alert_form("https://hooks.slack.com/services/T/B/x") == "slack" && alert_form("https://prod-1.westeurope.logic.azure.com:443/workflows/x") == "teams" && alert_form("https://example.com/hooks.slack.com") == "json"
+}
+
+test "a contract can't tell just any file or form" {
+    let c = pair([step("join", " ")])
+    c.tell = [Tell { }, Tell { file: "tell-ops", form: "slack", quiet: "24h", down: "" }]
+    assert problems(c).is_empty()
+    for bad in [Tell { file: "key" }, Tell { file: "tell-../key" }, Tell { file: "/etc/passwd" }, Tell { form: "sh" }, Tell { down: "soon" }, Tell { quiet: "0h" }] {
+        c.tell = [bad.clone()]
+        assert problems(c).len() == 1
+    }
+    c.tell = [Tell { }, Tell { }]
+    assert problems(c).len() == 1
+    // A contract from before has nobody to tell.
+    assert std.json.decode<Contract>(r#"{"name":"x","from":{"app":"","type":""},"to":{"app":"","type":""},"fields":[]}"#)?.tell.is_empty()
+}
+
+test "a list that can't be read has an alert of its own, and silence isn't told beside it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        alert_later(1000)
+        set_up(path)?
+        let t = Tell { down: "10m", quiet: "1h" }
+        start_keep(path, StartState { tries: 1, error: "it answered 500: Anna" }, [], "")?
+        alert_later(500)
+        start_keep(path, StartState { tries: 2, error: "it answered 500: Anna" }, [], "")?
+        assert alert_words(path, t, "poll")? == ""
+        alert_later(4000)
+        assert alert_words(path, t, "poll")? == "unreadable 0" && alert_words(path, t, "poll")? == ""
+        start_keep(path, StartState { seen: true, begun: now_ms() }, [], "")?
+        // It can be read again, and nothing new was in it for more than an hour.
+        assert alert_words(path, t, "poll")? == "unreadable over, quiet 0"
+        let _ = store(path, "a", "1", 0)?
+        assert alert_words(path, t, "poll")? == "quiet over"
+        // Of a source that sends by itself nobody asks whether it can be read.
+        start_keep(path, StartState { tries: 1 }, [], "")?
+        alert_later(700)
+        assert alert_words(path, t, "app")? == ""
+        let c = Contract { start: .Some(Start { by: "poll" }), ..pair([step("join", " ")]) }
+        let said = Alert { what: "unreadable", over: false, since: 0 }.text(c, 700000)
+        assert said.contains("the list of A can't be read for 11 min") && !said.contains("Anna")
+    }
+}
+
+test "a message that holds nothing new is a sign of life too" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        alert_later(1000)
+        set_up(path)?
+        let t = Tell { quiet: "1h" }
+        alert_later(3000)
+        start_keep(path, StartState { seen: true, begun: now_ms() }, [], "")?
+        alert_later(1000)
+        assert alert_words(path, t, "webhook")? == "" && alert_words(path, Tell { file: "tell-b", quiet: "1h" }, "app")? == "quiet 0"
+        alert_later(3000)
+        assert alert_words(path, t, "webhook")? == "quiet 0"
+    }
+}
+
+test "what a first look leaves out is no event that came" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        alert_later(1000)
+        set_up(path)?
+        let t = Tell { quiet: "1h" }
+        let _ = store(path, "a", "1", 0)?
+        alert_later(3000)
+        let v = std.json.Value.parse("{\"n\":1}")?
+        start_keep(path, StartState { seen: true, begun: now_ms() }, [], "true", [StartRecord.new("old", v, .Bool(true))])?
+        assert event_state(path, "old")? == "left" && runlog_rows(path)? == "a came 0 0 0 0 "
+        let m = metrics(path, "s", now_ms())?
+        assert m.contains("events_received_total{integration=\"s\"} 1\n") && m.contains("state=\"left\"} 1\n")
+        let lines: Vec<str> = []
+        let _ = runlog_page(path, RunlogAsk { }, std.i64.MAX, 10, mut lines)?
+        assert lines.len() == 1 && lines[0].contains("  a  ")
+        alert_later(1000)
+        assert alert_words(path, t, "poll")? == "quiet 0"
+        // A restart doesn't take it for one either.
+        set_up(path)?
+        assert alert_words(path, t, "poll")? == ""
+        let _ = store(path, "old", "{\"n\":2}", 9000000000000)?
+        assert alert_words(path, t, "poll")? == "quiet over" && runlog_rows(path)?.ends_with("old#2 came 0 0 0 0 ")
+    }
+}
+
+test "who is told counts at once, also while a sign-in is missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        let c = pair([step("join", " ")])
+        c.to.auth = "Authorization: Bearer {key}"
+        c.to.login = .Some(Login { url: "https://id.example.com/token", start: "https://id.example.com/yes", kind: "authorization_code" })
+        let next = Contract { tell: [Tell { }], ..c.clone() }
+        write_contract("d", next)?
+        assert (try usable("d")) is .Err && told_by("d", c) == next
+        // One that is broken changes nothing.
+        write_contract("d", Contract { at_once: 99, ..next.clone() })?
+        assert told_by("d", c) == c
+        std.sys.write_text("d/contract.json", "{")?
+        assert told_by("d", c) == c
+    }
+}

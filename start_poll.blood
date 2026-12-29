@@ -1,0 +1,375 @@
+/// Asks the source for its records, page by page, and puts what is new or changed into the queue. The place to go on from moves only
+/// when a whole look is over: one that was cut short is done again, and the queue knows what it already has.
+namespace bloodline
+
+/// `start` holds how far the looks have come: `of` is the key that the first look went by, `asked` what `mark` belongs to, and `begun`
+/// when the last whole look began. `start_before` holds the records that were there before the integration.
+const START_TABLES: str = """
+create table if not exists start(id integer primary key check (id = 1), of text not null default '', asked text not null default '', mark text not null default '', begun integer not null, seen integer not null default 0, tries integer not null default 0, again integer not null default 0, error text not null default '');
+create table if not exists start_before(record text primary key, digest text not null, used text not null) without rowid;
+"""
+
+/// The most pages in one look, and the largest page.
+const START_MOST_PAGES: u64 = 10000
+const START_LARGEST: u64 = 50000000
+/// How often a list whose records move between its pages is read again while something new turns up.
+const START_ROUNDS: u64 = 5
+
+struct StartState { of: str = "", asked: str = "", mark: str = "", begun: i64 = 0, seen: bool = false, tries: i64 = 0, again: i64 = 0, error: str = "" }
+
+fn start_open(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    try { let _ = db.exec("$START_TABLES$HISTORY_TABLES")? } catch { e => {
+        bsqlite.Database.close(move db)
+        fail e
+    } }
+    db
+}
+
+fn start_read(path: str) -> StartState needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = start_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("insert or ignore into start(id, begun) values (1, ${now_ms()})")?
+    let r = db.query("select of, asked, mark, begun, seen, tries, again, error from start")?
+    StartState { of: text_at(r, 0, 0), asked: text_at(r, 0, 1), mark: text_at(r, 0, 2), begun: number_at(r, 0, 3), seen: number_at(r, 0, 4) == 1, tries: number_at(r, 0, 5), again: number_at(r, 0, 6), error: text_at(r, 0, 7) }
+}
+
+/// Keeps how far the looks have come, with the records that were there `before` the first one, and those that the conditions left `out`
+/// then: all of it or nothing.
+fn start_keep(path: str, s: StartState, before: Vec<StartRecord>, used: str, out: Vec<StartRecord> = []) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = start_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("begin immediate")?
+    start_note(mut db, before, used, out)?
+    if s.tries == 0 && !s.of.is_empty() { let _ = db.exec("delete from history_first")? }
+    let _ = db.exec_params("insert or replace into start(id, of, asked, mark, begun, seen, tries, again, error) values (1, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(s.of), bsqlite.OwnedVal.text(s.asked), bsqlite.OwnedVal.text(s.mark), bsqlite.OwnedVal.Int(s.begun), bsqlite.OwnedVal.Int(if s.seen { 1 } else { 0 }), bsqlite.OwnedVal.Int(s.tries), bsqlite.OwnedVal.Int(s.again), bsqlite.OwnedVal.text(s.error)])?
+    alarm_source(mut db, s.tries > 0, now_ms())?
+    let _ = db.exec("commit")?
+}
+
+/// Notes in a write that has begun which records were there `before` the first look, and which the conditions left `out` then.
+fn start_note(mut db: bsqlite.Database, before: Vec<StartRecord>, used: str, out: Vec<StartRecord>) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    for r in before { let _ = db.exec_params("insert or replace into start_before(record, digest, used) values (?, ?, ?)", [bsqlite.OwnedVal.text(r.key), bsqlite.OwnedVal.text(r.sum), bsqlite.OwnedVal.text(used)])? }
+    if !out.is_empty() {
+        let last = number_at(db.query("select id from news order by id desc limit 1")?, 0, 0)
+        for r in out { note_left(mut db, r, used, now_ms())? }
+        // Nothing happened to them that a window should show.
+        let _ = db.exec("delete from news where id > $last")?
+    }
+}
+
+// Putting records into the queue.
+
+/// One record that came: `text` is the part that the rules use, and `at` when it changed, in microseconds, or 0 when only its coming
+/// tells. `loose` is how many of them that can't tell apart.
+struct StartRecord { key: str, whole: std.json.Value, text: str, sum: str, at: i64 = 0, loose: i64 = 1 }
+
+fn StartRecord.new(key: str, whole: std.json.Value, used: std.json.Value) -> StartRecord {
+    let text = start_only(whole, used).encode()
+    StartRecord { key: key.clone(), whole: whole.clone(), sum: digest(text), text }
+}
+
+/// Only what tells it again: a first look may read a long list.
+fn StartRecord.bare(r: StartRecord) -> StartRecord { StartRecord { key: r.key.clone(), whole: .Null, text: "", sum: r.sum.clone() } }
+
+/// What to do with a record: nothing, or `store` it with this version, as a `change` when it was there before the integration.
+@derive(Copy, Eq, Show)
+enum StartVerdict { Known, Late, Send { version: i64, change: bool } }
+
+/// Whether the record is as it was when only the part `used` of it was kept, with this digest: then the rules changed, and not the record.
+fn StartRecord.was(r: StartRecord, used: str, sum: str) -> bool {
+    if used.is_empty() || sum.is_empty() { return false }
+    let form = std.json.Value.parse(used) ?? return false
+    digest(start_only(r.whole, form).encode()) == sum
+}
+
+fn start_judge(mut db: bsqlite.Database, r: StartRecord, used: std.json.Value, used_text: str) -> StartVerdict needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let now = std.sys.Clock.wall().ns / 1000
+    let old = db.query_params("select body, digest, used, state, version from events where record = ? order by version desc, id desc limit 1", [bsqlite.OwnedVal.text(r.key)])?
+    if old.is_empty() {
+        let before = db.query_params("select digest, used from start_before where record = ?", [bsqlite.OwnedVal.text(r.key)])?
+        if before.is_empty() { return .Send { version: if r.at > 0 { r.at } else { now }, change: false } }
+        return if text_at(before, 0, 0) == r.sum || r.was(text_at(before, 0, 1), text_at(before, 0, 0)) { .Known } else { .Send { version: now, change: true } }
+    }
+    let version = number_at(old, 0, 4)
+    if r.at > 0 && r.at + r.loose <= version && text_at(old, 0, 1) != r.sum { return .Late }
+    let same = text_at(old, 0, 1) == r.sum
+    // One that a sender brought may be written in another way, or hold more than the rules use.
+    if !same && !text_at(old, 0, 0).is_empty() { same = start_only(std.json.Value.parse(text_at(old, 0, 0)) ?? .Null, used).encode() == r.text }
+    // One that was left out and whose body is gone counts as over too, as does one that a person dropped: while it doesn't change, nobody
+    // asked for it.
+    let sent = text_at(old, 0, 3) is "sent" | "dropped" || text_at(old, 0, 3) == "left" && text_at(old, 0, 0).is_empty()
+    if same && (sent || text_at(old, 0, 2) == used_text || text_at(old, 0, 1) != r.sum) || sent && r.was(text_at(old, 0, 2), text_at(old, 0, 1)) { return .Known }
+    .Send { version: std.num.max(if r.at > 0 { r.at } else { now }, version + 1), change: false }
+}
+
+/// Stores the records that are new or changed, and gives back how many those were. On the disk when this returns. With a `wave` they were there
+/// before, and go behind the day's.
+fn start_store(path: str, all: Vec<StartRecord>, used: std.json.Value, wave: i64 = 0) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let text = used.encode()
+    let due: Vec<(u64, StartVerdict)> = []
+    {
+        let db = start_open(path)?
+        defer bsqlite.Database.close(move db)
+        for i in 0..all.len() {
+            let v = start_judge(mut db, all[i], used, text)?
+            if v is .Send { .. } { due.push((i, v)) }
+        }
+    }
+    let news: u64 = 0
+    for d in due {
+        let r = all[d.0]
+        let v = d.1
+        // Another message about the same record may have come in between.
+        for _ in 0..10 {
+            let .Send { version, change } = v else { break }
+            // No sender marks what Bloodline itself wrote in the source.
+            if is_own_write(std.text.strip_suffix(path, "/events.db") ?? ".", r.key, r.text)? && is_no_news(path, r.key, r.text, version, change, text)? { break }
+            let got = store(path, r.key, r.text, version, text, change, wave)?
+            if got is .New | .Alone { news += 1 }
+            if got is .Old {
+                let db = start_open(path)?
+                defer bsqlite.Database.close(move db)
+                v = start_judge(mut db, r, used, text)?
+                continue
+            }
+            if change {
+                let db = start_open(path)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec_params("update start_before set digest = ?, used = ? where record = ?", [bsqlite.OwnedVal.text(r.sum), bsqlite.OwnedVal.text(text), bsqlite.OwnedVal.text(r.key)])?
+            }
+            break
+        }
+    }
+    news
+}
+
+// Asking.
+
+/// An answer of the source, or `why` there's none that can be used. `who` holds when it's about who asks, and `rest_ms`
+/// is how long it wants to be left alone. `date` is what time it was there.
+struct StartAnswer { body: Vec<u8> = [], link: str = "", why: str = "", who: bool = false, rest_ms: i64 = 0, date: str = "" }
+
+/// One request; redirects aren't followed, so the key goes nowhere else.
+fn start_ask(from: End, url: str, secret: str) -> StartAnswer needs { http.Client, std.sys.Clock } {
+    let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
+    let request = http.ClientRequest.get(url).with_header("Accept", "application/json") catch { e => return StartAnswer { why: "the request can't be sent: $e" } }
+    if !from.auth.is_empty() {
+        let .Some(h) = header_of(from.auth, both_keys(secret).0) else { return StartAnswer { why: "from.auth can't be used" } }
+        if secret.is_empty() { return StartAnswer { why: "it wants a key, and there's none in the file from/key beside contract.json" } }
+        request = request.with_header(h.0, h.1) catch { e => return StartAnswer { why: "its key can't be sent: $e" } }
+    }
+    let ready = match move from.with_more(request, "", secret, "") {
+        .Ok(r) => r
+        .Err(why) => return StartAnswer { why: why.replace("to.", "from.") }
+    }
+    let said = try {
+        let r = http.Client.execute(ready.with_timeout(limit).with_max_response_bytes(START_LARGEST))?
+        if r.status >= 200 && r.status < 300 { return StartAnswer { link: r.header("Link") ?? "", date: r.header("Date") ?? "", body: r.body } }
+        Reached { rest_ms: rest_in(r.headers.entries(), now_ms()), ..answered(r.status, r.body) }
+    } catch {
+        http.ClientError.Response { status, headers, body, .. } => if status >= 200 && status < 300 { Reached { status, why: "its answer broke off, or is too long" } } else { Reached { rest_ms: rest_in(headers.entries(), now_ms()), ..answered(status, body) } }
+        http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
+    }
+    let why = said.why.split("\n")[0].replace("the destination answered", "it answered")
+    StartAnswer { why: oauth_hushed(why, secret.split("\n")), who: said.who, rest_ms: said.rest_ms }
+}
+
+/// The same as somebody who signed in, when the source wants that.
+fn start_fetch(mut pass: Pass, own: Contract, dir: str, url: str) -> StartAnswer needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let folder = start_folder(dir)
+    if own.to.login is .None { return start_ask(own.to, url, own.to.secret_in(folder)) }
+    let e = pass.enter(own, folder)
+    if e.token.is_empty() { return StartAnswer { why: e.no.why.split("\n")[0].clone() } }
+    let got = start_ask(own.to, url, e.token)
+    if got.who {
+        let next = pass.renew(own, folder, e.token)
+        if next.token.is_empty() { return StartAnswer { why: next.no.why.split("\n")[0].clone() } }
+        if next.token == e.token { return got }
+        got = start_ask(own.to, url, next.token)
+    }
+    if got.why.is_empty() { pass.worked = true }
+    got
+}
+
+/// What came of one time through the pages. `why` holds when it broke off, `cut` when the process was told to stop, and `odd` when some of it can't be right.
+struct StartRound { news: u64 = 0, pages: u64 = 0, records: u64 = 0, mark: str = "", why: str = "", odd: str = "", cut: bool = false, rest_ms: i64 = 0 }
+
+fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str, mut look: HistoryLook, mut pass: Pass, stop: std.sync.Atomic<bool>) -> StartRound needs { http.Client, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let out = StartRound { mark: mark.clone() }
+    let own = c.start_side()
+    let used = c.used()
+    let moment = if start_since(s.since) is .Some(x) { x.1 } else { "" }
+    let at = first.clone()
+    let last = ""
+    // When it was told to stop.
+    let told: i64 = 0
+    while !at.is_empty() {
+        // The next start does this look again, and the queue knows what it has. A first look is finished if it can be: from a list that says
+        // nothing of times, only one that wasn't cut can tell what was there. What it saw is noted page by page all the same.
+        if stop.load(.Acquire) && told == 0 { told = now_ms() }
+        if told > 0 && (look.how != .First || now_ms() - told > HISTORY_STOP_MS) || !look.goes_on(path, dir)? {
+            out.cut = true
+            return out
+        }
+        let asked = now_ms()
+        let got = start_fetch(mut pass, own, dir, at)
+        out.why = got.why.clone()
+        out.rest_ms = got.rest_ms
+        if !out.why.is_empty() { return out }
+        let text = std.text.from_utf8_lossy(got.body.view_of())
+        let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => {
+            out.why = "its answer isn't JSON"
+            return out
+        } }
+        look.hear(path, asked, if is_data(first) { start_text(start_at(v, "now")) } else { got.date })?
+        let .Some(items) = start_list(v, s.items) else {
+            out.why = "there's no list${if s.items.is_empty() { "" } else { " at ${s.items}" }} in the answer, which has ${clean(names_of(v), 300)}. Say where it is in start.items"
+            return out
+        }
+        out.pages += 1
+        out.records += items.len()
+        let sum = digest(text)
+        if sum == last && !items.is_empty() {
+            out.odd = "page ${out.pages} is the same as the one before: it doesn't know the parameter in start.pages"
+            return out
+        }
+        last = sum
+        let batch: Vec<StartRecord> = []
+        let seen: Map<str, u64> = Map.new()
+        for x in items {
+            let key = start_key(x, s.key)
+            if key.is_empty() {
+                out.odd = "a record in the list has no ${s.key} that can be its key"
+                continue
+            }
+            let r = StartRecord.new(key, x, used)
+            if seen.lookup(key) is .Some(i) {
+                if batch[i].sum != r.sum { out.odd = "two records in the list have the same ${s.key}: choose another value as start.key" }
+                continue
+            }
+            seen.insert(key.clone(), batch.len())
+            if !moment.is_empty() { out.mark = if is_data(first) { data_later(out.mark, start_at(x, moment), now_ms()) } else { start_later(out.mark, start_text(start_at(x, moment)), now_ms()) } }
+            batch.push(r)
+        }
+        out.news += look.page(path, c, s, batch, used, asked)?
+        let next = start_after(s.pages, first, at, v, got.link, items.len(), out.pages, out.records)
+        out.why = next.why.clone()
+        if !out.why.is_empty() { return out }
+        if out.pages == START_MOST_PAGES && !next.url.is_empty() && !is_data(first) {
+            out.why = "the list has more than $START_MOST_PAGES pages"
+            return out
+        }
+        at = next.url
+    }
+    out
+}
+
+/// One whole look. The first notes what is there already, unless that should go too.
+fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mut pass: Pass, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let begun = now_ms()
+    let asked = "${s.url} ${s.since}"
+    if st.asked != asked || st.of != s.key {
+        st.asked = asked
+        st.mark = ""
+    }
+    let look = history_look(path, s, st.of != s.key)?
+    let url = s.url.clone()
+    if start_since(s.since) is .Some(x) && !st.mark.is_empty() { url = start_with(url, x.0, if is_data(s.url) { data_since(st.mark, st.begun, begun) } else { start_from(st.mark) }) }
+    let news: u64 = 0
+    let got = StartRound { }
+    for _ in 0..START_ROUNDS {
+        got = start_round(path, dir, c, s, url, st.mark, mut look, mut pass, stop)?
+        news += got.news
+        // While this one read, a record may have moved to a page that it had behind it.
+        if got.cut || look.how is .First || !got.why.is_empty() || got.news == 0 || got.pages < 2 || !start_shifts(s.pages) { break }
+    }
+    if news > 0 { note("${c.name}: $news new or changed at ${start_shown(s.url)}") }
+    if got.cut { return }
+    if !got.why.is_empty() { return start_failed(path, c, s, mut st, got.why, got.rest_ms)? }
+    if look.how is .First { note("${c.name}: ${look.said(c, s, dir)}") }
+    if !got.odd.is_empty() && got.odd != st.error { note("${c.name}: ${start_shown(s.url)}: ${got.odd}") }
+    // What was wrong with a record may be put right without a trace in what changed since.
+    if got.odd.is_empty() { st.mark = got.mark.clone() }
+    st.of = s.key.clone()
+    st.begun = begun
+    st.seen = true
+    st.tries = 0
+    st.error = got.odd.clone()
+    start_keep(path, st, [], "")?
+    if look.how is .All { history_read(path, c, look.wave)? }
+}
+
+/// Notes a look that broke off, and when to try again.
+fn start_failed(path: str, c: Contract, s: Start, mut st: StartState, why: str, rest_ms: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    st.tries += 1
+    let wait_ms = FIRST_WAIT_MS
+    for _ in 1..std.num.min(st.tries, 20) { wait_ms = std.num.min(wait_ms * 2, LONGEST_WAIT_MS) }
+    // As long as it asks for, as far as `StartState.due` knows a wait from a clock that was put back.
+    wait_ms = std.num.max(wait_ms, std.num.min(rest_ms, LONGEST_WAIT_MS))
+    st.again = now_ms() + wait_ms
+    st.error = why.clone()
+    note("${c.name}: can't read ${start_shown(s.url)}, trying again in ${wait_ms / 1000} s: $why")
+    start_keep(path, st, [], "")?
+}
+
+/// When to look next, in milliseconds.
+fn StartState.due(st: StartState, s: Start, now: i64) -> i64 {
+    // A time further off means that the computer's clock was put back.
+    if st.tries > 0 { return if st.again > now + LONGEST_WAIT_MS { now } else { st.again } }
+    // The first look tells which records are new, so it doesn't wait for its time.
+    if st.of != s.key && !(s.all && s.every.contains(" ")) { return 0 }
+    start_next(s.every, std.num.min(st.begun, now)) ?? now + DAY_MS
+}
+
+/// Looks whenever it's time, with the contract as it is on disk, until it's cancelled or told to stop. It waits quietly while nothing is to be polled.
+fn start_polling(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let path = "$dir/events.db"
+    let c = first.clone()
+    let seen: Option<Stamp> = .None
+    let held: Option<StartState> = .None
+    let pass = Pass { }
+    while !stop.load(.Acquire) {
+        let now = stamp("$dir/contract.json")
+        if now is .None || now != seen {
+            // The task that delivers tells what is wrong with it.
+            let next = try usable(dir)
+            seen = if next is .Ok { settled(now) } else { .None }
+            if next is .Ok(x) { c = x.clone() }
+        }
+        if c.start is .Some(s) && s.by == "poll" {
+            try {
+                let st = held ?? start_read(path)?
+                if st.due(s, now_ms()) <= now_ms() { if data_is_file(s.url) { data_files_look(path, c, s, mut st, stop)? } else { start_look(path, dir, c, s, mut st, mut pass, stop)? } }
+                held = .Some(st)
+            } catch { e => {
+                held = .None
+                note("the queue can't be used now: ${bsqlite.error_text(e)}")
+            } }
+        } else { held = .None }
+        std.tasks.sleep(std.time.millis(IDLE_MS)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+/// How the records come in and how that goes, for a person, or nothing when the source app sends them.
+fn start_said(path: str, c: Contract) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(s) = c.start else { return "" }
+    if s.by == "app" { return "" }
+    let st = start_read(path)?
+    if s.by == "webhook" {
+        let wrong = if st.error.is_empty() { "" } else { ". The last one refused, at ${start_time(st.again)}: ${st.error}" }
+        return "waiting for messages at ${s.url} on port ${c.port}, ${if st.seen { "the last taken in at ${start_time(st.begun)}" } else { "none taken in yet" }}$wrong"
+    }
+    let now = now_ms()
+    let due = std.num.max(st.due(s, now), now)
+    let last = if st.seen { "last read at ${start_time(st.begun)}" } else { "not read yet" }
+    if st.tries > 0 { return "can't read ${start_shown(s.url)}: ${st.error}. Tried ${st.tries} times, next at ${start_time(due)}, $last" }
+    "reading ${start_shown(s.url)}, ${s.every}: $last, next at ${start_time(due)}${if st.error.is_empty() { "" } else { ". Something is wrong there: ${st.error}" }}"
+}
+
+/// The same for the integration in `dir`.
+fn start_status(dir: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let c: Option<Contract> = (try load(dir)).ok()
+    if c is .Some(x) { start_said("$dir/events.db", x)? } else { "" }
+}

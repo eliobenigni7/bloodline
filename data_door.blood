@@ -1,0 +1,79 @@
+/// Where the addresses of `data.blood` lead: a layer around whatever sends requests. It answers those that begin with `csv:`, `postgres:` and the like
+/// as a server would, with a status and JSON, and hands on all others. So deliveries, retries, lists that are polled, lookups and the log need to know nothing of it.
+namespace bloodline
+
+/// The answers that nobody has read to their end yet.
+struct DataAnswers { next: u32 = 0, open: Map<u32, Vec<u8>> }
+
+/// `dir` is the folder of the integration: its queue also remembers the lines that were added to files, and the messages that went out.
+pub layer DataEnds(dir: str): http.Client needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let kept: std.sync.Shared<std.sync.Mutex<DataAnswers>> = std.sync.Shared.new_mutex(DataAnswers { open: Map.new() })
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if !is_data(req.url) { return http.Client.open(req)? }
+        let (status, text) = data_answer(dir, req)
+        let slot = std.sync.Shared.with_mutex(kept) { mut a =>
+            a.next += 1
+            a.open.insert(a.next, std.bytes.of_str(text))
+            a.next
+        }
+        http.OpenedResponse.new(status, http.ClientHeaders.new(), http.BodyHandle.mint(cap, slot, 1))
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { return http.Client.read_body(mut handle, max_bytes)? }
+        std.sync.Shared.with_mutex(kept) { mut a =>
+            let all = a.open.remove(slot) ?? []
+            let n = std.num.min(all.len(), max_bytes)
+            let rest = all.view_of()[n..all.len()].to_vec()
+            let done = rest.is_empty()
+            if !done { a.open.insert(slot, rest) }
+            http.ClientBodyChunk { data: all.view_of()[0..n].to_vec(), done }
+        }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if http.BodyHandle.parts(cap, handle) is .None { return http.Client.close_body(move handle)? }
+        if http.BodyHandle.unpack(cap, move handle) is .Some((slot, _)) { std.sync.Shared.with_mutex(kept) { mut a => { let _ = a.open.remove(slot) } } }
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+/// One request to an end that is no app. A refusal has its reason where servers put it.
+fn data_answer(dir: str, req: http.ClientRequest) -> (u16, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let (status, text) = data_done(dir, req)
+    if status < 300 && text.starts_with("{") { return (status, text) }
+    (status, if status < 300 { "{\"done\":${std.json.encode(text)}}" } else { "{\"message\":${std.json.encode(text)}}" })
+}
+
+fn data_done(dir: str, req: http.ClientRequest) -> (u16, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let u = DataUrl.of(req.url) ?? return (422, "the address in the contract can't be used")
+    let address = (req.headers.get(DATA_SECRET) ?? "").clone()
+    if data_is_far(req.url) && address.is_empty() { return (401, "there's no address in the file key, such as ${data_wants(req.url)}") }
+    if req.method == http.Method.Get {
+        return match u.kind {
+            "postgres" => data_pg_read(u, address)
+            "sqlite" => data_lite_read(u)
+            _ => (422, "that can't be read as a list")
+        }
+    }
+    let v = std.json.Value.parse(match req.body { .Json { data } => data.clone(), .Text { data } => data.clone(), _ => "" }) ?? return (422, "the record isn't JSON")
+    let key = (req.headers.get("Idempotency-Key") ?? "").clone()
+    if key.is_empty() { return (422, "the record has no key") }
+    let path = "$dir/events.db"
+    match u.kind {
+        "postgres" => data_pg_write(u, address, v)
+        "sqlite" => data_lite_write(u, v)
+        "mail" => try {
+            if data_is_done(path, key)? { return (200, "it was sent before") }
+            let m = match data_mail_made(u.said("from"), key, v, now_ms()) {
+                .Ok(m) => m
+                .Err(why) => return (422, why)
+            }
+            let (status, why) = data_mail_send(address, m)
+            // It's on its way: when that can't be noted, it's still not to be sent again.
+            if status == 200 { let _ = (try data_set_done(path, key, "")).ok() }
+            (status, why)
+        } catch { e => (503, "the queue can't be used now: ${bsqlite.error_text(e)}") }
+        _ => data_append(path, u, key, v)
+    }
+}

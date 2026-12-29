@@ -1,0 +1,209 @@
+/// Sending events again, also delivered ones, and giving up on those that will never go through.
+namespace bloodline
+
+/// What `retry` was asked for. Without a key or a time it's everything that stopped, either way. With them it's about the way there or,
+/// with `back`, the way back: an order and a parcel may have the same key.
+struct AgainAsk { key: str = "", since: i64 = 0, until: i64 = std.i64.MAX, delivered: bool = false, sure: bool = false, back: bool = false }
+
+/// Only the latest version of a record goes again: an earlier one would undo it.
+/// Where every item is a record, only the first version: of a later one it isn't known any more which of its items it sent, and under which key.
+const AGAIN_LATEST: str = "(record = '' or id = (select max(id) from events later where later.record = events.record)) and (key = record or record not in (select record from items))"
+
+/// `retry DIR [KEY] [--since WHEN] [--until WHEN] [--delivered] [--back] [--yes]`
+fn again_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let dir = a[1].clone()
+    if a.len() == 2 { return retry(dir) }
+    let ask = AgainAsk { }
+    let i: u64 = 2
+    if !a[i].starts_with("--") {
+        ask.key = a[i].clone()
+        i += 1
+    }
+    while i < a.len() {
+        match a[i] {
+            "--delivered" => { ask.delivered = true }
+            "--yes" => { ask.sure = true }
+            "--back" => { ask.back = true }
+            "--since" | "--until" if i + 1 < a.len() && ask.key.is_empty() => {
+                let at = runlog_moment(a[i + 1], now_ms()) ?? return usage()
+                if a[i] == "--since" { ask.since = at } else { ask.until = at }
+                i += 1
+            }
+            _ => return usage()
+        }
+        i += 1
+    }
+    if ask.delivered && ask.key.is_empty() && ask.since == 0 {
+        note("say which delivered events: a KEY, or --since")
+        return 2
+    }
+    let path = if ask.back { "$dir/back.db" } else { "$dir/events.db" }
+    if !has_queue(path) { return 1 }
+    if ask.back && !ask.key.is_empty() { ask.key = one_key(ask.key) }
+    try { again(dir, path, ask)? } catch {
+        std.sys.IoError { .. } => 1
+        e => refused(path, e)
+    }
+}
+
+fn again(dir: str, path: str, ask: AgainAsk) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    runlog_ready(path)?
+    if !ask.key.is_empty() {
+        let state = event_state(path, ask.key)?
+        if state == "sent" && !ask.delivered {
+            note("${ask.key} was delivered. To send it again on purpose: bloodline retry $dir ${ask.key} --delivered")
+            return 1
+        }
+        if state != "failed" && state != "sent" {
+            note(match state { "" => "no event ${ask.key} in $dir${back_hint(dir, ask.key, ask.back)?}", "left" => "${ask.key} was left out by the conditions. Once those are changed: bloodline retry $dir --left", "pending" => "${ask.key} is waiting already: Bloodline tries it by itself", s => "${ask.key} is ${runlog_called(s)}: there's nothing left of it to send" })
+            return 1
+        }
+    }
+    let stopped = again_count(path, ask, "state = 'failed'")?
+    // Of a chain that stopped, only what is missing goes, unless this very record is to go from the start.
+    let links = if ask.delivered && !ask.key.is_empty() && stopped == 1 { chain_again(path, ask.key, false)? } else { 0 }
+    let sent = if ask.delivered { again_count(path, ask, "state = 'sent' and body <> '' and $AGAIN_LATEST")? } else { 0 }
+    let lost = if ask.delivered { again_count(path, ask, "state = 'sent' and not (body <> '' and $AGAIN_LATEST)")? } else { 0 }
+    if lost > 0 { say("$lost delivered can't go again: their bodies were forgotten, a later version of the record came after them, or they are later versions whose items are records of their own")? }
+    if stopped + sent == 0 { return report("nothing to send again") }
+    if sent > 0 {
+        let c: Option<Contract> = try load(dir)
+        if ask.back && c is .Some(x) { c = x.returning() }
+        say(again_warning(sent, c))?
+        if !agreed(ask.sure, "Send ${if sent == 1 { "it" } else { "them" }} again?")? { return 1 }
+    }
+    if links > 0 {
+        say("$links ${if links == 1 { "destination" } else { "destinations" }} of ${ask.key} had it already, and ${if links == 1 { "gets" } else { "get" }} it again with the same Idempotency-Key as before. One with the guard that `connect` adds answers as it did then and makes nothing. ONE WITHOUT A GUARD MAKES A SECOND RECORD.")?
+        if !agreed(ask.sure, "Send it to all of them again?")? { return 1 }
+        let _ = chain_again(path, ask.key, true)?
+    }
+    let n = again_put(path, ask, "state = 'failed'")?
+    if ask.delivered { n += again_put(path, ask, "state = 'sent' and body <> '' and $AGAIN_LATEST")? }
+    report("$n ${if n == 1 { "event is" } else { "events are" }} in the queue again")
+}
+
+/// What the destination will do with something that it has already.
+fn again_warning(n: i64, c: Option<Contract>) -> str {
+    let many = "$n ${if n == 1 { "event that was delivered goes" } else { "events that were delivered go" }} out again, with the same Idempotency-Key as before."
+    if c is .Some(x) && x.to.method != "POST" { return "$many The destination writes the same record again at its address, over what somebody may have changed there since." }
+    if c is .Some(x) && x.to.batch is .Some(_) { return "$n ${if n == 1 { "event that was delivered goes" } else { "events that were delivered go" }} out again, each by itself. What went in a list then has another Idempotency-Key now, so not even a guard knows it: IT BECOMES A SECOND RECORD." }
+    "$many A destination with the guard that `connect` adds knows the key, answers as it did then and makes nothing. ONE WITHOUT A GUARD MAKES A SECOND RECORD."
+}
+
+/// A queue made by an older Bloodline has no run log until it's set up once more.
+fn runlog_ready(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let old = {
+        let db = open(path, LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        db.query("select 1 from sqlite_schema where type = 'table' and name = 'runlog'")?.is_empty()
+    }
+    if old { set_up(path)? }
+}
+
+/// The state of an event, empty when there's none.
+fn event_state(path: str, key: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("select state from events where key = ?", [bsqlite.OwnedVal.text(key)])?
+    text_at(rows, 0, 0)
+}
+
+fn AgainAsk.where(ask: AgainAsk, which: str) -> str { "$which and received >= ${ask.since} and received <= ${ask.until}${if ask.key.is_empty() { "" } else { " and key = ?" }}" }
+
+fn AgainAsk.given(ask: AgainAsk) -> Vec<bsqlite.OwnedVal> { if ask.key.is_empty() { [] } else { [bsqlite.OwnedVal.text(ask.key)] } }
+
+fn again_count(path: str, ask: AgainAsk, which: str) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    number_at(db.query_params("select count(*) from events where ${ask.where(which)}", ask.given())?, 0, 0)
+}
+
+/// Puts them back in the queue a part at a time, so that deliveries go on meanwhile. Each is looked at once: one that stops again at once
+/// isn't taken a second time.
+fn again_put(path: str, ask: AgainAsk, which: str) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let n: i64 = 0
+    let from: i64 = 0
+    loop {
+        let db = open(path, LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        let some = db.query_params("select id from events where id > $from and ${ask.where(which)} order by id limit $BACK_AT_ONCE", ask.given())?
+        if some.is_empty() { return n }
+        let ids = std.text.join(["${number_at(some, i, 0)}" for i in 0..some.len()], ",")
+        let _ = db.exec("begin immediate")?
+        // Items that arrived with it would pass for done.
+        let _ = db.exec("update items set sure = 0 where record in (select record from events where id in ($ids) and state = 'sent') and event in (select key from events where id in ($ids) and state = 'sent')")?
+        let _ = db.exec("update chain set state = 'again' where state = 'sent' and event in (select key from events where id in ($ids) and state = 'sent')")?
+        n += db.exec_params("update events set state = 'pending', tries = 0, due = ? where id in ($ids) and state in ('failed', 'sent')", [bsqlite.OwnedVal.Int(now_ms())])?
+        let _ = db.exec("commit")?
+        from = number_at(some, some.len() - 1, 0)
+    }
+}
+
+/// `drop DIR KEY --why REASON [--back] [--yes]`: a person gives up on a stopped event. Its body goes, and the log keeps the reason.
+fn drop_command(a: Vec<str>, forms: bool = false) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let why = ""
+    let sure = false
+    let back = false
+    let i: u64 = 3
+    while i < a.len() {
+        if a[i] == "--yes" { sure = true } else if a[i] == "--back" { back = true } else if a[i] == "--why" && i + 1 < a.len() {
+            i += 1
+            why = clean(a[i], 300)
+        } else { return usage() }
+        i += 1
+    }
+    if why.is_empty() && !forms { return usage() }
+    let (dir, key) = (a[1].clone(), if back { one_key(a[2]) } else { a[2].clone() })
+    let path = if back { "$dir/back.db" } else { "$dir/events.db" }
+    if !has_queue(path) { return 1 }
+    try {
+        runlog_ready(path)?
+        let state = event_state(path, key)?
+        if state != "failed" {
+            note(if state.is_empty() { "no event $key in $dir${back_hint(dir, key, back)?}" } else { "$key is ${runlog_called(state)}: only a stopped event can be dropped" })
+            return 1
+        }
+        if forms && why.is_empty() {
+            why = drop_reason(key)?
+            if why.is_empty() { return report("Nothing was changed.") }
+        } else if !agreed(sure, "Drop $key? It will never be sent, and its values are erased.")? { return 1 }
+        if !drop_event(path, key, why)? {
+            note("$key isn't stopped any more")
+            return 1
+        }
+        report("$key is dropped")
+    } catch {
+        std.sys.IoError { .. } => 1
+        e => refused(path, e)
+    }
+}
+
+/// Asks why, which is the yes at the same time. Whoever stops answering has said no.
+priv fn drop_reason(key: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t = Talk { forms: true }
+    let said = try { t.put("", text_form("Why is it given up?", "", "$key will never be sent, and its values are erased. The log keeps the reason, such as: made by hand."))? } catch {
+        Gone { } => return ""
+        _ => ?
+    }
+    if said.is_empty() { "" } else { clean(said, 300) }
+}
+
+/// The key and the digest stay, or the same event sent once more by the source app would pass for a new one. One that was delivered before
+/// it was sent again, and stopped then, is as it was: delivered.
+fn drop_event(path: str, key: str, why: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("begin immediate")?
+    let mine = bsqlite.OwnedVal.text(key)
+    let rows = db.query_params("select body, digest, sent from events where key = ? and state = 'failed'", [mine.clone()])?
+    if rows.is_empty() { return false }
+    let sum = if text_at(rows, 0, 1).is_empty() { digest(text_at(rows, 0, 0)) } else { text_at(rows, 0, 1) }
+    let state = if number_at(rows, 0, 2) > 0 { "sent" } else { "dropped" }
+    let _ = db.exec_params("update events set state = '$state', body = '', error = '', digest = ? where key = ?", [bsqlite.OwnedVal.text(sum), mine])?
+    if state == "sent" { let _ = db.exec_params("update items set sure = 1 where event = ? and record in (select record from events where key = ?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(key)])? }
+    if state == "sent" { let _ = db.exec_params("update chain set state = 'sent' where event = ? and state = 'again'", [bsqlite.OwnedVal.text(key)])? } else { let _ = db.exec_params("update chain set kept = '$CHAIN_GONE' where event = ? and kept <> ''", [bsqlite.OwnedVal.text(key)])? }
+    let _ = db.exec("update origin set loose = 1")?
+    runlog_note(mut db, key, "dropped", why, now_ms())?
+    let _ = db.exec("commit")?
+    true
+}

@@ -1,0 +1,421 @@
+/// The control interface: what people who have no account on the computer can do with the Bloodline that runs there. It's off unless `run`
+/// is told `--control`, has a port of its own, and does what the commands do, by the same code: one request says which command and gets
+/// back what that wrote.
+/// What keeps others out:
+/// - It listens on this computer only. For anyone else there has to be a proxy or a tunnel with TLS, which `--behind` names.
+/// - Every request needs a token, in a header that no browser sends by itself: so a web page can't borrow the one of whoever looks at it.
+///   Requests from web pages are refused besides, and so is one that asks for another host, which is how a page gets round that.
+/// - A command that isn't in `PEOPLE_MAY` doesn't exist here. Folders are never named: an integration has a name, and only those that
+///   this process runs can be named.
+/// - No command gives out a key, whoever asks. The answers of a destination may quote a record, so `look` doesn't get those either.
+namespace bloodline
+
+const PEOPLE_PORT: u16 = 8780
+/// Larger than any contract that somebody wrote.
+const PEOPLE_BODY: u64 = 1000000
+const PEOPLE_CONNS: u64 = 32
+
+/// One command. `given` is what would be typed or piped in, and `yes` the digest of what the person saw before saying yes.
+@derive(std.Json)
+struct PeopleAsk { args: Vec<str>, given: str = "", yes: str = "" }
+
+/// What it wrote, and `asks` when it waits for a yes to it.
+@derive(std.Json)
+struct PeopleSaid { code: i64, out: str, err: str, asks: str = "" }
+
+// Being let in.
+
+/// How a request came. `web` holds when a browser sent it for a page, `passed` when a proxy handed it on and `proto` is what that says of the
+/// connection to it.
+struct PeopleCall { host: str, web: bool = false, passed: bool = false, proto: str = "" }
+
+/// Why a request isn't looked at at all, or nothing. `open` holds when this listens to more than this computer.
+fn people_shut(c: PeopleCall, behind: str, open: bool) -> str {
+    let asked = c.host.lower()
+    let name = if asked.starts_with("[") { asked.split("]")[0].clone() } else { asked.split(":")[0].clone() }
+    let here = name is "127.0.0.1" | "localhost" | "[::1"
+    let own = if behind.is_empty() { "" } else { behind.split("/")[2].lower() }
+    // A web page can point its own name at this computer; the name it asks for gives it away.
+    if !here && (own.is_empty() || (std.text.strip_suffix(asked, ":443") ?? asked) != (std.text.strip_suffix(own, ":443") ?? own)) { return "wrong Host" }
+    if c.web { return "this isn't for web pages" }
+    // From this computer, or out of a tunnel that ends on it.
+    if here && !open && !c.passed { return "" }
+    if behind.is_empty() { return "others are only served behind TLS: say so with --behind https://NAME" }
+    if c.proto.lower() == "https" { "" } else { "only over https" }
+}
+
+/// The address to listen on and the port: `8780`, or `0.0.0.0:8780`.
+fn people_place(said: str) -> Option<(u32, u16)> {
+    let parts = said.split(":")
+    if parts.len() > 2 { return .None }
+    let port = std.num.parse_u64(parts[parts.len() - 1]) ?? return .None
+    if port == 0 || port > 65535 { return .None }
+    if parts.len() == 1 { return .Some((http.LOOPBACK, port.to_u16())) }
+    let four = parts[0].split(".")
+    if four.len() != 4 { return .None }
+    let addr: u32 = 0
+    for x in four {
+        let n = std.num.parse_u64(x) ?? return .None
+        if n > 255 { return .None }
+        addr = addr * 256 + n.to_u32()
+    }
+    .Some((addr, port.to_u16()))
+}
+
+/// How an integration is called here: by its folder, and one that is a place of another by both.
+fn people_called(dir: str) -> str needs { std.sys.Fs } {
+    let whole = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let last = std.path.file_name(whole) ?? "integration"
+    let up = std.text.strip_suffix(folder(whole), "/") ?? ""
+    if std.sys.Fs.exists("$up/contract.json") ?? false { "${std.path.file_name(up) ?? ""}/$last" } else { last }
+}
+
+// Starting and stopping.
+
+/// Who stopped an integration, which then stays so: also when the computer starts again.
+@derive(std.Json)
+struct PeopleHeld { who: str, at: str }
+
+fn people_held_file(dir: str) -> str { "$dir/audit/stopped" }
+
+fn people_held(dir: str) -> Option<PeopleHeld> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(people_held_file(dir)) ?? false) { return .None }
+    .Some((try std.json.decode<PeopleHeld>((try std.sys.Fs.read_text(people_held_file(dir))).ok() ?? "")).ok() ?? PeopleHeld { who: "somebody", at: "" })
+}
+
+/// How often it's looked at whether somebody stopped or started it, and how long until one that couldn't start is tried again.
+const PEOPLE_LOOK_MS: i64 = 100
+const PEOPLE_AGAIN_LOOKS: u64 = 50
+
+/// Runs the integration in `dir` while nobody has stopped it, until `stop`. One that can't start is tried again: somebody may put it right
+/// through the control interface, which has to stay there for that.
+fn people_run_one(dir: str, stop: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    if people_held(dir) is .Some(h) { note("$dir was stopped by ${h.who} and stays so until somebody starts it") }
+    while !stop.load(.Acquire) {
+        if people_held(dir) is .Some(_) {
+            std.tasks.sleep(std.time.millis(PEOPLE_LOOK_MS)) catch { std.tasks.Cancelled { .. } => return }
+            continue
+        }
+        let own: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let code: u8 = 0
+        scope {
+            let t = fork {
+                let n = serve_one(dir, own)
+                done.store(true, .Release)
+                n
+            }
+            while !done.load(.Acquire) {
+                if stop.load(.Acquire) || people_held(dir) is .Some(_) { own.store(true, .Release) }
+                std.sys.Clock.sleep(std.time.millis(PEOPLE_LOOK_MS))
+            }
+            code = std.tasks.Task.join_ok(move t)
+        }
+        if code == 0 { continue }
+        for _ in 0..PEOPLE_AGAIN_LOOKS {
+            if stop.load(.Acquire) || people_held(dir) is .Some(_) { break }
+            std.tasks.sleep(std.time.millis(PEOPLE_LOOK_MS)) catch { std.tasks.Cancelled { .. } => return }
+        }
+    }
+}
+
+fn people_stop(dir: str, who: str) -> PeopleSaid needs { std.sys.Clock, std.sys.Fs } {
+    if people_held(dir) is .Some(h) { return PeopleSaid { code: 1, out: "", err: "it was stopped already, by ${h.who}\n" } }
+    let wrong = try {
+        audit_folder(dir)?
+        std.sys.Fs.write_durable(people_held_file(dir), std.bytes.of_str(std.json.encode(PeopleHeld { who: who.clone(), at: moment_text(now_ms()) })), .Stable)?
+        ""
+    } catch { std.sys.IoError { kind, .. } => "it can't be stopped: $kind\n" }
+    if !wrong.is_empty() { return PeopleSaid { code: 1, out: "", err: wrong } }
+    for _ in 0..20 {
+        if !audit_running(dir) { return PeopleSaid { code: 0, out: "stopped. What comes meanwhile waits in the source app\n", err: "" } }
+        std.sys.Clock.sleep(std.time.millis(PEOPLE_LOOK_MS))
+    }
+    PeopleSaid { code: 0, out: "stopping: what is under way is finished first. What comes meanwhile waits in the source app\n", err: "" }
+}
+
+fn people_start(dir: str) -> PeopleSaid needs { std.sys.Clock, std.sys.Fs } {
+    if people_held(dir) is .None && audit_running(dir) { return PeopleSaid { code: 1, out: "", err: "it's running already\n" } }
+    let why = if (try usable(dir)) is .Err(e) { e.why.clone() } else { "" }
+    if !why.is_empty() { return PeopleSaid { code: 1, out: "", err: "it can't start: $why\n" } }
+    if people_held(dir) is .Some(_) && (try std.sys.Fs.remove(people_held_file(dir))) is .Err { return PeopleSaid { code: 1, out: "", err: "it can't be started: the note that it was stopped can't be taken away\n" } }
+    for _ in 0..60 {
+        if audit_running(dir) { return PeopleSaid { code: 0, out: "started\n", err: "" } }
+        std.sys.Clock.sleep(std.time.millis(PEOPLE_LOOK_MS))
+    }
+    PeopleSaid { code: 1, out: "", err: "it didn't start: what the process writes on that computer says why\n" }
+}
+
+// Doing it.
+
+/// What a command may know of the environment: where Bloodline's folder is.
+layer PeopleEnv(home: str): std.sys.Env {
+    fn var(name: str) -> Option<str> { if name == "BLOODLINE_HOME" { .Some(home.clone()) } else { .None } }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str { "" }
+}
+
+/// Runs one of the commands of `bloodline` for `who`, as at a terminal where nobody sits: what it writes goes to whoever asked, and what they
+/// gave is there to be read.
+fn people_ran(who: str, home: str, args: Vec<str>, given: str) -> PeopleSaid needs { Abroad, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+    provide { PeopleEnv(home), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(given)
+        let next = ""
+        let code = audit_command_run(Actor { name: who.clone(), how: "control" }, args) { => run_command(args, mut next, .Afar) }
+        PeopleSaid { code: code.to_i64(), out: std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes().view_of()), err: std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes().view_of()) }
+    }
+}
+
+/// What `agreed` writes when nobody says yes.
+const PEOPLE_NO: str = "Nothing was changed.\n"
+
+/// The same, but a command that asks for a yes gets it only when the person saw what it's about, as it is now: `yes` is the digest of that.
+fn people_asked(who: str, home: str, args: Vec<str>, ask: PeopleAsk) -> PeopleSaid needs { Abroad, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+    let first = people_ran(who, home, args, ask.given)
+    if first.code == 0 || !first.out.ends_with(PEOPLE_NO) || args.contains("--yes") { return first }
+    let seen = first.out[0..first.out.len() - PEOPLE_NO.len()].trim()
+    if ask.yes != digest(seen) { return PeopleSaid { asks: digest(seen), out: "$seen ", ..first } }
+    let sure = args.clone()
+    sure.push("--yes")
+    let done = people_ran(who, home, sure, ask.given)
+    // They have read that already, down to the question.
+    let lines = seen.split("\n")
+    let told = "${std.text.join(lines.slice(0, lines.len() - 1), "\n")}\n"
+    PeopleSaid { out: "${std.text.strip_prefix(done.out, told) ?? done.out}", ..done }
+}
+
+/// How an integration is, for someone who may see that and nothing of a record.
+fn people_status(name: str, dir: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let state = if people_held(dir) is .Some(h) { "stopped by ${h.who}${if h.at.is_empty() { "" } else { ", ${h.at}" }}" } else if audit_running(dir) { "running" } else { "NOT running: it can't start, or is about to" }
+    if !(std.sys.Fs.exists("$dir/events.db") ?? false) { return "$name  $state, and nothing has come yet\n" }
+    let c = (try queue("$dir/events.db", "'failed'")).ok()
+    let counts = if c is .Some(q) { "${q.counts.pending} waiting, ${q.counts.sent} delivered, ${q.counts.failed} stopped${if q.counts.left is .Some(n) { ", $n left out" } else { "" }}" } else { "the queue can't be read now" }
+    "$name  $state: $counts\n"
+}
+
+fn people_no(status: u16, why: str) -> (u16, PeopleSaid) { (status, PeopleSaid { code: 1, out: "", err: "$why\n" }) }
+
+/// Does what `p` asks, if the role is enough. `served` are the integrations of this process, by name and folder.
+fn people_do(p: Person, home: str, ask: PeopleAsk, served: Vec<(str, str)>) -> (u16, PeopleSaid) needs { Abroad, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
+    let need = people_need(ask.args)
+    if need.is_empty() { return people_no(400, "that works only on the computer itself. Here: ${std.text.join([m.0.clone() for m in PEOPLE_MAY], ", ")}") }
+    if people_rank(p.role) < people_rank(need) { return people_no(403, "${ask.args[0]} needs the role $need, and ${p.name} has ${p.role}") }
+    let args = ask.args.clone()
+    let what = args[0].clone()
+    let whole = what == "people" || what == "audit" && need == "change"
+    if what == "status" && args.len() == 1 { return (200, PeopleSaid { code: 0, out: std.text.join([people_status(s.0, s.1) for s in served], ""), err: "" }) }
+    if whole { return (200, people_asked(p.name, home, args, ask)) }
+    if args.len() < 2 { return people_no(400, "say which integration: ${std.text.join([s.0.clone() for s in served], ", ")}") }
+    let k = served.find_index({ s => s.0 == args[1] }) ?? return people_no(404, "there is no integration ${clean(args[1], 100)} here. There is: ${std.text.join([s.0.clone() for s in served], ", ")}")
+    let dir = served[k].1.clone()
+    args[1] = dir.clone()
+    // A file is read where the person is, and its text is `given`. A name of one here would let them read this computer's.
+    if what == "contract" && args.len() > 2 && !(args.len() > 3 && args[2] == "--set" && args[3] == "-") { return people_no(400, "the text of the contract has to come along") }
+    // Nobody answers questions from elsewhere: only these two take what comes along.
+    if !ask.given.is_empty() && !(what is "key" | "contract") { return people_no(400, "$what takes nothing along") }
+    if what == "promote" && !people_reaches(dir, served) { return people_no(403, "live isn't run by this Bloodline, or nobody said yet where it is: promote it on the computer itself") }
+    if what == "status" {
+        let out = people_status(args[1], dir).replace(dir, served[k].0)
+        // The rest is what the destination or the source said, and that may quote a record.
+        if people_rank(p.role) == 1 { return (200, PeopleSaid { code: 0, out: "$out${people_troubles(dir)}", err: "" }) }
+        if !(std.sys.Fs.exists("$dir/events.db") ?? false) { return (200, PeopleSaid { code: 0, out, err: "" }) }
+        let more = people_ran(p.name, home, args, "")
+        return (200, PeopleSaid { out: "$out${more.out}", ..more }.called(dir, served[k].0))
+    }
+    if what is "start" | "stop" {
+        let done = PeopleSaid { code: 1, out: "", err: "" }
+        let (_, lost) = audited([dir.clone()], Actor { name: p.name.clone(), how: "control" }, what, "") { =>
+            done = if what == "stop" { people_stop(dir, p.name) } else { people_start(dir) }
+            if done.code == 0 { 0 } else { 1 }
+        }
+        if !lost.is_empty() { done.err.push("! $lost\n") }
+        return (200, done.called(dir, served[k].0))
+    }
+    (200, people_asked(p.name, home, args, ask).called(dir, served[k].0))
+}
+
+/// The files on this computer that a contract reads or writes, with which of the two it does. One that it reads isn't to be written because
+/// of that, nor the other way round. What counts is where a path leads, however it's spelled.
+fn people_named(c: Contract) -> Vec<PeopleFile> needs { std.sys.Fs } {
+    let ends: Vec<(str, str)> = [("read", people_app_file(c.from.app)), ("read", people_url_file(c.from.url))]
+    if c.start is .Some(s) { ends.push(("read", people_url_file(s.url))) }
+    for l in c.lookup { ends.push(("read", people_url_file(l.url))) }
+    if c.back is .Some(b) { ends.push(("write", people_url_file(b.url))) }
+    for i in 0..=c.then.len() {
+        let to = c.link(i).to
+        ends.push(("write", people_app_file(to.app)))
+        ends.push(("write", people_url_file(to.url)))
+        if to.change is .Some(l) { ends.push(("write", people_url_file(l.url))) }
+        if to.batch is .Some(b) { ends.push(("write", people_url_file(b.url))) }
+    }
+    [PeopleFile { how: e.0.clone(), said: e.1.clone(), real: people_real(e.1) } for e in ends if !e.1.is_empty()]
+}
+
+/// One of them: `how` is `read` or `write`, `said` the path as the contract has it, and `real` where it leads, if that can be told.
+struct PeopleFile { how: str, said: str, real: Option<str> }
+
+/// Where a path leads, through links and `..`. A pattern such as `*.csv` stays as it is after its folder: a wider one is another.
+fn people_real(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.contains("*") && (std.sys.Fs.exists(path) ?? false) { return (try std.sys.Fs.resolve(path)).ok() }
+    let name = std.path.file_name(path) ?? ""
+    let above = std.path.parent(path) ?? ""
+    if !above.is_empty() && !(std.sys.Fs.exists(above) ?? false) { return .None }
+    // `..` isn't a name that could be made there, and a link that leads nowhere yet would be followed when it's written to.
+    if name.is_empty() || name is "." | ".." || (try std.sys.Fs.lstat(path)) is .Ok(_) { return .None }
+    .Some(std.path.join(std.sys.Fs.resolve(if above.is_empty() { "." } else { above }) ?? return .None, name))
+}
+
+/// The path in `to.app` or `from.app` is as a person writes it, and the one in an address as an address has it.
+fn people_app_file(app: str) -> str { if !is_data(app) || data_is_far(app) { "" } else { data_file(app) } }
+
+fn people_url_file(url: str) -> str { if !is_data(url) || data_is_far(url) { "" } else if DataUrl.of(url) is .Some(u) {
+        // With `new` it goes on in other files, beside that one.
+        if u.said("new").is_empty() { u.place.clone() } else { "${u.place} and those that ${u.said("new")} begins" }
+    } else { url.clone() } }
+
+/// Why `next` can't take the place of `now` when it comes from elsewhere, or nothing: it leads to a file that `now` doesn't. A role is no account on
+/// this computer: with a file of their choice in a contract somebody could read, or write over, whatever the account that runs Bloodline
+/// can. What can't be followed is refused too, also when it was there before.
+fn people_new_file(now: Contract, next: Contract) -> str needs { std.sys.Fs } {
+    let known = people_named(now)
+    for f in people_named(next) {
+        if f.real is .None { return "there's no telling where ${shown(f.said)} leads. A file has to be set on the computer itself" }
+        if !known.any({ k => k.how == f.how && k.real == f.real }) { return "it would ${f.how} ${shown(f.said)}, which the one in force doesn't. A file has to be set on the computer itself" }
+    }
+    ""
+}
+
+/// Whether the live place of the one in `dir` is run by this process too. A role here says nothing about what somebody else runs, which may be
+/// the live one of a test that is lent out.
+fn people_reaches(dir: str, served: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+    let p: Option<Place> = (try place_of(dir)).ok() ?? .None
+    let .Some(x) = p else { return false }
+    let live = std.sys.Fs.resolve("$dir/${x.folder}") ?? return false
+    served.any { s => s.1 == live }
+}
+
+/// With the name of the integration where a command says its folder: so it can be repeated from elsewhere as it stands.
+fn PeopleSaid.called(s: PeopleSaid, dir: str, name: str) -> PeopleSaid { PeopleSaid { out: s.out.replace(dir, name), err: s.err.replace(dir, name), ..s.clone() } }
+
+/// What is in the way, in this process's own words.
+fn people_troubles(dir: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if !(std.sys.Fs.exists("$dir/events.db") ?? false) { return "" }
+    let c: Option<Contract> = try load(dir)
+    std.text.join(["  ${shown(w)}\n" for w in health_of(dir, if c is .Some(x) { x.port } else { 0 }).why], "")
+}
+
+fn people_has(req: http.Request, name: str) -> bool { !(req.header(name) is .None) }
+
+fn people_answer(status: u16, said: PeopleSaid) -> http.Response { http.Response.json(status, said).with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff") }
+
+layer PeopleDoor(served: Vec<(str, str)>, home: str, behind: str, open: bool, wrong: view std.sync.Mutex<PeopleWrong>): http.App needs { Abroad, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(http.Method.Post, "/do", 1u32)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let shut = people_shut(PeopleCall { host: req.header("Host") ?? "", web: people_has(req, "Origin") || people_has(req, "Sec-Fetch-Site"), passed: people_has(req, "X-Forwarded-For") || people_has(req, "X-Forwarded-Proto") || people_has(req, "Forwarded"), proto: req.header("X-Forwarded-Proto") ?? "" }, behind, open)
+        if !shut.is_empty() { return http.Response.text(403, shut) }
+        if req.route_id != 1 { return http.Response.status(if req.match_status == 405 { 405 } else { 404 }) }
+        let now = now_ms()
+        let all = (try people_in(home)).ok() ?? People { }
+        let token = req.bearer() ?? ""
+        let seen = wrong.with { mut w => people_seen(all.people, token, now, mut w) }
+        let .Some(p) = seen.who else {
+            let n = wrong.with { mut w => w.strangers }
+            // Not each of them: whoever guesses would fill the disk with it.
+            if seen.why == PEOPLE_UNKNOWN && (n <= 3 || n % 50 == 0) || seen.status == 429 && n % 1000 == 0 { note("control: somebody tried a token that isn't known here") }
+            let r = http.Response.text(seen.status, seen.why)
+            return if seen.rest_s > 0 { r.with_header("Retry-After", "${seen.rest_s}") } else { r.with_header("WWW-Authenticate", "Bearer") }
+        }
+        if (req.header("Content-Type") ?? "").lower().split(";")[0].trim() != "application/json" { return http.Response.text(415, "Content-Type must be application/json") }
+        let ask: Option<PeopleAsk> = (try std.json.decode<PeopleAsk>(std.bytes.to_str(req.body_bytes()) ?? "")).ok()
+        let .Some(a) = ask else { return http.Response.text(400, "that isn't a command") }
+        let (status, said) = people_do(p, home, a, served)
+        people_answer(status, said)
+    }
+}
+
+/// `run DIR... [--control [ADDRESS:]PORT] [--behind https://NAME]`
+fn people_run(a: Vec<str>) -> u8 needs { Abroad, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    let dirs: Vec<str> = []
+    let (control, behind) = ("", "")
+    let i: u64 = 1
+    while i < a.len() {
+        if a[i] is "--control" | "--behind" {
+            if i + 1 == a.len() { return usage() }
+            if a[i] == "--control" { control = a[i + 1].clone() } else { behind = place_bare(a[i + 1]) }
+            i += 2
+        } else {
+            if a[i].starts_with("--") { return usage() }
+            dirs.push(a[i].clone())
+            i += 1
+        }
+    }
+    if dirs.is_empty() { return usage() }
+    if control.is_empty() && behind.is_empty() { return serve_all(dirs) }
+    let wrong = people_run_wrong(control, behind)
+    if !wrong.is_empty() {
+        note(wrong)
+        return 2
+    }
+    let home = home_folder()
+    until_told { stop => people_serve(dirs, home, control, behind, stop) }
+}
+
+/// What is wrong with the two options, or nothing.
+fn people_run_wrong(control: str, behind: str) -> str {
+    if !behind.is_empty() && !(behind.starts_with("https://") && is_base(behind)) { return "--behind is the address that others use, such as https://bloodline.example.com: with TLS, or whoever listens on the way has the tokens" }
+    let .Some((addr, _)) = people_place(control) else { return "--control takes a port, such as $PEOPLE_PORT, or an address and a port, such as 0.0.0.0:$PEOPLE_PORT" }
+    if addr != http.LOOPBACK && behind.is_empty() { return "to listen to more than this computer, say with --behind https://NAME which proxy speaks TLS in front of it: see the README" }
+    ""
+}
+
+/// As `listen` does: the port of a process that was killed may take a moment to be free.
+fn people_listen(addr: u32, port: u16) -> std.os.Fd needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..40 {
+        if (try http.listen_on(addr, port)) is .Ok(fd) { return move fd }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    http.listen_on(addr, port)?
+}
+
+/// Runs the integrations, and beside them the control interface.
+fn people_serve(dirs: Vec<str>, home: str, control: str, behind: str, stop: std.sync.Atomic<bool>) -> u8 needs { Abroad, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    let .Some((addr, port)) = people_place(control) else { return 2 }
+    let served: Vec<(str, str)> = [(people_called(d), std.sys.Fs.resolve(d) ?? d.clone()) for d in dirs]
+    for i in 0..served.len() { for j in 0..i { if served[i].0 == served[j].0 {
+        note("two of them are called ${served[i].0}: for the control interface their folders need names of their own")
+        return 1
+    } } }
+    let listener = people_listen(addr, port) catch {
+        std.sys.IoError { .. } => {
+            note("cannot listen on $control for the control interface: another program is using it, or this computer hasn't that address")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    note("control: listening on ${if addr == http.LOOPBACK { "127.0.0.1:" } else { "" }}$control for ${std.text.join([s.0.clone() for s in served], ", ")}${if behind.is_empty() { "" } else { ", behind $behind" }}")
+    if ((try people_in(home)).ok() ?? People { }).people.is_empty() { note("control: nobody may use it yet: bloodline people add NAME look|run|change") }
+    let wrong: std.sync.Mutex<PeopleWrong> = std.sync.Mutex.new(PeopleWrong { })
+    let code: u8 = 0
+    provide { PeopleDoor(served, home, behind, addr != http.LOOPBACK, wrong) } {
+        scope {
+            let t = fork { std.tasks.for_n_bounded(dirs.len(), dirs.len()) { i => people_run_one(dirs[i], stop) } }
+            // A slow visitor takes up a place for a while and no longer.
+            let limits = http.Config { max_body: PEOPLE_BODY, idle_ms: 15000, read_progress_ms: 5000 }
+            try { http.serve_on(listener, http.ServeOptions { addr, config: limits, max_conns: PEOPLE_CONNS, tick_ms: .Some(STOP_LOOK_MS.to_u64()) }, |_ms: u64| -> http.TickAction { if stop.load(.Acquire) { .Stop } else { .Continue } })? } catch {
+                std.sys.IoError { kind, .. } => note("the control interface stopped: $kind")
+                e => note("the control interface stopped: $e")
+            }
+            // Without it nobody could stop them any more, so that its supervisor starts all of it again.
+            if !stop.load(.Acquire) {
+                code = 1
+                stop.store(true, .Release)
+            }
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move wrong)
+    code
+}

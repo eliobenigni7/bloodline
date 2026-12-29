@@ -60,6 +60,51 @@ fn stress_world(routes: u64) -> World {
     w
 }
 
+/// The same with all that an integration can have: every other one goes on to a third app, and among them are ways back, sources that are looked
+/// at or that post, conditions, tests, old records on their way and districts that are no apps.
+fn full_world(routes: u64) -> World {
+    let w = stress_world(routes)
+    for i in 1..w.towns.len() { if i % 3 == 0 { w.towns[i].sort = if i % 2 == 0 { Sort.Table } else { Sort.Folder } } }
+    for i in 0..routes {
+        let start = bloodline.Start { by: if i % 3 == 0 { "poll" } else { "webhook" }, every: "1m" }
+        if i % 4 != 3 { w.lines[i].contract.start = .Some(move start) }
+        if i % 3 == 1 { w.lines[i].contract.only = [bloodline.Test { value: "status", is: "is", arg: "paid" }] }
+        if i % 2 == 0 {
+            let end = Place { town: (w.lines[i].to.town + 1) % w.towns.len(), house: 2 }
+            if end != w.lines[i].to {
+                w.lines[i].ends = [end]
+                w.lines[i].contract.then = [bloodline.Then { name: "next", to: w.lines[i].contract.to.clone(), fields: [] }]
+            }
+            w.lines[i].back = [Line { live: true, failed: if i % 4 == 0 { 3 } else { 0 }, ..w.lines[i].clone() }]
+            w.lines[i].back[0].back = []
+        }
+        if i % 5 == 2 { w.lines[i].more.seat = .Test }
+        if i % 3 == 0 { w.lines[i].more.old = Old { state: .Sending, all: 900, sent: 300 } }
+    }
+    w
+}
+
+test "cities with chains, ways back, tests and tanks stay within the rendering budget" {
+    let size = ui.Size { w: 982.0, h: 768.0 }
+    for n in [1u64, 2, 10, 50, 100] {
+        let w = full_world(n)
+        let c = City.new(w)
+        // Each stretch has an artery of its own.
+        assert c.near.tubes.len() == w.legs().len() && (n == 1 || c.near.tubes.len() > n)
+        let news: Vec<News> = [.Arrived { line: i, key: "event-$i" } for i in 0..n]
+        for i in 0..n { if !w.lines[i].back.is_empty() { news.push(.Arrived { line: i, key: "back-$i", back: true }) } }
+        c.tell(news, 0)
+        for pick in [Pick.Nothing, Pick.Line(0), Pick.Line(n - 1)] {
+            let s = State { world: w.clone(), city: c.clone(), pick, size }
+            let scene = ui.Scene.open<Msg>(64, size.w, size.h)
+            scene.rebase_clock(FLIGHT_NS / 2)
+            let sh = ui.Window.headless(.Dark)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { a, mut v => draw_city(a.world, a.city, a.view(a.size), a.pick, .Nothing, a.section, a.size, mut v) })
+            assert sh.core.fb.tris.len() <= WINDOW_TRIS && sh.core.fb.strokes.len() <= 4096
+        }
+    }
+}
+
 test "stress worlds keep every endpoint and gate within the rendering budget" {
     let size = ui.Size { w: 982.0, h: 768.0 }
     for n in [1u64, 2, 10, 50, 100] {

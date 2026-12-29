@@ -120,7 +120,7 @@ fn nest_way(mut s: Shelf, file: str, at: u64) -> Option<Way> needs { std.sys.Fs 
     let ctl: Option<u64> = .None
     for i in starts(text, "@Controller(") { if i < sub { ctl = .Some(i) } }
     let .Some(c) = ctl else { return .None }
-    if !(verb is "Post" | "Put" | "Patch") { return .None }
+    if !(verb is "Get" | "Post" | "Put" | "Patch") { return .None }
     let head = text[c + 11..closing(text, c + 11)].clone()
     let base = literal_at(head, 1) ?? literal_after(head, 0, "path:", head.len()) ?? ""
     let version = literal_after(head, 0, "version:", head.len()) ?? ""
@@ -350,6 +350,10 @@ fn has_word(text: str, word: str) -> bool {
 
 /// The endpoint that takes in the type, with what other files put before its path.
 fn whole_way(app: App, root: str, spec: str) -> Way needs { std.sys.Fs } {
+    if app.service is .Some(s) {
+        let all = s.ways(spec)
+        return if all.len() == 1 { all[0].clone() } else { Way { method: "", path: "" } }
+    }
     let w = route_for(app, spec)
     if !w.file.ends_with(".py") { return w }
     let s = Shelf { root: root.clone(), files: [f.clone() for f in app.files if !"/$f".contains("/test")], read: Map.new() }
@@ -366,6 +370,7 @@ fn sure_way(app: App, root: str, spec: str) -> Way needs { std.sys.Fs } {
 
 /// The endpoints that take in the type `spec`, the likeliest first: a short path that names nothing in it makes a new record.
 fn likely_ways(app: App, root: str, spec: str) -> Vec<Way> needs { std.sys.Fs } {
+    if app.service is .Some(s) { return s.ways(spec) }
     let sure = whole_way(app, root, spec)
     if !sure.path.is_empty() { return [sure] }
     if !sure.mutation.is_empty() { return graph_ways(app, root, spec) }

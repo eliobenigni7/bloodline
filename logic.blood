@@ -1,0 +1,328 @@
+/// What stands between the queue and the rules: which records go at all, what is looked up for them first, and which record of its own
+/// each item of a list becomes. All of it is data from closed lists, as the rules are.
+namespace bloodline
+
+/// How a condition may hold a value against another. Texts are compared as they are written, numbers exactly: 19.90 is 19.9.
+const TESTS: str = "is is_not one_of has_value is_empty greater less contains starts_with"
+
+/// How a condition may be written, the longer ones first, so that `is not` isn't taken for `is`.
+const PHRASES: Vec<(str, str)> = [
+    ("is greater than", "greater"), ("is more than", "greater"), ("is less than", "less"), ("is one of", "one_of"), ("has a value", "has_value"), ("greater than", "greater"),
+    ("more than", "greater"), ("starts with", "starts_with"), ("less than", "less"), ("is empty", "is_empty"), ("one of", "one_of"), ("is not", "is_not"),
+    ("starts_with", "starts_with"), ("has_value", "has_value"), ("is_empty", "is_empty"), ("contains", "contains"), ("greater", "greater"), ("one_of", "one_of"), ("is_not", "is_not"), ("less", "less"), ("is", "is"), (">", "greater"), ("<", "less"), ("=", "is")
+]
+
+/// The condition that `status is paid` or `total greater 100` stands for, or nothing. The value comes first and has no spaces.
+fn said_test(said: str) -> Option<Test> {
+    let text = said.trim()
+    let cut = text.find(" ") ?? return .None
+    let value = text[0..cut].clone()
+    let rest = text[cut..text.len()].trim()
+    for p in PHRASES {
+        let after = std.text.strip_prefix(rest, p.0) ?? continue
+        if !after.is_empty() && !after.starts_with(" ") { continue }
+        let t = Test { value, is: p.1.clone(), arg: after.trim() }
+        return if t.problem() is .None { .Some(t) } else { .None }
+    }
+    .None
+}
+
+fn Test.plainly(t: Test) -> str {
+    match t.is {
+        "is" => "${t.value} is ${t.arg}"
+        "is_not" => "${t.value} isn't ${t.arg}"
+        "one_of" => "${t.value} is one of ${std.text.join(t.options(), ", ")}"
+        "has_value" => "${t.value} has a value"
+        "is_empty" => "${t.value} is empty"
+        "greater" => "${t.value} is more than ${t.arg}"
+        "less" => "${t.value} is less than ${t.arg}"
+        "contains" => "${t.value} contains ${t.arg}"
+        _ => "${t.value} starts with ${t.arg}"
+    }
+}
+
+/// What `one_of` allows: `paid, shipped`, or a JSON list where one of them has a comma in it.
+fn Test.options(t: Test) -> Vec<str> {
+    if t.arg.trim().starts_with("[") {
+        let v: std.json.Value = std.json.Value.parse(t.arg) ?? .Null
+        return texts_in(v, "") ?? []
+    }
+    [x.trim() for x in t.arg.split(",") if !x.trim().is_empty()]
+}
+
+/// Why it can't be used, whatever the value.
+fn Test.problem(t: Test) -> Option<str> {
+    if !is_one(t.is, TESTS) { return .Some("there is no condition \"${t.is}\"") }
+    let good = match t.is {
+        "has_value" | "is_empty" => t.arg.is_empty()
+        "greater" | "less" => Decimal.parse(t.arg) is .Some
+        "one_of" => !t.options().is_empty()
+        _ => !t.arg.is_empty()
+    }
+    if good { .None } else { .Some("the condition ${t.is} can't use \"${t.arg}\"") }
+}
+
+/// Whether the value is what the condition says. A missing one is nothing at all, so only `is_not` and `is_empty` let it through.
+fn Test.holds(t: Test, v: std.json.Value) -> bool fails { Unfit } {
+    match t.is {
+        "has_value" => return !is_empty(v)
+        "is_empty" => return is_empty(v)
+        "is_not" => return !same_as(v, t.arg, t.value)?
+        _ => ()
+    }
+    if v is .Null { return false }
+    match t.is {
+        "is" => same_as(v, t.arg, t.value)?
+        "one_of" => {
+            for x in t.options() { if same_as(v, x, t.value)? { return true } }
+            false
+        }
+        "contains" => {
+            if v is .List { items } {
+                for i in items.view_of() { if same_as(i, t.arg, t.value)? { return true } }
+                return false
+            }
+            text_of(v, t.value)?.contains(t.arg)
+        }
+        "starts_with" => text_of(v, t.value)?.starts_with(t.arg)
+        _ => {
+            // A database's exact numbers often come as text.
+            let d = exact(if v is .Str(s) { Decimal.parse(s) } else { decimal_in(v) }, t.value)?
+            let e = exact(Decimal.parse(t.arg), t.value)?
+            if t.is == "greater" { e.less(d) } else { d.less(e) }
+        }
+    }
+}
+
+fn same_as(v: std.json.Value, said: str, of: str) -> bool fails { Unfit } {
+    match v {
+        .Null => false
+        .Number(n) => {
+            // MySQL and SQLite keep true and false as 1 and 0.
+            if said is "true" | "false" { return n.text == (if said == "true" { "1" } else { "0" }) }
+            if Decimal.parse(said) is .Some(d) { exact(Decimal.parse(n.text), of)? == d } else { false }
+        }
+        .List { .. } | .Object { .. } => fail Unfit { to: of.clone(), why: "${named_kind(v)} can't be held against \"$said\"" }
+        _ => text_of(v, of)? == said
+    }
+}
+
+/// Exact, also where bringing both to the same number of decimals would need more digits than there are.
+fn Decimal.less(a: Decimal, b: Decimal) -> bool {
+    let (x, y) = (a.units / tens(a.places), b.units / tens(b.places))
+    if x != y { return x < y }
+    a.units % tens(a.places) * tens(MAX_PLACES - a.places) < b.units % tens(b.places) * tens(MAX_PLACES - b.places)
+}
+
+/// The name of the lookup that a path reads, as `customer` in `@customer.tier`, or `None` for a value of the record itself.
+fn looked_up(path: str) -> Option<str> {
+    let rest = std.text.strip_prefix(path, "@") ?? return .None
+    .Some(rest.split(".")[0].replace("[]", ""))
+}
+
+/// The lists that one record is a single item of.
+fn Contract.own_lists(c: Contract) -> Vec<str> { if c.each.is_empty() { [] } else { lists(c.each) } }
+
+/// How many lists there are in `path` for one record: `lines[].sku` is a single value where every line is a record.
+fn Contract.depth_of(c: Contract, path: str) -> u64 {
+    let own = c.own_lists()
+    lists(path).count { l => !own.contains(l) }
+}
+
+/// The values that the steps of a rule read besides its sources: the other value that a list goes by, and those that a condition asks for.
+fn Rule.also(r: Rule) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in r.steps {
+        if s.op is "filter" | "sort" && !r.from.is_empty() {
+            let by = s.goes_by()
+            if by != "it" && !lists(r.from[0]).is_empty() { out.push("${list_of_path(r.from[0])}.$by") }
+        }
+        if s.op == "default_when" { for c in s.cases { if said_test(c.is) is .Some(t) { out.push(t.value.clone()) } } }
+    }
+    out
+}
+
+/// Everything that reads a value of the source's record, as rules: those there are, without what they take from lookups, and one for each
+/// value that a condition, a lookup or `each` asks for. What the sender lets out and what `check` looks at go by these.
+fn Contract.readers(c: Contract) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for r in c.every() {
+        out.push(Rule { from: [p.clone() for p in r.from if looked_up(p) is .None], ..r.clone() })
+        for p in r.also() { out.push(reads(r.to, p, r.status)) }
+    }
+    for t in c.only {
+        let r = reads("a condition", t.value, "ok")
+        // Whether there are any items says nothing of what is in them.
+        if t.is is "has_value" | "is_empty" && is_list(t.value) { r.steps.push(Step { op: "count" }) }
+        out.push(r)
+    }
+    for t in c.then { for o in t.only { out.push(reads("${t.name}: a condition", o.value, "ok")) } }
+    for l in c.lookup { for h in holes(l.url) { out.push(reads("the lookup ${l.name}", h, "ok")) } }
+    if !c.each.is_empty() {
+        out.push(Rule { steps: [Step { op: "count" }], ..reads("each", c.each, "ok") })
+        if !c.each_key.is_empty() { out.push(reads("each_key", c.each_key, "ok")) }
+    }
+    out
+}
+
+fn reads(what: str, path: str, status: str) -> Rule { Rule { to: what.clone(), status: status.clone(), required: false, kind: "unknown", from: if looked_up(path) is .None { [path.clone()] } else { [] } } }
+
+/// What is wrong with the conditions, the lookups and `each`.
+fn logic_problems(c: Contract) -> Vec<str> {
+    let out: Vec<str> = []
+    if !c.each.is_empty() && !(is_sound(c.each) && is_list(c.each) && looked_up(c.each) is .None) { return ["each must be a list of the record, such as lines[], not \"${c.each}\""] }
+    if !c.each_key.is_empty() && (c.each.is_empty() || !is_sound(c.each_key) || !c.each_key.starts_with("${c.each}.") || c.depth_of(c.each_key) > 0) { out.push("each_key must be a value of each item, such as ${if c.each.is_empty() { "lines[]" } else { c.each }}.id, not \"${c.each_key}\"") }
+    for t in c.only {
+        if t.status != "ok" { out.push("the condition \"${t.plainly()}\" waits for your yes") }
+        if t.problem() is .Some(why) { out.push("only: $why") }
+        if !is_sound(t.value) { out.push("only: \"${t.value}\" is not a path") } else if c.depth_of(t.value) > 0 && !(t.is is "contains" | "has_value" | "is_empty") { out.push("only: ${t.value} is a list, so it can only be asked whether it contains something, has_value or is_empty") }
+    }
+    let known: Vec<str> = []
+    for l in c.lookup {
+        if l.name.is_empty() || l.name is "id" | "key" || !all_word_bytes(l.name) { out.push("a lookup's name needs letters, digits or _ only, and can't be id or key: \"${l.name}\"") }
+        if known.contains(l.name) { out.push("two lookups are called ${l.name}") }
+        if !is_url(l.url) || l.url.contains(ITS_ID) { out.push("the url of the lookup ${l.name} must be a full http:// or https:// address, with values of the record only after its host") }
+        for h in holes(l.url) {
+            if c.depth_of(h) > 0 { out.push("the lookup ${l.name} needs a single value, and $h is a list") }
+            if looked_up(h) is .Some(n) { if !known.contains(n) { out.push("the lookup ${l.name} needs @$n, which has to come before it") } }
+        }
+        if !l.take.is_empty() && !is_sound(l.take) { out.push("take of the lookup ${l.name}: \"${l.take}\" is not a path") }
+        if !(l.missing is "stop" | "empty") { out.push("missing of the lookup ${l.name} must be stop or empty, not \"${l.missing}\"") }
+        known.push(l.name.clone())
+    }
+    for t in c.only { if looked_up(t.value) is .Some(n) { if !known.contains(n) { out.push("only: there is no lookup called $n") } } }
+    for r in c.active() {
+        let all = r.from.clone()
+        all.append_move(r.also())
+        for p in all { if looked_up(p) is .Some(n) { if !known.contains(n) { out.push("${r.to}: there is no lookup called $n") } } }
+        for w in step_problems(r, c) { out.push("${r.to}: $w") }
+    }
+    out
+}
+
+fn all_word_bytes(s: str) -> bool {
+    for i in 0..s.len() { if !is_word_byte(s.byte(i)) { return false } }
+    true
+}
+
+/// Conditions whose value can't be there any more, after someone renamed a choice in the source app: then nothing at all would go, in silence.
+fn check_only(c: Contract, now: Vec<Leaf>) -> Finding {
+    let out = Finding { }
+    for t in c.only {
+        let i = now.find_index { l => bare(l.path) == bare(t.value) } ?? continue
+        let can = now[i].choices
+        if can.is_empty() || !(t.is is "is" | "is_not" | "one_of") { continue }
+        let wanted: Vec<str> = if t.is == "one_of" { t.options() } else { [t.arg.clone()] }
+        for x in wanted {
+            if can.contains(x) { continue }
+            let why = "from ${t.value} can't be $x any more, and the condition \"${t.plainly()}\" asks for it: now it's one of ${clean(std.text.join(can, ", "), 200)}${now[i].at()}"
+            if t.is == "is_not" { out.unsure.push(why) } else {
+                out.breaks.push(why)
+                out.fixable += 1
+            }
+        }
+    }
+    out
+}
+
+// Before the rules run.
+
+/// A record as the rules get it, with what was looked up. When `next` is there, it goes nowhere for now, and `why` tells a person.
+struct Gathered { event: std.json.Value, next: Option<Next> = .None, got: Reached = Reached { status: 0, why: "" }, log: str = "", why: str = "" }
+
+/// Holds the conditions against the record and looks up what is needed. What only the record itself decides comes first, so that nothing is
+/// asked for one that doesn't go. `looks` remembers the answers of this event.
+fn gathered(c: Contract, event: std.json.Value, spots: Vec<Spot>, tries: i64, mut looks: Looks, door: std.sync.Mutex<Pass>, dir: str) -> Gathered needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Unfit } {
+    let g = Gathered { event: event.clone() }
+    if left_out(c, event, spots, false)? is .Some(t) { return Gathered { next: .Some(.Left), log: "left out", why: t.plainly(), ..g } }
+    for l in c.lookup {
+        if !c.needs(l.name) { continue }
+        match looks.find(c, l, g.event, spots, door, dir)? {
+            .Got(v) => { g.event = with_looked(g.event, l.name, v)? }
+            .No(r) => return Gathered { next: .Some(after(if r.counts == 0 { r.status } else { r.counts }, tries)), log: if r.why.starts_with("can't sign in") { no_way_in(r.why) } else { "lookup ${l.name}: ${if r.status == 0 { "no answer" } else if is_too_many(r) { TOO_MANY } else { "${r.status}" }}" }, got: r, ..g }
+        }
+    }
+    if left_out(c, g.event, spots, true)? is .Some(t) { return Gathered { next: .Some(.Left), log: "left out", why: t.plainly(), ..g } }
+    g
+}
+
+/// The first condition that doesn't hold, of those on looked up values or of the others.
+fn left_out(c: Contract, event: std.json.Value, spots: Vec<Spot>, looked: bool) -> Option<Test> fails { Unfit } {
+    for t in c.only {
+        if looked_up(t.value) is .Some(_) != looked { continue }
+        if !t.holds(look(event, stops(t.value), 0, spots, t.value)?)? { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Whether the conditions surely leave the whole record out as it is now, with every item of it. What only a lookup could tell, and what
+/// can't be told at all, isn't sure.
+fn surely_out(c: Contract, event: std.json.Value) -> bool {
+    if c.only.is_empty() { return false }
+    let all: Vec<Vec<Spot>> = [[]]
+    if !c.each.is_empty() {
+        let items = items_of(c, event) catch { Unfit { .. } => return false }
+        if !items.is_empty() { all = [p.spots.clone() for p in items] }
+    }
+    for spots in all { if (left_out(c, event, spots, false) catch { Unfit { .. } => return false }) is .None { return false } }
+    true
+}
+
+/// Notes a record of the first look that the conditions leave out: settled as `left`, so that it goes as a new one when it meets them. Only
+/// its digest is kept, since nobody sends it as it was then. Not one that is known already, from another time or from another page.
+fn note_left(mut db: bsqlite.Database, r: StartRecord, used: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !db.query_params("select 1 from start_before where record = ?", [bsqlite.OwnedVal.text(r.key)])?.is_empty() { return }
+    if !db.query_params("select 1 from events where record = ? limit 1", [bsqlite.OwnedVal.text(r.key)])?.is_empty() || !db.query_params("select 1 from events where key = ?", [bsqlite.OwnedVal.text(r.key)])?.is_empty() { return }
+    let _ = db.exec_params("insert into events(key, body, state, tries, due, received, record, version, digest, used) values (?, '', 'left', 0, ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(r.key), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(r.key), bsqlite.OwnedVal.Int(now * 1000), bsqlite.OwnedVal.text(r.sum), bsqlite.OwnedVal.text(used)])?
+}
+
+/// Whether a condition, a rule or a later lookup reads `@name`.
+fn Contract.needs(c: Contract, name: str) -> bool {
+    let mine = Option.Some(name.clone())
+    if c.only.any({ t => looked_up(t.value) == mine }) { return true }
+    if c.active().any({ r => r.sources().any({ p => looked_up(p) == mine }) || r.also().any({ p => looked_up(p) == mine }) }) { return true }
+    let i = c.lookup.find_index { l => l.name == name } ?? return false
+    for l in c.lookup.slice(i + 1, c.lookup.len()) { if holes(l.url).any({ h => looked_up(h) == mine }) && c.needs(l.name) { return true } }
+    false
+}
+
+/// The record with what was looked up beside its own values.
+fn with_looked(event: std.json.Value, name: str, v: std.json.Value) -> std.json.Value fails { Unfit } {
+    let std.json.Value.Object { keys, values } = event else { fail Unfit { to: "@$name", why: "the record isn't an object, so nothing can be looked up for it" } }
+    let names: Vec<str> = ["@$name"]
+    let held: Vec<std.json.Value> = [v.clone()]
+    for i in 0..keys.len() {
+        if keys[i] == names[0] { continue }
+        names.push(keys[i].clone())
+        held.push(values[i].clone())
+    }
+    .Object { keys: move names.items, values: move held.items }
+}
+
+/// Records that the conditions leave out, as `status` tells them.
+fn left_said(path: str, n: i64) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let out = if n == 0 { "" } else { "\n$n left out by the conditions" }
+    if n > 0 {
+        let there = number_at(db.query("select count(*) from events where state = 'left' and record in (select record from events where state = 'sent')")?, 0, 0)
+        if there > 0 { out.push(", $there of them after an earlier version was delivered, which stays as it is") }
+    }
+    let gone = number_at(db.query("select count(*) from items where gone = 1") catch { bsqlite.Error.NotFound => return out, e => fail e }, 0, 0)
+    if gone > 0 { out.push("\n$gone ${if gone == 1 { "item is" } else { "items are" }} no longer in the list that made a record of ${if gone == 1 { "it" } else { "each" }}, and what ${if gone == 1 { "it" } else { "they" }} became stays in the destination") }
+    out
+}
+
+/// Puts the records that were left out back in the queue, after a condition was changed. Not where a later version stopped: that one is
+/// for `retry`.
+fn retry_left(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let path = "$dir/events.db"
+    if !has_queue(path) { return 1 }
+    try {
+        let db = open(path, LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        let n = db.exec_params("update events set state = 'pending', tries = 0, due = ? where state = 'left' and body <> '' and record not in (select record from events where state = 'failed')", [bsqlite.OwnedVal.Int(now_ms())])?
+        report("$n ${if n == 1 { "record that was left out is" } else { "records that were left out are" }} held against the conditions again")
+    } catch { e => refused(path, e) }
+}

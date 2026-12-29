@@ -1,0 +1,49 @@
+namespace bloodline
+
+test "each contract that comes into force is kept once, as the file was" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000000000))
+        std.sys.Fs.make_dir_all("d")?
+        let c = pair([step("join", " ")])
+        write_contract("d", c)?
+        std.sys.write_text("d/contract.json", std.sys.Fs.read_text("d/contract.json")?.replace("\"format\"", "\"note\": \"mine\", \"format\""))?
+        assert keep_version("d", c) == 1 && keep_version("d", c) == 1
+        let e = c.clone()
+        e.at_once = 2
+        assert keep_version("d", e) == 2 && keep_version("d", c) == 3
+        let all = versions_in("d")
+        assert [v.n for v in all] == [1, 2, 3] && all[0].at == "2001-09-09T01:46:40Z" && all[0].read()?.contains("\"mine\"")
+        assert std.sys.Fs.read_text("d/versions/.gitignore")? == "*\n"
+        // Nothing in it to be put in force without a yes: nobody answers here.
+        assert versions_command("d") == 0 && versions_command("none") == 1 && restore_command("d", "9", true, .Here)? == 1
+        write_contract("d", e)?
+        let now = Contract { port: 9999, scope: "kept", at_once: 3, ..e.clone() }
+        write_contract("d", now)?
+        assert restore_command("d", "2", true, .Here)? == 0
+        assert load("d")? == Contract { at_once: 2, ..now.clone() }
+        // A contract that is broken can be put right too.
+        std.sys.write_text("d/contract.json", "{")?
+        assert restore_command("d", "1", true, .Here)? == 0 && load("d")?.at_once == 8
+        // One that can't be used isn't put in force.
+        std.sys.write_text("d/versions/4-20011010T000000Z.json", std.sys.Fs.read_text("d/contract.json")?.replace("\"at_once\": 8", "\"at_once\": 99"))?
+        assert restore_command("d", "4", true, .Here)? == 1 && load("d")?.at_once == 8
+    }
+}
+
+test "what changed between two contracts, in words" {
+    let a = pair([step("join", " ")])
+    let b = a.clone()
+    assert version_changes(a, b).is_empty()
+    b.fields[0].why = "another note"
+    assert version_changes(a, b).is_empty()
+    b.at_once = 2
+    b.scope = "s"
+    b.to.url = "http://other/"
+    b.tell = [Tell { }]
+    b.fields[0].steps = [Step { op: "const", arg: "\"x\"" }]
+    b.fields.push(Rule { to: "new", status: "confirm", required: false, kind: "text", from: ["id"] })
+    let all = version_changes(a, b)
+    assert all.contains("at_once: 2, it was 8") && all.contains("scope: added, \"s\"") && all.any({ x => x.starts_with("to.url: \"http://other/\", it was ") })
+    assert all.any({ x => x.starts_with("tell: added, [{") }) && all.any({ x => x.starts_with("v: always \"x\", it was ") }) && all.contains("new: added, id, waiting for a yes") && all.len() == 6
+    assert version_changes(b, a).any { x => x.starts_with("new: gone, it was id") }
+}

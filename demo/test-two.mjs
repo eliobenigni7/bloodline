@@ -61,7 +61,7 @@ const bloodline = () => run(exe, ['run', ...links], '.');
 const status = (d) => get(`http://127.0.0.1:${contract(d).port}/status`);
 const waiting = (d) => { const f = join(work, 'storefront/bloodline-unsent', d); return existsSync(f) ? readdirSync(f).filter((n) => n.endsWith('.event')) : []; };
 // Enter to everything, but the last question, whether to start it.
-const connect = (to, dir, enters) => { const r = spawnSync(exe, ['connect', 'storefront', to, dir], { cwd: work, encoding: 'utf8', input: '\n'.repeat(enters) + 'n\n', timeout: 20000, env: { SystemRoot: process.env.SystemRoot ?? '' } }); assert.match(r.stdout, /^Done: every new Order of storefront goes to /m, r.stdout + r.stderr); return r.stdout; };
+const connect = (to, dir, enters, before = '') => { const r = spawnSync(exe, ['connect', 'storefront', to, dir], { cwd: work, encoding: 'utf8', input: before + '\n'.repeat(enters) + 'n\n', timeout: 20000, env: { SystemRoot: process.env.SystemRoot ?? '' } }); assert.match(r.stdout, /^Done: every new Order of storefront goes to /m, r.stdout + r.stderr); return r.stdout; };
 const code = () => readFileSync(join(work, 'storefront/src/orders.ts'), 'utf8');
 /** What each destination has: one shipment and two deals per order, and nothing else. */
 const arrived = async (orders) => {
@@ -79,9 +79,9 @@ try {
   Object.assign(long.from, { app: 'storefront' });
   Object.assign(long.to, { app: 'warehouse' });
   writeFileSync(join(work, 'integration/contract.json'), JSON.stringify(long));
-  connect('warehouse', 'integration', 1);
-  connect('crm', 'to-crm', 5);
-  connect('crm', 'to-crm-again', 5);
+  connect('warehouse', 'integration', 2, 'n\n'); // nothing comes back
+  connect('crm', 'to-crm', 6);
+  connect('crm', 'to-crm-again', 6);
   assert.equal(new Set(links.map((d) => contract(d).port)).size, 3);
   assert.deepEqual(code().split('\n').filter((l) => l.includes('sendToBloodline')), [
     "import { sendToBloodline as sendToBloodlineToCrmAgain } from './send-to-bloodline-to-crm-again.ts';",
@@ -92,7 +92,7 @@ try {
     '  await sendToBloodlineToCrmAgain(order, String(order.id));',
   ]);
   const before = code();
-  connect('crm', 'to-crm', 0);
+  connect('crm', 'to-crm', 1);
   assert.equal(code(), before);
   for (const d of links) { const r = spawnSync(exe, ['check', d], { cwd: work, encoding: 'utf8' }); assert(r.status === 0 && r.stdout.includes('0 breaks (!), 0 to look at (?)'), r.stdout); }
   said('three integrations of one shop, by Enter alone: each with its own port, folder and line, and no line twice');

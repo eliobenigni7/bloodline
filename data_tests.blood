@@ -1,0 +1,257 @@
+namespace bloodline
+
+fn data_seen(text: str, given: str = "") -> str {
+    let s = data_recognised(std.bytes.of_str(text), given)
+    "${s.form.plainly(false)}${if s.notes.is_empty() { "" } else { " (${std.text.join(s.notes, "; ")})" }}"
+}
+
+/// What a file gives, a row on each line: its line and the record, or why there's none.
+fn data_all(text: str, url: str) -> Vec<str> {
+    let u = DataUrl.of(url) ?? DataUrl { kind: "", place: "" }
+    let r = DataReader.new(u.kind, DataForm.of(u), data_plain(std.bytes.of_str(text), "utf-8"))
+    let fault = r.begin()
+    if !fault.is_empty() { return [fault] }
+    let out: Vec<str> = []
+    while r.next() is .Some(row) { out.push("${row.line} ${if row.wrong.is_empty() { row.value.encode() } else { row.wrong }}") }
+    out
+}
+
+test "an address of data is told from an app and from a service, and taken apart" {
+    for x in [("orders.csv", "csv"), ("a/B.TSV", "csv"), ("x.jsonl", "lines"), ("shop.db", "sqlite"), ("postgres://a:b@h/d", "postgres"), ("postgresql://h/d", "postgres"), ("postgres:shop", "postgres"), ("smtps://a@h", "mail"), ("mail:example", "mail")
+        ("shop", ""), ("shop/openapi.json", ""), ("https://example.com/orders.csv", ""), ("csv", "")] { assert data_kind(x.0) == x.1 }
+    let u = DataUrl.of("postgres:shop/sales/my%20orders?by=updated_at&id=a%26b") ?? DataUrl { kind: "", place: "" }
+    assert u.place == "shop" && u.names == ["sales", "my orders"] && u.said("id") == "a&b" && u.said("no").is_empty()
+    let f = DataUrl.of("sqlite:/data/my%3F.db/orders") ?? DataUrl { kind: "", place: "" }
+    assert f.place == "/data/my?.db" && f.names == ["orders"]
+    assert is_data_url("postgres:shop/orders?code={code}") && !is_data_url("postgres:{db}/orders?code={code}") && !is_data_url("postgres:shop/orders?code={co") && !is_data_url("http://h/x")
+}
+
+test "how a CSV file is written is found out and said, and what isn't sure is said too" {
+    assert data_seen("id,name,total\n1,a,1.50\n2,\"b,c\",2\n") == "a comma between the values, UTF-8, names in the first line, numbers like 1234.50 in id, total, id tells the rows apart"
+    assert data_seen("Order No.;Kunde;Betrag\nA1;x;1.234,50\nA2;y;3,1\n") == "a semicolon between the values, UTF-8, names in the first line, numbers like 1234,50 in Betrag, Order_No tells the rows apart"
+    assert data_seen("a\tb\n1\t2\n").starts_with("a tab between")
+    assert data_seen("1;x\n2;y\n").contains("no names in the first line") && data_seen("1;x\n2;y\n").contains("column_1, column_2")
+    // Three digits after the only sign could mean either.
+    assert data_seen("id;n\na;1.234\nb;5.678\n").contains("could be more than a thousand") && data_seen("id;n\na;1.234\nb;5.678\n").contains("1234,50 in n")
+    assert data_seen("id;n\na;1.234\nb;5.678\n", "decimal point").contains("1234.50 in n") && !data_seen("id;n\na;1.234\n", "decimal point").contains("(")
+    assert data_seen("id;n\na;1,5\nb;2.5\n").contains("some a point")
+    // Codes with a zero in front, and numbers too long to be amounts, stay as they are.
+    assert !data_seen("id,zip,card\nx,00123,12345678901234567890\n").contains("numbers")
+    assert data_seen("name,city\na,x\na,y\n").contains("each row known by its line")
+    assert data_seen("id,n\n1,2\n", "key n").contains("n tells the rows apart") && data_seen("id,n\n1,2\n", "key x").contains("no column x")
+    assert data_words("semicolon, 10MB, key Order No").0 == [("separator", "semicolon"), ("new", "10mb"), ("key", "Order No")] && data_words("tab, blue").1 == "blue"
+}
+
+test "numbers are read as the file writes them, and never guessed" {
+    for x in [("1.234,50", ",", "1234.50"), ("-1,5", ",", "-1.5"), ("1,234.5", ".", "1234.5"), ("+7", ".", "7"), ("0,5", ",", "0.5")] { assert (data_number(x.0, x.1) ?? "") == x.2 }
+    for x in [("1.23,5", ","), ("1,2,3", ","), ("01", "."), ("", "."), ("1.", "."), ("1e5", "."), ("12a", "."), ("1.5", ","), ("--1", ".")] { assert data_number(x.0, x.1) is .None }
+}
+
+test "a bad row stops itself, with its line, and not the ones after it" {
+    let got = data_all("id;n\n1;a\n2\n3;\"open\n4;b\n5;\"c\"x\n6;5\" pipe\n\n7;d;\n8;\"two\nlines\"\n9;e", "csv:/x.csv?separator=semicolon&numbers=id")
+    assert got == ["2 {\"id\":1,\"n\":\"a\"}", "3 it has 1 value, and the first line names 2", "4 something follows a closing quote", "5 {\"id\":4,\"n\":\"b\"}", "6 something follows a closing quote", "7 {\"id\":6,\"n\":\"5\\\" pipe\"}", "9 {\"id\":7,\"n\":\"d\"}", "10 {\"id\":8,\"n\":\"two\\nlines\"}", "12 {\"id\":9,\"n\":\"e\"}"]
+    assert data_all("id;n\n1;\"a\n2;b\n", "csv:/x.csv?separator=semicolon") == ["2 a quote is opened and never closed", "3 {\"id\":\"2\",\"n\":\"b\"}"]
+    assert data_all("{\"a\":1}\n\nno\n[1]\n{\"a\":2}", "lines:/x.jsonl") == ["1 {\"a\":1}", "3 it isn't JSON", "4 it isn't an object, but a list", "5 {\"a\":2}"]
+    assert data_all("", "csv:/x.csv") == ["it's empty"]
+    assert data_all("a,a,,b.c\n1,2,3,4\n", "csv:/x.csv") == ["2 {\"a\":\"1\",\"a_2\":\"2\",\"column_3\":\"3\",\"b_c\":\"4\"}"]
+}
+
+test "letters of old programs come out right, both ways" {
+    let raw: Vec<u8> = ['F', 'o', 'r', 'l', 236, ' ', 128]
+    assert data_letters(raw, "windows-1252") == .Some("Forlì €") && data_letters(raw, "utf-8") is .None
+    assert data_bytes("Forlì €", "windows-1252") is .Ok(b) && b == raw
+    assert data_bytes("Ł", "windows-1252") is .Err(c) && c == "Ł"
+    assert data_plain([255, 254, 'a', 0, 236, 0, 61, 216, 0, 222], "utf-16") == std.bytes.of_str("aì😀")
+    assert data_plain([239, 187, 191, 'a'], "utf-8") == ['a']
+}
+
+fn data_line(f: DataForm, s: str) -> str { match f.line(std.json.Value.parse(s) ?? .Null) { .Ok(b) => data_letters(b, f.encoding) ?? "", .Err(why) => "? $why" } }
+
+test "a line is written in the form of its file, or not at all" {
+    let f = DataForm { separator: "semicolon", decimal: ",", encoding: "windows-1252", titles: ["Code", "Total", "My Note"] }
+    assert data_line(f, "{\"Total\":-1234.5,\"Code\":\"a;b \\\"c\\\"\",\"My_Note\":null}") == "\"a;b \"\"c\"\"\";-1234,5;"
+    assert data_line(f, "{\"Code\":\"Ł\"}") == "? Code has the letter Ł, which windows-1252 hasn't"
+    assert data_line(f, "{\"Code\":[1]}").starts_with("? Code is a list") && data_line(f, "{\"Kode\":1}") == "? the file has no column Kode"
+}
+
+test "without encryption only on this computer, or where the address says so" {
+    let modes: Vec<(pg.SslMode, DataReach, bool, str)> = [(.Prefer, .Here, false, "Disable"), (.Require, .Here, true, "Require"), (.Prefer, .Near, false, "Require"), (.Prefer, .Near, true, "Require"), (.Disable, .Near, true, "Disable"), (.Disable, .Far, true, "Require"), (.VerifyFull, .Near, true, "VerifyFull")]
+    for m in modes {
+        let got = match data_pg_mode(m.0, m.1, m.2) { .Disable => "Disable", .Prefer => "Prefer", .Require => "Require", .VerifyFull => "VerifyFull" }
+        assert got == m.3
+    }
+    assert DataMailServer.of("smtp://a:b@h") is .Some(s) && !s.bare
+    assert DataMailServer.of("smtp://a:b@h?sslmode=disable") is .Some(t) && t.bare && t.password == "b"
+    for odd in ["smtps://h?sslmode=disable", "smtp://h?sslmode=none", "smtp://h?tls=no"] { assert DataMailServer.of(odd) is .None }
+}
+
+/// The state of a file and of what is remembered of its lines, after something went wrong at some point of adding one.
+fn data_after(there: str, at: i64, text: str) -> str fails { bsqlite.Error, std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/x.csv", there)?
+        {
+            let db = data_open("/events.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec_params("insert into data_lines(key, file, at, text, done) values (?, '/x.csv', ?, ?, 0)", [bsqlite.OwnedVal.text(digest("k1")), bsqlite.OwnedVal.Int(at), bsqlite.OwnedVal.text(std.enc.base64_str(std.bytes.of_str(text), .Standard))])?
+        }
+        let u = DataUrl.of("csv:/x.csv?columns=a,b") ?? DataUrl { kind: "", place: "" }
+        let v = std.json.Value.parse("{\"a\":1,\"b\":\"x\"}") ?? .Null
+        let one = data_append("/events.db", u, "k1", v)
+        let two = data_append("/events.db", u, "k1", v)
+        assert one.0 == 200 && two.0 == 200
+        std.sys.Fs.read_text("/x.csv")?
+    }
+}
+
+test "a line that was cut short, written, or never begun when the process died is there once" {
+    let whole = "a,b\n1,x\n"
+    assert data_after("a,b\n", 4, "1,x\n")? == whole
+    assert data_after("a,b\n1,", 4, "1,x\n")? == whole
+    assert data_after(whole, 4, "1,x\n")? == whole
+    // Somebody else wrote there meanwhile: nothing of theirs goes.
+    assert data_after("a,b\n9,z\n", 4, "1,x\n")? == "a,b\n9,z\n1,x\n"
+    // A file whose last line has no end gets one, and a new one its names.
+    assert data_after("a,b\n9,z", 100, "1,x\n")? == "a,b\n9,z\n1,x\n"
+    assert data_after("", 0, "1,x\n")? == whole
+}
+
+test "a new file begins with the day, or when the one before is full" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/o.csv", "123456789")?
+        assert data_current("/o.csv", "", 10) == "/o.csv" && data_current("/o.csv", "day", 10).starts_with("/o-19") && data_current("/o.csv", "day", 10).ends_with(".csv")
+        assert data_current("/o.csv", "1kb", 10) == "/o.csv" && data_current("/o.csv", "1kb", 995) == "/o-2.csv"
+        std.sys.write_text("/o-2.csv", "1")?
+        assert data_current("/o.csv", "1kb", 10) == "/o-2.csv" && data_current("/o.csv", "1kb", 1000) == "/o-3.csv"
+    }
+}
+
+const DATA_SHOP: str = """
+create table orders(id integer primary key, code text not null unique, n real, ok boolean, "a ""b" text, updated_at text not null, twice integer generated always as (n * 2));
+create table log(at text, what blob);
+insert into orders(code, n, ok, updated_at) values ('A', 1.5, 1, '2026-07-01 10:00:00'), ('B', 2, 0, '2026-07-01 10:00:00');
+"""
+
+fn data_ask(url: str) -> (u16, str) needs { std.sys.Fs } { data_lite_read(DataUrl.of(url) ?? DataUrl { kind: "", place: "" }) }
+
+fn data_put(url: str, v: str) -> (u16, str) needs { std.sys.Clock, std.sys.Fs } { data_lite_write(DataUrl.of(url) ?? DataUrl { kind: "", place: "" }, std.json.Value.parse(v) ?? .Null) }
+
+test "a table of SQLite is described, read by its growing column and written over by its key" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Abroad.Nowhere } {
+        {
+            let db = bsqlite.Database.open_rw("/shop.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(DATA_SHOP)?
+        }
+        let .Ok(all) = data_lite_tables("/shop.db") else { fail std.Malformed { at: 0 } }
+        let t = all[all.find_index({ x => x.name == "orders" }) ?? 9]
+        assert t.keys == ["id", "code"] && t.grows() == ("updated_at", "id")
+        assert (all[all.find_index({ x => x.name == "log" }) ?? 9]).grows() == ("", "")
+        // As a destination, what the database fills itself may be left out.
+        let app = described("/shop.db", data_look("/shop.db", "", "", true)?)?
+        let inside = [l.path.clone() for l in taken(app, "shop.db.json:orders") if !l.optional]
+        assert inside == ["code", "updated_at"] && !taken(app, "shop.db.json:orders").any({ l => l.path == "twice" })
+        let page = data_ask("sqlite:/shop.db/orders?by=updated_at&id=id")
+        assert page.0 == 200 && page.1.starts_with(r#"{"items":[{"id":1,"code":"A","n":1.5,"ok":true,"a \"b":null,"updated_at":"2026-07-01 10:00:00","twice":3}"#)
+        assert data_ask("sqlite:/shop.db/orders?by=updated_at&id=id&cursor=${escaped("[\"2026-07-01 10:00:00\",1]")}").1.starts_with("{\"items\":[{\"id\":2")
+        assert data_ask("sqlite:/shop.db/orders?by=nope&id=id") == (422, "the table has no column nope") && data_ask("sqlite:/no.db/orders?id=id").0 == 503
+        let to = "sqlite:/shop.db/orders?code={code}"
+        assert data_put(to, r#"{"code":"A","n":9,"updated_at":"x'); drop table orders; --"}"#) == (200, "written")
+        assert data_put(to, r#"{"code":"C","n":3,"a \"b":"y","updated_at":"z"}"#).0 == 200
+        assert data_put(to, r#"{"code":"C","nope":3}"#) == (422, "the table has no column nope") && data_put(to, r#"{"n":3}"#).0 == 422 && data_put(to, r#"{"code":null}"#).0 == 422
+        assert data_put(to, r#"{"code":"D"}"#).1.contains("NotNull") && data_put(to, r#"{"code":"D","twice":1}"#).0 == 422
+        let now = data_ask("sqlite:/shop.db/orders?id=id").1
+        assert now.contains(r#""code":"A","n":9,"ok":true"#) && now.contains("drop table orders") && now.contains(r#""id":3,"code":"C","n":3"#)
+        assert std.sys.Fs.exists("/no.db")? == false
+    }
+}
+
+test "a look goes back before the mark, and the first of a day reads everything" {
+    let day = DAY_MS
+    assert data_since("5", 10 * day + 5, 10 * day + 9) == "5" && data_since("5", 10 * day - 1, 10 * day + 1).is_empty()
+    assert data_early("2026-07-01 10:00:00") == "2026-07-01 09:55:00" && data_early("2026-07-01T10:00:00Z") == "2026-07-01T09:55:00Z"
+    // A large number is no time.
+    assert data_later("1", .Some(std.json.Value.from_i64(5000000000)), 0) == "5000000000" && data_later("a", .Some(.Str("b")), 0) == "b"
+}
+
+test "a write names its columns, quoted, and its values never" {
+    assert data_upsert("\"s\".\"t\"", ["k", "a\"b"], "k", "values (?, ?)") == "insert into \"s\".\"t\" (\"k\", \"a\"\"b\") values (?, ?) on conflict (\"k\") do update set \"a\"\"b\" = excluded.\"a\"\"b\""
+    assert data_upsert("t", ["k"], "k", "v").ends_with("set \"k\" = excluded.\"k\"")
+    for x in [("character varying(20)", "text"), ("numeric(10,2)", "number"), ("bigint", "number"), ("int4range", "text"), ("timestamp with time zone", "moment"), ("date", "day"), ("text[]", "text[]"), ("jsonb", "json"), ("bytea", "bytes"), ("BOOLEAN", "flag"), ("interval", "text")] { assert data_sql_kind(x.0) == x.1 }
+}
+
+test "how far a server is decides whether it may do without encryption" {
+    for x in [("127.0.0.1", "Here"), ("::1", "Here"), ("10.1.2.3", "Near"), ("172.31.0.1", "Near"), ("172.32.0.1", "Far"), ("192.168.1.1", "Near"), ("8.8.8.8", "Far"), ("fd00::1", "Near"), ("2001:db8::1", "Far"), ("169.254.1.1", "Far")] {
+        provide { std.sys.Dns.Live } { assert data_reach(x.0) is .Ok(r) && "${r.0}".ends_with(x.1) }
+    }
+}
+
+fn data_letter(v: str) -> str { match data_mail_made("me@shop.test", "k", std.json.Value.parse(v) ?? .Null, 1798704000000) { .Ok(m) => "${std.text.join(m.people, " ")}\n${m.text}", .Err(why) => "? $why" } }
+
+test "nothing in a value becomes a header of a message" {
+    let got = data_letter(r#"{"to":"a@x.test; b@x.test","cc":"a@x.test","subject":"Hi\r\nBcc: evil@x.test\u0085x","text":"one\n.\ntwo"}"#)
+    let parts = got.split("\r\n\r\n")
+    assert parts.len() == 2 && got.starts_with("a@x.test b@x.test\nDate: Thu, 31 Dec 2026 08:00:00 +0000\r\n") && got.contains("\r\nSubject: Hi Bcc: evil@x.test x\r\n") && !got.contains("\r\nBcc:")
+    assert got.contains("\r\nMessage-ID: <${digest("k")[0..40]}@shop.test>\r\n")
+    assert parts[1].trim() == std.enc.base64_str(std.bytes.of_str("one\r\n.\r\ntwo"), .Standard)
+    for bad in ["", "a", "a@", "@b", "a@b c", "a@b>\r\nRCPT TO:<c@d", "a b@c", "\"a\"@b", "a@b_c", "a..b@c", "a@-b", "é@b"] { assert data_mail_fault(bad) is .Some(_) }
+    for good in ["a.b+c@d-e.test", "o'neil@x"] { assert data_mail_fault(good) is .None }
+    assert data_letter(r#"{"to":"a@b>\r\nX: y","subject":"s","text":"t"}"#).starts_with("? to: ") && data_letter("{}") == "? to: there's nobody to send it to"
+    // Long ones and others than ASCII are written in pieces, none of which cuts a letter.
+    let long = data_mail_header("è".repeat(60))
+    for l in long.split("\r\n ") { assert l.len() <= 76 && l.starts_with("=?utf-8?B?") && l.ends_with("?=") }
+}
+
+test "a secret address is taken apart, and never stands in a contract" {
+    let s = DataMailServer.of("smtp://me%40shop.test:p%40%2F%3A@mail.shop.test:2525") ?? DataMailServer { host: "", port: 0 }
+    assert s.host == "mail.shop.test" && s.port == 2525 && s.user == "me@shop.test" && s.password == "p@/:" && !s.all
+    provide { std.sys.MemFs } {
+        assert data_root("smtps://me:pw@mail.shop.test") == "mail:shop" && data_root("postgres://me:pw@10.0.0.1:5432/my%20shop?sslmode=require") == "postgres:my_shop"
+        assert data_root("shop") == "shop" && data_root("https://api.test/openapi.json") == "https://api.test/openapi.json"
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.write_text("/in/a.csv", "a\n")?
+        assert data_root("/in") == "csv:/in/*.csv" && data_called(data_root("/in")) == "in"
+        std.sys.write_text("/in/main.py", "")?
+        assert data_root("/in") == "/in"
+    }
+}
+
+fn data_contract(to: End, start: Option<Start> = .None, from: str = "shop") -> Vec<str> {
+    problems(Contract { name: "x", from: End { app: from.clone(), type: "Order" }, to: to.clone(), start: start.clone(), fields: [Rule { to: "code", status: "ok", required: true, kind: "text", from: ["code"] }] })
+}
+
+test "a contract about data that can't work is refused with what it needs" {
+    let table = End { app: "postgres:shop", type: "orders", method: "PUT", url: "postgres:shop/orders?code={code}" }
+    let file = End { app: "/out.csv", type: "out", method: "POST", url: "csv:/out.csv?separator=semicolon" }
+    let mail = End { app: "mail:shop", type: "Message", method: "POST", url: "mail:shop?from=me%40shop.test" }
+    for good in [table.clone(), file.clone(), mail.clone()] { assert data_contract(good).is_empty() }
+    for bad in [End { method: "POST", ..table.clone() }, End { url: "postgres:shop/orders", ..table.clone() }, End { url: "postgres:shop/orders?code=5", ..table.clone() }, End { auth: "X-Key: {key}", ..table.clone() }, End { app: "shop", ..table.clone() }
+        End { url: "csv:/out/*.csv", ..file.clone() }, End { url: "csv:/{code}.csv", ..file.clone() }, End { url: "csv:/out.csv?separator=x", ..file.clone() }, End { url: "csv:/out.csv?decimal=comma", ..file.clone() }, End { url: "csv:/out.csv?new=0mb", ..file.clone() }
+        End { url: "mail:shop", ..mail.clone() }, End { url: "mail:shop?from=me%0D%0ABcc%3A%20x%40y", ..mail.clone() }] { assert !data_contract(bad).is_empty() }
+    let poll = Start { by: "poll", every: "1m", url: "sqlite:/a.db/orders?by=at&id=code", key: "code", since: "after=at", pages: "cursor cursor" }
+    assert data_contract(file, .Some(poll.clone()), "/a.db").is_empty()
+    for bad in [Start { since: "", ..poll.clone() }, Start { pages: "", ..poll.clone() }, Start { url: "sqlite:/a.db/orders", ..poll.clone() }] { assert data_contract(file, .Some(bad.clone()), "/a.db").len() == 1 }
+    assert data_contract(file, .Some(poll.clone()), "shop").len() == 1 && data_contract(file, .Some(Start { url: "mail:shop", ..poll.clone() }), "mail:shop").any({ w => w.contains("only be sent") })
+}
+
+test "only the layer that opens a database gets its address" {
+    provide { std.sys.Clock.Fixed } {
+        let e = End { app: "postgres:shop", type: "t" }
+        for x in [("postgres:shop/t", true), ("http://127.0.0.1/t", false), ("csv:/x.csv", false)] {
+            let r = match move e.with_more(http.ClientRequest.get(x.0), "", "postgres://me:pw@h/shop", "") { .Ok(r) => r, .Err(_) => http.ClientRequest.get("") }
+            assert (r.headers.get(DATA_SECRET) is .Some(_)) == x.1
+        }
+    }
+    assert data_wrong(data_wrong_body("a \"b\"")) is .Some(w) && w == "a \"b\"" && data_wrong("{\"a\":1}") is .None
+}
+
+test "what comes after a table, a file or a message can't read an answer of it, and nothing comes back from one" {
+    let c = Contract { name: "x", from: End { app: "shop", type: "Order" }, to: End { app: "postgres:shop", type: "orders", method: "PUT", url: "postgres:shop/orders?code={code}" }
+        fields: [Rule { to: "code", status: "ok", required: true, kind: "text", from: ["code"] }]
+        then: [Then { name: "desk", to: End { app: "desk", type: "In", method: "POST", url: "http://127.0.0.1/in" }, fields: [Rule { to: "number", status: "ok", required: true, kind: "text", from: ["@to.id"] }] }] }
+    let wrong = problems(c)
+    assert wrong.len() == 1 && wrong[0].contains("reads @to.id, but shop is a database, which only says that it has it")
+    c.then[0].fields[0].from = ["code"]
+    assert problems(c).is_empty()
+    c.back = .Some(Back { method: "PATCH", url: "http://127.0.0.1/orders/{@key}", fields: [] })
+    assert problems(c).any({ w => w.contains("postgres:shop is a database") })
+}

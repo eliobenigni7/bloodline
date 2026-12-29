@@ -1,0 +1,153 @@
+namespace bloodline
+
+const OAS_SHOP: str = """
+openapi: 3.0.1
+info: {title: Shop, version: "3"}
+servers:
+  - url: https://{region}.example.com/v1/
+    variables: {region: {default: eu}}
+security: [{key: []}, {}]
+paths:
+  /orders:
+    post:
+      operationId: orders/create
+      deprecated: true
+      requestBody: {content: {application/json: {schema: {$$ref: '#/components/schemas/Order'}}}}
+      responses: {'201': {$$ref: '#/components/responses/One'}}
+  /accounts/{account}/orders:
+    post:
+      operationId: orders.forAccount
+      parameters:
+        - {name: Idempotency-Key, in: header, schema: {type: string}}
+        - {name: api-version, in: query, required: true, schema: {type: string, enum: ['2026-01']}}
+        - {name: X-Trace, in: header, schema: {type: string}}
+      security: []
+      requestBody: {content: {application/json: {schema: {$$ref: '#/components/schemas/Order'}}}}
+      responses: {'201': {description: ok}}
+  /orders/{order_id}:
+    put:
+      requestBody: {content: {application/merge-patch+json: {schema: {$$ref: '#/components/schemas/Order'}}}}
+      responses: {}
+  /upload:
+    post:
+      requestBody: {content: {multipart/form-data: {schema: {type: object, properties: {f: {type: string, format: binary}}}}}}
+      responses: {}
+  /batch:
+    post:
+      requestBody: {content: {application/json: {schema: {type: array, items: {$$ref: '#/components/schemas/Order'}}}}}
+      responses: {}
+  /pay:
+    servers: [{url: https://pay.example.com}]
+    post:
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            encoding: {card: {style: deepObject}}
+            schema: {type: object, required: [amount], properties: {amount: {type: integer}, card: {type: object, properties: {number: {type: string}}}}}
+      responses: {}
+components:
+  responses:
+    One: {description: ok, content: {application/json: {schema: {type: object, properties: {order: {$$ref: '#/components/schemas/Order'}, took: {type: integer}}}}}}
+  securitySchemes: {key: {type: apiKey, in: header, name: X-Key}}
+  schemas:
+    Id: {type: string, format: uuid}
+    State: {type: string, enum: [open, 'closed', paid]}
+    Person: {type: object, required: [name], properties: {name: {type: string, description: 'Who: in full'}, boss: {$$ref: '#/components/schemas/Person'}}}
+    Order:
+      type: object
+      required: [id, total, due, state, buyer, way]
+      properties:
+        id: {allOf: [{$$ref: '#/components/schemas/Id'}], readOnly: true}
+        total: {type: number, format: double, example: 19.9}
+        due: {type: string, format: date}
+        made: {type: string, format: date-time}
+        state: {$$ref: '#/components/schemas/State'}
+        buyer: {$$ref: '#/components/schemas/Person'}
+        notes: {type: string, nullable: true}
+        tags: {type: array, items: {type: string}}
+        way: {oneOf: [{type: object, required: [street], properties: {street: {type: string}, city: {type: string}}}, {type: object, required: [street], properties: {street: {type: string}, box: {type: string}}}]}
+        free: {type: object, additionalProperties: {type: string}}
+        a.b: {type: string}
+"""
+
+fn oas_lines(app: App, spec: str) -> Vec<str> { ["${l.path}${if l.optional { "?" } else { "" }} ${l.sort.name()}${if l.choices.is_empty() { "" } else { " ${std.text.join(l.choices, "|")}" }}${if l.shown { " shown" } else { "" }}" for l in leaves(app, spec)] }
+
+test "types say what the description says: required, choices, moments, lists, what is nested and what is only shown" {
+    let app = oas_app(OAS_SHOP, "shop.yaml", "shop.yaml")?
+    assert oas_lines(app, "shop.yaml:Order") == ["id text shown", "total number", "due moment", "made? moment", "state choice open|closed|paid", "buyer.name text", "buyer.boss? unknown", "notes? text", "tags[]? text", "way.street text", "way.city? text", "way.box? text", "free? unknown"]
+    let all = leaves(app, "Order")
+    // A day is written as a day, and each value knows its line.
+    assert all[2].example == ISO_DAY && all[1].example == "19.9" && all[5].doc == "Who: in full" && all[1].line == 58
+    let s = app.service ?? Service { }
+    assert s.title == "Shop" && s.base == "https://eu.example.com/v1" && s.notes.len() == 1 && s.notes[0].starts_with("1 value has a name with a point")
+}
+
+test "what a request takes, and what else it wants" {
+    let s = oas_app(OAS_SHOP, "shop.yaml", "shop.yaml")?.service ?? Service { }
+    assert ["${c.verb} ${c.path} ${c.takes} ${c.body}" for c in s.calls] == ["post /orders Order ", "post /accounts/{account}/orders Order ", "put /orders/{order_id} Order application/merge-patch+json", "post /upload  ", "post /batch  ", "post /pay post_pay brackets"]
+    let two = s.calls[1]
+    assert two.repeats && !s.calls[0].repeats && two.keys.is_empty() && s.calls[0].keys == [[ServiceDoor { key: "key" }], []]
+    assert two.needs == [ServiceNeed { place: "query", name: "api-version", usual: "2026-01", like: "", doc: "" }]
+    assert s.calls[5].base == "https://pay.example.com" && s.calls[0].gives == "orders_createResponse"
+    // What isn't to go away comes first, though its path has something to fill in.
+    assert [w.path.clone() for w in s.ways("shop.yaml:Order")] == ["/accounts/{account}/orders", "/orders"]
+}
+
+test "a change goes to the request that names what was made, and its id is found" {
+    let app = oas_app(OAS_SHOP, "shop.yaml", "shop.yaml")?
+    let s = app.service ?? Service { }
+    let w = s.change_ways(app, "/v1/orders")
+    assert w.len() == 1 && w[0].method == "PUT" && w[0].hole == "order_id" && w[0].type == "shop.yaml:Order"
+    assert s.id_place(app, "POST", "/v1/orders", "order_id") == "order.id"
+    assert s.change_ways(app, "/pay").is_empty()
+    assert (s.call_at("POST", "https://x.example.com/v1/accounts/a7/orders") ?? s.calls[0].clone()).name == "orders.forAccount"
+    assert s.call_at("POST", "https://x.example.com/v1/nothing") is .None && s.call_at("GET", "/orders") is .None
+}
+
+test "OpenAPI 3.1 and Swagger 2 come down to the same" {
+    let new = oas_app(r##"{"openapi":"3.1.0","paths":{"/a":{"post":{"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/A"}}}}}}},"components":{"schemas":{"A":{"type":["object","null"],"required":["k","n"],"properties":{"k":{"const":"x"},"n":{"type":["string","null"],"examples":["one"]},"m":{"type":["integer","string"]},"c":{"enum":["a",null]}}}}}}"##, "a.json", "https://api.example.com/docs/a.json")?
+    assert oas_lines(new, "A") == ["k choice x", "n? text", "m? number", "c? choice a"] && (new.service ?? Service { }).base == "https://api.example.com"
+    let old = oas_app("swagger: '2.0'\nhost: h.example.com\nbasePath: /b/\nconsumes: [application/x-www-form-urlencoded]\npaths:\n  /a:\n    post:\n      operationId: putA\n      parameters:\n      - {in: formData, name: x, type: string, required: true}\n      - {in: formData, name: y, type: integer, x-nullable: true}\n  /b:\n    post:\n      consumes: [application/json]\n      parameters: [{in: body, name: b, schema: {$$ref: '#/definitions/B'}}]\ndefinitions:\n  B: {properties: {z: {type: boolean}}}\n", "o.yaml", "o.yaml")?
+    let s = old.service ?? Service { }
+    assert s.base == "https://h.example.com/b" && s.calls[0].body == "form" && s.calls[1].body == "" && s.calls[1].takes == "B"
+    assert oas_lines(old, "putA") == ["x text", "y? number"] && oas_lines(old, "B") == ["z? flag"]
+}
+
+test "what allOf requires counts wherever it's said" {
+    let app = oas_app("openapi: 3.0.0\npaths: {}\ncomponents:\n  schemas:\n    Base: {type: object, properties: {a: {type: string}, b: {type: string}, d: {type: string}}, required: [d]}\n    One: {allOf: [{$$ref: '#/components/schemas/Base'}, {required: [a]}, {properties: {d: {type: string, description: again}}}], properties: {c: {type: string}}, required: [b]}\n", "x.yaml", "")?
+    assert oas_lines(app, "One") == ["a text", "b text", "d text", "c? text"]
+}
+
+test "types that lead to themselves, to nothing or to another file end somewhere" {
+    let app = oas_app("openapi: 3.0.0\npaths: {}\ncomponents:\n  schemas:\n    A: {$$ref: '#/components/schemas/B'}\n    B: {$$ref: '#/components/schemas/A'}\n    C: {allOf: [{$$ref: '#/components/schemas/C'}], properties: {x: {$$ref: '#/components/schemas/Nope'}, y: {$$ref: 'more.yaml#/D'}, z: {type: array, items: {$$ref: '#/components/schemas/C'}}}}\n", "x.yaml", "")?
+    assert leaves(app, "A").is_empty() && oas_lines(app, "C") == ["x? unknown", "y? unknown", "z[]? unknown"]
+    assert (app.service ?? Service { }).notes[0].starts_with("Parts of it are in other files, such as more.yaml")
+}
+
+test "what isn't the description of a service says so" {
+    for x in [("a: 1", "neither openapi nor swagger"), ("openapi: 4.0.0", "OpenAPI 4.0.0"), ("swagger: '1.2'", "Swagger 1.2"), ("[1]", "neither"), ("just words", "neither")] {
+        let why = try oas_app(x.0, "x.yaml", "")
+        assert why is .Err(e) && e.why.contains(x.1)
+    }
+}
+
+test "names can stand in a contract, and are told apart" {
+    assert oas_name("Page«Order»") == "Page_Order" && oas_name("issues/create") == "issues_create" && oas_name("««") == "Unnamed" && oas_name(".a-") == "a-"
+    let app = oas_app("openapi: 3.0.0\npaths: {}\ncomponents: {schemas: {a b: {properties: {x: {type: string}}}, a/b: {properties: {y: {type: string}}}}}\n", "x.yaml", "")?
+    assert oas_lines(app, "a_b") == ["x? text"] && oas_lines(app, "a_b_2") == ["y? text"]
+}
+
+test "a description made to never end is read all the same" {
+    let bomb = "openapi: 3.0.0\npaths: {}\nx:\n  a0: &a0 {type: string}\n"
+    for i in 1..60 { bomb.push("  a$i: &a$i {oneOf: [*a${i - 1}, {type: array, items: *a${i - 1}}]}\n") }
+    bomb.push("components: {schemas: {A: {properties: {x: *a59}}}}\n")
+    let app = oas_app(bomb, "x.yaml", "")?
+    assert leaves(app, "A").len() == 1
+}
+
+test "a list of records is found, with where they are and how its pages are turned" {
+    let app = oas_app("openapi: 3.0.0\npaths:\n  /orgs/{org}/orders:\n    get: &list\n      parameters: [{in: query, name: page_token, schema: {type: string}}, {in: query, name: updated_since, schema: {type: string}}]\n      responses: {'200': {content: {application/json: {schema: {type: object, properties: {orders: {type: array, items: {$$ref: '#/components/schemas/Order'}}, more: {type: boolean}}}}}}}\n  /orders: {get: *list}\n  /orders/{id}: {get: {responses: {'200': {content: {application/json: {schema: {$$ref: '#/components/schemas/Order'}}}}}}}\n  /recent: {get: {parameters: [{in: query, name: page, schema: {type: integer}}], responses: {'200': {content: {application/json: {schema: {type: array, items: {$$ref: '#/components/schemas/Order'}}}}}}}}\ncomponents: {schemas: {Order: {type: object, properties: {id: {type: string}, updated_at: {type: string, format: date-time}}}}}\n", "a.yaml", "")?
+    let ways = (app.service ?? Service { }).start_ways(app, side_of(app, "a.yaml", "a.yaml:Order"))
+    assert ["${w.path} ${w.items} ${w.pages} ${w.since}" for w in ways] == ["/orders orders cursor page_token updated_since=updated_at", "/recent  page page ", "/orgs/{org}/orders orders cursor page_token updated_since=updated_at"]
+    assert [e.name.clone() for e in endpoint_types(app) if e.out] == ["Order"]
+}

@@ -11,18 +11,20 @@ const WRAPS: str = "data result item record payload response"
 /// The contract as it is for a change of a record that the destination calls `id`.
 fn Contract.for_change(c: Contract, id: str) -> Contract {
     let .Some(l) = c.to.change else { return c.clone() }
-    let to = End { method: l.method.clone(), url: l.url.replace(ITS_ID, escaped(id)), change: .None, ..c.to.clone() }
+    let to = End { method: l.method.clone(), url: l.url.replace(ITS_ID, escaped(id)), change: .None, batch: .None, ..c.to.clone() }
     if !l.type.is_empty() { to.type = l.type.clone() }
+    if !l.body.is_empty() { to.body = if l.body == "json" { "" } else { l.body.clone() } }
     Contract { to, fields: if l.fields.is_empty() { [r.clone() for r in c.fields] } else { [r.clone() for r in l.fields] }, ..c.clone() }
 }
 
 /// The contract as it is for a new record.
 fn Contract.for_new(c: Contract) -> Contract { Contract { to: End { change: .None, ..c.to.clone() }, ..c.clone() } }
 
-/// The rules for new records and for changes, each once.
+/// The rules for new records and for changes, each once, and those of the further destinations.
 fn Contract.every(c: Contract) -> Vec<Rule> {
     let out = [r.clone() for r in c.fields]
     if c.to.change is .Some(l) { for r in l.fields { if !out.contains(r) { out.push(r.clone()) } } }
+    out.append_move(c.chain_rules())
     out
 }
 
@@ -79,10 +81,12 @@ fn id_under(v: std.json.Value, deep: u64) -> str {
 // Finding where the destination takes a change in.
 
 /// An endpoint that changes a record. `path` is as the code has it, `hole` what it calls the record there, `type` what it takes in.
-struct ChangeWay { method: str, path: str, hole: str, type: str, id: str = "" }
+struct ChangeWay { method: str, path: str, hole: str, type: str, id: str = "", file: str = "" }
 
 /// The variable at the end of `path` when the rest of it is `base`, or the end of `base`: a prefix may have been put before it elsewhere.
+/// Where nobody knows the base, `*order` stands for any that ends in orders.
 fn below(path: str, base: str) -> str {
+    if base.starts_with("*") { return below_any(path, base[1..base.len()]) }
     let steps = path.split("/")
     let parts = [p.clone() for p in steps if !p.is_empty()]
     if parts.is_empty() { return "" }
@@ -102,6 +106,7 @@ fn makes_one(app: App, r: Route, name: str) -> bool {
 
 /// The endpoints that change what `POST path` with the type `spec` makes, the likeliest first.
 fn change_ways(app: App, root: str, spec: str, path: str) -> Vec<ChangeWay> needs { std.sys.Fs } {
+    if app.service is .Some(s) { return s.change_ways(app, path) }
     let out: Vec<ChangeWay> = []
     let name = type_name(spec)
     // FastAPI, Express and the like: whole routes, with the type in the function under them.
@@ -115,7 +120,7 @@ fn change_ways(app: App, root: str, spec: str, path: str) -> Vec<ChangeWay> need
         for o in app.routes { if o.file == r.file && o.line > r.line && o.line < end { end = o.line } }
         let ty = ""
         for u in app.uses { if ty.is_empty() && !u.out && u.file == r.file && u.line >= r.line && u.line < end { ty = named_in(app, u.ty, r.file) } }
-        out.push(ChangeWay { method: std.text.upper(r.verb), path: r.path.clone(), hole, type: ty })
+        out.push(ChangeWay { method: std.text.upper(r.verb), path: r.path.clone(), hole, type: ty, file: r.file.clone() })
     }
     let s = Shelf { root: root.clone(), files: [f.clone() for f in app.files if !"/$f".contains("/test") && !f.contains("e2e")], read: Map.new() }
     let files = s.files.clone()
@@ -190,7 +195,7 @@ fn django_changes(mut s: Shelf, app: App, file: str, name: str, path: str) -> Ve
         } else if !all.contains(name) { continue }
         let paths = django_ways(mut s, word_from(own, 6))
         for p in paths {
-            let hole = if set && !p.ends_with("}/") && !p.ends_with("}") { if p == path || p.len() > 1 && path.ends_with(p) { "pk" } else { "" } } else { below(p, path) }
+            let hole = if set && !p.ends_with("}/") && !p.ends_with("}") { if p == path || p.len() > 1 && path.ends_with(p) || !below("$p{pk}", path).is_empty() { "pk" } else { "" } } else { below(p, path) }
             if hole.is_empty() { continue }
             out.push(ChangeWay { method: method.clone(), path: if set && !p.ends_with("}/") { "$p{pk}/" } else { p.clone() }, hole, type: named_in(app, if ty.is_empty() { name } else { ty }, file), id: literal_after(own, 0, "lookup_field =", own.len()) ?? "" })
             break
@@ -201,6 +206,7 @@ fn django_changes(mut s: Shelf, app: App, file: str, name: str, path: str) -> Ve
 
 /// Where the answer to a new record has what the path calls `hole`, when that isn't one of the usual names for an id.
 fn id_place(app: App, path: str, hole: str) -> str {
+    if app.service is .Some(s) { return s.id_place(app, "POST", path, hole) }
     for r in app.routes {
         if r.verb != "post" || !(path == r.path || path.ends_with(r.path) && r.path.len() > 1) { continue }
         let end = u64.MAX

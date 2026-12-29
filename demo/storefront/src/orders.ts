@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { deliveryFee, findDiscount, findProduct } from './catalog.ts';
-import type { CheckoutRequest, Order, OrderLine } from './types.ts';
+import type { CheckoutRequest, Order, OrderChange, OrderLine } from './types.ts';
 
 const db = new DatabaseSync(process.env.DATABASE_PATH ?? 'orders.db');
 db.exec(`CREATE TABLE IF NOT EXISTS orders (
@@ -71,4 +71,14 @@ export async function onOrderPaid(order: Order): Promise<void> {
 export function getOrder(id: string): Order | undefined {
   const row = select.get(id);
   return row && (JSON.parse(row.data as string) as Order);
+}
+
+const update = db.prepare('UPDATE orders SET data = ? WHERE id = ?');
+
+export async function changeOrder(id: string, change: OrderChange): Promise<Order | undefined> {
+  const order = getOrder(id);
+  if (!order) return undefined;
+  order.status = change.status;
+  update.run(JSON.stringify(order), id);
+  return order;
 }

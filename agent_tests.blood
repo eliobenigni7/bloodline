@@ -30,7 +30,7 @@ bundle Rig = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test }
 
 /// `connect` with this reply: each link as `to=verdict by from@file:line`, then the reasons and what went to stderr.
 priv fn connected(reply: str, code: u8, kind: Option<std.sys.IoKind>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    provide { std.sys.Process.Fake(reply.clone(), code, kind), std.sys.Stdio.Capture } {
+    provide { std.sys.Process.Fake(reply.clone(), code, kind), std.sys.Stdio.Capture, Abroad.Nowhere } {
         let out = ""
         std.r#test.with_temp_dir("bloodline-test") { root =>
             apps(root)?
@@ -223,7 +223,7 @@ test "neither a huge file nor a flood of quotes is read" {
 }
 
 test "names from the apps can't steer the terminal" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, Abroad.Nowhere } {
         apps("")?
         std.sys.write_text("/ship/bad.ts", "interface Bad {\n  \"x\u{1b}[2Jy\": string\n  a\u{202e}b\u{e0041}: string\n}\n")?
         assert connect(["connect", "/shop", "Part", "/ship", "Bad"])? == 0

@@ -1,0 +1,163 @@
+/// The further destinations of a chain in the commands: what `try` shows of them, whether they still fit the code, a yes to their rules, and what changed
+/// between two versions.
+namespace bloodline
+
+/// Marks what only a real delivery could tell.
+fn chain_unknown(r: Rule) -> Rule { Rule { from: [], steps: [Step { op: "const", arg: std.json.encode("(${r.plainly()})") }], kind: "unknown", ..r.clone() } }
+
+/// Whether the path reads what one of `names` answered.
+fn is_said(path: str, names: Vec<str>) -> bool { if looked_up(path) is .Some(n) { names.contains(n) } else { false } }
+
+/// What a record would become in each destination of the chain, given what it becomes in the first. Nothing was sent, so there are no answers: what is made from one
+/// is shown as where it comes from.
+fn chain_try(dir: str, c: Contract, event: std.json.Value, first: std.json.Value, mut looks: Looks) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let names: Vec<str> = [CHAIN_FIRST.clone()]
+    let made: Vec<std.json.Value> = [first.clone()]
+    let left: Vec<str> = []
+    let failed = false
+    for i in 1..=c.then.len() {
+        let who = c.link_said(i)
+        let own = c.link(i)
+        for r in mut own.fields { if r.status == "confirm" { r.status = "ok" } }
+        for t in mut own.only { t.status = "ok" }
+        if chain_without(own, left) is .Some(n) {
+            note("$who: left out, since it needs what $n answers")
+            left.push(c.link_name(i))
+            continue
+        }
+        let answers: Vec<str> = [c.link_name(k) for k in 0..i]
+        for t in own.only { if is_said(t.value, answers) { note("$who: only the answer of ${looked_up(t.value) ?? ""} can tell whether ${t.plainly()}") } }
+        own.only.retain { t => !is_said(t.value, answers) }
+        own.fields = [if r.from.any({ p => is_said(p, answers) }) || r.also().any({ p => is_said(p, answers) }) { chain_unknown(r) } else { r.clone() } for r in own.fields]
+        let door = std.sync.Mutex.new(Pass { })
+        try {
+            let g = gathered(own, event, [], 1, mut looks, door, chain_dir(dir, c.link_name(i)))?
+            match g.next {
+                .None => {
+                    for t in own.only { note("$who: ${t.plainly()}: yes") }
+                    names.push(c.link_name(i))
+                    made.push(transform(own, g.event)?)
+                }
+                .Some(.Left) => {
+                    note("$who: left out, since this doesn't hold: ${g.why}")
+                    left.push(c.link_name(i))
+                }
+                .Some(_) => {
+                    note("$who: ${g.got.why.split("\n")[0]}")
+                    failed = true
+                }
+            }
+        } catch {
+            Unfit { to, why } => {
+                note("$who: $to: $why")
+                failed = true
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move door)
+    }
+    std.sys.Stdio.write_out("${pretty(.Object { keys: move names.items, values: move made.items }, "")}\n")?
+    if failed { 1 } else { 0 }
+}
+
+// Whether it still fits the code.
+
+/// The type of what the endpoint answers that takes in what the contract sends, or nothing when the code doesn't say.
+fn answer_type(app: App, c: Contract) -> str { if c.to.mutation.is_empty() { given_back(app, c, false) } else { "" } }
+
+/// The values that link `i` may read of what the destinations before it answer, by the names that its rules have for them.
+fn chain_answers(dir: str, c: Contract, i: u64) -> Vec<Leaf> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Leaf> = []
+    for k in 0..i { for l in link_answers(c, k, read_end(chain_dir(dir, c.link_name(k)), c.link(k).to.app, true)?) { out.push(l.clone()) } }
+    out
+}
+
+fn link_answers(c: Contract, k: u64, app: App) -> Vec<Leaf> {
+    let ty = answer_type(app, c.link(k))
+    if ty.is_empty() { return [] }
+    [Leaf { path: "@${c.link_name(k)}.${l.path}", ..l.clone() } for l in leaves(app, ty)]
+}
+
+/// The link that `--to APP` means: the first destination, unless only a later one has that name.
+fn Contract.link_at(c: Contract, app: str) -> u64 {
+    let name = short_name(app)
+    if app.is_empty() || same_app(app, c.to.app) || short_name(c.to.app) == name { return 0 }
+    for i in 1..=c.then.len() { if short_name(c.then[i - 1].to.app) == name { return i } }
+    0
+}
+
+/// What an app that takes records in looks like now, and what that breaks.
+struct EndLook { found: Finding, app: App, to: Vec<Leaf>, change: Vec<Leaf> }
+
+/// Looks at link `i`, as `check_apps` does at the first. `None` when its types aren't in the code any more, which is said.
+fn chain_look(dir: str, c: Contract, i: u64, root: str, accept: bool) -> Option<Finding> needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let own = c.link(i)
+    let place = chain_dir(dir, c.link_name(i))
+    let noted = std.sys.Fs.exists("$place/$SHAPES")?
+    let text = if noted { std.sys.Fs.read_regular_bounded("$place/$SHAPES", MAX_CONTRACT)?.to_str()? } else { "" }
+    let e = end_look(place, own, root, text)? ?? return .None
+    let was = read_shapes(text, "from")
+    let now = chain_answers(dir, c, i)?
+    for r in c.link_reads(i) {
+        let n = looked_up(r.1) ?? ""
+        // Of an answer that the code doesn't describe nothing can be said.
+        if !now.any({ l => looked_up(l.path) == .Some(n.clone()) }) { continue }
+        match standing(now, r.1) {
+            .Here(l) => if standing(was, r.1) is .Here(old) && changed(written(old.sort), written(l.sort)) { e.found.breaks.push("${r.0} is made from ${r.1}, which was a ${written(old.sort)} and is a ${written(l.sort)}${l.at()}") }
+            .Gone => if standing(was, r.1) is .Gone { e.found.unsure.push("${r.0} is made from ${r.1}, which isn't in the code of the app that answers it") } else {
+                e.found.breaks.push("${r.0} is made from ${r.1}, which the app doesn't answer any more")
+                e.found.fixable += 1
+            }
+            _ => ()
+        }
+    }
+    if accept && e.found.fixable == 0 {
+        std.sys.Fs.make_dir_all(place)?
+        if is_service(own.to.app) { keep_copy(copy_folder(place, true), own.to.app, end_now(place, root, true)?)? }
+        write_shapes(place, now, e.to, e.change)?
+    }
+    .Some(e.found.about("${c.link_said(i)}:"))
+}
+
+// A yes, and two versions side by side.
+
+/// Says yes to what waits in the further destinations: all of it, or the values in `names`, written as `accounts.amount`. Gives back those it knew. With
+/// `rules_only` the conditions still wait.
+fn chain_confirm(mut c: Contract, names: Vec<str>, rules_only: bool = false) -> Vec<str> {
+    let known: Vec<str> = []
+    for t in mut c.then {
+        for r in mut t.fields {
+            let name = "${t.name}.${r.to}"
+            if r.status != "confirm" || !names.is_empty() && !names.contains(name) { continue }
+            r.status = "ok"
+            known.push(name)
+        }
+        if rules_only { continue }
+        for o in mut t.only {
+            let name = "${t.name}.only"
+            if o.status == "ok" || !names.is_empty() && !names.contains(name) { continue }
+            o.status = "ok"
+            known.push(name)
+        }
+    }
+    known
+}
+
+fn chain_changes(a: Contract, b: Contract, mut out: Vec<str>) {
+    for i in 1..=b.then.len() {
+        let t = b.then[i - 1]
+        let k = a.then.find_index({ x => x.name == t.name }) ?? a.then.len()
+        if k == a.then.len() {
+            out.push("${t.name}: added after ${b.link_said(i - 1)}, ${t.to.type} of ${t.to.app} at ${t.to.method} ${t.to.url}")
+            continue
+        }
+        let was = a.then[k]
+        let x: std.json.Value = std.json.Value.parse(std.json.encode(Then { fields: [], ..was.clone() })) ?? .Null
+        let y: std.json.Value = std.json.Value.parse(std.json.encode(Then { fields: [], ..t.clone() })) ?? .Null
+        version_values(x, y, t.name, mut out)
+        version_rules(was.fields, t.fields, " in ${t.name}", mut out)
+        version_rules(if was.to.change is .Some(l) { l.fields.clone() } else { [] }, if t.to.change is .Some(l) { l.fields.clone() } else { [] }, " in ${t.name} when a record changes", mut out)
+    }
+    for t in a.then { if !b.then.any({ x => x.name == t.name }) { out.push("${t.name}: gone, nothing goes there any more") } }
+    let (was, now) = ([t.name.clone() for t in a.then if b.then.any({ x => x.name == t.name })], [t.name.clone() for t in b.then if a.then.any({ x => x.name == t.name })])
+    if was != now { out.push("the destinations come in another order: ${std.text.join(now, ", ")}") }
+}

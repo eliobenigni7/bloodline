@@ -1,0 +1,66 @@
+/// `bloodline try`: what a record would become, one way through all that a delivery does but the sending.
+namespace bloodline
+
+/// What a record would become if every rule and condition that waits were approved. Nothing is sent; lookups are really asked, since the
+/// rules read what they give, and they only read. With `back` it's what one of the destination brings back. The records go to the output, and what led to them is told beside it.
+fn try_out(dir: str, file: str, back: bool = false) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let c = load(dir)?
+    let event = std.json.Value.parse(std.sys.Fs.read_regular_bounded(file, MAX_FILE)?.to_str()?)?
+    if back {
+        return try_event(back_dir(dir), c.returning() ?? {
+            note("$dir/contract.json has no way back")
+            return 1
+        }, event)?
+    }
+    try_event(dir, c, start_record(c, event))?
+}
+
+/// The same for a record that is at hand, wherever it came from.
+fn try_event(dir: str, whole: Contract, event: std.json.Value) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let c = whole.clone()
+    for r in mut c.fields { if r.status == "confirm" { r.status = "ok" } }
+    for t in mut c.only { t.status = "ok" }
+    let wrong = logic_problems(c)
+    if !wrong.is_empty() {
+        for w in wrong { note(w) }
+        return 1
+    }
+    let looks = Looks { }
+    let made: Vec<std.json.Value> = []
+    let failed = false
+    let all: Vec<Piecemeal> = if c.each.is_empty() { [Piecemeal { spots: [], key: "" }] } else { items_of(c, event) catch {
+        Unfit { to, why } => {
+            note("$to: $why")
+            return 1
+        }
+    } }
+    let door = std.sync.Mutex.new(Pass { })
+    // One that can't be made doesn't hide the others.
+    for p in all {
+        let which = if p.key.is_empty() { "" } else { "${c.each} ${p.key}: " }
+        try {
+            let g = gathered(c, event, p.spots, 1, mut looks, door, dir)?
+            for l in c.lookup { if g.event.get_view("@${l.name}") is .Some(v) { note("$which@${l.name} is ${clean(v.encode(), 300)}") } }
+            match g.next {
+                .None => {
+                    for t in c.only { note("$which${t.plainly()}: yes") }
+                    made.push(transform(c, g.event, p.spots)?)
+                }
+                .Some(.Left) => note("${which}left out, since this doesn't hold: ${g.why}")
+                .Some(_) => {
+                    note("$which${g.got.why.split("\n")[0]}")
+                    failed = true
+                }
+            }
+        } catch {
+            Unfit { to, why } => {
+                note("$which$to: $why")
+                failed = true
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move door)
+    if !c.then.is_empty() && !failed && made.len() == 1 { return chain_try(dir, c, event, made[0], mut looks)? }
+    if !c.each.is_empty() { std.sys.Stdio.write_out("${pretty(list_of(move made), "")}\n")? } else if !made.is_empty() { std.sys.Stdio.write_out("${pretty(made[0], "")}\n")? }
+    if failed { 1 } else { 0 }
+}

@@ -43,6 +43,7 @@ pub struct Use { out: bool, ty: str, file: str, line: u64 }
 /// `imports` says where a file gets a name from: `file name` to a path, without extension.
 /// `calls` are constants made by calling something that may or may not return a schema.
 /// `roots` are the folders where the names of Python modules start, and how many imports say so.
+/// `service` holds what a description says beside its types, when there's no code but only that: see `openapi.blood`.
 pub struct App {
     decls: Vec<Decl>
     routes: Vec<Route>
@@ -54,6 +55,7 @@ pub struct App {
     roots: Map<str, u64>
     graph: Vec<GraphType> = []
     graph_roots: Vec<str> = []
+    service: Option<Service> = .None
 }
 
 pub fn App.new() -> App { App { decls: [], routes: [], by_name: Map.new(), imports: Map.new(), roots: Map.new() } }
@@ -1654,7 +1656,8 @@ fn is_skipped(name: str) -> bool {
 const MAX_SOURCE: u64 = 8000000
 
 /// Reads every source file under `root`; file names in the result are relative to it.
-pub fn read_app(root: str) -> App needs { std.sys.Fs } fails { std.sys.IoError } { read_part(root, std.u64.MAX)?.0 }
+/// A service has no source, only its description: see `openapi.blood`.
+pub fn read_app(root: str) -> App needs { std.sys.Fs } fails { std.sys.IoError } { if is_service(root) { described(root, description_in(root)?)? } else { read_part(root, std.u64.MAX)?.0 } }
 
 /// The same, looking at `most` files and folders; also says whether that was not all.
 fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -1662,6 +1665,7 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
     let todo: Vec<str> = [""]
     let left = most
     let modules: Vec<(str, str)> = []
+    let by_hand: Vec<str> = []
     while !todo.is_empty() && left > 0 {
         let dir = todo.pop() ?? ""
         // A folder or file below the root that can't be read says nothing. Links are neither `.Dir` nor `.File`.
@@ -1684,7 +1688,10 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
                     let size = if (try std.sys.Fs.stat("$root/$rel")) is .Ok(x) { x.len } else { 0 }
                     let src = if size > MAX_SOURCE { "" } else { std.bytes.to_str(std.sys.Fs.read("$root/$rel") ?? []) ?? "" }
                     app.files.push(rel.clone())
-                    if ts { read_ts(mut app, src, rel) } else if py {
+                    if ts {
+                        read_ts(mut app, src, rel)
+                        if is_hand(src) { by_hand.push(rel.clone()) }
+                    } else if py {
                         read_py(mut app, src, rel)
                         for m in modules_in(src) { modules.push((rel.clone(), m.clone())) }
                     } else if graph { read_graph(mut app, src, rel, 1) } else { read_prisma(mut app, src, rel) }
@@ -1695,6 +1702,7 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
     app.settle()
     app.settle_graph()
     app.find_roots(modules)
+    hand_routes(mut app, root, by_hand)
     (move app, left == 0)
 }
 

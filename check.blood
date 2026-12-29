@@ -103,7 +103,7 @@ fn check_from(c: Contract, was: Vec<Leaf>, now: Vec<Leaf>) -> Finding {
     let used: Vec<str> = []
     let lost: Vec<Loss> = []
     let dim: Vec<Loss> = []
-    for r in c.every() {
+    for r in c.readers() {
         if r.status == "empty" { continue }
         for p in r.sources() {
             used.push(p.clone())
@@ -187,8 +187,8 @@ fn check_to(c: Contract, was: Vec<Leaf>, now: Vec<Leaf>) -> Finding {
     out
 }
 
-/// The same, told of what a change sends.
-fn Finding.about_changes(f: Finding) -> Finding { Finding { breaks: ["change $b" for b in f.breaks], unsure: ["change $u" for u in f.unsure], news: ["change $n" for n in f.news], ..f.clone() } }
+/// The same, told of what a `change` sends or of what comes `back`.
+fn Finding.about(f: Finding, what: str) -> Finding { Finding { breaks: ["$what $b" for b in f.breaks], unsure: ["$what $u" for u in f.unsure], news: ["$what $n" for n in f.news], ..f.clone() } }
 
 fn Finding.add(mut f: Finding, move more: Finding) {
     let Finding { breaks, fixable, unsure, news } = move more
@@ -221,16 +221,46 @@ fn read_shapes(text: str, end: str) -> Vec<Leaf> {
     out
 }
 
-fn write_shapes(dir: str, from: Vec<Leaf>, to: Vec<Leaf>, change: Vec<Leaf> = []) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_shapes(dir: str, from: Vec<Leaf>, to: Vec<Leaf>, change: Vec<Leaf> = [], news: Vec<Leaf> = [], back: Vec<Leaf> = []) needs { std.sys.Fs } fails { std.sys.IoError } {
     let lines: Vec<str> = ["# What the two apps looked like when this contract was agreed. `bloodline check` compares with it; `--accept` writes it again."]
     lines.append_move(shape_lines("from", from))
     lines.append_move(shape_lines("to", to))
     lines.append_move(shape_lines("change", change))
+    // What the destination hands over when it changes, and what the source takes in for it.
+    lines.append_move(shape_lines("news", news))
+    lines.append_move(shape_lines("back", back))
     std.sys.write_text("$dir/$SHAPES", "${std.text.join(lines, "\n")}\n")?
 }
 
+/// What the app at `root` takes in now, against the contract. `text` has the shapes of last time. `None` when a type is gone, which is said.
+fn end_look(dir: str, c: Contract, root: str, text: str) -> Option<EndLook> needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let app = if is_service(root) { described(root, end_now(dir, root, true)?)? } else { read_end(dir, root, true)? }
+    let s = goal_of(app, root, c.to.type)
+    if s.leaves.is_empty() {
+        let _ = not_found(s)
+        return .None
+    }
+    let f = check_to(c, read_shapes(text, "to"), s.leaves)
+    if is_service(root) { f.add(check_service(c, read_copy(dir, root, true) ?? App.new(), app)) }
+    if !c.to.mutation.is_empty() {
+        let now = mutation_text(app, c.to.type, outcomes(c.to.mutation).0)
+        if !now.is_empty() && now != c.to.mutation { f.unsure.push("to.mutation isn't what the schema asks for any more, which would be: $now") }
+    }
+    let change: Vec<Leaf> = []
+    if c.to.change is .Some(l) && !l.type.is_empty() {
+        let its = goal_of(app, root, l.type)
+        if its.leaves.is_empty() {
+            let _ = not_found(its)
+            return .None
+        }
+        f.add(check_to(c.for_change(""), read_shapes(text, "change"), its.leaves).about("change"))
+        change = its.leaves.clone()
+    }
+    .Some(EndLook { found: move f, app: move app, to: s.leaves.clone(), change })
+}
+
 /// Naming one app checks that end only: whoever changes one app rarely has the other at hand.
-fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let c = load(dir)?
     let noted = std.sys.Fs.exists("$dir/$SHAPES")?
     let text = if noted { std.sys.Fs.read_regular_bounded("$dir/$SHAPES", MAX_CONTRACT)?.to_str()? } else { "" }
@@ -240,37 +270,52 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.
     let now_to = was_to.clone()
     let was_change = read_shapes(text, "change")
     let now_change = was_change.clone()
+    let now_news = read_shapes(text, "news")
+    let now_back = read_shapes(text, "back")
+    let way_back = c.returning()
     let f = Finding {}
     let both = from.is_empty() && to.is_empty()
+    let link = c.link_at(to)
     if both || !from.is_empty() {
         let root = if from.is_empty() { c.from.app } else { from }
-        let app = read_end(dir, root, false)?
+        let app = if is_service(root) { described(root, end_now(dir, root, false)?)? } else { read_end(dir, root, false)? }
         let s = side_of(app, root, c.from.type)
         if s.leaves.is_empty() { return not_found(s) }
         f.add(check_from(c, was_from, s.leaves))
-        f.add(check_senders(dir, SENDERS, c, dir))
-        f.add(check_senders(root, app.files, c, dir))
+        f.add(check_only(c, s.leaves))
+        for i in 1..=c.then.len() { f.add(check_only(c.link(i), s.leaves).about("${c.link_said(i)}:")) }
+        if c.start_by() == "app" {
+            f.add(check_senders(dir, SENDERS, c, dir))
+            f.add(check_senders(root, app.files, c, dir))
+        } else { f.add(start_check(c, was_from, s.leaves, app, root)) }
         now_from = s.leaves.clone()
-    }
-    if both || !to.is_empty() {
-        let root = if to.is_empty() { c.to.app } else { to }
-        let app = read_end(dir, root, true)?
-        let s = goal_of(app, root, c.to.type)
-        if s.leaves.is_empty() { return not_found(s) }
-        f.add(check_to(c, was_to, s.leaves))
-        if !c.to.mutation.is_empty() {
-            let now = mutation_text(app, c.to.type, outcomes(c.to.mutation).0)
-            if !now.is_empty() && now != c.to.mutation { f.unsure.push("to.mutation isn't what the schema asks for any more, which would be: $now") }
-        }
-        now_to = s.leaves.clone()
-        now_change = []
-        if c.to.change is .Some(l) && !l.type.is_empty() {
-            let its = goal_of(app, root, l.type)
+        if way_back is .Some(r) {
+            let its = goal_of(app, root, r.to.type)
             if its.leaves.is_empty() { return not_found(its) }
-            f.add(check_to(c.for_change(""), was_change, its.leaves).about_changes())
-            now_change = its.leaves.clone()
+            f.add(check_to(r, now_back, its.leaves).about("back"))
+            if is_service(root) { f.add(check_service(r, read_copy(dir, root, false) ?? App.new(), app).about("back")) }
+            now_back = its.leaves.clone()
         }
     }
+    if both || !to.is_empty() && link == 0 {
+        let root = if to.is_empty() { c.to.app } else { to }
+        let e = end_look(dir, c, root, text)? ?? return 1
+        let EndLook { found, app, to: takes_now, change } = move e
+        now_to = takes_now
+        now_change = change
+        f.add(move found)
+        if way_back is .Some(r) {
+            let its = side_of(app, root, r.from.type)
+            if its.leaves.is_empty() { return not_found(its) }
+            f.add(check_from(r, now_news, its.leaves).about("back"))
+            f.add(check_senders(back_dir(dir), SENDERS, r, dir))
+            f.add(check_senders(root, app.files, r, dir))
+            let missing = back_missing(dir, c, root) catch { e => "whether anything came back can't be told: ${bsqlite.error_text(e)}" }
+            if !missing.is_empty() { f.unsure.push(missing) }
+            now_news = its.leaves.clone()
+        }
+    }
+    for i in 1..=c.then.len() { if both || link == i { f.add(chain_look(dir, c, i, if link == i { to } else { c.then[i - 1].to.app }, false)? ?? return 1) } }
     for b in f.breaks { say("! $b")? }
     for u in f.unsure { say("? $u")? }
     for n in f.news { say("+ $n")? }
@@ -283,7 +328,10 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.
         std.sys.Stdio.eprintln("not accepted: ${f.fixable} of these need another rule in contract.json first")
         return 1
     }
-    write_shapes(dir, now_from, now_to, now_change)?
+    if is_service(c.from.app) && (both || !from.is_empty()) { keep_copy(copy_folder(dir, false), c.from.app, end_now(dir, if from.is_empty() { c.from.app } else { from }, false)?)? }
+    if is_service(c.to.app) && (both || !to.is_empty() && link == 0) { keep_copy(copy_folder(dir, true), c.to.app, end_now(dir, if to.is_empty() { c.to.app } else { to }, true)?)? }
+    write_shapes(dir, now_from, now_to, now_change, now_news, now_back)?
+    for i in 1..=c.then.len() { if both || link == i { let _ = chain_look(dir, c, i, if link == i { to } else { c.then[i - 1].to.app }, true)? } }
     say("accepted: wrote $dir/$SHAPES")?
     0
 }
@@ -293,7 +341,7 @@ fn not_found(s: Side) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-fn check_command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn check_command(a: Vec<str>) -> u8 needs { Abroad, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let from = ""
     let to = ""
     let accept = false

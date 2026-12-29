@@ -1,0 +1,315 @@
+/// Ends that are no app with an API: files, tables of a database, and mail. Each is described like a service, so that matching, the wizard
+/// and `check` need nothing new, and each has an address of its own, such as `postgres:shop/orders`, which `data_door.blood` answers. So
+/// whatever sends a request or reads a list works on them as it is.
+namespace bloodline
+
+/// What an address begins with, for each kind of end. `lines` is a file with a JSON object on every line.
+const DATA_KINDS: Vec<str> = ["postgres", "sqlite", "csv", "lines", "mail"]
+
+/// The header in which a database or a mail server's own address, with its password, goes from the file `key` to the one who opens it. It
+/// never leaves this process: only `data_door.blood` gets it, and only for an address of these kinds.
+const DATA_SECRET: str = "Bloodline-Address"
+
+/// The kind of end that `root` stands for, as a person types it or as the contract has it, or nothing for an app or a service.
+pub fn data_kind(root: str) -> str {
+    let low = root.lower()
+    for k in DATA_KINDS { if low.starts_with("$k:") && !low.starts_with("$k://") { return k.clone() } }
+    if low.starts_with("postgres://") || low.starts_with("postgresql://") { return "postgres" }
+    if low.starts_with("smtp://") || low.starts_with("smtps://") { return "mail" }
+    if low.contains("://") { return "" }
+    if low.ends_with(".csv") || low.ends_with(".tsv") { return "csv" }
+    if low.ends_with(".jsonl") || low.ends_with(".ndjson") { return "lines" }
+    if low.ends_with(".db") || low.ends_with(".sqlite") || low.ends_with(".sqlite3") { return "sqlite" }
+    ""
+}
+
+pub fn is_data(root: str) -> bool { !data_kind(root).is_empty() }
+
+/// Whether the end is reached with a secret address, and not by a path on this computer.
+pub fn data_is_far(root: str) -> bool { data_kind(root) is "postgres" | "mail" }
+
+fn data_is_file(url: str) -> bool { data_kind(url) is "csv" | "lines" }
+
+/// An address of such an end, taken apart: `postgres:shop/sales/orders?by=id` has the place `shop`, the names `sales` and `orders`, and one more thing to say.
+struct DataUrl { kind: str, place: str, names: Vec<str> = [], more: Vec<(str, str)> = [] }
+
+fn DataUrl.of(url: str) -> Option<DataUrl> {
+    let kind = data_kind(url)
+    if kind.is_empty() || !url.starts_with("$kind:") { return .None }
+    let cut = url.find("?") ?? url.len()
+    let body = url[kind.len() + 1..cut].clone()
+    let u = DataUrl { kind: kind.clone(), place: "" }
+    if cut < url.len() {
+        for p in url[cut + 1..url.len()].clone().split("&") {
+            if p.is_empty() { continue }
+            let at = p.find("=") ?? return .None
+            u.more.push((oas_percent(p[0..at].clone()), oas_percent(p[at + 1..p.len()].clone())))
+        }
+    }
+    if kind is "csv" | "lines" { u.place = oas_percent(body) } else if kind == "sqlite" {
+        let at = std.text.rfind(body, "/") ?? return .None
+        u.place = oas_percent(body[0..at].clone())
+        u.names = [oas_percent(body[at + 1..body.len()].clone())]
+    } else {
+        let steps = body.split("/")
+        u.place = steps[0].clone()
+        for s in steps.slice(1, steps.len()) { u.names.push(oas_percent(s)) }
+    }
+    if u.place.is_empty() || u.names.any({ n => n.is_empty() }) { .None } else { .Some(u) }
+}
+
+/// What the address says of `name`, or nothing.
+fn DataUrl.said(u: DataUrl, name: str) -> str {
+    for m in u.more { if m.0 == name { return m.1.clone() } }
+    ""
+}
+
+/// A path as it stands in an address: only what would end it or mean something else is written another way.
+fn data_path_text(path: str) -> str { path.replace("%", "%25").replace("?", "%3F").replace("{", "%7B").replace("}", "%7D").replace("#", "%23") }
+
+/// Whether `url` can be the address of such an end. Its `{..}` stand for values of the record, and only after the `?`.
+fn is_data_url(url: str) -> bool {
+    if !(DataUrl.of(url) is .Some(_)) { return false }
+    let front = url.split("?")[0].clone()
+    if front.contains("{") || front.contains("}") { return false }
+    let whole = url.clone()
+    for h in holes(url) {
+        if !is_sound(h) { return false }
+        whole = whole.replace("{$h}", "x")
+    }
+    !whole.contains("{") && !whole.contains("}")
+}
+
+/// Whether requests can go to `url`, wherever it leads.
+fn is_address(url: str) -> bool { is_data_url(url) || is_url(url) }
+
+/// The path of a file, or of the files of a folder, `*.csv` at its end.
+fn data_file(root: str) -> str {
+    for k in DATA_KINDS { if root.starts_with("$k:") && !root.starts_with("$k://") { return root[k.len() + 1..root.len()].clone() } }
+    root.clone()
+}
+
+/// What an end is called, as a folder is by its name.
+fn data_called(root: str) -> str {
+    let kind = data_kind(root)
+    let steps = [s.clone() for s in data_file(root).replace("\\", "/").split("/") if !s.is_empty()]
+    if steps.is_empty() { return kind }
+    let last = steps[steps.len() - 1].clone()
+    if kind == "mail" { return "$last-mail" }
+    if kind == "postgres" { return last }
+    if last.starts_with("*") { return if steps.len() > 1 { steps[steps.len() - 2].clone() } else { "files" } }
+    if (try std.text.rfind(last, ".")) is .Ok(i) && i > 0 { last[0..i].clone() } else { last }
+}
+
+/// What the contract calls the end that a person typed: never with who signs in, a password or a server in it. A folder of files becomes
+/// `csv:/there/*.csv`, and a path one that holds wherever Bloodline is started.
+pub fn data_root(typed: str) -> str needs { std.sys.Fs } {
+    let kind = data_kind(typed)
+    if typed.contains("://") {
+        if kind.is_empty() { return typed.clone() }
+        let v = std.url.parse_view(typed) ?? return "$kind:$kind"
+        if kind == "postgres" {
+            let base = oas_name(oas_percent(v.path.to_owned()).replace("/", ""))
+            return "postgres:${if base == "Unnamed" { "database" } else { base }}"
+        }
+        // `example` for smtp.example.com
+        let labels = v.host.to_owned().split(".")
+        return "mail:${oas_name(if labels.len() > 1 && !all_digits(labels[labels.len() - 1]) { labels[labels.len() - 2] } else { "server" })}"
+    }
+    if data_is_far(typed) { return typed.clone() }
+    if !kind.is_empty() {
+        let path = data_file(typed)
+        let name = std.path.file_name(path) ?? ""
+        let above = std.path.parent(path) ?? ""
+        let full = std.sys.Fs.resolve(if above.is_empty() { "." } else { above }) ?? return typed.clone()
+        return "${if name.starts_with("*") { "$kind:" } else { "" }}${std.path.join(full, name)}"
+    }
+    let ending = data_files_in(typed)
+    if ending.is_empty() { return typed.clone() }
+    "${data_kind("x$ending")}:${std.path.join(std.sys.Fs.resolve(typed) ?? typed, "*$ending")}"
+}
+
+/// The ending of the files in a folder that holds data and no code, or nothing.
+fn data_files_in(folder: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let low = e.name.lower()
+        if low is "package.json" | "pyproject.toml" | "requirements.txt" | "contract.json" || low.ends_with(".py") || low.ends_with(".ts") { return "" }
+        for x in [".csv", ".tsv", ".jsonl", ".ndjson"] { if low.ends_with(x) && out.is_empty() { out = x.clone() } }
+    }
+    out
+}
+
+// What stands in the way.
+
+/// Whether the file `key` has to hold an address, and what a person has to write there.
+fn data_wants(app: str) -> str {
+    match data_kind(app) {
+        "postgres" => "postgres://NAME:PASSWORD@HOST:5432/DATABASE"
+        "mail" => "smtp://NAME:PASSWORD@HOST:587"
+        _ => ""
+    }
+}
+
+/// Why the contract can't work with an end that is no app, as far as its fields go.
+fn data_problems(c: Contract) -> Vec<str> {
+    let out: Vec<str> = []
+    if DataUrl.of(c.to.url) is .Some(u) {
+        if data_kind(c.to.app) != u.kind { out.push("to.app and to.url aren't about the same: ${c.to.app} is no ${u.kind}") }
+        if c.to.change is .Some(_) || c.to.login is .Some(_) || !c.to.auth.is_empty() || !c.to.headers.is_empty() || !c.to.sign.is_empty() || !c.to.body.is_empty() || !c.to.mutation.is_empty() { out.push("to.auth, headers, body, sign, login, mutation and change are for apps: ${c.to.app} has no use for them") }
+        let by = holes(c.to.url)
+        match u.kind {
+            "postgres" | "sqlite" => if u.names.is_empty() || u.names.len() > 2 || by.len() != 1 || u.more.len() != 1 || u.more[0].1 != "{${u.more[0].0}}" || c.to.method != "PUT" {
+                out.push("to must have PUT as its method and say in to.url by which column a row is found again, as in ${u.kind}:${u.place}/${if u.names.is_empty() { "orders" } else { u.names[u.names.len() - 1] }}?code={code}. That column has to be unique in the table, and a rule has to fill it")
+            }
+            "mail" => if data_mail_fault(u.said("from")) is .Some(why) { out.push("to.url must say who the messages come from, as in mail:${u.place}?from=orders@example.com: $why") }
+            _ => {
+                if u.place.contains("*") { out.push("to.url must name one file: a folder can only be read") }
+                if !by.is_empty() { out.push("to.url names a file, and no value of a record can be part of that") }
+                if data_form_fault(u) is .Some(why) { out.push("to.url: $why") } else if u.said("encoding") == "utf-16" { out.push("to.url: a file in UTF-16 can only be read") }
+            }
+        }
+    } else if is_data(c.to.app) && !is_data_url(c.to.url) { out.push("to.url must be an address such as ${data_like(data_kind(c.to.app))}") }
+    if c.start is .Some(s) && DataUrl.of(s.url) is .Some(u) {
+        if data_kind(c.from.app) != u.kind { out.push("from.app and start.url aren't about the same: ${c.from.app} is no ${u.kind}") }
+        if s.by != "poll" { out.push("start.by must be poll for ${c.from.app}") }
+        match u.kind {
+            "mail" => out.push("mail can only be sent: Bloodline doesn't read any")
+            "postgres" | "sqlite" => if u.said("id").is_empty() || u.names.is_empty() || s.pages != "cursor cursor" || s.since != (if u.said("by").is_empty() { "" } else { "after=${u.said("by")}" }) {
+                out.push("start.url must say which column tells the rows apart, as in ${u.kind}:${u.place}/orders?by=updated_at&id=code, with \"after=updated_at\" as start.since and \"cursor cursor\" as start.pages")
+            }
+            _ => if data_form_fault(u) is .Some(why) { out.push("start.url: $why") }
+        }
+    } else if c.start is .Some(s) && s.by == "poll" && is_data(c.from.app) { out.push("start.url must be an address such as ${data_like(data_kind(c.from.app))}") }
+    out
+}
+
+fn data_like(kind: str) -> str {
+    match kind { "csv" => "csv:/data/orders.csv", "lines" => "lines:/data/orders.jsonl", "sqlite" => "sqlite:/data/shop.db/orders", "mail" => "mail:example?from=orders@example.com", _ => "postgres:shop/orders" }
+}
+
+/// Whether a change of a record that was delivered goes there too: a row is written over, and a file gets one more line when `PUT` says so.
+fn data_takes_changes(to: End) -> bool { is_data(to.app) && to.method == "PUT" }
+
+/// Why a changed record that was delivered before isn't sent again to an end that can only add. That isn't an error: it was asked for.
+fn data_stays(to: End) -> str { if !is_data(to.app) || to.method != "POST" { "" } else if data_kind(to.app) == "mail" { "it was mailed before, and a change sends no second message" } else { "it's in the file already, and a change adds no second line" } }
+
+// The description.
+
+/// A column of a table or a value on a line. `ty` is its schema as JSON, and with `shown` nobody can write it.
+struct DataColumn { name: str, ty: str, must: bool = false, shown: bool = false, about: str = "" }
+
+/// A table, a file, or a message. `ways` are the requests that its address takes.
+struct DataTable { path: str, name: str, about: str = "", ways: Vec<str>, columns: Vec<DataColumn> }
+
+fn data_ref(name: str) -> str { "{\"$$ref\":${std.json.encode("#/components/schemas/$name")}}" }
+
+/// The description of an end, in the form that services use. `more` is what Bloodline has to remember of it, as JSON.
+fn data_description(title: str, about: str, more: str, tables: Vec<DataTable>) -> str {
+    let paths: Vec<str> = []
+    let types: Vec<str> = []
+    for t in tables {
+        let ways: Vec<str> = []
+        for w in t.ways {
+            let body = "{\"application/json\":{\"schema\":${if w == "get" { "{\"type\":\"array\",\"items\":${data_ref(t.name)}}" } else { data_ref(t.name) }}}}"
+            ways.push(if w == "get" { "\"get\":{\"responses\":{\"200\":{\"description\":\"all of it\",\"content\":$body}}}" } else { "\"$w\":{\"requestBody\":{\"content\":$body},\"responses\":{\"200\":{\"description\":\"written\"}}}" })
+        }
+        paths.push("${std.json.encode(t.path)}:{${std.text.join(ways, ",")}}")
+        let columns: Vec<str> = []
+        for c in t.columns {
+            let own: Vec<str> = []
+            if c.ty != "{}" { own.push(c.ty[1..c.ty.len() - 1].clone()) }
+            if !c.about.is_empty() { own.push("\"description\":${std.json.encode(clean(c.about, DOC_MAX))}") }
+            if c.shown { own.push("\"readOnly\":true") }
+            columns.push("${std.json.encode(c.name)}:{${std.text.join(own, ",")}}")
+        }
+        types.push("${std.json.encode(t.name)}:{\"type\":\"object\"${if t.about.is_empty() { "" } else { ",\"description\":${std.json.encode(clean(t.about, DOC_MAX))}" }},\"required\":[${std.text.join([std.json.encode(c.name) for c in t.columns if c.must], ",")}],\"properties\":{${std.text.join(columns, ",")}}}")
+    }
+    let text = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":${std.json.encode(title)},\"description\":${std.json.encode(about)},\"version\":\"1\"},\"x-bloodline\":$more,\"paths\":{${std.text.join(paths, ",")}},\"components\":{\"schemas\":{${std.text.join(types, ",")}}}}"
+    paper(std.json.Value.parse(text) ?? .Null)
+}
+
+/// What Bloodline remembers in the copy of a description that the integration in `dir` keeps.
+fn data_noted(dir: str, takes: bool) -> std.json.Value needs { std.sys.Fs } {
+    let copy = copy_in(copy_folder(dir, takes))
+    if copy.is_empty() { return .Null }
+    (std.json.Value.parse(std.text.from_utf8_lossy((std.sys.Fs.read(copy) ?? []).view_of())) ?? .Null).get("x-bloodline") ?? .Null
+}
+
+/// Where the addresses of an end begin, as a service has the address that it answers at.
+fn data_base(root: str) -> str {
+    let kind = data_kind(root)
+    let path = data_path_text(data_file(root))
+    if kind is "csv" | "lines" { "$kind:${if (try std.text.rfind(path, "/")) is .Ok(i) { path[0..i].clone() } else { "." }}" } else if kind == "sqlite" { "sqlite:$path" } else { root.clone() }
+}
+
+/// What a data end is like now. `address` is where a database is, `form` how a person said that a file is written, and `takes` holds for a destination.
+fn data_look(root: str, address: str, form: str, takes: bool) -> str needs { Abroad, std.sys.Fs } fails { std.sys.IoError } {
+    // One that was typed whole has a password in it.
+    let name = if root.contains("://") { data_root(root) } else { root.clone() }
+    let place = if root.contains("://") { root.clone() } else { address.clone() }
+    match data_kind(root) {
+        "postgres" => {
+            if place.is_empty() { fail data_unread(name, "write ${data_wants(name)} in the file key, or give it to bloodline connect") }
+            match Abroad.tables(place) {
+                .Ok(t) => data_tables_said(name, t, takes)
+                .Err(why) => fail data_unread(name, why)
+            }
+        }
+        "sqlite" => match data_lite_tables(data_file(root)) {
+            .Ok(t) => data_tables_said(name, t, takes)
+            .Err(why) => fail data_unread(name, why)
+        }
+        "mail" => data_mail_said(name)
+        _ => match data_file_said(root, form, takes) {
+            .Ok(t) => t
+            .Err(why) => fail data_unread(name, why)
+        }
+    }
+}
+
+fn data_unread(name: str, why: str) -> std.sys.IoError { std.sys.IoError { path: "$name: $why", kind: .Invalid } }
+
+/// What the end `root` of the integration in `dir` says of itself now: of a service its description, and of data what is there.
+fn end_now(dir: str, root: str, takes: bool) -> str needs { Abroad, std.sys.Fs } fails { std.sys.IoError } {
+    if !is_data(root) { return description_now(root)? }
+    let form = if data_noted(dir, takes).get_view("form") is .Some(f) { (f.as_str() ?? "").clone() } else { "" }
+    data_look(root, key_in(if takes { dir.clone() } else { start_folder(dir) }), form, takes)?
+}
+
+// What goes wrong with one row.
+
+/// A row that can't be read becomes an event that stops at once, so that `status`, the log and whoever is told have it, with its line. This is its body.
+fn data_wrong_body(why: str) -> str { "{\"@wrong\":${std.json.encode(why)}}" }
+
+fn data_wrong(body: str) -> Option<str> {
+    if !body.starts_with("{\"@wrong\":") { return .None }
+    let v = std.json.Value.parse(body) ?? return .None
+    if v.get_view("@wrong") is .Some(w) { .Some((w.as_str() ?? "").clone()) } else { .None }
+}
+
+/// What an end is, for a person.
+fn data_plain_kind(app: str) -> str { match data_kind(app) { "mail" => "a mail server", "csv" | "lines" => "a file", _ => "a database" } }
+
+/// Why no later destination can read what this one answers.
+fn data_no_answer(app: str) -> str { "${short_name(app)} is ${data_plain_kind(app)}, which only says that it has it" }
+
+/// What the log says when a connection wasn't encrypted. The reason in full may have words of the server in it.
+const DATA_UNSAFE: str = "nothing was sent: the connection can't be encrypted safely"
+
+fn data_unsafe(app: str, why: str) -> bool { data_is_far(app) && (why.contains("doesn't offer to encrypt the connection") || why.contains("can't be encrypted safely")) }
+
+/// What `status` says when events wait since a server offers no encryption: that doesn't pass by itself, as an outage does.
+fn data_waits(path: str, c: Contract) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let far: Vec<str> = []
+    if data_is_far(c.to.app) { far.push(c.to.app.clone()) }
+    for t in c.then { if data_is_far(t.to.app) { far.push(t.to.app.clone()) } }
+    if far.is_empty() { return "" }
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("select key, error from events where state = 'pending' and error <> '' order by id desc limit $LATEST")?
+    for i in 0..rows.len() { for a in far {
+        if data_unsafe(a, text_at(rows, i, 1)) { return "\n${shown(text_at(rows, i, 0))} waits: ${shown(text_at(rows, i, 1).split("\n")[0])}" }
+    } }
+    ""
+}
