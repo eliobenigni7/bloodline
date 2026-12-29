@@ -144,7 +144,7 @@ fn Talk.start_or_install(mut t: Talk, dir: str, mut c: Contract, from_app: App, 
     if !placed && !ways.is_empty() {
         say("")?
         say("The code doesn't tell me where $source has a new $name complete and saved.")?
-        if t.start_with(dir, mut c, from_app, from, ways)? { return t.install(c, from_app, to_app, from, spot)? }
+        if t.start_with(dir, mut c, from_app, from, ways, "5m")? { return t.install(c, from_app, to_app, from, spot)? }
         ways = []
     }
     t.start = ""
@@ -159,17 +159,19 @@ fn Talk.start_or_install(mut t: Talk, dir: str, mut c: Contract, from_app: App, 
     if ready || ways.is_empty() || !senders_in(c.from.app, from_app.files, c).is_empty() { return ready }
     say("")?
     say("The code of $source can stay as it is.")?
-    if t.start_with(dir, mut c, from_app, from, ways)? { t.install(c, from_app, to_app, from, spot)? } else { ready }
+    // Whoever said no may want to add the line by hand: only an answer changes that.
+    if t.start_with(dir, mut c, from_app, from, ways, "none")? { t.install(c, from_app, to_app, from, spot)? } else { ready }
 }
 
-/// The one question that decides: how often, or by webhook, or not at all.
-fn Talk.start_with(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, ways: Vec<StartWay>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+/// The one question that decides: how often, or by webhook, or not at all. `usual` is what Enter stands for: `5m` or `none`.
+fn Talk.start_with(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, ways: Vec<StartWay>, usual: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     let source = short_name(c.from.app)
     let name = type_name(c.from.type)
     let way = ways[0].clone()
     loop {
         say("Bloodline can ask $source for them by itself, at ${way.said(start_id(from))}.")?
-        let said = t.put("How often? Enter for every 5 minutes, or 1m, 1h, daily 06:00 Europe/Rome, mon 08:00 Europe/Rome, another path such as /api/orders, webhook if something posts them to Bloodline, or none >", Form { kind: "one", title: "How often should Bloodline ask $source for each new $name?", note: "GET ${way.path}. Nothing goes into the code of $source.", options: [Pickable { say: "5m", name: "Every 5 minutes" }, Pickable { say: "1m", name: "Every minute" }, Pickable { say: "1h", name: "Every hour" }, Pickable { say: "webhook", name: "They are posted to Bloodline", note: "a webhook, signed with a secret" }, Pickable { say: "none", name: "Not at all", note: "a line in the code of $source sends them" }], usual: "5m", free: "Such as daily 06:00 Europe/Rome, mon 08:00 Europe/Rome, or another path such as /api/orders" })?
+        let said = t.put("${if usual == "none" { "How often? Enter for not at all, or 5m" } else { "How often? Enter for every 5 minutes, or 1m" }}, 1h, daily 06:00 Europe/Rome, mon 08:00 Europe/Rome, another path such as /api/orders, webhook if something posts them to Bloodline${if usual == "none" { "" } else { ", or none" }} >", Form { kind: "one", title: "How often should Bloodline ask $source for each new $name?", note: "GET ${way.path}. Nothing goes into the code of $source.", options: [Pickable { say: "5m", name: "Every 5 minutes" }, Pickable { say: "1m", name: "Every minute" }, Pickable { say: "1h", name: "Every hour" }, Pickable { say: "webhook", name: "They are posted to Bloodline", note: "a webhook, signed with a secret" }, Pickable { say: "none", name: "Not at all", note: "a line in the code of $source sends them" }], usual: usual.clone(), free: "Such as daily 06:00 Europe/Rome, mon 08:00 Europe/Rome, or another path such as /api/orders" })?
+        if said.is_empty() { said = usual.clone() }
         if said == "none" { return false }
         if said == "webhook" { return t.start_webhook(dir, mut c, from)? }
         if said.starts_with("/") && !said.contains("{") && !start_tells(said) && (try http.parse_url("http://x$said")) is .Ok {
@@ -177,7 +179,6 @@ fn Talk.start_with(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side,
             for w in ways { if w.path == way.path { way = w.clone() } }
             continue
         }
-        if said.is_empty() { said = "5m" }
         if start_next(said, START_SOME_DAY) is .Some(_) { return t.start_polled(dir, mut c, app, from, way, said)? }
         say(if t.forms { "? That's neither a time that I know nor a path." } else { "  such as 5m, 1h, daily 06:00 or mon 08:00, with a time zone if you like, or a path" })?
     }

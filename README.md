@@ -242,7 +242,7 @@ It also reads the sender in the source app, and says so when it leaves out a val
 
 ### Without touching the source app
 
-The source app may have no good place for a line, be somebody else's, or be written in a language that Bloodline doesn't read well. Then nothing goes into it. `connect` proposes this when it finds no place that saves the record but an endpoint that lists it, and also after you answer `none` or say no to the lines. One question decides: Enter reads the list every 5 minutes, `webhook` takes what is posted. When it finds neither, type the path of a list, or `webhook`, where it asks for a line of code.
+The source app may have no good place for a line, be somebody else's, or be written in a language that Bloodline doesn't read well. Then nothing goes into it. `connect` proposes this when it finds no place that saves the record but an endpoint that lists it, and also after you answer `none` or say no to the lines. One question decides: `5m` reads the list every 5 minutes, `webhook` takes what is posted. Enter is `5m` when there was no place, and changes nothing after a no. When it finds neither, type the path of a list, or `webhook`, where it asks for a line of code.
 
 **Reading a list.** Bloodline asks for the list every so often, `5m` or `1h`, or at set times: `daily 06:00 Europe/Rome`, `mon 08:00 Europe/Rome`. It finds the parameters for pages and for what changed in the endpoint's code, and asks where the app answers and whether it wants a key.
 

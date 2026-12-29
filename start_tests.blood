@@ -288,3 +288,13 @@ test "whoever turns the lines down is asked whether Bloodline should read the li
         assert std.sys.Fs.read("/shop/main.py")?.to_str()? == placed && std.sys.Fs.read("/depot/main.py")?.to_str()?.contains("OncePerKey")
     }
 }
+
+test "a no to the lines and then Enter leaves the sender where it was" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        start_apps()?
+        std.sys.write_text("/shop/main.py", "$START_SHOP\n\ndef create_sale(db, code: str) -> Sale:\n    sale = Sale(code=code)\n    db.add(sale)\n    db.commit()\n    db.refresh(sale)\n    return sale\n")?
+        typed(["", "", "", "", "n", ""])
+        let _ = guided(("/shop", "/depot"), "/link", Options { })?
+        assert load("/link")?.start is .None && std.sys.Fs.exists("/link/send_to_bloodline.py")?
+    }
+}
