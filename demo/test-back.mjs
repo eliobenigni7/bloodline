@@ -166,8 +166,8 @@ const asked = async () => (await state(SHOP)).asked.length + (await state(DEPOT)
 /** Waits until nothing moves, a while longer than any way round takes, and gives how often the two apps were asked. */
 const calm = async () => { await settled(); const n = await asked(); await wait(1200); await settled(); assert.equal(await asked(), n, 'it goes on'); return n; };
 /** Answers the questions of `connect` by what they ask, and gives back all that it said. */
-const connect = (words) => new Promise((done, fail) => {
-  const c = spawn(exe, ['connect', 'shop', 'depot', 'link'], { cwd: work, env: { SystemRoot: process.env.SystemRoot ?? '' } });
+const connect = (words, apps = ['shop', 'depot', 'link']) => new Promise((done, fail) => {
+  const c = spawn(exe, ['connect', ...apps], { cwd: work, env: { SystemRoot: process.env.SystemRoot ?? '' } });
   let all = '', since = 0;
   const limit = setTimeout(() => { c.kill(); fail(new Error(all)); }, 20000);
   c.stdout.on('data', (d) => {
@@ -175,13 +175,22 @@ const connect = (words) => new Promise((done, fail) => {
     if (!/[>\]] $/.test(all)) return;
     const question = all.slice(since), known = words.findIndex(([about]) => question.includes(about));
     since = all.length;
-    c.stdin.write((known < 0 ? '' : words.splice(known, 1)[0][1]) + '\n');
+    const answer = known < 0 ? '' : words.splice(known, 1)[0][1];
+    c.stdin.write((typeof answer === 'function' ? answer() : answer) + '\n');
   });
   c.on('exit', () => { clearTimeout(limit); done(all); });
 });
 
 try {
   for (const [name, text] of Object.entries(FILES)) { mkdirSync(dirname(join(work, name)), { recursive: true }); writeFileSync(join(work, name), text); }
+  // Enter alone, where the depot's code tells all that is needed: both ways, and it can start.
+  for (const n of ['shop', 'depot']) cpSync(join(work, n), join(work, 'enter', n), { recursive: true });
+  const plainly = await connect([['Start it now', 'n']], ['enter/shop', 'enter/depot', 'enter/link']);
+  assert.match(plainly, /should its Order in shop change too\? \[Y\/n\]/, plainly);
+  assert.match(plainly, /^Done: every new Order of shop goes to depot, .*\. What changes there comes back\..*\n.*\nStart it now\?|^Done: [^]*What changes there comes back\.[^]*Start it now\?/m, plainly);
+  rmSync(join(work, 'enter'), { recursive: true });
+  said('Enter alone gives both ways where the code tells all that is needed, and it can start');
+
   // The shop wants a key of its own, which has nothing to do with the depot's.
   const KEY = 'k-7f3a91';
   mkdirSync(join(work, 'link/back'), { recursive: true });
@@ -466,30 +475,53 @@ try {
   await Promise.all([s, d, b].map(stop));
   assert(!(log + readFileSync(join(work, 'link/contract.json')) + says('status', 'link')).includes(KEY));
 
-  // The demo apps, whose code `connect` can't read all of: `back` is written by hand, and so are the lines that send.
+  // The demo apps. The shop's routes are written by hand and still found; the warehouse saves with plain SQL, so the line where a shipment
+  // has changed is pointed at.
   for (const n of ['storefront', 'warehouse']) cpSync(join(demo, n), join(work, n), { recursive: true, filter: (f) => !/\.db|__pycache__/.test(f) });
-  mkdirSync(join(work, 'by-hand'));
-  const c = JSON.parse(readFileSync(join(demo, 'integration/contract.json'), 'utf8')), WEB_SHOP = 'http://127.0.0.1:3001', WH = 'http://127.0.0.1:8001';
-  Object.assign(c.from, { app: 'storefront' });
-  Object.assign(c.to, { app: 'warehouse' });
-  c.back = { from: 'models.py:Shipment', type: 'src/types.ts:OrderChange', method: 'PATCH', url: WEB_SHOP + '/orders/{@key}', fields: [{ to: 'status', status: 'ok', required: true, kind: 'choice', from: ['status'], steps: [{ op: 'map', cases: [{ is: 'to_prepare', then: 'paid' }, { is: 'shipped', then: 'shipped' }] }] }] };
-  writeFileSync(join(work, 'by-hand/contract.json'), JSON.stringify(c));
-  cpSync(join(demo, 'integration/send-to-bloodline.ts'), join(work, 'by-hand/send-to-bloodline.ts'));
-  assert.match(says('sender', 'by-hand'), /wrote by-hand\/back\/send_to_bloodline\.py/);
-  cpSync(join(work, 'by-hand/send-to-bloodline.ts'), join(work, 'storefront/src/send-to-bloodline.ts'));
-  cpSync(join(work, 'by-hand/back/send_to_bloodline.py'), join(work, 'warehouse/send_to_bloodline.py'));
-  const put = (file, ...pairs) => { let text = readFileSync(join(work, file), 'utf8'); for (const [from, to] of pairs) { assert(text.includes(from), from); text = text.replace(from, to); } writeFileSync(join(work, file), text); };
-  put('storefront/src/orders.ts', ["import { randomUUID }", "import { sendToBloodline } from './send-to-bloodline.ts';\nimport { randomUUID }"], ['  await onOrderPaid(order);\n', '  await onOrderPaid(order);\n  await sendToBloodline(order, String(order.id));\n'],
-    ['  update.run(JSON.stringify(order), id);\n', '  update.run(JSON.stringify(order), id);\n  await sendToBloodline.change(order, String(order.id));\n']);
-  put('warehouse/main.py', ['import db\n', 'import db\nfrom send_to_bloodline import send_to_bloodline\n'], ['    return shipped\n', '    send_to_bloodline(shipped, str(shipped.id), change=True)\n    return shipped\n']);
-  assert.match(says('check', 'by-hand'), /^0 breaks/m);
+  const WEB_SHOP = 'http://127.0.0.1:3001', WH = 'http://127.0.0.1:8001';
+  const lead = [
+    ['client_reference  ', 'orderNumber'], ['site_code  ', '=VR2'], ['service  ', '=ECO'], ['release_date  ', 'paidAt'], ['time zone', 'Europe/Rome'], ['AT becomes', 'AUT'],
+    ['rows[].article_code  ', 'upper lines[].sku'], ['rows[].description  ', 'lines[].title'], ['declared_value.amount  ', 'totalCents'],
+  ];
+  // Only what the warehouse requires is answered; about the way back, Enter. The integration runs, and nothing in it waits for a line.
+  const enter = await connect([...lead, ['Start it now', 'n']], ['storefront', 'warehouse', 'goods']);
+  assert.match(enter, /should its Order in storefront change too\? You'd have to say the line of warehouse where a Shipment changes, which its code doesn't tell me\. \[y\/N\]/, enter);
+  assert.match(enter, /^Done: every new Order of storefront goes to warehouse\. The integration/m, enter);
+  assert.match(enter, /Start it now\?/);
+  assert.equal(contract('goods').back, null);
+  assert.deepEqual((await (async () => { const p = await bloodline('goods'), v = await status('goods'); await stop(p); return v; })()).counts.failed, 0);
+  // A yes without the line: the way there still doesn't wait, and whoever asks hears what is missing.
+  const halfway = await connect([['change too?', 'y'], ['Start it now', 'n']], ['storefront', 'warehouse', 'goods']);
+  const missing = /othing comes back (yet: |until you )put goods\/back\/send_to_bloodline\.py into warehouse, and where a Shipment has changed there, call send_to_bloodline\(shipment, str\(shipment\.id\), change=True\)/;
+  assert(missing.test(halfway) && /Start it now\?/.test(halfway), halfway);
+  assert.match(says('check', 'goods'), missing);
+  assert.match(says('status', 'goods'), missing);
+  const chat = await connect([
+    ['The line, and what holds it there', () => `main.py:${readFileSync(join(work, 'warehouse/main.py'), 'utf8').split('\n').indexOf('    return shipped') + 1} shipped`], ['Start it now', 'n'],
+  ], ['storefront', 'warehouse', 'goods']);
+  said('where the code lacks a line, Enter alone leaves the way back out and the integration runs; with a yes it runs too, and connect, status and check say which line is missing');
+  assert.doesNotMatch(says('status', 'goods') + says('check', 'goods'), missing);
+  assert.match(chat, /^Done: every new Order of storefront goes to warehouse\. What changes there comes back\./m, chat);
+  assert.match(halfway, /storefront can take changes back, at PATCH \/orders\/\{@key\}\. warehouse knows its status\./, halfway);
+  assert.deepEqual(contract('goods').back.fields[0].steps[0].cases, [{ is: 'to_prepare', then: '', leave: true }, { is: 'shipped', then: 'shipped' }]);
+  assert.deepEqual([contract('goods').back.from, contract('goods').back.type, contract('goods').back.url], ['models.py:Shipment', 'src/types.ts:OrderChange', WEB_SHOP + '/orders/{@key}']);
+  assert.match(readFileSync(join(work, 'warehouse/main.py'), 'utf8'), /\n    send_to_bloodline\(shipped, str\(shipped\.id\), change=True\)\n    return shipped\n/);
+  assert.match(says('check', 'goods'), /^0 breaks/m);
+  // As for somebody who wrote `back` by hand: the sender for the other app is made when it's missing.
+  rmSync(join(work, 'goods/back/send_to_bloodline.py'));
+  assert.match(says('sender', 'goods'), /wrote goods\/back\/send_to_bloodline\.py/);
   const shop = async () => { const p = run(process.execPath, ['--no-warnings', 'src/server.ts'], 'storefront', { PORT: '3001', DATABASE_PATH: 'demo.db' }); await until('the shop', () => call(WEB_SHOP + '/health')); return p; };
   const warehouse = async () => { const p = run('python', ['-B', 'main.py'], 'warehouse', { PORT: '8001', WAREHOUSE_DB: join(work, 'w.db') }); await until('the warehouse', () => call(WH + '/health')); return p; };
-  [s, d, b] = [await shop(), await warehouse(), await bloodline('by-hand')];
+  [s, d, b] = [await shop(), await warehouse(), await bloodline('goods')];
   const bought = async (n) => (await call(WEB_SHOP + '/checkout', 'POST', JSON.parse(readFileSync(join(demo, 'expected', `order-${n}.json`), 'utf8')))).id;
   const ship = async (id) => { const { orderNumber } = await call(`${WEB_SHOP}/orders/${id}`); const [x] = await until('a shipment', async () => { const l = await call(`${WH}/shipments?client_reference=${orderNumber}`); return l.length && l; }); await call(`${WH}/shipments/${x.id}/ship`, 'POST', {}); };
   const marked = (id) => until('the order says shipped', async () => (await call(`${WEB_SHOP}/orders/${id}`)).status === 'shipped');
   const one = await bought(1), two = await bought(2);
+  // A shipment that changes before it leaves says nothing that the shop knows: it's left alone and counted, and stops nothing.
+  await settled('goods');
+  const early = await call(`${WH}/shipments`, 'GET').then((l) => l[0]);
+  assert.equal((await fetch(`http://127.0.0.1:${contract('goods').port}/back`, { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': String(early.id), 'bloodline-version': '1' }, body: JSON.stringify({ status: early.status }) })).status, 202);
+  await until('left alone', () => /^back: 0 pending, 0 sent, 0 failed, 1 left alone since the source has nothing for what changed$/m.test(says('status', 'goods')));
   await ship(one);
   await marked(one);
   assert.equal((await call(`${WEB_SHOP}/orders/${two}`)).status, 'paid');
@@ -499,20 +531,20 @@ try {
   await ship(two);
   await stop(d);
   d = await warehouse();
-  b = await bloodline('by-hand');
+  b = await bloodline('goods');
   await marked(two);
   // The forward contract has no endpoint for changes: had what came back been taken for news, it would have stopped here.
   await wait(1000);
   // The warehouse, too, knows what Bloodline asks of it from what others do.
   const three = await bought(1), { orderNumber } = await call(`${WEB_SHOP}/orders/${three}`);
   const [x] = await until('a third shipment', async () => { const l = await call(`${WH}/shipments?client_reference=${orderNumber}`); return l.length && l; });
-  assert((await fetch(`${WH}/shipments/${x.id}/ship`, { method: 'POST', headers: { 'bloodline-echo': 'storefront-warehouse-back' } })).ok);
+  assert((await fetch(`${WH}/shipments/${x.id}/ship`, { method: 'POST', headers: { 'bloodline-echo': 'goods-back' } })).ok);
   await wait(1000);
-  assert.equal((await status('by-hand')).back.counts.sent, 2);
-  assert(!says('status', 'by-hand').includes('left alone'));
+  assert.equal((await status('goods')).back.counts.sent, 2);
+  assert(!says('status', 'goods').includes('left alone'));
   await ship(three);
   await marked(three);
-  const end = await status('by-hand');
+  const end = await status('goods');
   assert.deepEqual([end.counts, end.back.counts], [{ pending: 0, sent: 3, failed: 0 }, { pending: 0, sent: 3, failed: 0 }]);
   said('the demo shop and warehouse: a shipment leaves and its order says shipped, also with Bloodline off meanwhile');
 } finally {

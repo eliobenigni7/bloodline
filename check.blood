@@ -233,7 +233,7 @@ fn write_shapes(dir: str, from: Vec<Leaf>, to: Vec<Leaf>, change: Vec<Leaf> = []
 }
 
 /// Naming one app checks that end only: whoever changes one app rarely has the other at hand.
-fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let c = load(dir)?
     let noted = std.sys.Fs.exists("$dir/$SHAPES")?
     let text = if noted { std.sys.Fs.read_regular_bounded("$dir/$SHAPES", MAX_CONTRACT)?.to_str()? } else { "" }
@@ -293,6 +293,8 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
             f.add(check_from(r, now_news, its.leaves).about("back"))
             f.add(check_senders(back_dir(dir), SENDERS, r, dir))
             f.add(check_senders(root, app.files, r, dir))
+            let missing = back_missing(dir, c, root) catch { e => "whether anything came back can't be told: ${bsqlite.error_text(e)}" }
+            if !missing.is_empty() { f.unsure.push(missing) }
             now_news = its.leaves.clone()
         }
     }
@@ -320,7 +322,7 @@ fn not_found(s: Side) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-fn check_command(a: Vec<str>) -> u8 needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn check_command(a: Vec<str>) -> u8 needs { Abroad, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let from = ""
     let to = ""
     let accept = false

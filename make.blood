@@ -133,7 +133,7 @@ fn route_for(app: App, spec: str) -> Way {
 fn Step.said(s: Step) -> str {
     let out = s.op.clone()
     if !s.arg.is_empty() { out.push(" ${s.arg}") }
-    for c in s.cases { out.push(" ${c.is}=${c.then}") }
+    for c in s.cases { out.push(" ${c.is}=${if c.is_left() { "nothing" } else { c.then }}") }
     out
 }
 

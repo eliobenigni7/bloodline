@@ -672,7 +672,7 @@ fn Step.apply(s: Step, v: std.json.Value, to: str) -> std.json.Value fails { Unf
         "map" => {
             let t = text_of(v, to)?
             let hit = s.cases.find_index({ c => c.is == t }) ?? s.cases.find_index({ c => c.is == "*" }) ?? fail Unfit { to: to.clone(), why: "no case for \"${clean(t, 60)}\"" }
-            return .Str(s.cases[hit].then.clone())
+            return if s.cases[hit].is_left() { .Null } else { .Str(s.cases[hit].then.clone()) }
         }
         "fixed" => return .Str(exact(decimal_in(v), to)?.fixed(std.num.parse_u64(s.arg) ?? 0))
         "scale" | "round" | "unix_to_iso" => {
@@ -1252,6 +1252,13 @@ fn attempt(j: Errand, spots: Vec<Spot>, mut looks: Looks, path: str, desk: std.s
         let to = c.to
         let to_scope = c.scope
         unsent(if changes { c } else { c.for_new() }, j.used, dir)?
+        if back {
+            let silent = c.says_nothing(std.json.Value.parse(j.body)?)?
+            if !silent.is_empty() { return Attempt { next: .Left, tries, log: "left alone", why: silent, got } }
+            // The way there doesn't wait for this key, so it may still be missing.
+            let missing = lacks(back_dir(dir), c)
+            if !missing.is_empty() { return Attempt { next: after(0, tries), tries, log: "no key", why: missing.clone(), got: Reached { status: 0, why: missing } } }
+        }
         let g = gathered(c, std.json.Value.parse(j.body)?, spots, tries, mut looks, door, dir)?
         let body: std.json.Value = if g.next is .None { transform(c, g.event, spots)? } else { .Null }
         if g.next is .None && !spots.is_empty() { print = footprint(j.contract, changes, g.event, spots, body) }
@@ -1536,7 +1543,7 @@ fn usable(dir: str) -> Contract needs { std.sys.Fs } fails { Unusable } {
         std.json.Bad { .. } | std.Malformed { .. } => fail Unusable { why: "$dir/contract.json isn't a contract" }
     }
     let wrong = problems(c)
-    let missing = lacks_any(dir, c)
+    let missing = lacks(dir, c)
     if !missing.is_empty() { wrong.push(missing) }
     let wanting = start_lacks(dir, c)
     if !wanting.is_empty() { wrong.push(wanting) }
@@ -1596,6 +1603,8 @@ fn serve_one(dir: str, stop: std.sync.Atomic<bool>) -> u8 needs { std.sys.Clock,
         note("${c.name}: ${c.from.app} ${c.from.type} -> ${c.to.app} ${c.to.type}, listening on 127.0.0.1:${c.port}")
         for r in c.fields { if r.status != "ok" { note("${c.name}: left out: ${r.to} (${r.status})") } }
         if c.back is .Some(b) { note("${c.name}: what changes in it there comes back to ${c.from.app}, at ${b.method} ${b.url}") }
+        let missing = back_missing(dir, c, c.to.app)?
+        if !missing.is_empty() { note("${c.name}: $missing") }
         note("${c.name}: ${queue(path, "'pending'")?.counts.pending} pending")
     } catch {
         std.sys.IoError { .. } => {
@@ -1757,6 +1766,9 @@ pub fn status(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
         if !old_ones.is_empty() { out.push("\n$old_ones") }
         for r in q.latest { out.push("\n${shown(r.key)}: ${shown(r.error.split("\n")[0])}") }
         out.push(back_status(dir)?)
+        let now: Option<Contract> = try load(dir)
+        let missing = if now is .Some(c) { back_missing(dir, c, c.to.app)? } else { "" }
+        if !missing.is_empty() { out.push("\n${shown(missing)}") }
         report(out)
     } catch { e => refused(path, e) }
 }

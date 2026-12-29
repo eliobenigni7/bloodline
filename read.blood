@@ -1665,6 +1665,7 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
     let todo: Vec<str> = [""]
     let left = most
     let modules: Vec<(str, str)> = []
+    let by_hand: Vec<str> = []
     while !todo.is_empty() && left > 0 {
         let dir = todo.pop() ?? ""
         // A folder or file below the root that can't be read says nothing. Links are neither `.Dir` nor `.File`.
@@ -1687,7 +1688,10 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
                     let size = if (try std.sys.Fs.stat("$root/$rel")) is .Ok(x) { x.len } else { 0 }
                     let src = if size > MAX_SOURCE { "" } else { std.bytes.to_str(std.sys.Fs.read("$root/$rel") ?? []) ?? "" }
                     app.files.push(rel.clone())
-                    if ts { read_ts(mut app, src, rel) } else if py {
+                    if ts {
+                        read_ts(mut app, src, rel)
+                        if is_hand(src) { by_hand.push(rel.clone()) }
+                    } else if py {
                         read_py(mut app, src, rel)
                         for m in modules_in(src) { modules.push((rel.clone(), m.clone())) }
                     } else if graph { read_graph(mut app, src, rel, 1) } else { read_prisma(mut app, src, rel) }
@@ -1698,6 +1702,7 @@ fn read_part(root: str, most: u64) -> (App, bool) needs { std.sys.Fs } fails { s
     app.settle()
     app.settle_graph()
     app.find_roots(modules)
+    hand_routes(mut app, root, by_hand)
     (move app, left == 0)
 }
 
