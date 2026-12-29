@@ -224,3 +224,35 @@ test "a record that two apps change for each other is stopped, and goes on when 
         assert goes_round("d", j, true)? == ""
     }
 }
+
+priv fn looked(text: str, form: std.json.Value) -> StartRecord { StartRecord.new("a", std.json.Value.parse(text) ?? .Null, form) }
+
+test "what Bloodline wrote in a source without a sender is known by its values" {
+    let c = both_ways()
+    c.fields = [rule_of("city", "town"), rule_of("status", "status")]
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        write_contract("d", c)?
+        set_up("d/events.db")?
+        open_back("d")?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let path = "d/events.db"
+        let form = c.used()
+        let _ = store(path, "a", r#"{"town":"Rome","status":"open"}"#, 1)?
+        settle(path, "a", .Sent, 1, Reached { status: 201, why: "", made: "1" })?
+        let own = r#"{"town":"Rome","status":"gone"}"#
+        // Nothing was written yet: somebody in the source did this.
+        assert !is_own_write("d", "a", own)?
+        let _ = store("d/back.db", "1", r#"{"state":"gone"}"#, 2, "", true)?
+        assert welcome("d", "1")? && is_own_write("d", "a", own)?
+        settle("d/back.db", "1", .Sent, 1, Reached { status: 200, why: "" })?
+        assert is_own_write("d", "a", own)? && !is_own_write("d", "a", r#"{"town":"gone","status":"open"}"#)? && !is_own_write("d", "a", r#"{"town":"Bari","status":"gone"}"#)? && !is_own_write("d", "a", r#"{"town":"Rome","status":"open"}"#)?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert start_store(path, [looked(own, form)], form)? == 0 && start_store(path, [looked(own, form)], form)? == 0 && queue(path, "'pending'")?.counts.pending == 0
+        // Taken back by hand, it's a change like any other; and so is the same value once more, after that.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert start_store(path, [looked(r#"{"town":"Rome","status":"open"}"#, form)], form)? == 1
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert start_store(path, [looked(own, form)], form)? == 1 && queue(path, "'pending'")?.counts.pending == 2
+    }
+}

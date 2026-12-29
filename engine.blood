@@ -943,7 +943,7 @@ fn receive(path: str, req: http.Request) -> http.Response needs { std.sys.Clock,
     let back = is_back_queue(path)
     if back { key = one_spelling(key) }
     let change = back || req.header("Bloodline-Change") == .Some("1")
-    if req.header("Bloodline-Echo") == .Some("1") && is_no_news(path, key, body, version, change)? { return http.Response.text(200, "noted: Bloodline made this change") }
+    if req.header("Bloodline-Echo") == .Some("1") && is_no_news(path, key, body, version, change, used)? { return http.Response.text(200, "noted: Bloodline made this change") }
     let got = store(path, key, body, version, used, change)?
     if back && got is .Alone && welcome(std.text.strip_suffix(path, "/back.db") ?? path, key)? { got = .New }
     match got {

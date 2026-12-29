@@ -71,7 +71,7 @@ fn lacks_any(dir: str, c: Contract) -> str needs { std.sys.Fs } {
 
 /// Whether what an app saved while it answered Bloodline is no news: only a new record in it is. Of another, how it is now is noted, or
 /// taking the change back by hand would pass for a record that never changed.
-fn is_no_news(path: str, key: str, body: str, version: i64, change: bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+fn is_no_news(path: str, key: str, body: str, version: i64, change: bool, used: str = "") -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("begin immediate")?
@@ -79,6 +79,8 @@ fn is_no_news(path: str, key: str, body: str, version: i64, change: bool) -> boo
     if last.is_empty() { return change }
     if version > number_at(last, 0, 1) {
         let _ = db.exec_params("update events set digest = ? where key = ?", [bsqlite.OwnedVal.text(digest(body)), bsqlite.OwnedVal.text(text_at(last, 0, 0))])?
+        // What still has to go out goes as it was.
+        let _ = db.exec_params("update events set body = ?, used = ? where key = ? and state = 'sent'", [bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.text(used), bsqlite.OwnedVal.text(text_at(last, 0, 0))])?
         let _ = db.exec("commit")?
     }
     true
@@ -437,4 +439,49 @@ fn differing(a: std.json.Value, b: std.json.Value, path: str, mut out: Vec<str>)
         if b is .Object { keys: more, .. } { for k in more.view_of() { if !names.contains(k) { names.push(k.clone()) } } }
         for k in names { differing(a.get(k) ?? .Null, b.get(k) ?? .Null, if path.is_empty() { k.clone() } else { "$path.$k" }, mut out) }
     } else if !path.is_empty() { out.push(clean(path, 100)) }
+}
+
+// Sources without a sender, which can't mark anything.
+
+/// Whether a record that was read from the source, or posted by it, differs from the last one only in values that Bloodline wrote there
+/// since: the same value under the same name. Where that can't be told, as when the source changed something else along with it, it's
+/// news, which goes to the destination once and ends there, since that app has a sender.
+fn is_own_write(dir: str, record: str, text: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if !((try std.sys.Fs.lstat("$dir/back.db")) is .Ok) { return false }
+    let c: Option<Contract> = try load(dir)
+    let .Some(all) = c else { return false }
+    let way = all.returning() ?? return false
+    let id = id_given(dir, record)?
+    if id.is_empty() { return false }
+    let since: i64 = 0
+    let was = ""
+    {
+        let db = open("$dir/events.db", LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        let last = db.query_params("select body, received from events where record = ? order by version desc, id desc limit 1", [bsqlite.OwnedVal.text(record)])?
+        was = text_at(last, 0, 0)
+        since = number_at(last, 0, 1)
+    }
+    if was.is_empty() { return false }
+    let now = std.json.Value.parse(text) ?? .Null
+    let paths: Vec<str> = []
+    differing(now, std.json.Value.parse(was) ?? .Null, "", mut paths)
+    if paths.is_empty() { return false }
+    let db = open("$dir/back.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    // One on its way may be there already.
+    let written = db.query_params("select body from events where record = ? and body <> '' and (state = 'pending' or state = 'sent' and sent >= $since) order by id desc limit 5", [bsqlite.OwnedVal.text(id)])?
+    for i in 0..written.len() {
+        let event = std.json.Value.parse(text_at(written, i, 0)) ?? continue
+        let body: Option<std.json.Value> = try transform(way, event)
+        if body is .Some(b) && paths.all({ p => start_at(now, p) is .Some(v) && says(b, last_name(p), v.encode()) }) { return true }
+    }
+    false
+}
+
+/// Whether `v`, or an object in it, has the value `text` under this name.
+fn says(v: std.json.Value, name: str, text: str) -> bool {
+    let .Object { keys, values } = v else { return false }
+    for i in 0..keys.len() { if plain_name(keys[i]) == plain_name(name) && values[i].encode() == text || says(values[i], name, text) { return true } }
+    false
 }

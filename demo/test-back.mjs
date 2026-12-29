@@ -397,7 +397,22 @@ try {
   await wait(4000);
   assert.equal(await asked(), looked + 3);
   assert.deepEqual([(await status('read')).counts, (await status('read')).back.counts], [{ pending: 0, sent: 2, failed: 0 }, { pending: 0, sent: 1, failed: 0 }]);
-  said('with a shop whose list is read, what came back goes to the depot once more and ends there');
+  // Without the value that every save changes, Bloodline knows what it wrote itself.
+  const calmer = JSON.parse(readFileSync(join(work, 'read/contract.json'), 'utf8'));
+  calmer.fields = calmer.fields.map((r) => r.to === 'orderRevision' ? { ...r, from: [], steps: [{ op: 'const', arg: '1' }] } : r);
+  writeFileSync(join(work, 'read/contract.json'), JSON.stringify(calmer));
+  await wait(2500);
+  const quiet = await asked();
+  await buy('11');
+  await leaves('11');
+  await shipped('11');
+  await wait(3000);
+  assert.equal(await asked(), quiet + 2);
+  await call(SHOP + '/orders/11', 'PATCH', { status: 'open' });
+  await wait(2500);
+  assert.equal(await asked(), quiet + 3);
+  assert.equal((await parcel('11')).orderStatus, 'open');
+  said('with a shop whose list is read, what came back is known by its values, or goes to the depot once more and ends there');
   await Promise.all([s, d, b].map(stop));
   assert(!(log + readFileSync(join(work, 'link/contract.json')) + says('status', 'link')).includes(KEY));
 
