@@ -247,3 +247,32 @@ fn Talk.batch(mut t: Talk, dir: str, mut c: Contract, app: App, to: Side) needs 
         return
     }
 }
+
+// For the trail.
+
+/// What a person decided about the old records so far, or `None` when that can't be read now. It stays the same while they are read and sent.
+fn history_decided(dir: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let path = "$dir/events.db"
+    if (try std.sys.Fs.lstat(path)) is .Err { return .Some("") }
+    let now: Result<str, bsqlite.Error> = try {
+        let db = open(path, LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        // A queue made by an older Bloodline has no such tables until the next `run`.
+        let h = db.query("select began, held, state = 'off' from history")?
+        let doubts = db.query("select count(*) from history_unsure")?
+        "${number_at(h, 0, 0)} ${number_at(h, 0, 1)} ${number_at(h, 0, 2)} ${number_at(doubts, 0, 0)}"
+    }
+    if now is .Err(bsqlite.Error.NotFound) { .Some("") } else { now.ok() }
+}
+
+/// Whether what follows `--by` is the name of a value, by the contract or by what the source's records looked like. Anything else that was
+/// typed there may be a secret.
+fn history_knows(a: Vec<str>) -> bool needs { std.sys.Fs } {
+    let i = a.find_index({ x => x == "--by" }) ?? return false
+    if i + 1 >= a.len() { return false }
+    let c: Option<Contract> = try load(a[1])
+    let .Some(x) = c else { return false }
+    if x.start is .Some(s) && (s.key == a[i + 1] || start_since(s.since) is .Some(p) && p.1 == a[i + 1]) || x.fields.any({ r => r.from.contains(a[i + 1]) }) { return true }
+    let noted = (try std.sys.Fs.read_regular_bounded("${a[1]}/$SHAPES", MAX_CONTRACT)).ok() ?? return false
+    read_shapes(std.text.from_utf8_lossy(noted.view_of()), "from").any { l => l.path == a[i + 1] }
+}

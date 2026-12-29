@@ -1,7 +1,8 @@
 // node demo/test-history.mjs : a shop with 3000 old orders and a depot that takes many at once. The first look at the shop's list is cut
 // halfway, by a kill and by a stop, while new orders come in; then the old ones follow, behind the new ones, through kills, a pause, and a
 // depot that refuses some records of a list. It needs Node 22.18 or later and FastAPI, uses ports 8015, 8016 and some from 8787 on, and
-// deletes what it makes. At the end the same with files and with a table of SQLite.
+// deletes what it makes. A part of them is sent from elsewhere, by somebody with the role for it. At the end the same with files and with a
+// table of SQLite.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -234,7 +235,7 @@ try {
   said('the first look at 3000 orders is killed halfway, then stopped halfway by a system that lost patience; the 8 orders that came meanwhile arrive, and no old one does');
 
   // A list that doesn't tell when its records were made.
-  const copy = (dir, port, more = {}) => { cpSync(join(work, 'link'), join(work, dir), { recursive: true, filter: (f) => !/events\.db|running\.lock|versions/.test(f) }); const c = contract(dir); writeFileSync(join(work, dir, 'contract.json'), JSON.stringify({ ...c, name: dir, scope: dir, port, ...more, to: { ...c.to, ...more.to } })); };
+  const copy = (dir, port, more = {}) => { cpSync(join(work, 'link'), join(work, dir), { recursive: true, filter: (f) => !/events\.db|running\.lock|versions|audit/.test(f) }); const c = contract(dir); writeFileSync(join(work, dir, 'contract.json'), JSON.stringify({ ...c, name: dir, scope: dir, port, ...more, to: { ...c.to, ...more.to } })); };
   await stop(b);
   copy('mute', 8797);
   await post(SHOP, { mute: true, pages: 0 });
@@ -353,18 +354,39 @@ try {
   assert(some.length < 2500, `${some.length}`);
   assert.match(asks('status', 'part').text, /history: \d+ old records delivered\. The rest was called off/);
   await stop(p);
-  p = bloodline('part');
+  // From here on it can be used from elsewhere too, by two people: `look` may only see how it is, and `run` may send.
+  process.env.BLOODLINE_HOME = join(work, 'home');
+  const tokens = Object.fromEntries(['look', 'run'].map((role) => [role, asks('people', 'add', 'who-' + role, role).out.trim().split('\n').at(-1)]));
+  p = run(exe, ['run', 'part', '--control', '8799'], '.');
+  const from = (role, input, ...args) => { const r = spawnSync(exe, [...args, '--at', 'http://127.0.0.1:8799'], { cwd: work, encoding: 'utf8', input, env: { ...process.env, BLOODLINE_TOKEN: tokens[role] } }); return { code: r.status, text: r.stdout + r.stderr }; };
+  const trail = () => readFileSync(join(work, 'part/audit/trail.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.what === 'history').map((l) => [l.who.replace(/^(?!who-).*/, ''), l.how, l.about]);
   const after = await fresh(1);
   await until('a new one', async () => (await once('part')).includes(after[0]));
   await wait(1200);
   assert.equal((await once('part')).length, some.length + 1);
   const january = old.filter((o) => o.created_at < '2026-01-15').map((o) => o.code), left = january.filter((x) => !some.includes(x));
-  assert.match(asks('history', 'part', '--until', '2026-01-15', '--yes').text, new RegExp(` ${left.length} of them would go`));
+  // The three examples are records, so `look` gets nothing of them, whatever it asks.
+  for (const args of [['history', 'part'], ['history', 'part', '--until', '2026-01-15', '--yes'], ['history', 'part', '--cancel'], ['status', 'part'], ['health', 'part'], ['audit', 'part']]) {
+    const r = from('look', 'y\n', ...args);
+    assert(!/Rome|O-\d/.test(r.text) && (args[0] !== 'history' || r.code === 1 && r.text.includes('history needs the role run')), r.text);
+  }
+  const before = trail().length, no = from('run', 'n\n', 'history', 'part', '--until', '2026-01-15');
+  assert(no.code === 1 && no.text.includes(` ${left.length} of them would go`) && no.text.split('"Rome"').length === 4 && no.text.includes('Nothing was changed'), no.text);
+  // What was typed in the wrong place isn't kept.
+  from('run', 'n\n', 'history', 'part', '--until', '2026-01-15', '--by', 'S3cr3tMark');
+  assert.equal(trail().length, before);
+  const sure = from('run', 'y\n', 'history', 'part', '--until', '2026-01-15');
+  assert(sure.code === 0 && sure.text.includes('They go now, behind what is new'), sure.text);
   await until('January', async () => { const have = await once('part'); return january.every((x) => have.includes(x)); });
   await until('that it says so', () => log.includes(`part: the old records are done: ${left.length} delivered, 0 stopped`));
   assert.equal((await once('part')).length, some.length + 1 + left.length);
+  assert.match(from('run', '', 'status', 'part').text, new RegExp(`${left.length} of ${left.length} old records delivered`));
+  assert.deepEqual(trail().map((l) => l[2]), ['--cancel', '--until 2026-01-15']);
+  assert.deepEqual(trail()[1].slice(0, 2), ['who-run', 'control']);
+  assert(!readFileSync(join(work, 'part/audit/trail.jsonl'), 'utf8').includes('S3cr3tMark'));
   await stop(p);
   said(`with all that is there wanted from the start, calling it off after ${some.length} leaves the rest out for good, also after a restart, until a part of it is asked for`);
+  said('from elsewhere the role run gets the count, the examples and the yes, look gets none of it, and the trail says who called off and who sent');
 
   // Rows of files and of a table that were there before.
   mkdirSync(join(work, 'in'));

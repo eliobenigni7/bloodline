@@ -165,6 +165,8 @@ A type that Bloodline can't read by itself, such as a body checked by hand, the 
 | `to/`, `from/`, `tokens` | Only for a [service](#services-without-code): the copy of its description, and what OAuth 2 gave. Git leaves the second out |
 | `back/` | The sender for the destination, if changes [come back](#what-comes-back), and the source's `key` and `tokens` if it wants them |
 | `tell` | The address that hears of it when [something needs you](#leave-it-running), if you gave one. Git leaves it out |
+| `audit/` | [Who did what](#who-did-what). Git leaves it out |
+| `live/` or `test/`, `live.json` | Only with [a test and a live place](#test-and-live) |
 
 **Where it sends from.** It looks for the places where your code saves a new record and puts the line there, after what belongs to the record and before the function returns. If there are several, such as a web page and an API, you choose which ones.
 
@@ -259,7 +261,7 @@ Is that right? Enter for yes, or what is different, such as semicolon, tab, wind
 All of these can also be a [further destination](#more-than-two-apps). A table counts as a type and a column as a value, so matching, conversions, conditions, the log, alerts and `check` work as with an app.
 
 - **Passwords.** Leave the password out of the address, and `connect` asks for it: what you type in a command stays in your shell's history. The whole address goes into the file `key` of the integration, or `from/key` for the source, which only you can read. `contract.json` only says `postgres:shop`, or `mail:example`.
-- **Encryption.** A database or a mail server is reached over TLS 1.3, and its certificate and name are always checked. Without encryption it's accepted only on this computer or on a private network, and `connect` says so.
+- **Encryption.** A database or a mail server is reached over TLS 1.3, and its certificate and name are always checked. On this computer it does without. On a private network it does so only when the address ends with `?sslmode=disable`, and `connect` says it then. A server that offers no encryption any more gets nothing, neither the name nor a record: they wait, and `status` and the log say why.
 - **Files that come in.** A file is read once it has stayed the same for 2 seconds. Names that begin with a point or `~` don't count, so whoever writes a large one can rename it when it's done. A file seen before isn't read again, nor is one with the same content under another name. When lines are added at the end, only those are read; when other parts change, the rows that differ are changes of their records.
 - **A bad row** stops by itself and the others go on. `status`, the log and the alerts say why and where, as `orders-3.csv, line 5: a quote is opened and never closed`. Put it right in the file: the row goes, and the stopped event is over. The key `line` stands for the file's name and the line, for rows that have nothing of their own to tell them apart.
 - **Lines at the end of a file.** The file has to be there with its first line, which names the columns; for JSON with one line as an example. Each record is added whole or not at all, and once, also when Bloodline is killed halfway. Answer `daily` or `10mb` for a new file every day, by UTC, or at that size.
@@ -625,6 +627,103 @@ $ ./bloodline restore my-integration 1
 | `/ready` | The same, with 503 while the destination takes nothing or the list can't be read |
 | `/metrics` | For Prometheus, with `way="back"` on the numbers of the way back: events by state, the age of the oldest that waits, tries by result and how long they took, and whether the destination and the list can be reached |
 
+### Test and live
+
+To try a change before real records go through it, give an integration two places. One command does that, the first time and every time after:
+
+```
+$ ./bloodline promote shop-to-warehouse
+Does shop-to-warehouse deliver for real already? Then it stays as it is, and gets a test inside it for you to change first. [y/N]
+http://127.0.0.1:8001 is where warehouse answers. What is it in live? > https://warehouse.example.com
+warehouse wants a key: write it in shop-to-warehouse/live/key.
+The one in live, which shows as you type. Enter to write the file yourself >
+Live gets the rules of shop-to-warehouse, with these differences:
+  to.url: "https://warehouse.example.com/shipments", it was "http://127.0.0.1:8001/shipments"
+  ...
+Make it in shop-to-warehouse/live? [y/N]
+```
+
+From then on you change and try the folder that you work in, and `promote` shows what that changes in live, asks, and writes the next [version](#leave-it-running) there. The rules are the same in both. What differs is where the apps answer, the port, the keys, who is told of a trouble, and the name, so that a log or an alert says which of the two it is about.
+
+- `live` is an integration like any other: `./bloodline run shop-to-warehouse/live`, and so on with `status`, `log`, `tell` or `restore`. It has a queue, keys and versions of its own. The process of the test opens nothing of it, and a record whose sender names the one is refused by the other.
+- If the integration delivers for real already, say yes to the first question. It isn't touched, and the test is made in its folder `test`. Then it's `./bloodline promote shop-to-warehouse/test`.
+- `live.json`, beside the contract that you change, holds the addresses as you said them, and also headers without a key in them, such as `X-Tenant: demo`. An address that is new, as that of a lookup, is asked for before anything goes live. A [file](#files-databases-and-mail) needs a path of its own in live, or the same one said again; of a database or a mail server the address is in `key`, which live has its own of. You can correct the file by hand.
+- Where both deliver to the same place, or have the same key, `promote` says so.
+- The source app's sender knows one port and one name. The live app needs the sender from the folder `live`, and `./bloodline sender shop-to-warehouse/live --from path/to/the/live/shop` keeps it up to date.
+
+An integration without this stays as it is, and `connect` doesn't ask about it.
+
+### Who did what
+
+Each integration keeps a trail of what people did to it: connected it, said yes to a rule, changed the contract, put a version back, promoted it, sent events again or gave them up, wrote a key, started and stopped it.
+
+```
+$ ./bloodline audit shop-to-warehouse
+2026-12-29T09:30:02Z  anna  approve --all, version 2
+     service: approved
+2026-12-29T09:41:17Z  bob (through control)  key
+     key: written
+2026-12-29T10:02:55Z  somebody  contract changed by hand, version 3
+     at_once: 2, it was 8
+     to.url: changed
+3 lines, none changed or taken out. The last one's digest: 8f1c...
+```
+
+Of a contract it says which parts changed; to what, `versions` says under the number of the version. It says that a key was written, never which, and has no value of a record. Of a command it keeps only what it knows to be harmless, such as the key of an event, a role or a date, so a password that was typed into one isn't in it. The reason of a `drop` is in the [log](#leave-it-running). The name is that of the account on this computer, or of the person who came through the [control interface](#several-people-one-bloodline). When `contract.json` was changed by hand, the running process notes what changed; one that wasn't running notes it at its next start, and so does the next command.
+
+Each line has the digest of the one before, so `audit` finds a line that was changed or taken out, at the end too, and ends with 1.
+
+**What this proves, and what it doesn't.** It shows mistakes, a careless edit, and somebody who didn't know of it. It proves nothing against whoever may write the folder: they can write the whole file anew, with digests that fit, and nobody could tell from the file alone. The names are only as good as the accounts: two people who share one are one here. If it has to hold against the owner of the computer, put the last digest down somewhere they can't reach, such as a mail to yourself, every now and then. `./bloodline audit shop-to-warehouse --has DIGEST` says later whether that line is still there, with everything before it as it was. Changes to `key` or to the queue made by hand, without a command, aren't noted.
+
+### Several people, one Bloodline
+
+On your own computer the system decides who may do what, by who can open the folder. Bloodline has no roles there, since a role in a file that everyone can edit would only look like safety. They begin where Bloodline runs on a server, and people without an account on it have to look after it. There the process can open a control interface, which is off unless you ask for it:
+
+```sh
+./bloodline people add anna run
+./bloodline run shop-to-warehouse shop-to-crm --control 8780
+```
+
+The first line shows anna's token, once. Only its digest is kept, in `~/Bloodline/people.json`. `--until 30d` or `--until 2027-06-30` gives it an end, and `people remove anna` takes it back from the next request on.
+
+| Role | May |
+|---|---|
+| `look` | `status`, `health`, `log`, `versions`, `contract`, `audit` |
+| `run` | that, and `start`, `stop`, `retry`, `drop` and `history`, which shows what three of the old records become. `status` then also has the destination's own words about what stopped, which may quote a value of the record |
+| `change` | all of that, and `approve`, `restore`, `promote`, `key`, `contract --set FILE`, `people` |
+
+People then use the commands from their own computer, with the name of the folder there and `--at`:
+
+```sh
+./bloodline status --at https://bloodline.example.com
+./bloodline retry shop-to-warehouse order-17 --at https://bloodline.example.com
+./bloodline stop shop-to-warehouse/live --at https://bloodline.example.com
+```
+
+The token is asked for the first time and kept in `~/Bloodline/at`, which only you can read, or taken from `BLOODLINE_TOKEN`. What needs a yes shows first what it's about. One that somebody stopped stays so, after a restart too, until somebody starts it; its records wait in the source app meanwhile. Everything that changes something is in the trail with the person's name.
+
+**Reaching it from elsewhere.** It listens on `127.0.0.1` and has no TLS of its own. The simplest way is a tunnel: `ssh -L 8780:127.0.0.1:8780 server`, then `--at http://127.0.0.1:8780`. Or put a proxy with a certificate in front of it and name the address: `--control 8780 --behind https://bloodline.example.com`. With nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name bloodline.example.com;
+    ssl_certificate     /etc/ssl/bloodline.crt;
+    ssl_certificate_key /etc/ssl/bloodline.key;
+    location = /do {
+        proxy_pass http://127.0.0.1:8780;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_read_timeout 600s;
+    }
+}
+```
+
+When the proxy is on another computer or in another container, `--control 0.0.0.0:8780` listens to the network, and only together with `--behind`. Then see to it that nothing but the proxy can reach that port, since the way from there to Bloodline has no TLS. The commands refuse to send a token to an address without TLS, other than your own computer.
+
+**What it doesn't do.** Nobody ever gets a key out of it. But whoever has the role `change` can send the records somewhere else, and with them the key that goes along: give it only to those whom you'd give the keys. For a [database or a mail server](#files-databases-and-mail) the key is its address, so they can also have Bloodline knock at any host that the server reaches, inside its network too. What they can't do is reach for the files of that computer: a contract that reads or writes a file, SQLite included, which the one in force doesn't is refused here, and has to be set on the computer itself. A role counts for all the integrations of a process; for different people, run two, each with a `BLOODLINE_HOME` of its own. There is no single sign-on and no second factor: who has the token is the person. After 10 wrong tries with somebody's token it's closed for a quarter of an hour, and wrong tokens that belong to nobody are refused outright after 100 in a minute. The first `promote`, which asks where live is, and a sign-in that needs the browser work only on the server itself. So does a `promote` to a live place that another process runs: whoever may change a test that is lent out can't change that.
+
 ### Settings
 
 These go at the top of `contract.json`. The running process picks them up by itself, except `port`.
@@ -753,8 +852,11 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - A rule that uses a whole object, such as `customer`, sends all that is in it.
 - `check` compares names, kinds and what may be missing. It doesn't see a value that keeps its name and changes meaning. It sees a new choice, such as a status that no `map` names, only in the description of a service.
 - `connect` proposes a record per item and conditions, but no lookups: those are yours to add. `check` doesn't look at whether the address of a lookup is still in the destination's code. The window counts a record that was left out nowhere, and doesn't try a rule that reads a looked up value on the last event: `status` and `try` say more.
+- It listens on `127.0.0.1` only, unless you [say otherwise for the control interface](#several-people-one-bloodline). Any program on the same computer can hand it a record.
+- The [control interface](#several-people-one-bloodline) was tried with a proxy with TLS made for the test, not with nginx, and the commands themselves over `https` only as far as refusing a certificate that nobody vouches for. It does one command at a time. Whoever may only look can still keep it busy with long logs.
+- The [trail](#who-did-what) has no end: it isn't cleaned up with the log. The window writes into it, but doesn't show it, nor who may do what.
+- `promote` can't see an address inside a rule, such as a constant with a link in it: that goes live as it is, and so does the sender of mail in `to.url`.
 - A chain goes through its destinations one after the other and can't branch. Nothing is undone when a later one refuses. Of a GraphQL mutation's answer no value can be read. An address can only use values that the rules fill, so to write back into the source by its id, a rule has to send that id too. With an AI, `connect` asks it how the record fits each further app too, but what goes in from an answer is proposed by the fixed rules only.
-- It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
 - An endpoint isn't found when its handler doesn't declare what it takes in, when the body is written inside the call (`body: z.object({ .. })`), or with oRPC. You can always type it.
@@ -778,7 +880,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `try DIR [RECORD.json [--back]]` | Shows what a record becomes, waiting rules included. Without a file, the first one of the [list that is read](#without-touching-the-source-app). With `--back`, what a record of the destination brings back |
 | `check DIR [--from APP] [--to APP] [--accept]` | Says which rules no longer fit the apps' code, those of further destinations included. `--to` also takes one of these |
 | `sender DIR [--from APP \| --to APP]` | Brings the sender in the source app up to date with the rules, if it has one, and the one in the destination if changes come back. Naming where one app is brings only that one up to date |
-| `run DIR...` | Receives and delivers events until you stop it, for one integration or several |
+| `run DIR... [--control [ADDRESS:]PORT] [--behind https://NAME]` | Receives and delivers events until you stop it, for one integration or several. `--control` lets [other people](#several-people-one-bloodline) use it |
 | `status DIR` | Counts events, with the changed records that were left alone and those that the conditions left out, says why the latest stopped and how reading a list or taking messages goes |
 | `history DIR [--since WHEN] [--until WHEN] [--by VALUE] [--unsure] [--yes]` | Counts the records that [were there before](#what-was-there-before) and sends them after a yes, or says how far they are. `--unsure` takes only those that may be new |
 | `history DIR --pause \| --resume \| --cancel` | Holds the old records back, lets them go on, or leaves the rest out |
@@ -788,8 +890,14 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `tell DIR` | Asks who should hear when something needs a person, and tries the address |
 | `versions DIR`, `restore DIR N [--yes]` | Lists the contracts that were in force, and puts one in force again |
 | `health DIR [--ready]` | Says whether the process is alive and able to deliver. It ends with 1 when it isn't alive or, with `--ready`, not able |
-| `service DIR... [--print \| --system] [--yes]` | Has systemd run the integration for good |
+| `service DIR... [--control [ADDRESS:]PORT] [--behind https://NAME] [--print \| --system] [--yes]` | Has systemd run the integration for good |
 | `retry DIR --left` | Holds the records that were left out against the conditions again |
+| `promote DIR [--yes]` | Puts the rules of the [test](#test-and-live) in force in live, and makes the two places the first time |
+| `audit [DIR] [--json] [--has DIGEST]` | Shows [who did what](#who-did-what) and whether the trail is whole. Without a folder, the one about people |
+| `key DIR [--of to\|from\|back\|tell\|NAME]` | Writes a key that it asks for: that of the destination, of the source that is read, or of the source that changes come back to; the address that is told; or the key of a further destination, by its name in `then` |
+| `contract DIR [--set FILE [--yes]]` | Shows the contract, or puts another one in force, `-` for what is piped in |
+| `people`, `people add NAME look\|run\|change [--until WHEN]`, `people remove NAME` | Who may use the [control interface](#several-people-one-bloodline) |
+| `COMMAND NAME ... --at ADDRESS` | Does it at a Bloodline that runs elsewhere. `start` and `stop` exist only so |
 
 `bloodline-city [--reduced-motion] [DIR... | --showcase]` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation. Without a folder it opens those in `~/Bloodline`, or in `BLOODLINE_HOME` if that is set, and those opened before with **Open one**.
 
@@ -805,7 +913,7 @@ CI runs these and all the demos below. `node demo/test-ai.mjs` plays the three A
 
 `node demo/test-data.mjs` goes through files, SQLite, mail to a stand-in and, with `POSTGRES_URL`, PostgreSQL, while it kills whatever runs; it needs Node 22.18 or later, and with names after it, such as `mail`, goes through only those parts.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-openapi.mjs` connects a shop to three services known only by their descriptions, and one of them to another, with OAuth 2 whose tokens run out, too many requests, a signature, a way back to a service, versions put back, and processes that are killed; it needs `city-check` and uses ports 8005, 8006 and 8786. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-start.mjs` connects a shop that nobody changes: it reads its list page by page while processes are killed and the shop is off, then posts signed, forged and stale messages; it uses ports 8005 and 8006. `node demo/test-logic.mjs` connects a shop to a depot so that every line of a paid order becomes a record, with its customer looked up; the lookup fails for a while, Bloodline is killed halfway through an order and lines are changed, added and taken out; it uses port 8005. `node demo/test-chain.mjs` takes an order through three apps: Bloodline is killed between them, the third is away for a while and refuses an order, and an order changes while it's halfway. Then the third is an online service with OAuth 2 and forms, which asks to wait and takes its yes back, while changes in the depot come back to the shop; it needs only Node and uses ports 8021 to 8024 and 8786. `node demo/test-operations.mjs` turns a destination off, stops, drops and repeats events, puts a rule back under load, ends Bloodline in the middle of its requests, and turns off a source that is read; it needs only Node and takes free ports. `node demo/test-back.mjs` lets shipments leave and checks that each order says so, with the processes killed in between, and that no change goes round, which it does once the senders' mark is taken out, until Bloodline stops it; it uses ports 3001, 8001, 8005 and 8006. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-openapi.mjs` connects a shop to three services known only by their descriptions, and one of them to another, with OAuth 2 whose tokens run out, too many requests, a signature, a way back to a service, versions put back, and processes that are killed; it needs `city-check` and uses ports 8005, 8006 and 8786. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-start.mjs` connects a shop that nobody changes: it reads its list page by page while processes are killed and the shop is off, then posts signed, forged and stale messages; it uses ports 8005 and 8006. `node demo/test-logic.mjs` connects a shop to a depot so that every line of a paid order becomes a record, with its customer looked up; the lookup fails for a while, Bloodline is killed halfway through an order and lines are changed, added and taken out; it uses port 8005. `node demo/test-chain.mjs` takes an order through three apps: Bloodline is killed between them, the third is away for a while and refuses an order, and an order changes while it's halfway. Then the third is an online service with OAuth 2 and forms, which asks to wait and takes its yes back, while changes in the depot come back to the shop; it needs only Node and uses ports 8021 to 8024 and 8786. `node demo/test-operations.mjs` turns a destination off, stops, drops and repeats events, puts a rule back under load, ends Bloodline in the middle of its requests, and turns off a source that is read; it needs only Node and takes free ports. `node demo/test-governance.mjs` takes a rule from test to live, lets three people with the three roles use a Bloodline through its control interface, takes a token back, plays an attacker and a web page, and changes the audit trail; it needs Node, `openssl` for the proxy, and takes free ports. `node demo/test-back.mjs` lets shipments leave and checks that each order says so, with the processes killed in between, and that no change goes round, which it does once the senders' mark is taken out, until Bloodline stops it; it uses ports 3001, 8001, 8005 and 8006. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 

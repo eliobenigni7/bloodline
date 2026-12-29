@@ -267,3 +267,29 @@ test "who says yes is told what it does to a table, a file or a mailbox" {
     assert history_told_of("postgres:books", "postgres:books/orders?code={code}").contains("already under the same code is written over")
     assert history_told_of("mail:example", "mail:example?from=a@b.it").contains("a message to somebody") && history_told_of("/data/out.csv", "csv:/data/out.csv").contains("would have twice")
 }
+
+test "the trail has what somebody decided about old records, and of what was typed only what is known" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        std.sys.Fs.make_dir_all("/d")?
+        write_contract("/d", Contract { start: .Some(Start { by: "poll", every: "5m", url: "https://shop.test/orders", key: "id", since: "updated_since=changed" }), ..history_contract() })?
+        std.sys.write_text("/d/$SHAPES", "from text placed\nfrom text buyer.town\nto text sent\n")?
+        for known in ["placed", "buyer.town", "changed", "id"] { assert history_knows(["history", "/d", "--since", "2h", "--by", known.clone()]) }
+        for x in ["sent", "S3cr3tMark", "place", ""] { assert !history_knows(["history", "/d", "--by", x.clone()]) }
+        assert !history_knows(["history", "/d", "--by"]) && !history_knows(["history", "/none", "--by", "placed"]) && !history_knows(["history", "/d"])
+        let path = "/d/events.db"
+        let me = Actor { name: "anna" }
+        // Counting and looking on is no decision.
+        assert audit_command_run(me, ["history", "/d"]) { => 0 } == 0 && audit_lines("/d").is_empty()
+        history_ready(path)?
+        assert audit_command_run(me, ["history", "/d"]) { => 0 } == 0 && audit_lines("/d").is_empty()
+        let begin: Vec<str> = ["history", "/d", "--since", "2h", "--by", "placed", "--yes"]
+        assert audit_command_run(me, begin) { => if (try history_begin(path, HistoryAsk { by: "placed" }, 3)) is .Ok { 0 } else { 1 } } == 0
+        assert audit_command_run(me, ["history", "/d", "--pause"]) { => history_change("/d", "--pause") ?? 9 } == 0
+        assert audit_command_run(me, ["history", "/d"]) { => 0 } == 0
+        assert audit_command_run(me, ["history", "/d", "--cancel"]) { => history_change("/d", "--cancel") ?? 9 } == 0
+        assert audit_command_run(me, ["history", "/d", "--cancel"]) { => history_change("/d", "--cancel") ?? 9 } == 1
+        let all = [std.json.decode<AuditLine>(l)? for l in audit_lines("/d")]
+        assert [(l.what.clone(), l.about.clone()) for l in all] == [("history", "--since 2h --by placed"), ("history", "--pause"), ("history", "--cancel")]
+    }
+}

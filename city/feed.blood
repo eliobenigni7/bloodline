@@ -526,6 +526,21 @@ fn first_items(v: std.json.Value, path: Vec<str>, done: u64) -> u64 {
 /// Says yes to one rule, or to all that wait when `to` is empty. Gives back what went wrong, or nothing.
 fn approve(mut w: World, line: u64, to: str) -> str needs { std.sys.Clock, std.sys.Fs } {
     if line >= w.lines.len() { return "This integration isn't here any more." }
+    let dir = w.lines[line].dir.clone()
+    noted(dir, "approve", if to.is_empty() { "--all" } else { to }) { => approved(mut w, line, to) }
+}
+
+/// Does what somebody pressed a button for, and puts it in the audit trail when nothing went wrong.
+fn noted(dir: str, what: str, about: str, work: () -> str from { work }) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let wrong = ""
+    let (_, lost) = bloodline.audited([dir.clone()], bloodline.Actor { name: bloodline.audit_me(), how: "window" }, what, about) { =>
+        wrong = work().clone()
+        if wrong.is_empty() { 0 } else { 1 }
+    }
+    if wrong.is_empty() && !lost.is_empty() { "It's done, but ${bloodline.clean(lost, 300)}." } else { wrong }
+}
+
+fn approved(mut w: World, line: u64, to: str) -> str needs { std.sys.Clock, std.sys.Fs } {
     let l = w.lines[line].contract.clone()
     if !l.fields.any({ r => r.status == "confirm" && (to.is_empty() || r.to == to) }) { return if to.is_empty() { "No rule waits for you here." } else { "${bloodline.clean(to, 200)} doesn't wait for you any more." } }
     let c = try { bloodline.confirm(w.lines[line].dir, if to.is_empty() { [] } else { [to.clone()] }, .Some(l))? } catch {
@@ -544,6 +559,11 @@ fn send_again(mut w: World, line: u64, key: str) -> str needs { std.sys.Clock, s
     let path = "${w.lines[line].dir}/events.db"
     // Opening a queue that isn't there would create it.
     if bloodline.stamp(path) is .None { return "There is no queue yet: no event has arrived." }
+    let dir = w.lines[line].dir.clone()
+    noted(dir, "retry", key) { => put_again(mut w, line, path, key) }
+}
+
+fn put_again(mut w: World, line: u64, path: str, key: str) -> str needs { std.sys.Clock, std.sys.Fs } {
     let until = bloodline.now_ms()
     let n = try { bloodline.put_back(path, key, until, CLICK_TRIES)? } catch {
         bsqlite.Error.Busy => return "The queue is in use right now. Try again in a moment."

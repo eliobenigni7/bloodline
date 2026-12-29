@@ -1,5 +1,6 @@
 /// Mail as a destination: one message for each record, over SMTP. The connection is encrypted before anybody signs in, and the server's
-/// certificate checked. Without encryption it's only used on this computer or a private network.
+/// certificate checked. Without encryption it's only used on this computer, or on a private network when the address says so with
+/// `sslmode=disable`: a server that stops offering it, or somebody in between who says so in its name, gets nothing, not even the name.
 ///
 /// A message can't be taken back, and no mail server recognises one that comes twice. So it's noted here as soon as the server has it, and it keeps
 /// the same `Message-ID` however often it's tried: if this process dies in the moment between, the reader's mail program can still tell.
@@ -103,8 +104,8 @@ fn data_mail_made(from: str, key: str, v: std.json.Value, now: i64) -> Result<Da
     .Ok(m)
 }
 
-/// The mail server's own address, taken apart. `all` holds when it's encrypted from the first byte.
-struct DataMailServer { host: str, port: u16, user: str = "", password: str = "", all: bool = false }
+/// The mail server's own address, taken apart. `all` holds when it's encrypted from the first byte, and `bare` when the address says that it isn't at all.
+struct DataMailServer { host: str, port: u16, user: str = "", password: str = "", all: bool = false, bare: bool = false }
 
 fn DataMailServer.of(address: str) -> Option<DataMailServer> {
     if data_kind(address) != "mail" || !address.contains("://") { return .None }
@@ -112,6 +113,11 @@ fn DataMailServer.of(address: str) -> Option<DataMailServer> {
     let all = address.lower().starts_with("smtps:")
     let s = DataMailServer { host: v.host.lower(), port: v.port ?? (if all { 465u16 } else { 587 }), all }
     if s.host.is_empty() { return .None }
+    // What isn't understood may be about safety.
+    if v.query is .Some(q) && !q.is_empty() {
+        if q != "sslmode=disable" || all { return .None }
+        s.bare = true
+    }
     // A mail address as the name has an @ of its own.
     let who = v.userinfo.to_owned()
     if !who.is_empty() {
@@ -199,9 +205,10 @@ fn data_mail_open(s: DataMailServer) -> DataMailTalk needs { std.sys.Clock, std.
         .Ok(x) => x
         .Err(why) => fail data_mail_broken(why)
     }
+    if reach == .Far && s.bare { fail DataMailNo { status: 401, why: "sslmode=disable is only for a private network, and the mail server isn't on one. Take it out of the address" } }
     let fd = data_dial(all, s.port)?
     // On this computer nobody can listen, and such a server has no certificate.
-    if reach == .Here && !s.all { return data_mail_plain(move fd, s, until)? }
+    if reach == .Here && !s.all || s.bare { return data_mail_plain(move fd, s, until)? }
     if !s.all {
         let ready = try {
             data_mail_bare(fd, "220", until)?
@@ -213,8 +220,8 @@ fn data_mail_open(s: DataMailServer) -> DataMailTalk needs { std.sys.Clock, std.
         } catch { e => Option.Some(e) }
         if ready is .Some(e) {
             std.sys.Net.close_quiet(move fd)
-            if reach == .Near && e.status == 422 { return data_mail_open_near(s, all, until)? }
-            fail DataMailNo { status: e.status, why: if e.status == 422 { "the mail server can't encrypt the connection, so nothing is sent over it: ${e.why}" } else { e.why.clone() } }
+            // That's no fault of the message: it waits until the server offers it again.
+            fail if e.status == 422 { data_mail_broken("the mail server doesn't offer to encrypt the connection, so nothing is sent over it${if reach == .Near { ". On a private network that you trust, ?sslmode=disable at the end of the address does without" } else { "" }}: ${e.why}") } else { e }
         }
     }
     let name = tls.ServerName.parse(s.host.replace("[", "").replace("]", "")) catch { _ => {
@@ -241,11 +248,6 @@ fn data_mail_open(s: DataMailServer) -> DataMailTalk needs { std.sys.Clock, std.
         fail e
     } }
     t
-}
-
-/// A server on a private network that knows no encryption.
-fn data_mail_open_near(s: DataMailServer, all: Vec<str>, until: u64) -> DataMailTalk needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { DataMailNo } {
-    data_mail_plain(data_dial(all, s.port)?, s, until)?
 }
 
 fn data_mail_plain(move fd: std.os.Fd, s: DataMailServer, until: u64) -> DataMailTalk needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { DataMailNo } {

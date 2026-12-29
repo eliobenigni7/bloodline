@@ -1,0 +1,420 @@
+/// Test and live: the same rules in two places. Each place is a folder like that of any integration, with a contract, a queue, keys and
+/// a trail of its own, and one is inside the other. So whatever works on an integration works on either, and a process that runs one
+/// never opens what belongs to the other.
+/// The one that isn't live has a file `live.json` beside its contract, which says where the live one is and which addresses stand there for
+/// the ones here. `promote` makes the live contract out of that and the rules here. The name, the port, the scope and who hears of
+/// a trouble stay those of live.
+namespace bloodline
+
+/// What stands in live for something here: the beginning of an address, or a whole header such as `X-Tenant: demo`.
+@derive(std.Json, Eq)
+struct PlaceWay { here: str, live: str }
+
+/// `folder` is `live`, a folder in this one, or `..`, the one that this is in: no other, so that the file can't lead anywhere else.
+@derive(std.Json)
+struct Place { folder: str, addresses: Vec<PlaceWay> = [] }
+
+/// Something in the contract that may be different in live, and what it is there for.
+struct PlaceGap { text: str, what: str }
+
+const PLACE_FILE: str = "live.json"
+const PLACE_LIVE: str = "live"
+const PLACE_TEST: str = "test"
+
+fn place_of(dir: str) -> Option<Place> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    if !std.sys.Fs.exists("$dir/$PLACE_FILE")? { return .None }
+    .Some(std.json.decode<Place>(std.sys.Fs.read_regular_bounded("$dir/$PLACE_FILE", MAX_CONTRACT)?.to_str()?)?)
+}
+
+/// Without a `/` at its end.
+fn place_bare(s: str) -> str { "${std.text.strip_suffix(s, "/") ?? s}" }
+
+/// The folders that `promote DIR` may change.
+fn place_dirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let p: Option<Place> = (try place_of(dir)).ok() ?? .None
+    if p is .Some(x) && x.folder == ".." { [dir.clone(), "$dir/.."] } else { [dir.clone(), "$dir/$PLACE_LIVE", "$dir/$PLACE_TEST"] }
+}
+
+// From one place to the other.
+
+/// `text` as it is there. An address is changed where it begins as `here` does, up to the end of a word: `http://host:80` isn't the beginning
+/// of `http://host:8001`. The longest that fits counts.
+fn place_text(text: str, what: str, ways: Vec<PlaceWay>, mut gaps: Vec<PlaceGap>) -> str {
+    if text.is_empty() { return "" }
+    let best: Option<PlaceWay> = .None
+    for w in ways {
+        let fits = text == w.here || text.starts_with(w.here) && (is_base(w.here) || is_data(w.here)) && text.byte(w.here.len()) is '/' | '?'
+        if fits && (if best is .Some(b) { w.here.len() > b.here.len() } else { true }) { best = .Some(w.clone()) }
+    }
+    if best is .Some(b) { return "${b.live}${text[b.here.len()..text.len()]}" }
+    // Which database or mail server it is stands in the file `key`, and each place has its own.
+    if data_is_far(text) { return text.clone() }
+    let gap = if !place_file(text).is_empty() { place_file(text) } else if is_url(text) { std.text.join(text.split("?")[0].split("/").slice(0, 3), "/") } else { text.clone() }
+    if !gaps.any({ g => g.text == gap }) { gaps.push(PlaceGap { text: gap, what: what.clone() }) }
+    text.clone()
+}
+
+/// The file that an address of data leads to, without the table and the rest: `sqlite:/data/shop.db`. Empty for anything else.
+fn place_file(url: str) -> str {
+    if data_is_far(url) { return "" }
+    let u = DataUrl.of(url) ?? return ""
+    "${u.kind}:${data_path_text(u.place)}"
+}
+
+/// The path in what `place_file` gives, which has no table that would have to come off.
+fn place_file_path(at: str) -> str { oas_percent(data_file(at)) }
+
+/// `app` where it's a file: the same one as in the address.
+fn place_app(app: str, ways: Vec<PlaceWay>) -> str {
+    if !is_data(app) || data_is_far(app) { return app.clone() }
+    let kind = data_kind(app)
+    for w in ways {
+        if w.here != "$kind:${data_path_text(data_file(app))}" { continue }
+        let path = place_file_path(w.live)
+        // The ending may not tell the kind there.
+        return if data_kind(path) == kind && !path.contains("*") { path } else { "$kind:$path" }
+    }
+    app.clone()
+}
+
+/// A header of the contract. One with nothing but a key in it is the same everywhere: the key is what differs.
+fn place_header(h: str, what: str, ways: Vec<PlaceWay>, mut gaps: Vec<PlaceGap>) -> str { if h.contains("{") { h.clone() } else { place_text(h, what, ways, mut gaps) } }
+
+fn place_login(l: Option<Login>, who: str, ways: Vec<PlaceWay>, mut gaps: Vec<PlaceGap>) -> Option<Login> {
+    let .Some(x) = l else { return .None }
+    let what = "where $who lets Bloodline in"
+    // `send` may name an address too, as the `audience` of OAuth 2.
+    .Some(Login { url: place_text(x.url, what, ways, mut gaps), start: place_text(x.start, what, ways, mut gaps), send: if x.send.contains("://") { place_text(x.send, "what goes along when Bloodline signs in to $who", ways, mut gaps) } else { x.send.clone() }, ..x.clone() })
+}
+
+fn place_end(e: End, who: str, ways: Vec<PlaceWay>, mut gaps: Vec<PlaceGap>) -> End {
+    let change: Option<Later> = if e.change is .Some(l) { .Some(Later { url: place_text(l.url, "where $who answers", ways, mut gaps), ..l.clone() }) } else { .None }
+    let url = place_text(e.url, "where $who answers", ways, mut gaps)
+    let batch: Option<Batch> = if e.batch is .Some(b) { .Some(Batch { url: place_text(b.url, "where $who takes lists", ways, mut gaps), ..b.clone() }) } else { .None }
+    End { app: place_app(e.app, ways), url, batch, headers: [place_header(h, "a header for $who", ways, mut gaps) for h in e.headers], login: place_login(e.login, who, ways, mut gaps), change, ..e.clone() }
+}
+
+/// The contract as it is there, and what nobody said yet of the addresses in it.
+fn Contract.placed(c: Contract, ways: Vec<PlaceWay>) -> (Contract, Vec<PlaceGap>) {
+    let gaps: Vec<PlaceGap> = []
+    let (source, target) = (short_name(c.from.app), short_name(c.to.app))
+    let out = c.clone()
+    out.to = place_end(c.to, target, ways, mut gaps)
+    // Without a list to read nothing is asked of the source.
+    if c.start_by() == "poll" { out.from = place_end(c.from, source, ways, mut gaps) }
+    if c.start is .Some(s) && s.by == "poll" { out.start = .Some(Start { url: place_text(s.url, "where $source answers", ways, mut gaps), ..s.clone() }) }
+    out.lookup = [Lookup { url: place_text(l.url, "where ${l.name} is looked up", ways, mut gaps), ..l.clone() } for l in c.lookup]
+    out.then = [Then { to: place_end(t.to, t.name, ways, mut gaps), ..t.clone() } for t in c.then]
+    if c.back is .Some(b) {
+        out.back = .Some(Back { url: place_text(b.url, "where $source answers", ways, mut gaps), headers: [place_header(h, "a header for $source", ways, mut gaps) for h in b.headers], login: place_login(b.login, source, ways, mut gaps), ..b.clone() })
+    }
+    (out, gaps)
+}
+
+/// Two things here that are one there, or the other way round, would leave it open which is meant.
+fn place_wrong(p: Place) -> str {
+    if !(p.folder is ".." | "live") { return "folder must be live or .., not \"${p.folder}\"" }
+    for i in 0..p.addresses.len() {
+        let w = p.addresses[i]
+        if w.here.is_empty() || w.live.is_empty() { return "an address needs both here and live" }
+        for j in 0..i { if p.addresses[j].here == w.here { return "${w.here} is there twice" } }
+    }
+    ""
+}
+
+/// The address of the file at `said`, in the place of `here`, or why it can't be. The folder has to be there: one that is mistyped would only
+/// come out with the first record.
+fn place_path(here: str, said: str) -> Result<str, str> needs { std.sys.Fs } {
+    let old = place_file_path(here)
+    let path = data_file(said)
+    let last = std.path.file_name(old) ?? ""
+    // A folder stands for the files in it, as `connect` takes it.
+    if last.starts_with("*") && !path.contains("*") { path = std.path.join(path, last) }
+    if path.is_empty() || path.contains("://") || path.contains("*") != last.starts_with("*") { return .Err("the path of a file, as $old is one") }
+    let above = std.path.parent(path) ?? ""
+    if !above.is_empty() && !(std.sys.Fs.exists(above) ?? false) { return .Err("there's no folder $above") }
+    let full = std.sys.Fs.resolve(if above.is_empty() { "." } else { above }) ?? return .Err("there's no folder $above")
+    .Ok("${data_kind(here)}:${data_path_text(std.path.join(full, std.path.file_name(path) ?? ""))}")
+}
+
+/// Asks what stands `there` (`in live`, or `for tests`) for each of `gaps`.
+fn Talk.place_ways(mut t: Talk, gaps: Vec<PlaceGap>, there: str, had: Vec<PlaceWay>) -> Vec<PlaceWay> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let out: Vec<PlaceWay> = []
+    for g in gaps {
+        loop {
+            // What is on this computer is seldom the same for both, so that has to be said.
+            let file = is_data(g.text) && !data_is_far(g.text)
+            let same = !file && (!is_url(g.text) || !is_here(g.text))
+            let said = t.ask("${if file { place_file_path(g.text) } else { g.text }} is ${g.what}. What is it $there?${if same { " Enter for the same" } else { "" }} >")?
+            if said.ends_with("/") && is_url(said) { said = said[0..said.len() - 1].clone() }
+            if said.is_empty() && same { said = g.text.clone() }
+            if file {
+                match place_path(g.text, said) {
+                    .Ok(at) => { said = at }
+                    .Err(why) => {
+                        say("  $why")?
+                        continue
+                    }
+                }
+            } else if is_url(g.text) && !is_base(said) || !is_url(g.text) && said.contains(":") != g.text.contains(":") {
+                say(if is_url(g.text) { "  a full address, such as https://warehouse.example.com" } else { "  all of it, as it is here" })?
+                continue
+            }
+            // It has to lead back as well.
+            if had.any({ w => w.live == said }) || out.any({ w => w.live == said }) {
+                say("  that is what stands for another one already: each needs its own, or nobody could tell them apart later")?
+                continue
+            }
+            out.push(PlaceWay { here: g.text.clone(), live: said })
+            break
+        }
+    }
+    out
+}
+
+// Keys.
+
+/// Asks for the secrets that a new place still lacks: it gets none of the other's.
+fn Talk.place_keys(mut t: Talk, dir: str, c: Contract, there: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    if !lacks(dir, c).is_empty() { t.place_key(dir, lacks(dir, c), key_lines(c.to), there)? }
+    for i in 1..=c.then.len() {
+        let folder = chain_dir(dir, c.link_name(i))
+        if !lacks(folder, c.link(i)).is_empty() { t.place_key(folder, lacks(folder, c.link(i)), key_lines(c.link(i).to), there)? }
+    }
+    if c.returning() is .Some(r) && !lacks(back_dir(dir), r).is_empty() { t.place_key(back_dir(dir), lacks(back_dir(dir), r), key_lines(r.to), there)? }
+    if !start_lacks(dir, c).is_empty() { t.place_key(start_folder(dir), start_lacks(dir, c), if c.start_by() == "poll" { key_lines(c.from) } else { 1 }, there)? }
+}
+
+/// What keeps it from running, or nothing. Only what comes back needs the key in `back`, and the way there goes on without it.
+fn place_lacks(dir: str, c: Contract) -> str needs { std.sys.Fs } { if lacks_any(dir, c).is_empty() { start_lacks(dir, c) } else { lacks_any(dir, c) } }
+
+/// How many lines the file `key` has for an app.
+fn key_lines(e: End) -> u64 {
+    let .Some(l) = e.login else { return if e.wants_two() { 2 } else { 1 } }
+    if l.kind == "refresh_token" { 3 } else if !l.kind.is_empty() || l.send.contains("{user}") { 2 } else { 1 }
+}
+
+fn Talk.place_key(mut t: Talk, folder: str, lack: str, lines: u64, there: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    say("$lack.")?
+    let got: Vec<str> = []
+    for i in 0..lines {
+        let said = t.ask("${if lines == 1 { "The one $there" } else { "Line ${i + 1} of $lines $there" }}, which shows as you type. Enter to write the file yourself >")?
+        if said.is_empty() && i == 0 { return }
+        got.push(said)
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    keep_secret(folder, "${std.text.join(got, "\n")}\n")?
+    say("  kept in $folder/key, which git leaves out")?
+}
+
+/// Where an end really is. Of a database or a mail server that's in `key`: the server and the name, whoever signs in there.
+fn place_spot(dir: str, e: End) -> str needs { std.sys.Fs } {
+    if !data_is_far(e.url) { return if place_file(e.url).is_empty() { std.text.join(e.url.split("/").slice(0, 3), "/") } else { place_file(e.url) } }
+    let key = key_in(dir)
+    let v = std.url.parse_view(key) ?? return ""
+    "${data_kind(e.url)}:${v.host.lower()}:${if v.port is .Some(p) { "$p" } else { "" }}${v.path}"
+}
+
+/// What is worth a word because test and live share it.
+fn place_shared(here: (str, Contract), there: (str, Contract)) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    // The two have the same links, since one was made from the other.
+    for i in 0..=here.1.then.len() {
+        let (a, b) = (here.1.link(i).to, there.1.link(i).to)
+        let spot = place_spot(chain_dir(here.0, here.1.link_name(i)), a)
+        let same_place = !spot.is_empty() && spot == place_spot(chain_dir(there.0, there.1.link_name(i)), b)
+        let key = key_in(chain_dir(here.0, here.1.link_name(i)))
+        let same_key = !key.is_empty() && key == key_in(chain_dir(there.0, there.1.link_name(i)))
+        let who = short_name(a.app)
+        if same_place && (same_key || is_data(a.url) || !a.wants_key() && a.login is .None) { out.push("! test and live deliver to the same place at $who, so what you try ends up among the real records") } else if same_key { out.push("! test and live have the same key for $who") }
+    }
+    out
+}
+
+// The folders.
+
+/// What describes the two apps and isn't a secret: `check` and `sender` need it in either place.
+fn place_papers(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Each further destination has a folder like this one.
+    for e in std.sys.Fs.list("$from/then") ?? [] {
+        if e.kind != .Dir { continue }
+        std.sys.Fs.make_dir_all("$to/then/${e.name}")?
+        place_papers("$from/then/${e.name}", "$to/then/${e.name}")?
+    }
+    for f in ["shapes.txt", FOUND] { if std.sys.Fs.exists("$from/$f")? { let _ = std.sys.Fs.copy_file("$from/$f", "$to/$f")? } }
+    for takes in [true, false] {
+        let copy = copy_in(copy_folder(from, takes))
+        if copy.is_empty() { continue }
+        let folder = copy_folder(to, takes)
+        std.sys.Fs.make_dir_all(folder)?
+        let old = copy_in(folder)
+        let new = "$folder/${std.path.file_name(copy) ?? "openapi.json"}"
+        let _ = std.sys.Fs.copy_file(copy, new)?
+        if !old.is_empty() && old != new { std.sys.Fs.remove(old)? }
+    }
+}
+
+/// The port of a new place: one that no integration beside `dir` has, nor a place of one.
+fn place_port(dir: str, busy: Vec<u16>) -> u16 needs { std.sys.Fs } {
+    let whole = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let taken = busy.clone()
+    let beside = folder(whole)
+    for e in std.sys.Fs.list(beside) ?? [] {
+        for p in [PLACE_LIVE, PLACE_TEST] {
+            let c: Option<Contract> = try load("$beside${e.name}/$p")
+            if c is .Some(x) { taken.push(x.port) }
+        }
+    }
+    free_port(whole, whole, [], taken)
+}
+
+/// Makes the folder of a new place, with a name of its own: a record that is meant for one is refused by the other, whatever port it's
+/// sent to, and whoever is told of a trouble knows where it is.
+fn place_make(from: str, to: str, c: Contract) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all(to)?
+    std.sys.write_text("$to/.gitignore", UNTRACKED)?
+    place_papers(from, to)?
+    if c.start_by() == "app" {
+        let own = sender(is_py(c.from.type), c)
+        std.sys.write_text("$to/${own.0}", own.1)?
+    }
+    if c.returning() is .Some(r) {
+        let own = sender(is_py(r.from.type), r)
+        std.sys.Fs.make_dir_all(back_dir(to))?
+        std.sys.write_text("${back_dir(to)}/${own.0}", own.1)?
+    }
+    write_contract(to, c)?
+}
+
+/// Whether nothing is left to ask before the contract can go live.
+fn place_is_set(dir: str, here: Contract, place: Option<Place>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(p) = place else { return false }
+    place_wrong(p).is_empty() && here.placed(p.addresses).1.is_empty() && std.sys.Fs.exists("$dir/${p.folder}/contract.json")?
+}
+
+fn place_keep(dir: str, p: Place) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.write_durable("$dir/$PLACE_FILE", std.bytes.of_str(paper(std.json.Value.parse(std.json.encode(p))?)), .Stable)?
+}
+
+/// `promote DIR [--yes]`: puts the rules of the test in force in live, after showing what that changes. The first time it asks where live is.
+/// `busy` are the ports that something listens on.
+fn promote_command(a: Vec<str>, busy: Vec<u16>, reach: Reach) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    if a.len() > 3 || a.len() == 3 && a[2] != "--yes" { return usage() }
+    let t = Talk { }
+    try { t.promote(place_bare(a[1]), a.len() == 3, busy, reach)? } catch {
+        Gone { } => {
+            say("Nothing was changed in live. To go on from here: bloodline promote ${a[1]}")?
+            1
+        }
+        _ => ?
+    }
+}
+
+fn Talk.promote(mut t: Talk, dir: str, sure: bool, busy: Vec<u16>, reach: Reach) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
+    let here = load(dir)?
+    let place = place_of(dir)?
+    // Where live is, and with which keys, is said on the computer itself. From elsewhere only the rules go there.
+    if reach == .Afar && !place_is_set(dir, here, place)? {
+        note("it isn't said yet where live is, or not of every address: promote it on the computer itself first")
+        return 1
+    }
+    if place is .None {
+        if std.sys.Fs.exists("$dir/$PLACE_TEST/$PLACE_FILE")? {
+            note("$dir is live. Its test is in $dir/$PLACE_TEST: bloodline promote $dir/$PLACE_TEST")
+            return 1
+        }
+        if (std.path.file_name(std.sys.Fs.resolve(dir)?) ?? "") == PLACE_LIVE && std.sys.Fs.exists("$dir/../$PLACE_FILE")? {
+            note("$dir is live already. Promote the folder that it's in")
+            return 1
+        }
+        // One that delivers on this computer only is most likely what somebody tried out.
+        if t.yes("Does $dir deliver for real already? Then it stays as it is, and gets a test inside it for you to change first.", !is_here(here.to.url))? { return t.new_test(dir, here, busy)? }
+    }
+    let p = if place is .Some(x) { x.clone() } else { Place { folder: PLACE_LIVE.clone() } }
+    let odd = place_wrong(p)
+    if !odd.is_empty() {
+        note("$dir/$PLACE_FILE: $odd")
+        return 1
+    }
+    let wrong = problems(here)
+    if !wrong.is_empty() {
+        for w in wrong { note("$dir isn't ready: $w") }
+        return 1
+    }
+    let gaps = here.placed(p.addresses).1
+    if !gaps.is_empty() {
+        for w in t.place_ways(gaps, "in live", p.addresses)? { p.addresses.push(w.clone()) }
+        // At once, so that nobody has to say it twice when something is still missing below.
+        place_keep(dir, p)?
+    }
+    let next = here.placed(p.addresses).0
+    let live = "$dir/${p.folder}"
+    if !std.sys.Fs.exists("$live/contract.json")? { return t.new_live(dir, here, live, next, sure, busy)? }
+    // One that is broken now is put right, and what it said of this can't be read.
+    let now: Option<Contract> = try load(live)
+    next.tell = if now is .Some(x) { x.tell.clone() } else { [] }
+    // A destination that is new there has no key yet.
+    if !sure && reach == .Here { t.place_keys(live, next, "in live")? }
+    for w in place_shared((dir.clone(), here.clone()), (live.clone(), next.clone())) { say(w)? }
+    let before = std.sys.Fs.read_text("$live/contract.json")?
+    let code = version_put(live, std.json.encode(next), VersionAsk { called: "what $dir has", question: "Put this in force in live?", sure, reach })?
+    if code == 0 && std.sys.Fs.read_text("$live/contract.json")? != before {
+        place_papers(dir, live)?
+        say("It's version ${version_kept(live, load(live)?).0} of live.")?
+    }
+    code
+}
+
+/// The first time that something goes live.
+fn Talk.new_live(mut t: Talk, dir: str, here: Contract, live: str, move next: Contract, sure: bool, busy: Vec<u16>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    next.name = "${here.name}-$PLACE_LIVE"
+    next.scope = slug(next.name)
+    next.port = place_port(dir, busy)
+    next.tell = []
+    t.place_keys(live, next, "in live")?
+    let missing = place_lacks(live, next)
+    if !missing.is_empty() {
+        note("$missing. Then: bloodline promote $dir")
+        return 1
+    }
+    for w in place_shared((dir.clone(), here.clone()), (live.clone(), next.clone())) { say(w)? }
+    let left = [r.to.clone() for r in next.fields if r.status == "confirm"]
+    say("Live gets the rules of $dir, with these differences:")?
+    for x in version_changes(here, next) { say("  $x")? }
+    if !left.is_empty() { say("  ${std.text.join(left, ", ")}: left out, since nobody said yes to ${if left.len() == 1 { "it" } else { "them" }} yet")? }
+    if !sure && !t.yes("Make it in $live?", false)? {
+        say("Nothing was changed.")?
+        return 1
+    }
+    place_make(dir, live, next)?
+    say("Done: version ${version_kept(live, next).0} of live is in $live, with a queue and keys of its own.")?
+    if next.start_by() == "app" { say("The source app that is live needs the sender from $live: it knows the port ${next.port} and the name.")? }
+    say("To start it: bloodline run $live")?
+    say("To hear about it when something stops there: bloodline tell $live")?
+    0
+}
+
+/// A test for an integration that is live and stays as it is.
+fn Talk.new_test(mut t: Talk, dir: str, here: Contract, busy: Vec<u16>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let seat = "$dir/$PLACE_TEST"
+    if std.sys.Fs.exists("$seat/contract.json")? {
+        note("$seat has a contract already")
+        return 1
+    }
+    let ways = t.place_ways(here.placed([]).1, "for tests", [])?
+    let c = here.placed(ways).0
+    c.name = "${here.name}-$PLACE_TEST"
+    c.scope = slug(c.name)
+    c.port = place_port(dir, busy)
+    c.tell = []
+    t.place_keys(seat, c, "for tests")?
+    for w in place_shared((seat.clone(), c.clone()), (dir.clone(), here.clone())) { say(w)? }
+    place_make(dir, seat, c)?
+    place_keep(seat, Place { folder: "..", addresses: [PlaceWay { here: w.live.clone(), live: w.here.clone() } for w in ways] })?
+    say("The test is in $seat. $dir is as it was.")?
+    let missing = place_lacks(seat, c)
+    if !missing.is_empty() { say("? $missing.")? }
+    if c.start_by() == "app" { say("The source app that you test with needs the sender from $seat: it knows the port ${c.port} and the name.")? }
+    say("Change the rules there, try them with bloodline run $seat, and put them in force with bloodline promote $seat")?
+    0
+}

@@ -1,0 +1,134 @@
+/// The other end of the control interface: `--at ADDRESS` sends a command to a Bloodline that runs elsewhere, and shows what it wrote.
+/// The token goes only over TLS, or to this computer, and to the address that it was typed for.
+namespace bloodline
+
+/// Some commands take their time, as `retry` with many events.
+const AT_WAIT_MS: u64 = 600000
+const AT_MOST: u64 = 64000000
+
+/// Where the token for an address is kept. Another port or path may be another Bloodline.
+fn at_folder(home: str, at: str) -> str { "$home/at/${slug(at)}" }
+
+/// Why nothing is sent there, or nothing.
+fn at_wrong(at: str) -> str {
+    if !is_base(at) { return "--at takes an address, such as https://bloodline.example.com" }
+    if at.starts_with("https://") || is_here(at) { "" } else { "$at has no TLS, so whoever listens on the way would have your token. Use https, or a tunnel to this computer: ssh -L 8780:127.0.0.1:8780 THAT-COMPUTER" }
+}
+
+/// Runs `args` where they say with `--at`. Files are read here and what is secret is asked for here: they go in the body of the request.
+fn people_at(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let k = args.find_index({ x => x == "--at" }) ?? return usage()
+    if k + 1 >= args.len() || k == 0 { return usage() }
+    let at = place_bare(args[k + 1])
+    let a = args.slice(0, k)
+    for x in args.slice(k + 2, args.len()) { a.push(x.clone()) }
+    let wrong = at_wrong(at)
+    if !wrong.is_empty() {
+        note(wrong)
+        return 2
+    }
+    if people_need(a).is_empty() {
+        note("${a[0]} works only on the computer itself. With --at: ${std.text.join([m.0.clone() for m in PEOPLE_MAY], ", ")}")
+        return 2
+    }
+    try {
+        let ask = PeopleAsk { args: a.clone() }
+        if a[0] == "key" {
+            ask.given = people_typed("$KEY_ASK >")?
+            if ask.given.is_empty() {
+                note("nothing was given, so nothing was changed")
+                return 1
+            }
+            ask.given.push("\n")
+        }
+        if a[0] == "contract" && a.len() > 3 && a[2] == "--set" {
+            ask.given = people_file_text(a[3])?
+            ask.args[3] = "-"
+        }
+        let (token, kept) = at_token(at)?
+        if token.is_empty() { return 1 }
+        loop {
+            let said = at_send(at, token, ask) ?? return 1
+            if !said.why.is_empty() {
+                note("$at: ${said.why}")
+                // So that the next time it's asked for again.
+                if said.status == 401 && !kept.is_empty() { let _ = (try std.sys.Fs.remove("$kept/key")).ok() }
+                return 1
+            }
+            let got = said.got
+            std.sys.Stdio.write_out(at_shown(got.out))?
+            if !got.err.is_empty() { std.sys.Stdio.eprintln(std.text.strip_suffix(at_shown(got.err), "\n") ?? got.err) }
+            if got.asks.is_empty() { return if got.code == 0 { 0 } else if got.code > 0 && got.code < 256 { got.code.to_u8() } else { 1 } }
+            let t = Talk { }
+            let yes = try { t.answer()?.lower() is "y" | "yes" } catch {
+                Gone { } => false
+                _ => ?
+            }
+            if !yes {
+                say("Nothing was changed.")?
+                return 1
+            }
+            ask.yes = got.asks.clone()
+        }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            note("cannot read $path")
+            1
+        }
+        std.Malformed { .. } => {
+            note("that isn't text")
+            1
+        }
+    }
+}
+
+/// What came from there, line by line, and nothing that could take over the terminal.
+fn at_shown(s: str) -> str { std.text.join([shown(l) for l in s.split("\n")], "\n") }
+
+/// The token for `at` and the folder it's kept in, empty when it isn't. It's asked for once.
+fn at_token(at: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let own = (std.sys.Env.var("BLOODLINE_TOKEN") ?? "").trim()
+    if !own.is_empty() { return (own, "") }
+    let folder = at_folder(home_folder(), at)
+    let kept = key_in(folder)
+    if !kept.is_empty() { return (kept, folder) }
+    if !std.sys.Stdio.is_tty(0) {
+        note("there's no token for $at yet: run this at a terminal once, or set BLOODLINE_TOKEN")
+        return ("", "")
+    }
+    let t = Talk { }
+    let said = t.ask("Your token for $at, which shows as you type >") catch {
+        Gone { } => return ("", "")
+        _ => ?
+    }
+    if said.is_empty() { return ("", "") }
+    std.sys.Fs.make_dir_all(folder)?
+    keep_secret(folder, "$said\n")?
+    note("It's kept in $folder/key, which only you can read.")
+    (said, folder)
+}
+
+/// What came back: `why` is empty when the command ran.
+struct AtSaid { status: u16, why: str, got: PeopleSaid }
+
+/// Redirects aren't followed, so the token goes nowhere else.
+fn at_send(at: str, token: str, ask: PeopleAsk) -> Option<AtSaid> needs { http.Client, std.sys.Stdio } {
+    let limit = http.ClientTimeout { connect_ms: 10000, headers_ms: AT_WAIT_MS, total_ms: AT_WAIT_MS, idle_ms: AT_WAIT_MS }
+    let request = http.ClientRequest.new(http.Method.Post, "$at/do").with_bearer(token) catch { e => {
+        note("that can't be a token: $e")
+        return .None
+    } }
+    let (status, body) = try {
+        let r = http.Client.execute(request.with_json(ask).with_timeout(limit).with_max_response_bytes(AT_MOST))?
+        (r.status, r.body.clone())
+    } catch {
+        http.ClientError.Response { status, body, .. } => (status, body.clone())
+        http.ClientError.Request { kind, .. } => {
+            note("no answer from $at: $kind")
+            return .None
+        }
+    }
+    let text = std.text.from_utf8_lossy(body.view_of())
+    if (try std.json.decode<PeopleSaid>(text)) is .Ok(x) { return .Some(AtSaid { status, why: "", got: x }) }
+    .Some(AtSaid { status, why: if status >= 300 && status < 400 || body.is_empty() { "it answered $status, which isn't a Bloodline's control interface" } else { "${clean(text, 300)} ($status)" }, got: PeopleSaid { code: 1, out: "", err: "" } })
+}

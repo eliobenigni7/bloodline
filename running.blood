@@ -208,7 +208,7 @@ fn service_name(dirs: Vec<str>) -> str { "bloodline-${std.text.join([slug(std.pa
 
 /// The unit, for the person's own services or, with `whole`, for those of the computer. `TimeoutStopSec` leaves the requests under way the
 /// time that they may take. A contract that can't be used ends the process with 1: it's tried again, but not in a hurry.
-fn service_unit(exe: str, dirs: Vec<str>, whole: bool, user: str) -> str {
+fn service_unit(exe: str, dirs: Vec<str>, whole: bool, user: str, more: Vec<str> = []) -> str {
     """
     [Unit]
     Description=Bloodline ${std.text.join([shown(std.path.file_name(d) ?? "") .replace("%", "%%") for d in dirs], ", ")}
@@ -216,7 +216,7 @@ fn service_unit(exe: str, dirs: Vec<str>, whole: bool, user: str) -> str {
     StartLimitIntervalSec=0
 
     [Service]
-    ExecStart=${unit_word(exe)} run ${std.text.join([unit_word(d) for d in dirs], " ")}
+    ExecStart=${unit_word(exe)} run ${std.text.join([unit_word(d) for d in dirs], " ")}${std.text.join([" ${unit_word(x)}" for x in more], "")}
     Restart=on-failure
     RestartSec=5
     TimeoutStopSec=90
@@ -229,15 +229,26 @@ fn service_unit(exe: str, dirs: Vec<str>, whole: bool, user: str) -> str {
     """
 }
 
-/// `service DIR... [--print | --system] [--yes]`: makes the integrations run for good under the person's own systemd, after a yes. `--print` only
-/// shows the unit, and `--system` the one for the whole computer, which only its administrator can put in place.
+fn after_word(all: Vec<str>, word: str) -> str {
+    for i in 1..all.len() { if all[i - 1] == word { return all[i].clone() } }
+    ""
+}
+
+/// `service DIR... [--control PORT] [--behind ADDRESS] [--print | --system] [--yes]`: makes the integrations run for good under the person's own systemd, after a yes. `--print` only
+/// shows the unit, and `--system` the one for the whole computer, which only its administrator can put in place. `--control` and `--behind` are
+/// for `run`.
 fn service_command(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let dirs: Vec<str> = []
     let print = false
     let whole = false
     let sure = false
-    for x in a.slice(1, a.len()) {
+    let more: Vec<str> = []
+    let rest = a.slice(1, a.len())
+    for i in 0..rest.len() {
+        let x = rest[i]
+        if i > 0 && rest[i - 1] is "--control" | "--behind" { continue }
         match x {
+            "--control" | "--behind" if i + 1 < rest.len() => { for w in [x.clone(), rest[i + 1].clone()] { more.push(w.clone()) } }
             "--print" => { print = true }
             "--system" => { whole = true }
             "--yes" => { sure = true }
@@ -252,8 +263,15 @@ fn service_command(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         }
     }
     if dirs.is_empty() { return usage() }
+    if !more.is_empty() {
+        let wrong = people_run_wrong(after_word(more, "--control"), after_word(more, "--behind"))
+        if !wrong.is_empty() {
+            note(wrong)
+            return 2
+        }
+    }
     let name = service_name(dirs)
-    let unit = service_unit(std.sys.Process.self_path()?, dirs, whole, std.sys.Env.var("USER") ?? "root")
+    let unit = service_unit(std.sys.Process.self_path()?, dirs, whole, std.sys.Env.var("USER") ?? "root", more)
     if print || whole {
         std.sys.Stdio.write_out(unit)?
         if whole { note("Put it in place with: bloodline service ... --system | sudo tee /etc/systemd/system/$name.service && sudo systemctl enable --now $name") }

@@ -25,31 +25,35 @@ fn Version.read(v: Version) -> str needs { std.sys.Fs } fails { std.sys.IoError,
 /// Keeps the contract that comes into force, unless it's the one that was the last time, and gives back its number. When it can't be
 /// written the number is 0, and deliveries go on: they matter more.
 fn keep_version(dir: str, c: Contract) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let all = versions_in(dir)
-    let next: i64 = 1
-    if !all.is_empty() {
-        let last = all[all.len() - 1]
-        next = last.n + 1
-        let was: Option<Contract> = (try std.json.decode<Contract>((try last.read()).ok() ?? "")).ok()
-        if was is .Some(w) && w == c { return last.n }
-    }
+    let (n, good) = version_kept(dir, c)
+    if !good { note("${c.name}: can't keep this version of the contract in $dir/versions") }
+    n
+}
+
+/// The same, and whether it's kept. One at a time: a command and the process that takes its contract would both make the next number.
+fn version_kept(dir: str, c: Contract) -> (i64, bool) needs { std.sys.Clock, std.sys.Fs } {
+    let there = version_now(dir, c)
+    if there != 0 { return (there, true) }
     try {
         std.sys.Fs.make_dir_all("$dir/versions")?
-        // `contract.json` is the one to put under version control.
-        if next == 1 { std.sys.write_text("$dir/versions/.gitignore", "*\n")? }
-        // The file itself where it's still the same, with what Bloodline doesn't know in it.
-        let text = (try std.sys.Fs.read_text("$dir/contract.json")).ok() ?? ""
-        let there: Option<Contract> = (try std.json.decode<Contract>(text)).ok()
-        if !(there is .Some(t) && t == c) { text = paper(std.json.Value.parse(std.json.encode(c))?) }
-        let at = moment_text(now_ms()).replace("-", "").replace(":", "")
-        std.sys.Fs.write_durable("$dir/versions/$next-$at.json", std.bytes.of_str(text), .Stable)?
-        next
-    } catch {
-        std.sys.IoError { .. } | std.json.Bad { .. } => {
-            note("${c.name}: can't keep this version of the contract in $dir/versions")
-            0
-        }
-    }
+        (std.sys.Fs.with_lock("$dir/versions/.lock", .Exclusive) { => version_add(dir, c)? }?, true)
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } => (0, false) }
+}
+
+fn version_add(dir: str, c: Contract) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let there = version_now(dir, c)
+    if there != 0 { return there }
+    let all = versions_in(dir)
+    let next = if all.is_empty() { 1 } else { all[all.len() - 1].n + 1 }
+    // `contract.json` is the one to put under version control.
+    if next == 1 { std.sys.write_text("$dir/versions/.gitignore", "*\n")? }
+    // The file itself where it's still the same, with what Bloodline doesn't know in it.
+    let text = (try std.sys.Fs.read_text("$dir/contract.json")).ok() ?? ""
+    let same: Option<Contract> = (try std.json.decode<Contract>(text)).ok()
+    if !(same is .Some(t) && t == c) { text = paper(std.json.Value.parse(std.json.encode(c))?) }
+    let at = moment_text(now_ms()).replace("-", "").replace(":", "")
+    std.sys.Fs.write_durable("$dir/versions/$next-$at.json", std.bytes.of_str(text), .Stable)?
+    next
 }
 
 /// The number of the contract in force, or 0 when it isn't kept.
@@ -141,44 +145,68 @@ fn versions_command(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     report(std.text.join(out, "\n"))
 }
 
-/// Puts version `n` in force again, after a yes. `port`, `scope` and `name` stay as they are: the source app sends to that port under that
-/// name, and with another `scope` what is sent again wouldn't be recognised.
-fn restore_command(dir: str, n: str, sure: bool) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+/// Puts version `n` in force again, after a yes.
+fn restore_command(dir: str, n: str, sure: bool, reach: Reach) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let all = versions_in(dir)
     let k = all.find_index({ v => "${v.n}" == n }) ?? {
         note("$dir has no version $n: see bloodline versions $dir")
         return 1
     }
+    version_put(dir, all[k].read()?, VersionAsk { called: "version $n", question: "Put version $n of ${all[k].at} in force again?", sure, reach })?
+}
+
+/// Where a command comes from: this computer, or elsewhere through the control interface. It has no usual value anywhere, so that whoever
+/// calls something that writes a contract or a key has to say it.
+@derive(Copy, Eq)
+enum Reach { Here, Afar }
+
+/// What to ask before a contract takes the place of another, unless the person is `sure`. `called` is what they call it.
+struct VersionAsk { called: str, question: str, sure: bool, reach: Reach }
+
+/// Puts the contract in `text` in the place of the one in `dir`, after a yes. `port`, `scope` and `name` stay as they are: the source app
+/// sends to that port under that name, and with another `scope` what is sent again wouldn't be recognised.
+/// Every contract that comes from elsewhere is written here, and nowhere else: `approve` only says yes to rules of the one that is there.
+fn version_put(dir: str, text: str, ask: VersionAsk) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let held = std.sys.Fs.open("$dir/contract.lock", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move held)
-    let text = std.sys.Fs.read_regular_bounded("$dir/contract.json", MAX_CONTRACT)?.to_str()?
+    let there = std.sys.Fs.read_regular_bounded("$dir/contract.json", MAX_CONTRACT)?.to_str()?
     // One that is broken now has to be put right too: then the last that could be used says what stays.
-    let now: Contract = (try std.json.decode<Contract>(text)).ok() ?? std.json.decode<Contract>(all[all.len() - 1].read()?)?
-    let old = std.json.Value.parse(all[k].read()?)?
-    old = version_with(old, "name", .Str(now.name.clone()))
-    old = version_with(old, "scope", .Str(now.scope.clone()))
-    old = version_with(old, "port", std.json.Value.from_u64(now.port.to_u64()))
-    let c = std.json.decode<Contract>(old.encode())?
+    let all = versions_in(dir)
+    let now: Contract = (try std.json.decode<Contract>(there)).ok() ?? std.json.decode<Contract>(if all.is_empty() { "" } else { all[all.len() - 1].read()? })?
+    let next = std.json.Value.parse(text)?
+    next = version_with(next, "name", .Str(now.name.clone()))
+    next = version_with(next, "scope", .Str(now.scope.clone()))
+    next = version_with(next, "port", std.json.Value.from_u64(now.port.to_u64()))
+    // From here on it's this text that counts: what is looked at below is what is written, and what the process reads.
+    let own = paper(next)
+    let c = std.json.decode<Contract>(own)?
+    if ask.reach == .Afar {
+        let far = people_new_file(now, c)
+        if !far.is_empty() {
+            note("${ask.called} can't be used from elsewhere: $far")
+            return 1
+        }
+    }
     let wrong = problems(c)
     let missing = lacks_any(dir, c)
     if !missing.is_empty() { wrong.push(missing) }
     let wanting = start_lacks(dir, c)
     if !wanting.is_empty() { wrong.push(wanting) }
     if !wrong.is_empty() {
-        for w in wrong { note("version $n can't be used: $w") }
+        for w in wrong { note("${ask.called} can't be used: $w") }
         return 1
     }
     let changes = version_changes(now, c)
-    if changes.is_empty() && (try std.json.decode<Contract>(text)) is .Ok(_) { return report("the contract is already as in version $n") }
+    if changes.is_empty() && (try std.json.decode<Contract>(there)) is .Ok(_) { return report("the contract is already as in ${ask.called}") }
     say("This changes:")?
     for x in changes { say("  $x")? }
-    if !agreed(sure, "Put version $n of ${all[k].at} in force again?")? { return 1 }
-    if !lock(held) || std.sys.Fs.read_regular_bounded("$dir/contract.json", MAX_CONTRACT)?.to_str()? != text {
+    if !agreed(ask.sure, ask.question)? { return 1 }
+    if !lock(held) || std.sys.Fs.read_regular_bounded("$dir/contract.json", MAX_CONTRACT)?.to_str()? != there {
         note("contract.json was changed just now: look again")
         return 1
     }
     let aside = "$dir/contract.json.new"
-    std.sys.Fs.write_durable(aside, std.bytes.of_str(paper(old)), .Stable)?
+    std.sys.Fs.write_durable(aside, std.bytes.of_str(own), .Stable)?
     std.sys.Fs.rename(aside, "$dir/contract.json")?
     say("Done. A running Bloodline takes it at once, and gives it a number of its own.")?
     if c.start_by() == "app" && c.used() != now.used() || used_back(c) != used_back(now) { say("Its rules use other values of the record: bloodline sender $dir")? }

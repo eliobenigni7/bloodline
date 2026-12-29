@@ -58,6 +58,7 @@ fn runlog_since(began: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now
 /// names are taken that the rules have too, since they come from the contract and not from a record.
 fn runlog_why(c: Contract, short: str, got: Reached) -> str {
     if got.why.is_empty() { return "" }
+    if data_unsafe(c.to.app, got.why) { return DATA_UNSAFE.clone() }
     let said = match got.status {
         0 => if short.is_empty() { "the body isn't valid JSON" } else { short.clone() }
         s => if short.starts_with("$s") { "the destination ${if got.counts == 0 { "answered $s" } else { "refused it" }}" } else { short.clone() }
