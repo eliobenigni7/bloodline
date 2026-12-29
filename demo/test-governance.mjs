@@ -322,18 +322,42 @@ try {
     said('others get in only through TLS, and a token never leaves over anything else');
   } else console.log('--  no openssl here, so the proxy with TLS was not tried');
 
+  // A password that somebody types where none belongs, or puts into the contract, is nowhere in a trail, nor in what the process says.
+  const MARK = 'S3cr3tMark', marked = join(work, 'marked');
+  const shopFolder = join(work, 'shop'), depotFolder = join(work, 'depot');
+  for (const args of [['connect', `postgres://me:${MARK}@127.0.0.1:1/shop`, `smtp://me:${MARK}@127.0.0.1:1`, marked], ['make', marked, shopFolder, MARK, depotFolder, MARK, '--url', `http://x:${MARK}@h`], ['approve', link, MARK], ['restore', link, MARK], ['retry', link, MARK], ['retry', link, '--since', MARK], ['drop', link, 'zz', '--why', MARK, '--yes'], ['tell', link, `https://hooks.example.com/${MARK}`], ['key', link, '--of', MARK], ['promote', link, MARK], ['people', 'add', 'x', MARK], ['people', 'remove', MARK]]) {
+    ask(args, `${MARK}\n`);
+    if (args[1] === link) as('chi', [args[0], 'link', ...args.slice(2)], `${MARK}\n`);
+  }
+  await send(PORT, 'm1', 'bad'), await until('m1', async () => as('rob', ['log', 'link', 'm1']).status === 0);
+  const held = readFileSync(join(link, 'contract.json'), 'utf8'), own = JSON.parse(held);
+  writeFileSync(paper, JSON.stringify({ ...own, to: { ...own.to, url: `${own.to.url}?token=${MARK}`, headers: [`X-Other: ${MARK}`] }, fields: [own.fields[0], rule('mail', [], [{ op: 'const', arg: JSON.stringify(MARK) }])] }));
+  const put2 = as('chi', ['contract', 'link', '--set', paper, '--yes']);
+  assert.equal(put2.status, 0, put2.all);
+  await until('the contract with the mark', () => trail(link).at(-1).what === 'contract' && trail(link).at(-1).changes.includes('to.url: changed'));
+  const count = trail(link).length;
+  writeFileSync(join(link, 'contract.json'), held.replace('"at_once"', `"note": "${MARK}", "at_once"`).replace(`${trial.url}/parcels`, `${trial.url}/parcels?key=${MARK}`));
+  await until('the change by hand', () => trail(link).length > count);
+  writeFileSync(join(link, 'contract.json'), held);
+  await until('and back', () => trail(link).length > count + 1);
+  for (const dir of [link, live, home, marked].filter((d) => existsSync(join(d, 'audit', 'trail.jsonl')))) assert(!readFileSync(join(dir, 'audit', 'trail.jsonl'), 'utf8').includes(MARK), dir);
+  assert(!log.includes(MARK) && trail(link).some((l) => l.what === 'contract changed by hand' && l.changes.includes('to.url: changed')));
+  said('of what was typed the trail keeps only what it knows, and of a contract only which parts changed');
+
   // The trail.
   assert.equal(await end('SIGTERM'), 0);
   const all = trail(link);
   const did = (who, what) => all.find((l) => l.who === who && l.what === what);
-  assert(did('chi', 'key').changes[0] === 'key: written' && did('rob', 'drop').about.includes('made by hand') && did('rob', 'stop').how === 'control' && did('rob', 'start') && did('rob', 'retry').about === 'c4');
+  assert(did('chi', 'key').changes[0] === 'key: written' && did('rob', 'drop').about === 'c3' && did('rob', 'stop').how === 'control' && did('rob', 'start') && did('rob', 'retry').about === 'c4');
   const set = did('chi', 'contract');
   assert(set.version > 0 && set.changes.some((c) => c.startsWith('label: ')), JSON.stringify(set));
   const hand = all.filter((l) => l.what === 'contract changed by hand');
   assert(hand.length >= 2 && hand.every((l) => l.who === ''), JSON.stringify(all, null, 1));
   assert(all.filter((l) => l.what === 'running').length === 3 && all.at(-1).what === 'stopped');
   assert(trail(live).filter((l) => l.what === 'promote').length === 3 && !trail(live).some((l) => l.what === 'contract changed by hand'));
-  assert.deepEqual(trail(home).map((l) => [l.how ?? '', l.about]), [['', 'add lea look'], ['', 'add rob run'], ['', 'add chi change'], ['', 'add old change --until 1s'], ['control', 'remove lea']]);
+  const all4 = trail(home)[3].about;
+  assert.match(all4, /^add old change until \S+Z$/);
+  assert.deepEqual(trail(home).map((l) => [l.how ?? '', l.about]), [['', 'add lea look'], ['', 'add rob run'], ['', 'add chi change'], ['', all4], ['control', 'remove lea']]);
   for (const dir of [link, live, home]) assert(![TEST_KEY, LIVE_KEY, NEXT_KEY, MAIL, ...Object.values(T)].some((s) => readFileSync(join(dir, 'audit', 'trail.jsonl'), 'utf8').includes(s)));
   const good = ask(['audit', link]);
   assert(good.status === 0 && good.all.includes('none changed or taken out') && good.out.includes('chi (through control)  key'), good.all);

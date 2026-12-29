@@ -615,15 +615,16 @@ Each integration keeps a trail of what people did to it: connected it, said yes 
 ```
 $ ./bloodline audit shop-to-warehouse
 2026-12-29T09:30:02Z  anna  approve --all, version 2
-     service: deliveryMethod: standard is ECO, it was deliveryMethod: standard is ECO, waiting for a yes
+     service: approved
 2026-12-29T09:41:17Z  bob (through control)  key
      key: written
 2026-12-29T10:02:55Z  somebody  contract changed by hand, version 3
      at_once: 2, it was 8
+     to.url: changed
 3 lines, none changed or taken out. The last one's digest: 8f1c...
 ```
 
-It says that a key was written, never which, and has no value of a record. The name is that of the account on this computer, or of the person who came through the [control interface](#several-people-one-bloodline). When `contract.json` was changed by hand, the running process notes what changed; one that wasn't running notes it at its next start, and so does the next command.
+Of a contract it says which parts changed; to what, `versions` says under the number of the version. It says that a key was written, never which, and has no value of a record. Of a command it keeps only what it knows to be harmless, such as the key of an event, a role or a date, so a password that was typed into one isn't in it. The reason of a `drop` is in the [log](#leave-it-running). The name is that of the account on this computer, or of the person who came through the [control interface](#several-people-one-bloodline). When `contract.json` was changed by hand, the running process notes what changed; one that wasn't running notes it at its next start, and so does the next command.
 
 Each line has the digest of the one before, so `audit` finds a line that was changed or taken out, at the end too, and ends with 1.
 

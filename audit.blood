@@ -3,7 +3,9 @@
 /// that. `audit/last` has the number and the digest of the last line, so that the end can't be cut off unseen either.
 /// This tells of mistakes and of whoever didn't think of it. Whoever may write the folder can write all of it anew: against that only a
 /// digest helps that was put down somewhere else, see `--has`.
-/// The trail says that a key was written and never which, and it has no value of a record.
+/// The trail says that a key was written and never which, and it has no value of a record. A line can't be taken out later, so nothing goes in
+/// that isn't known to be harmless: of a command only the arguments whose meaning is known (`audit_about`), and of a contract which parts
+/// changed and not to what (`audit_changes`), since somebody may have put a password into an address or a header. `versions` has the rest.
 namespace bloodline
 
 /// One action. `how` is empty for a command on this computer, `control` for one that came through the control interface, and `window`.
@@ -129,7 +131,7 @@ fn AuditSight.changes(a: AuditSight, b: AuditSight) -> Vec<str> {
     let out: Vec<str> = []
     if a.contract is .Some(x) && b.contract is .Some(y) {
         if x != y {
-            out = version_changes(x, y)
+            out = audit_changes(x, y)
             if out.is_empty() { out.push("only the notes beside the rules changed") }
         }
     } else if b.contract is .Some(_) { out.push("a new contract") } else if a.contract is .Some(_) { out.push("the contract is gone, or can't be read any more") }
@@ -195,7 +197,9 @@ pub fn audited(dirs: Vec<str>, who: Actor, what: str, about: str, work: () -> u8
             print = audit_print(c)
             version = if audit_running(dirs[i]) && (try usable(dirs[i])) is .Ok { version_kept(dirs[i], c).0 } else { version_now(dirs[i], c) }
         }
-        let wrong = audit_add(dirs[i], AuditLine { who: who.name.clone(), how: who.how.clone(), what: what.clone(), about: about.clone(), version, changes, contract: print })
+        // What was connected is told by what came of it, never by what was typed.
+        let told = if what is "connect" | "make" && now.contract is .Some(c) { audit_ends(c) } else { about.clone() }
+        let wrong = audit_add(dirs[i], AuditLine { who: who.name.clone(), how: who.how.clone(), what: what.clone(), about: told, version, changes, contract: print })
         if !wrong.is_empty() { lost = wrong }
     }
     (done, lost)
@@ -204,35 +208,130 @@ pub fn audited(dirs: Vec<str>, who: Actor, what: str, about: str, work: () -> u8
 /// What sends events, or gives up on them, without changing the contract. `history` is the part that sends what was there before.
 const AUDIT_ALWAYS: str = "retry drop history people start stop"
 
+/// What the trail says of a command besides its name: the arguments whose meaning is known, each held against that. Anything else is left out
+/// without a word, whatever it looks like: somebody may type a password where none belongs. Of `drop` the log has the reason.
+fn audit_about(a: Vec<str>, now: i64) -> str {
+    if a.len() < 2 { return "" }
+    let out: Vec<str> = []
+    match a[0] {
+        "approve" => if a.contains("--all") { out.push("--all") }
+        "restore" => if a.len() > 2 && !a[2].is_empty() && all_digits(a[2]) && a[2].len() < 10 { out.push(a[2].clone()) }
+        "retry" | "drop" | "history" => {
+            // The key of an event is in the log too.
+            if a.len() > 2 && a[0] != "history" && !a[2].starts_with("--") { out.push(clean(a[2], MAX_KEY)) }
+            for i in 2..a.len() {
+                if a[i] is "--left" | "--delivered" | "--back" && a[i - 1] != "--why" { out.push(a[i].clone()) }
+                if i + 1 < a.len() && a[i] is "--since" | "--until" && a[i - 1] != "--why" && runlog_moment(a[i + 1], now) is .Some(_) {
+                    out.push(a[i].clone())
+                    out.push(a[i + 1].clone())
+                }
+            }
+        }
+        "key" => if a.len() == 4 && a[2] == "--of" && a[3] is "to" | "from" | "back" | "tell" { out = ["--of", a[3].clone()] }
+        "people" if a.len() == 3 && a[1] == "remove" => { out = ["remove", clean(a[2], 60)] }
+        "people" if a.len() > 3 && a[1] == "add" && people_rank(a[3]) > 0 => {
+            out = ["add", clean(a[2], 60), a[3].clone()]
+            if a.len() == 6 && people_until(a[5], now) is .Some(at) { out.push("until ${moment_text(at)}") }
+        }
+        _ => {}
+    }
+    std.text.join(out, " ")
+}
+
+/// The two ends of an integration by their names, without the rest of an address.
+fn audit_ends(c: Contract) -> str { "${audit_app(c.from.app)} to ${std.text.join([audit_app(c.link(i).to.app) for i in 0..=c.then.len()], " and ")}" }
+
+fn audit_app(app: str) -> str {
+    let plain = app.split("?")[0].clone()
+    if !plain.contains("://") { return clean(short_name(plain), 60) }
+    // Whoever signs in stands before the host.
+    let host = (plain.split("/").get(2) ?? "").split("@")
+    clean(host[host.len() - 1].split(":")[0], 60)
+}
+
+/// Which parts of a contract changed. Numbers and yes or no are said, since neither can be a secret; of all else only that it changed.
+fn audit_changes(a: Contract, b: Contract) -> Vec<str> {
+    let out: Vec<str> = []
+    audit_parts(audit_bare(a), audit_bare(b), "", mut out)
+    audit_rules(a.fields, b.fields, "", mut out)
+    audit_rules(later_rules(a.to), later_rules(b.to), " when a record changes", mut out)
+    audit_rules(if a.back is .Some(x) { x.fields.clone() } else { [] }, if b.back is .Some(x) { x.fields.clone() } else { [] }, " on the way back", mut out)
+    for t in b.then {
+        let name = clean(t.name, 60)
+        let .Some(k) = a.then.find_index({ x => x.name == t.name }) else {
+            out.push("$name: added")
+            continue
+        }
+        let was = a.then[k]
+        audit_parts(std.json.Value.parse(std.json.encode(Then { to: audit_bare_end(was.to), fields: [], ..was.clone() })) ?? .Null, std.json.Value.parse(std.json.encode(Then { to: audit_bare_end(t.to), fields: [], ..t.clone() })) ?? .Null, name, mut out)
+        audit_rules(was.fields, t.fields, " in $name", mut out)
+        audit_rules(later_rules(was.to), later_rules(t.to), " in $name when a record changes", mut out)
+    }
+    for t in a.then { if !b.then.any({ x => x.name == t.name }) { out.push("${clean(t.name, 60)}: gone") } }
+    if [t.name.clone() for t in a.then if b.then.any({ x => x.name == t.name })] != [t.name.clone() for t in b.then if a.then.any({ x => x.name == t.name })] { out.push("then: in another order") }
+    out
+}
+
+fn later_rules(e: End) -> Vec<Rule> { if e.change is .Some(l) { l.fields.clone() } else { [] } }
+
+fn audit_bare_end(e: End) -> End { if e.change is .Some(l) { End { change: .Some(Later { fields: [], ..l.clone() }), ..e.clone() } } else { e.clone() } }
+
+/// The contract without its rules and further destinations, which are gone through one by one.
+fn audit_bare(c: Contract) -> std.json.Value {
+    let out = Contract { to: audit_bare_end(c.to), fields: [], then: [], back: if c.back is .Some(x) { .Some(Back { fields: [], ..x.clone() }) } else { .None }, ..c.clone() }
+    std.json.Value.parse(std.json.encode(out)) ?? .Null
+}
+
+/// The names come from what a contract is made of and not from the file, so they're safe to say.
+fn audit_parts(a: std.json.Value, b: std.json.Value, path: str, mut out: Vec<str>) {
+    if a == b { return }
+    if a is .Object { keys: ka, .. } && b is .Object { keys: kb, .. } {
+        let names: Vec<str> = [k.clone() for k in ka.view_of()]
+        for k in kb.view_of() { if !names.contains(k) { names.push(k.clone()) } }
+        for k in names { audit_parts(a.get_view(k) ?? std.json.Value.Null, b.get_view(k) ?? std.json.Value.Null, if path.is_empty() { k } else { "$path.$k" }, mut out) }
+        return
+    }
+    let known = (a.is_number() || a.is_bool()) && (b.is_number() || b.is_bool())
+    out.push("$path: ${if known { "${b.encode()}, it was ${a.encode()}" } else if version_none(a) { "added" } else if version_none(b) { "gone" } else { "changed" }}")
+}
+
+fn audit_rules(a: Vec<Rule>, b: Vec<Rule>, when: str, mut out: Vec<str>) {
+    for r in b {
+        let name = clean(r.to, 100)
+        let .Some(i) = a.find_index({ x => x.to == r.to }) else {
+            out.push("$name$when: added${if r.status == "confirm" { ", waiting for a yes" } else { "" }}")
+            continue
+        }
+        let was = a[i]
+        if version_rule(was) == version_rule(r) && was.status == r.status { continue }
+        // Besides the yes nothing else is different.
+        let same = version_rule(Rule { status: r.status.clone(), ..was.clone() }) == version_rule(r)
+        out.push("$name$when: ${if !same { "changed" } else { match r.status { "ok" => "approved", "confirm" => "waiting for a yes", _ => "left out" } }}")
+    }
+    for r in a { if !b.any({ x => x.to == r.to }) { out.push("${clean(r.to, 100)}$when: gone") } }
+}
+
 /// Runs a command of `bloodline` and notes what it changed, wherever that may be. Looking changes nothing and isn't noted, and `run`
 /// says itself when an integration starts and stops.
 fn audit_command_run(who: Actor, a: Vec<str>, work: () -> u8 from { work }) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let what = if a.is_empty() { "discover" } else { a[0].clone() }
-    let from: u64 = 2
     let dirs: Vec<str> = match what {
         "approve" | "tell" | "restore" | "retry" | "drop" | "history" | "key" | "contract" | "make" if a.len() > 1 => [a[1].clone()]
         "promote" if a.len() > 1 => place_dirs(place_bare(a[1]))
-        "people" if a.len() > 1 => {
-            from = 1
-            [home_folder()]
-        }
-        "connect" if named_args(a) is 2 | 3 => {
-            from = 1
-            [if named_args(a) == 3 { a[3].clone() } else { connect_folder(a[1], a[2]) }]
-        }
+        "people" if a.len() > 1 => [home_folder()]
+        "connect" if named_args(a) is 2 | 3 => [if named_args(a) == 3 { a[3].clone() } else { connect_folder(data_root(a[1]), data_root(a[2])) }]
         // It puts what it makes there.
         "discover" => ["${home_folder()}/${e.name}" for e in std.sys.Fs.list(home_folder()) ?? [] if e.kind == .Dir]
         _ => []
     }
     if dirs.is_empty() && what != "discover" { return work() }
-    let about = if what is "discover" | "make" { "" } else { std.text.join([x.clone() for x in a.slice(from, a.len()) if !(x is "--yes" | "--forms" | "-")], " ") }
-    let (code, lost) = audited(dirs, who, what, about, work)
+    let (code, lost) = audited(dirs, who, what, audit_about(a, now_ms()), work)
     if what == "discover" {
         // Those that weren't there before.
         for e in std.sys.Fs.list(home_folder()) ?? [] {
             let d = "${home_folder()}/${e.name}"
             let c: Option<Contract> = try load(d)
-            if c is .Some(x) && !dirs.contains(d) { lost = audit_add(d, AuditLine { who: who.name.clone(), how: who.how.clone(), what: what.clone(), changes: ["a new contract"], contract: audit_print(x) }) }
+            if c is .Some(x) && !dirs.contains(d) { lost = audit_add(d, AuditLine { who: who.name.clone(), how: who.how.clone(), what: what.clone(), about: audit_ends(x), changes: ["a new contract"], contract: audit_print(x) }) }
         }
     }
     if !lost.is_empty() { note("! $lost") }
@@ -264,7 +363,7 @@ fn audit_told(dir: str, c: Contract, version: i64) -> str needs { std.sys.Clock,
     let was: Option<Contract> = .None
     for v in versions_in(dir) { if v.n == last.version { was = (try std.json.decode<Contract>((try v.read()).ok() ?? "")).ok() } }
     if was is .Some(w) && w == c { return "" }
-    let changes: Vec<str> = if was is .Some(w) { version_changes(w, c) } else { ["what it was isn't kept, so there's no telling what changed"] }
+    let changes: Vec<str> = if was is .Some(w) { audit_changes(w, c) } else { ["what it was isn't kept, so there's no telling what changed"] }
     if changes.is_empty() { changes.push("only the notes beside the rules changed") }
     audit_add(dir, AuditLine { who: "", what: AUDIT_BY_HAND, version, changes, contract: audit_print(c) })
 }
