@@ -4,7 +4,7 @@
 // one from 8787 on, and deletes what it makes.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -195,8 +195,8 @@ const connect = (words, dir = 'link', args = [], env = {}, end = '') => new Prom
 
 // Another server, which has the rates and must not be told the depot's key.
 const heard = [];
-let listed = [];
-const rates = createServer((q, r) => { if (q.url === '/orders') return void r.setHeader('content-type', 'application/json').end(JSON.stringify(listed)); heard.push([q.url, q.headers['x-api-key'] ?? '']); if (q.url === '/rate/EUR') r.end('{"rate": 1.5}'); else { r.statusCode = 404; r.end('no'); } });
+let listed = [], looks = 0, slowly = 0;
+const rates = createServer((q, r) => { if (q.url === '/orders') { looks++; return void setTimeout(() => r.setHeader('content-type', 'application/json').end(JSON.stringify(listed)), slowly); } heard.push([q.url, q.headers['x-api-key'] ?? '']); if (q.url === '/rate/EUR') r.end('{"rate": 1.5}'); else { r.statusCode = 404; r.end('no'); } });
 
 try {
   await new Promise((r) => rates.listen(0, '127.0.0.1', r));
@@ -377,6 +377,26 @@ console.log(JSON.stringify({ is_error: false, subtype: 'success', total_cost_usd
   await until('it was held again', () => holds('polled', 'left out 21#2') === 2);
   assert.equal((await sent('polled')).length, 3);
   assert.match(await says('try', 'polled'), /"sku": "sku-a"/);
+  await stop(b);
+  // Killed in the middle of the first look, over a long list, and then over the whole of it.
+  const old = Array.from({ length: 3000 }, (_, i) => order(`o${i}`, i % 3 ? 'open' : 'paid', [line('a')]));
+  listed = old;
+  slowly = 1500;
+  looks = 0;
+  b = own('first', { by: 'poll', every: '1s', url: `${RATES}/orders`, key: 'id' });
+  await until('it is being read', () => looks > 0);
+  await stop(b);
+  slowly = 0;
+  b = run(exe, ['run', 'first'], '.');
+  await until('the first look', () => holds('first', '1000 records were at') === 1 && log.includes('and 2000 more when they meet the conditions'));
+  assert(statSync(join(work, 'first/events.db')).size < 2_000_000);
+  assert.deepEqual([await sent('first'), (await counts()).left, (await counts()).pending], [[], 2000, 0]);
+  listed = old.map((o, i) => (i === 1 ? { ...o, status: 'paid' } : i === 0 ? { ...o, lines: [line('a', 'other')] } : o)).concat(order('new', 'paid', [line('a')]));
+  await until('the one that is paid now, and the new one', async () => (await sent('first')).length === 2);
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.deepEqual((await sent('first')).sort(), ['POST first:new/a', 'POST first:o1/a']);
+  assert.match(await says('status', 'first'), /1999 left out by the conditions\n1 record from before the integration changed, and was left alone/);
+  said('of 3000 orders at the first look the 1000 paid ones stay out for good, and one of the 2000 open ones goes when it is paid; also after a kill in the middle');
   await stop(b);
   b = own('posted', { by: 'webhook', url: '/hooks/shop', key: 'id', sign: 'none' });
   const post = async (o) => { const r = await fetch(`http://127.0.0.1:${contract().port}/hooks/shop`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(o) }); return r.status; };

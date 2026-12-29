@@ -843,9 +843,9 @@ fn store(path: str, key: str, body: str, version: i64, used: str = "", change: b
     if old.is_empty() { old = db.query_params("select body, digest, version, key, used, state from events where key = ?", [bsqlite.OwnedVal.text(key)])? }
     if !old.is_empty() {
         if if text_at(old, 0, 1).is_empty() { text_at(old, 0, 0) == body } else { text_at(old, 0, 1) == sum } {
-            // The same values from a sender that now sends others too, which the record hasn't: that may be all a rule waited for.
+            // The same values from a sender that now sends others too, which the record hasn't: that may be all a rule waited for. The body may be forgotten there.
             if text_at(old, 0, 4) != used && !(text_at(old, 0, 5) is "sent" | "dropped") {
-                let _ = db.exec_params("update events set state = 'pending', tries = 0, due = ?, used = ? where key = ?", [bsqlite.OwnedVal.Int(now_ms()), bsqlite.OwnedVal.text(used), bsqlite.OwnedVal.text(text_at(old, 0, 3))])?
+                let _ = db.exec_params("update events set state = 'pending', tries = 0, due = ?, used = ?, body = ? where key = ?", [bsqlite.OwnedVal.Int(now_ms()), bsqlite.OwnedVal.text(used), bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.text(text_at(old, 0, 3))])?
                 let _ = db.exec("commit")?
             }
             return .Same

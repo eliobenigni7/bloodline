@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { request } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -281,7 +281,7 @@ try {
   said('through a proxy with another name when signed; unsigned ones only when the contract says so, and then only from this computer');
 
   await stop(b);
-  for (const dir of ['link', 'hook']) for (const f of readdirSync(join(work, dir)).filter((f) => f !== 'from')) { const t = readFileSync(join(work, dir, f)); assert(!['shop-s3cret', 'hook-s3cret', 'scrypt-x'].some((x) => t.includes(x)), f); }
+  for (const dir of ['link', 'hook']) for (const f of readdirSync(join(work, dir), { recursive: true }).filter((f) => !f.startsWith('from') && statSync(join(work, dir, f)).isFile())) { const t = readFileSync(join(work, dir, f)); assert(!['shop-s3cret', 'hook-s3cret', 'scrypt-x'].some((x) => t.includes(x)), f); }
   assert(!/s3cret|scrypt-x/.test(log), log);
   assert(!existsSync(join(work, 'shop/send_to_bloodline.py')));
   said('no key, secret or value that no rule uses in the contracts, the queues or the log');

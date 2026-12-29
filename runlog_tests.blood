@@ -186,3 +186,19 @@ test "a record that is left out is in the log and the counts, and one that was d
         assert m.contains("state=\"left\"} 1\n") && m.contains("state=\"stopped\"} 0\n") && m.contains("try_seconds_count{integration=\"s\"} 1\n")
     }
 }
+
+test "a dropped record of a list stays dropped until it changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        set_up(path)?
+        let (few, more) = (std.json.Value.parse(r#"{"n":true}"#)?, std.json.Value.parse(r#"{"n":true,"m":true}"#)?)
+        let whole = std.json.Value.parse(r#"{"n":1,"m":2}"#)?
+        assert start_store(path, [StartRecord.new("a", whole, few)], few)? == 1
+        settle(path, "a", .Failed, 1, Reached { status: 422, why: "no" })?
+        assert drop_event(path, "a", "made by hand")?
+        // Also when the rules ask for another value of it.
+        assert start_store(path, [StartRecord.new("a", whole, few)], few)? == 0 && start_store(path, [StartRecord.new("a", whole, more)], more)? == 0 && event_state(path, "a")? == "dropped"
+        assert start_store(path, [StartRecord.new("a", std.json.Value.parse(r#"{"n":3,"m":2}"#)?, more)], more)? == 1
+    }
+}
