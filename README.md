@@ -78,7 +78,7 @@ The page beside the city opens with the one thing that matters now, in a sentenc
 
 [![An order goes from the shop to the warehouse and on to the accounts. One has stopped at the first gate, and one on its way back. The page says why, who has it already, and offers to send it again. Beside them run a test and a live integration, a folder of files and a database.](docs/chain.png)](docs/chain.png)
 
-Whatever an integration has shows in the same language, and what it doesn't use isn't mentioned. **City key**, below the list, names what your city has:
+Whatever an integration has shows in the same language, and what it doesn't use isn't mentioned. Point at an artery or select it, and each thing beside it says what it is. **City key**, below the list, names what your city has:
 
 | In the city | What it is | On the page |
 |---|---|---|
@@ -451,6 +451,8 @@ It says how many there are, shows what three of them become, and how many would 
 - **It goes on** after a crash, a restart or an outage. `history my-integration` and `status` say how far it is.
 - **You stay in charge.** `--pause` holds the old ones back, `--resume` lets them go on, and `--cancel` leaves the rest out as if you had never asked. What was delivered stays there.
 - **They are events like any other**, with the same log, retries, messages and [conditions](#only-some-records-looked-up-values-a-record-per-item).
+
+Without them `history` asks which should go: all, or only those since a day, with how many beside each answer. None is the usual one, since what was sent by mistake can't be taken back. The window asks the same, under **Records from before**.
 
 `--since` and `--until` take a day, a moment or a time ago, and go by when a record was made or, where it doesn't say, by when it changed. `--by placedAt` names another value. Without a list to read, as when a line in the source app sends its records, `history` says in one line what is missing.
 
@@ -873,14 +875,14 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - `connect` proposes a record per item and conditions, but no lookups: those are yours to add. `check` doesn't look at whether the address of a lookup is still in the destination's code. The window doesn't try a rule that reads a looked up value on the last event: `status` and `try` say more.
 - It listens on `127.0.0.1` only, unless you [say otherwise for the control interface](#several-people-one-bloodline). Any program on the same computer can hand it a record.
 - The [control interface](#several-people-one-bloodline) was tried with a proxy with TLS made for the test, not with nginx, and the commands themselves over `https` only as far as refusing a certificate that nobody vouches for. It does one command at a time. Whoever may only look can still keep it busy with long logs.
-- The [trail](#who-did-what) has no end: it isn't cleaned up with the log. The window shows it under **Versions**. Who may do what, in the [control interface](#several-people-one-bloodline), is for the command line only.
+- The [trail](#who-did-what) has no end: it isn't cleaned up with the log. The window shows it under **Versions**.
 - `promote` can't see an address inside a rule, such as a constant with a link in it: that goes live as it is, and so does the sender of mail in `to.url`.
 - A chain goes through its destinations one after the other and can't branch. Nothing is undone when a later one refuses. Of a GraphQL mutation's answer no value can be read. An address can only use values that the rules fill, so to write back into the source by its id, a rule has to send that id too. With an AI, `connect` asks it how the record fits each further app too, but what goes in from an answer is proposed by the fixed rules only.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
 - An endpoint isn't found when its handler doesn't declare what it takes in, when the body is written inside the call (`body: z.object({ .. })`), or with oRPC. You can always type it.
 - Integrations that the window started stop when it closes. Records wait in the source app until it's open again. For a server, see [leave it running](#leave-it-running).
-- The window shows only the integrations on this computer: not those of a Bloodline elsewhere, which the commands reach with `--at`. It sends stopped events again one by one or all together, and searches the log neither by time nor by text: `retry` and `log` do.
+- The window shows only the integrations on this computer: not those of a Bloodline elsewhere, which the commands reach with `--at`. People, roles and tokens of the [control interface](#several-people-one-bloodline) are for the command line too. It sends stopped events again one by one or all together, and searches the log neither by time nor by text: `retry` and `log` do.
 - Messages go to addresses only, not to a command. Slack and Teams were tested only for the form of what they get, not with a real account.
 - `service` was tested with a stand-in for `systemctl`, and the unit with systemd's own check.
 - The window has been used on Windows 11 and, on a virtual display only, on Ubuntu 24.04. The page that connects two apps and what an integration's page shows of chains, versions and the rest have been used only on the second, where **Browse folders...** has no system dialog to open: type the path or press one of the folders shown. On Ubuntu every pull request and every push to `main` also runs all the tests and the demos below, with real processes.
