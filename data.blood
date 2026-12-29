@@ -293,3 +293,8 @@ fn data_plain_kind(app: str) -> str { match data_kind(app) { "mail" => "a mail s
 
 /// Why no later destination can read what this one answers.
 fn data_no_answer(app: str) -> str { "${short_name(app)} is ${data_plain_kind(app)}, which only says that it has it" }
+
+/// What the log says when a connection wasn't encrypted. The reason in full may have words of the server in it.
+const DATA_UNSAFE: str = "nothing was sent: the connection can't be encrypted safely"
+
+fn data_unsafe(app: str, why: str) -> bool { data_is_far(app) && (why.contains("doesn't offer to encrypt the connection") || why.contains("can't be encrypted safely")) }

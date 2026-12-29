@@ -1,6 +1,6 @@
 // node demo/test-data.mjs : files, databases and mail as the ends of an integration, with real processes that are killed in between.
 // CSV files in a folder become parcels of a depot; orders of a shop become rows in SQLite and PostgreSQL, lines of a file and messages; and
-// rows of a table become parcels. With names after it, only those parts: tables, lines, mail, chain, files, rows. It needs Node 22.18 or later, uses ports 8021 to 8024 and 8831 to 8839, and deletes what it makes.
+// rows of a table become parcels. With names after it, only those parts: tables, lines, mail, chain, files, rows. It needs Node 22.18 or later, uses ports 8021 to 8025 and 8831 to 8839, and deletes what it makes.
 // PostgreSQL is the one that POSTGRES_URL names, if there is one: it works in a new schema there with two roles of its own, and deletes both.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { createServer as createTlsServer } from 'node:tls';
 import { DatabaseSync } from 'node:sqlite';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -420,6 +420,43 @@ async function appToMail(order) {
   } finally { box.close(); safe.close(); }
 }
 
+/** On a private network somebody in between may say in a server's name that there's no encryption: then nothing goes out. */
+async function privateNetwork(order) {
+  const host = Object.values(networkInterfaces()).flat().map((i) => i.address).find((a) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a));
+  if (!host) return said('(not tried: servers on a private network, since this computer is on none)');
+  let asked = Buffer.alloc(0);
+  const box = createServer(smtp).listen(8023, host), base = createServer((s) => { s.on('error', () => {}); s.on('data', (d) => { asked = Buffer.concat([asked, d]); s.write('N'); }); }).listen(8025, host);
+  try {
+    mailbox.heard = '';
+    const no = await connect('shop', `smtp://orders%40shop.test@${host}:8023`, 'near', 8834, [['The password of', SECRET]]);
+    assert.match(no, /doesn't offer to encrypt the connection, so nothing is sent over it.*\?sslmode=disable at the end of the address/, no);
+    assert.equal(mailbox.heard, 'EHLO bloodline\nSTARTTLS\n');
+    const nor = await connect('shop', `postgres://orders@${host}:8025/shop`, 'nearpg', 8833, [['The password of', SECRET]]);
+    assert.match(nor, /can't be encrypted safely: the server doesn't offer it.*\?sslmode=disable/, nor);
+    // Only the 8 bytes that ask for encryption.
+    assert.equal(asked.toString('hex'), '0000000804d2162f');
+    const talk = await connect('shop', `smtp://orders%40shop.test@${host}:8023?sslmode=disable`, 'near', 8834, [['The password of', SECRET], ['should shop send', 'order'], ['to  text', 'email'], ['subject  text', 'code'], ['text  text', 'customer'], ['Write them', 'y']]);
+    assert.match(talk, /isn't encrypted\. That's only accepted since/, talk);
+    port('near');
+    // From here on as if the server had offered encryption when it was connected, and doesn't any more.
+    writeFileSync(at('near/key'), read('near/key').replace('?sslmode=disable', ''));
+    mailbox.heard = ''; mailbox.later = 0; mailbox.refuse = '';
+    const before = mailbox.tries.length, b = link('near'), shop = node('shop');
+    await b.start();
+    await until('the shop', () => get(`${SHOP}/orders`));
+    await send('POST', `${SHOP}/orders`, order(8001));
+    await until('that it waits', () => /nothing was sent: the connection can't be encrypted safely/.test(asks('log', 'near').text));
+    await until('a second try', () => mailbox.heard.split('STARTTLS').length > 2);
+    assert.match(mailbox.heard, /^(EHLO bloodline\nSTARTTLS\n)+$/);
+    assert.equal(mailbox.tries.length, before);
+    assert.equal((await status('near')).counts.failed, 0);
+    writeFileSync(at('near/key'), read('near/key').trim() + '?sslmode=disable\n');
+    await until('the message, once the address says so', () => mailbox.tries.length === before + 1);
+    await b.kill(); await kill(shop);
+    said('on a private network a server that offers no encryption gets neither the name nor a message, unless the address says that it may; PostgreSQL gets no more than the question');
+  } finally { box.close(); base.close(); }
+}
+
 async function appToFile(order) {
   write('export/orders.csv', 'Code;Customer;City;Total\r\n');
   const talk = await connect('shop', 'export/orders.csv', 'lines', 8835, [['Is that right', 'decimal comma'], ['should shop send', 'order'], ['Write them', 'y']]);
@@ -540,6 +577,8 @@ try {
   fresh();
   await part('mail', () => appToMail(order));
   fresh();
+  await part('mail', () => privateNetwork(order));
+  fresh();
   await part('chain', () => onwards(order));
   const depot = node('depot');
   await until('the depot', () => get(`${DEPOT}/parcels`));
@@ -552,7 +591,7 @@ try {
   });
   await kill(depot);
   // Nothing secret anywhere but in the files that hold it.
-  for (const dir of ['files', 'lite', 'lines', 'json', 'mail', 'chain', 'till', 'pg', 'pgtill'].filter((d) => existsSync(at(d)))) for (const f of readdirSync(at(dir), { recursive: true })) {
+  for (const dir of ['files', 'lite', 'lines', 'json', 'mail', 'near', 'chain', 'till', 'pg', 'pgtill'].filter((d) => existsSync(at(d)))) for (const f of readdirSync(at(dir), { recursive: true })) {
     if (/(^|[\\/])key$/.test(f) || !statSync(at(dir, f)).isFile()) continue;
     const t = readFileSync(at(dir, f));
     for (const s of [SECRET, encodeURIComponent(SECRET)]) assert(!t.includes(s), `${dir}/${f}`);
