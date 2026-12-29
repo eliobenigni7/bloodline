@@ -271,6 +271,17 @@ test "what stands beside an artery says what it is when it's pointed at or chose
     assert [m.word.clone() for m in c.marks(w.lines[0], 0, cam, VIEW)] == words
     assert signs(c, w, cam, VIEW, .Nothing, .Nothing, 0).all({ s => !words.contains(s.text) })
     assert [s.text.clone() for s in signs(c, w, cam, VIEW, .Nothing, .Line(0), 0) if words.contains(s.text)].len() == 4
+    // None of them lies over a building at its ends.
+    let table = made_pair()
+    table.lines[0].contract.start = .Some(bloodline.Start { by: "poll", every: "5m" })
+    let e = City.new(table)
+    let near = e.fit(VIEW)
+    let word = [s.clone() for s in signs(e, table, near, VIEW, .Line(0), .Nothing, 0) if words.contains(s.text)]
+    assert word.len() == 1
+    for b in 0..e.blocks.len() { if e.lit_by(b, .Line(0)) {
+        let r = e.covers(b, near, VIEW)
+        assert word[0].x + word[0].w <= r.0 + 4.0 || word[0].x >= r.2 - 4.0 || word[0].y + word[0].h <= r.1 + 4.0 || word[0].y >= r.3 - 4.0
+    } }
     // Pointing at the mark itself is enough.
     let s = State { world: w.clone(), city: c.clone(), size: VIEW }
     for m in c.marks(w.lines[0], 0, s.view(VIEW), VIEW) { assert s.at(m.at.x, m.at.y) == .Line(0) }

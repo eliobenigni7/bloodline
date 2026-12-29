@@ -118,7 +118,18 @@ fn signs(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick,
     // What stands beside an artery says what it is as soon as somebody points at it or has chosen it.
     for i in 0..w.lines.len() {
         if hover != .Line(i) && pick != .Line(i) || dense || w.lines[i].replay() { continue }
-        for m in c.marks(w.lines[i], i, cam, size) { put(mut out, busy, m.foot, m.word, .Name, .Line(i), size, true) }
+        // The buildings at its ends are what somebody looks at then, so no word goes over them.
+        let kept = busy.clone()
+        for b in 0..c.blocks.len() { if c.lit_by(b, .Line(i)) {
+            let r = c.covers(b, cam, size)
+            let y = r.1 + 4.0
+            while y < r.3 {
+                let x = r.0 + 4.0
+                while x < r.2 { kept.push((P2 { x, y }, 1.5)); x += 14.0 }
+                y += 12.0
+            }
+        } }
+        for m in c.marks(w.lines[i], i, cam, size) { put(mut out, kept, m.foot, m.word, .Name, .Line(i), size, true) }
     }
     // The projected stencil identifies the type. Only active inspections
     // need a floating board with the exact spelling from the source code.
