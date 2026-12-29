@@ -21,10 +21,10 @@ The plan for covering what an integration platform does, and the seams that let 
 | Conditions, looking values up, one record into many, richer steps | works | logic |
 | Services without code at hand, from their OpenAPI description, as destinations and as sources; OAuth 2, signed requests, more headers, forms, rate limits | works | services |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | works | operations |
-| Chains over more than two apps | second wave | chains |
-| Files (CSV, JSON lines), SQL databases, mail | second wave | data |
-| The records that were there before, and lists in bulk | second wave | history |
-| People, roles, an audit trail, test and live environments | second wave | governance |
+| Chains over more than two apps | being built | chains |
+| Files (CSV, JSON lines), SQL databases, mail | being built | data |
+| The records that were there before, and lists in bulk | being built | history |
+| People, roles, an audit trail, test and live environments | being built | governance |
 | All of the above seen and handled in the city | second wave | city |
 
 Not planned: hosting it for others, and a catalogue of hand-made connectors. A service is reached through its own description instead.
@@ -60,6 +60,20 @@ It can't go round: a request of Bloodline carries `Bloodline-Echo`, the name of 
 
 **Services** give the same `App` that reading code gives, so that matching, the wizard and `check` work on them unchanged. `App.service` has what isn't about types: requests, ways in, where it answers. As a source a service is read through the triggers: `Service.start_ways` finds its lists, and `End.with_more` puts headers and signature into `start_ask` as into `send`. `read_copy` reads the description that an integration keeps. What `connect` does on the network goes through `Abroad`, which tests replace. An answer that there were too many requests is dealt with in `Rest.after`, before `settle`. In the queue it's the alarm `busy` and not `down`: see `out_of_reach`. A service can't be the destination of a way back, since nobody can put a sender into it; reading its list for changes would be a start of its own for `back.db`.
 
+### Second wave
+
+Each part settles its fields and writes them here; these names are the start.
+
+```
+Contract.then:   Vec<Then>           chains      Then { name, to: End, only, fields }     further destinations in order; rules read earlier answers as `@to.path` and `@name.path`
+End.kind:        str                 data        "" for an app or a service, or csv, lines, postgres, sqlite, mail
+End.batch:       Option<Batch>       history     Batch { items, most, wait, results }     many records in one request
+```
+
+**Environments** (governance) aren't in the contract: a file beside it holds what differs, addresses, ports, keys and who is told, so that the rules are one and the same everywhere.
+
+**One key per delivery.** A link of a chain, a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
+
 ## Who touches what
 
 Names are global in the namespace, tests included, so new names start from the part's own words. New code goes into new files; what `engine.blood`, `wizard.blood`, `contract.blood` and `main.blood` get is the call.
@@ -71,5 +85,10 @@ Names are global in the namespace, tests included, so new names start from the p
 | logic | `logic*.blood`, `demo/test-logic.mjs` | `engine.blood`: `deliver_one`, `Step.apply`, `Step.problem` |
 | services | `openapi*.blood`, `oauth*.blood`, `demo/test-openapi.mjs` | `login.blood`, `engine.blood`: `send`, `deliver_one`, `Desk.take`; `wizard.blood`: `address`, `guided_from`; `back.blood`, `alert.blood`, `runlog.blood`, `check.blood`, `discover.blood`, `city/` |
 | operations | `runlog*.blood`, `alert*.blood`, `versions*.blood`, `running*.blood`, `Dockerfile`, `demo/test-operations.mjs` | `engine.blood`: `settle`; `main.blood` |
+| chains | `chain*.blood`, `demo/test-chain.mjs` | `engine.blood`: `deliver_one`, `problems`; the end of the wizard |
+| data | `data*.blood`, `demo/test-data.mjs` | `read.blood`: `App`; `start_poll.blood`; `engine.blood`: `send` |
+| history | `history*.blood`, `batch*.blood`, `demo/test-history.mjs` | `start_poll.blood`: the first look; `engine.blood`: `Desk.take`, `send` |
+| governance | `people*.blood`, `audit*.blood`, `places*.blood`, `demo/test-governance.mjs` | `main.blood`; `engine.blood`: `serve`, `load`; `versions.blood` |
+| city | `city/` | after the other four |
 
 Each part is a branch from this one and a pull request into it. The README section of a part is written with it, and its row above is updated.
