@@ -264,10 +264,10 @@ try {
   await press('More');
   await press('Records from before');
   const kept = () => books.prepare('select count(*) as n from contacts').get().n;
-  // Only those since a day, which is the usual answer: asked before the examples, and the yes names the count and the day.
+  // Only those since a day, the narrowest first, while none is the usual answer: asked before the examples, and the yes names the count and the day.
   const week = ago(7).slice(0, 10), kinds = () => books.prepare('select code from contacts order by code').all().map((r) => r.code);
   const which = (say) => (f, p) => {
-    assert(f.options[0].say === week && f.options[0].name === `The 40 since ${week}` && f.usual === week && f.note.includes('createdAt') && f.options.some((o) => o.name === 'All 3000'), JSON.stringify(f));
+    assert(f.options[0].say === week && f.options[0].name === `The 40 since ${week}` && f.usual === 'n' && f.note.includes('createdAt') && f.options.some((o) => o.name === 'All 3000'), JSON.stringify(f));
     assert(!p.some((t) => t.includes('become:')), p.join('\n'));
     return say;
   };

@@ -73,22 +73,21 @@ fn HistorySum.proposed(n: HistorySum, now: i64) -> Vec<(str, u64)> {
 }
 
 /// Which of the old records should go: `all`, those since a day, or nothing for none. Beside each answer stands how many that are. Ten years of
-/// orders that were sent by mistake can't be taken back, so the narrowest is the usual one.
+/// orders that were sent by mistake can't be taken back, so none is the usual one, and the narrowest comes first.
 fn Talk.history_which(mut t: Talk, n: HistorySum, now: i64) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let days = n.proposed(now)
     if days.is_empty() { return HISTORY_ALL }
-    let (usual, few) = days[days.len() - 1].clone()
+    let (near, few) = days[days.len() - 1].clone()
     let options: Vec<Pickable> = [Pickable { say: day.clone(), name: "The $some since $day" } for (day, some) in days]
     options.reverse()
     options.push(Pickable { say: HISTORY_ALL.clone(), name: "All ${n.goes}" })
     options.push(Pickable { say: "n", name: "None, leave them where they are" })
     loop {
-        let said = std.text.lower(t.put("Which of these ${n.goes} should go? Enter for the $few since $usual, another day, all or none >", Form { kind: "one", title: "Which of these ${n.goes} should go?", note: "They go behind whatever is new. A day goes by ${n.day_by}. You see the first of them before anything is sent.", options: options.clone(), usual: usual.clone(), free: "Those since another day, such as $usual" })?)
-        if said is "" | "y" | "yes" { return usual }
+        let said = std.text.lower(t.put("Which of these ${n.goes} should go? $near for the $few since then, another day, all, or Enter for none >", Form { kind: "one", title: "Which of these ${n.goes} should go?", note: "They go behind whatever is new. A day goes by ${n.day_by}. You see the first of them before anything is sent.", options: options.clone(), usual: "n", free: "Those since another day, such as $near" })?)
         if said == HISTORY_ALL { return said }
-        if said is "n" | "no" | "none" { return "" }
+        if said is "" | "n" | "no" | "none" { return "" }
         if said.len() == 10 && runlog_moment(said, now) is .Some(_) { return said }
-        say("  a day such as $usual, all, or none")?
+        say("  a day such as $near, all, or none")?
     }
 }
 

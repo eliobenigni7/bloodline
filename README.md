@@ -452,7 +452,7 @@ It says how many there are, shows what three of them become, and how many would 
 - **You stay in charge.** `--pause` holds the old ones back, `--resume` lets them go on, and `--cancel` leaves the rest out as if you had never asked. What was delivered stays there.
 - **They are events like any other**, with the same log, retries, messages and [conditions](#only-some-records-looked-up-values-a-record-per-item).
 
-Without them `history` first asks which should go: those since a day, all or none, with how many beside each answer. The narrowest is the usual one, since what was sent by mistake can't be taken back, and any other day can be typed. If the name of no value says that it's the one, it asks which; if no value holds a date, it says so and doesn't ask. Then come the count, the examples and the yes. The window does the same, under **Records from before**.
+Without them `history` first asks which should go: those since a day, all or none, with how many beside each answer. None is the usual one, since what was sent by mistake can't be taken back. Any other day can be typed. If the name of no value says that it's the one, it asks which; if no value holds a date, it says so and doesn't ask. Then come the count, the examples and the yes. The window does the same, under **Records from before**.
 
 `--since` and `--until` take a day, a moment or a time ago, and go by when a record was made or, where it doesn't say, by when it changed. `--by placedAt` names another value. Without a list to read, as when a line in the source app sends its records, `history` says in one line what is missing.
 
