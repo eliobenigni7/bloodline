@@ -74,7 +74,7 @@ The page beside the city opens with the one thing that matters now, in a sentenc
 | Before retry | After delivery |
 |---|---|
 | [![The service rule has no case for express, with three orders stopped](docs/stopped.png)](docs/stopped.png) | [![The recovered order brings the delivered count to seven. Two unrelated orders still need attention.](docs/recovered.png)](docs/recovered.png) |
-| In a copy of the demo we removed the `express` case. After correcting the rule we chose **Retry event** for that order alone. | The retry put the order back in the queue. The delivered count rose from six to seven when the warehouse accepted it. |
+| In a copy of the demo we removed the `express` case. The button in amber says **Change the rule**, since sent again the order would only stop again. Once the rule is right, **Retry event** is the one in amber. | The retry put the order back in the queue. The delivered count rose from six to seven when the warehouse accepted it. |
 
 [![An order goes from the shop to the warehouse and on to the accounts. One has stopped at the first gate, and one on its way back. The page says why, who has it already, and offers to send it again. Beside them run a test and a live integration, a folder of files and a database.](docs/chain.png)](docs/chain.png)
 
@@ -452,7 +452,7 @@ It says how many there are, shows what three of them become, and how many would 
 - **You stay in charge.** `--pause` holds the old ones back, `--resume` lets them go on, and `--cancel` leaves the rest out as if you had never asked. What was delivered stays there.
 - **They are events like any other**, with the same log, retries, messages and [conditions](#only-some-records-looked-up-values-a-record-per-item).
 
-Without them `history` asks which should go: all, or only those since a day, with how many beside each answer. None is the usual one, since what was sent by mistake can't be taken back. The window asks the same, under **Records from before**.
+Without them `history` first asks which should go: those since a day, all or none, with how many beside each answer. The narrowest is the usual one, since what was sent by mistake can't be taken back, and any other day can be typed. If the name of no value says that it's the one, it asks which; if no value holds a date, it says so and doesn't ask. Then come the count, the examples and the yes. The window does the same, under **Records from before**.
 
 `--since` and `--until` take a day, a moment or a time ago, and go by when a record was made or, where it doesn't say, by when it changed. `--by placedAt` names another value. Without a list to read, as when a line in the source app sends its records, `history` says in one line what is missing.
 
