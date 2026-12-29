@@ -448,12 +448,25 @@ async function privateNetwork(order) {
     await until('that it waits', () => /nothing was sent: the connection can't be encrypted safely/.test(asks('log', 'near').text));
     await until('a second try', () => mailbox.heard.split('STARTTLS').length > 2);
     assert.match(mailbox.heard, /^(EHLO bloodline\nSTARTTLS\n)+$/);
+    assert.match(asks('status', 'near').text, /1 pending.*\n8001 waits: .*so nothing is sent over it\. .*\?sslmode=disable at the end of the address/);
     assert.equal(mailbox.tries.length, before);
     assert.equal((await status('near')).counts.failed, 0);
     writeFileSync(at('near/key'), read('near/key').trim() + '?sslmode=disable\n');
     await until('the message, once the address says so', () => mailbox.tries.length === before + 1);
+    await b.kill();
+    // The same with a database: a table connected before, and a server that now says it has no encryption.
+    edit('near', (x) => { x.to = { ...x.to, app: 'postgres:shop', url: 'postgres:shop/public/orders?code={code}', method: 'PUT' }; x.fields = x.fields.filter((f) => f.to === 'subject').map((f) => ({ ...f, to: 'code' })); });
+    writeFileSync(at('near/key'), `postgres://orders:${encodeURIComponent(SECRET)}@${host}:8025/shop\n`);
+    asked = Buffer.alloc(0);
+    await b.start();
+    await send('POST', `${SHOP}/orders`, order(8002));
+    await until('that the database waits', () => /8002 waits: .*can't be encrypted safely: the server doesn't offer it/.test(asks('status', 'near').text));
+    await until('a second try', () => asked.length > 8);
+    assert.match(asks('log', 'near').text, /8002 .*nothing was sent: the connection can't be encrypted safely/);
+    assert.match(asked.toString('hex'), /^(0000000804d2162f)+$/);
+    assert.equal((await status('near')).counts.failed, 0);
     await b.kill(); await kill(shop);
-    said('on a private network a server that offers no encryption gets neither the name nor a message, unless the address says that it may; PostgreSQL gets no more than the question');
+    said('on a private network a server that offers no encryption gets neither the name nor a message, unless the address says that it may, and PostgreSQL no more than the question; `status` and the log say why it waits');
   } finally { box.close(); base.close(); }
 }
 

@@ -298,3 +298,18 @@ fn data_no_answer(app: str) -> str { "${short_name(app)} is ${data_plain_kind(ap
 const DATA_UNSAFE: str = "nothing was sent: the connection can't be encrypted safely"
 
 fn data_unsafe(app: str, why: str) -> bool { data_is_far(app) && (why.contains("doesn't offer to encrypt the connection") || why.contains("can't be encrypted safely")) }
+
+/// What `status` says when events wait since a server offers no encryption: that doesn't pass by itself, as an outage does.
+fn data_waits(path: str, c: Contract) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let far: Vec<str> = []
+    if data_is_far(c.to.app) { far.push(c.to.app.clone()) }
+    for t in c.then { if data_is_far(t.to.app) { far.push(t.to.app.clone()) } }
+    if far.is_empty() { return "" }
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("select key, error from events where state = 'pending' and error <> '' order by id desc limit $LATEST")?
+    for i in 0..rows.len() { for a in far {
+        if data_unsafe(a, text_at(rows, i, 1)) { return "\n${shown(text_at(rows, i, 0))} waits: ${shown(text_at(rows, i, 1).split("\n")[0])}" }
+    } }
+    ""
+}

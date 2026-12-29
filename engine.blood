@@ -1772,6 +1772,7 @@ pub fn status(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
         for r in q.latest { out.push("\n${shown(r.key)}: ${shown(r.error.split("\n")[0])}") }
         out.push(back_status(dir)?)
         let now: Option<Contract> = try load(dir)
+        if now is .Some(c) { out.push(data_waits(path, c)?) }
         let missing = if now is .Some(c) { back_missing(dir, c, c.to.app)? } else { "" }
         if !missing.is_empty() { out.push("\n${shown(missing)}") }
         report(out)
