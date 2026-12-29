@@ -33,10 +33,16 @@ fn Talk.answer(mut t: Talk) -> str needs { std.sys.Stdio } fails { std.sys.IoErr
     }
 }
 
-/// `title` is the question as a window has it, and `note` what else it says there, below it in small.
-fn Talk.yes(mut t: Talk, question: str, usual: bool, title: str = "", yes: str = "Yes", no: str = "No", note: str = "") -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+/// `title` is the question as a window has it.
+fn Talk.yes(mut t: Talk, question: str, usual: bool, title: str = "", yes: str = "Yes", no: str = "No") -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    t.yes_to(question, yes_form(if title.is_empty() { question } else { title }, usual, yes, no))?
+}
+
+/// The same with the whole form for a window, which may say more below the question.
+fn Talk.yes_to(mut t: Talk, question: str, f: Form) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let usual = f.usual == "y"
     loop {
-        match std.text.lower(t.put("$question ${if usual { "[Y/n]" } else { "[y/N]" }}", yes_form(if title.is_empty() { question } else { title }, usual, yes, no, note))?) {
+        match std.text.lower(t.put("$question ${if usual { "[Y/n]" } else { "[y/N]" }}", f)?) {
             "" => return usual
             "y" | "yes" => return true
             "n" | "no" => return false

@@ -182,7 +182,7 @@ fn drop_command(a: Vec<str>, forms: bool = false) -> u8 needs { std.sys.Clock, s
 priv fn drop_reason(key: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
     let t = Talk { forms: true }
     let said = try { t.put("", text_form("Why is it given up?", "", "$key will never be sent, and its values are erased. The log keeps the reason, such as: made by hand."))? } catch {
-        Gone { } => ""
+        Gone { } => return ""
         _ => ?
     }
     if said.is_empty() { "" } else { clean(said, 300) }

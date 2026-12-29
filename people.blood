@@ -233,11 +233,10 @@ priv fn key_asked(dir: str, of: str) -> str needs { std.sys.Fs, std.sys.Stdio } 
         _ => if c.then.find_index({ t => t.name == of }) is .Some(i) { .Some(c.then[i].to.clone()) } else { .None }
     } } else { .None }
     let lines = if end is .Some(e) { key_lines(e) } else { 1 }
-    let who = if end is .Some(e) { short_name(e.app) } else { "" }
     let t = Talk { forms: true }
     let got: Vec<str> = []
     for i in 0..lines {
-        let title = if of == "tell" { "The address that is told" } else if end is .Some(e) && data_is_far(e.app) { "The address of $who, with the name and the password in it" } else if of == "from" && end is .None { "The secret that signs the messages" } else if lines == 1 { "The key for $who" } else if end is .Some(e) && e.login is .Some(l) { if l.kind.is_empty() { if i == 0 { "The name to sign in with at $who" } else { "The password" } } else { ["The client id for $who", "The client secret", "The refresh token"][i].clone() } } else if i == 0 { "The key for $who" } else { "The second secret for $who" }
+        let title = key_title(of, end, i)
         let said = try { t.put("", Form { kind: "secret", title, note: "It takes the place of the one before, and only you can read the file that it goes in." })? } catch {
             Gone { } => return ""
             _ => ?
@@ -246,6 +245,18 @@ priv fn key_asked(dir: str, of: str) -> str needs { std.sys.Fs, std.sys.Stdio } 
         got.push(said)
     }
     std.text.join(got, "\n")
+}
+
+/// What the line `i` of a key file is, for whoever has to find it in the other app.
+fn key_title(of: str, end: Option<End>, i: u64) -> str {
+    if of == "tell" { return "The address that is told" }
+    let .Some(e) = end else { return "The secret that signs the messages" }
+    let who = short_name(e.app)
+    if data_is_far(e.app) { return "The address of $who, with the name and the password in it" }
+    let .Some(l) = e.login else { return if i == 0 { "The key for $who" } else { "The second secret for $who" } }
+    if key_lines(e) == 1 { return "The key for $who" }
+    if l.kind.is_empty() { return if i == 0 { "The name to sign in with at $who" } else { "The password" } }
+    ["The client id for $who", "The client secret", "The refresh token"][i].clone()
 }
 
 const KEY_ASK: str = "The key, which shows as you type. A name and a password, or two secrets, go on a line each"

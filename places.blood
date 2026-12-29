@@ -177,13 +177,13 @@ fn Talk.place_ways(mut t: Talk, gaps: Vec<PlaceGap>, there: str, had: Vec<PlaceW
 
 /// Asks for the secrets that a new place still lacks: it gets none of the other's.
 fn Talk.place_keys(mut t: Talk, dir: str, c: Contract, there: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
-    if !lacks(dir, c).is_empty() { t.place_key(dir, lacks(dir, c), key_lines(c.to), there)? }
+    if !lacks(dir, c).is_empty() { t.place_key(dir, lacks(dir, c), .Some(c.to.clone()), there)? }
     for i in 1..=c.then.len() {
         let folder = chain_dir(dir, c.link_name(i))
-        if !lacks(folder, c.link(i)).is_empty() { t.place_key(folder, lacks(folder, c.link(i)), key_lines(c.link(i).to), there)? }
+        if !lacks(folder, c.link(i)).is_empty() { t.place_key(folder, lacks(folder, c.link(i)), .Some(c.link(i).to.clone()), there)? }
     }
-    if c.returning() is .Some(r) && !lacks(back_dir(dir), r).is_empty() { t.place_key(back_dir(dir), lacks(back_dir(dir), r), key_lines(r.to), there)? }
-    if !start_lacks(dir, c).is_empty() { t.place_key(start_folder(dir), start_lacks(dir, c), if c.start_by() == "poll" { key_lines(c.from) } else { 1 }, there)? }
+    if c.returning() is .Some(r) && !lacks(back_dir(dir), r).is_empty() { t.place_key(back_dir(dir), lacks(back_dir(dir), r), .Some(r.to.clone()), there)? }
+    if !start_lacks(dir, c).is_empty() { t.place_key(start_folder(dir), start_lacks(dir, c), if c.start_by() == "poll" { .Some(c.from.clone()) } else { .None }, there)? }
 }
 
 /// What keeps it from running, or nothing. Only what comes back needs the key in `back`, and the way there goes on without it.
@@ -195,12 +195,14 @@ fn key_lines(e: End) -> u64 {
     if l.kind == "refresh_token" { 3 } else if !l.kind.is_empty() || l.send.contains("{user}") { 2 } else { 1 }
 }
 
-fn Talk.place_key(mut t: Talk, folder: str, lack: str, lines: u64, there: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
-    say("$lack.")?
+fn Talk.place_key(mut t: Talk, folder: str, lack: str, end: Option<End>, there: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    // The window has it in the title of the field.
+    if !t.forms { say("$lack.")? }
+    let lines = if end is .Some(e) { key_lines(e) } else { 1 }
     let got: Vec<str> = []
     for i in 0..lines {
         let which = if lines == 1 { "The one $there" } else { "Line ${i + 1} of $lines $there" }
-        let said = t.put("$which, which shows as you type. Enter to write the file yourself >", Form { kind: "secret", title: which.clone(), note: "It's kept in $folder/key, which git leaves out. Leave it empty to write it there yourself." })?
+        let said = t.put("$which, which shows as you type. Enter to write the file yourself >", Form { kind: "secret", title: "${key_title("", end, i)}, $there", note: "It's kept in $folder/key, which git leaves out. Leave it empty to write it there yourself." })?
         if said.is_empty() && i == 0 { return }
         got.push(said)
     }
@@ -330,7 +332,7 @@ fn Talk.promote(mut t: Talk, dir: str, sure: bool, busy: Vec<u16>, reach: Reach)
             return 1
         }
         // One that delivers on this computer only is most likely what somebody tried out.
-        if t.yes("Does $dir deliver for real already? Then it stays as it is, and gets a test inside it for you to change first.", !is_here(here.to.url), "Does this one deliver for real already?", "Yes, make a test of it", "No, make a live one of it", "One that is live stays as it is, and gets a test inside it for you to change first.")? { return t.new_test(dir, here, busy)? }
+        if t.yes_to("Does $dir deliver for real already? Then it stays as it is, and gets a test inside it for you to change first.", yes_form("Does this one deliver for real already?", !is_here(here.to.url), "Yes, make a test of it", "No, make a live one of it", "One that is live stays as it is, and gets a test inside it for you to change first."))? { return t.new_test(dir, here, busy)? }
     }
     let p = if place is .Some(x) { x.clone() } else { Place { folder: PLACE_LIVE.clone() } }
     let odd = place_wrong(p)
@@ -384,7 +386,7 @@ fn Talk.new_live(mut t: Talk, dir: str, here: Contract, live: str, move next: Co
     say("Live gets the rules of $dir, with these differences:")?
     for x in version_changes(here, next) { say("  $x")? }
     if !left.is_empty() { say("  ${std.text.join(left, ", ")}: left out, since nobody said yes to ${if left.len() == 1 { "it" } else { "them" }} yet")? }
-    if !sure && !t.yes("Make it in $live?", false, "Make the live one?", "Make it", "Not now", "It gets a folder of its own inside this one, with a queue and keys of its own.")? {
+    if !sure && !t.yes_to("Make it in $live?", yes_form("Make the live one?", false, "Make it", "Not now", "It gets a folder of its own inside this one, with a queue and keys of its own."))? {
         say("Nothing was changed.")?
         return 1
     }

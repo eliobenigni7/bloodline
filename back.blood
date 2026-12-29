@@ -390,7 +390,7 @@ fn Talk.back(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App)
     if places.is_empty() { wanted.push("the line of $target where a $news changes, which its code doesn't tell me") }
     let ask = "When a $news of $target changes, should its $what in $source change too?"
     let more = if wanted.is_empty() { "" } else { "You'd have to say ${std.text.join(wanted, " and ")}." }
-    if !t.yes(if more.is_empty() { ask } else { "$ask $more" }, wanted.is_empty(), ask, "Yes", "No", more)? { return }
+    if !t.yes_to(if more.is_empty() { ask } else { "$ask $more" }, yes_form(ask, wanted.is_empty(), "Yes", "No", more))? { return }
     t.back = true
     t.rules("", mut own, p, false, " when a $news changes")?
     t.back = false

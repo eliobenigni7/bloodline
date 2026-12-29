@@ -146,13 +146,13 @@ fn versions_command(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Puts version `n` in force again, after a yes.
-fn restore_command(dir: str, n: str, sure: bool, reach: Reach, forms: bool = false) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn restore_command(dir: str, n: str, sure: bool, reach: Reach, t: Talk = Talk { }) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let all = versions_in(dir)
     let k = all.find_index({ v => "${v.n}" == n }) ?? {
         note("$dir has no version $n: see bloodline versions $dir")
         return 1
     }
-    version_put(dir, all[k].read()?, VersionAsk { called: "version $n", question: "Put version $n of ${all[k].at} in force again?", yes: "Put it in force", sure, reach, forms })?
+    version_put(dir, all[k].read()?, VersionAsk { called: "version $n", question: "Put version $n of ${minute_said(all[k].at)} in force again?", yes: "Put it in force", sure, reach, forms: t.forms })?
 }
 
 /// Where a command comes from: this computer, or elsewhere through the control interface. It has no usual value anywhere, so that whoever
@@ -200,7 +200,7 @@ fn version_put(dir: str, text: str, ask: VersionAsk) -> u8 needs { std.sys.Clock
     if changes.is_empty() && (try std.json.decode<Contract>(there)) is .Ok(_) { return report("the contract is already as in ${ask.called}") }
     say("This changes:")?
     for x in changes { say("  $x")? }
-    if !agreed(ask.sure, ask.question, ask.forms, ask.yes)? { return 1 }
+    if !agreed(ask.sure, ask.question, Talk { forms: ask.forms }, ask.yes)? { return 1 }
     if !lock(held) || std.sys.Fs.read_regular_bounded("$dir/contract.json", MAX_CONTRACT)?.to_str()? != there {
         note("contract.json was changed just now: look again")
         return 1
@@ -226,14 +226,17 @@ fn version_with(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Valu
 }
 
 /// Asks for a yes, unless it was given with `--yes`. Whoever stops answering has said no. `yes` is what the button for it says where a window
-/// asks, with `forms`.
-fn agreed(sure: bool, question: str, forms: bool = false, yes: str = "Yes") -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// asks.
+fn agreed(sure: bool, question: str, ask: Talk = Talk { }, yes: str = "Yes") -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     if sure { return true }
-    let t = Talk { forms }
-    let yes = try { t.yes(question, false, "", yes, "Leave it as it is")? } catch {
+    let t = ask.clone()
+    let good = try { t.yes(question, false, "", yes, "Leave it as it is")? } catch {
         Gone { } => false
         _ => ?
     }
-    if !yes { say("Nothing was changed.")? }
-    yes
+    if !good { say("Nothing was changed.")? }
+    good
 }
+
+/// `2026-12-29T09:30:02Z` for a person who reads a question.
+fn minute_said(at: str) -> str { if at.len() < 16 || !at.is_char_boundary(16) { at.clone() } else { "${at[0..10]} ${at[11..16]} UTC" } }
