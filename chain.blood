@@ -73,9 +73,25 @@ fn Contract.link_reads(c: Contract, i: u64) -> Vec<(str, str)> {
     out
 }
 
+/// Whether the end shows anything of who asks.
+fn End.lets_in(e: End) -> bool { e.login is .Some(_) || e.wants_key() || !e.headers.is_empty() }
+
+/// The destination whose server link `i` can't ask, though the lookup `name` is there: each key goes to its own server, and only with its own rules.
+fn Contract.stranger(c: Contract, i: u64, name: str) -> Option<u64> {
+    let k = c.lookup.find_index({ l => l.name == name }) ?? return .None
+    let url = c.lookup[k].url.clone()
+    if same_server(url, c.link(i).to.url) { return .None }
+    for n in 0..=c.then.len() { if n != i && same_server(url, c.link(n).to.url) && c.link(n).to.lets_in() { return .Some(n) } }
+    .None
+}
+
 fn chain_problems(c: Contract) -> Vec<str> {
     let out: Vec<str> = []
     if c.then.is_empty() { return out }
+    for i in 0..=c.then.len() {
+        let own = c.link(i)
+        for l in c.lookup { if own.needs(l.name) && c.stranger(i, l.name) is .Some(n) { out.push("${c.link_said(i)}: @${l.name} is looked up on the server of ${c.link_said(n)}, which gets its key only for its own rules. Use @${l.name} there only, or look the value up somewhere else for ${c.link_said(i)}") } }
+    }
     if !c.each.is_empty() { return ["then doesn't work with each: every item gets an answer of its own there, so there's none to go on with for the whole record. Take each out, or connect the further apps in an integration of their own"] }
     if c.then.len() > CHAIN_MOST { out.push("then can have $CHAIN_MOST destinations at most") }
     for i in 0..c.then.len() {

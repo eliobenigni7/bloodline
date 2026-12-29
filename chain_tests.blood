@@ -31,6 +31,15 @@ test "what can't work in a chain is said with what to do" {
     let round = Contract { start: .Some(Start { by: "poll", every: "5m", url: "https://shop.example.com/orders", key: "id" }), ..good.clone() }
     round.then[0].to.app = "/shop/"
     assert problems(round).any({ p => p.contains("it would come back as news") })
+    // A key goes to its own server only, and only for the rules of that destination.
+    let peek = good.clone()
+    peek.lookup = [Lookup { name: "zone", url: "https://depot.example.com/zones/{id}" }]
+    peek.then[0].fields.push(needed("zone", "@zone"))
+    assert problems(peek).is_empty()
+    peek.to.auth = "X-Key: {key}"
+    assert problems(peek).any({ p => p.starts_with("books: @zone is looked up on the server of depot") })
+    peek.lookup[0].url = "https://books.example.com/zones/{id}"
+    assert problems(peek).is_empty()
     round.start = .None
     assert problems(round).is_empty() && round.link_echo(1) == "x" && good.link_echo(1) == ""
 }

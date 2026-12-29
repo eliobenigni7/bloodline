@@ -1,10 +1,11 @@
 // node demo/test-chain.mjs : one order through three apps. `connect` joins a shop to a depot and goes on to the books, whose invoice carries
 // the number that the depot gave the shipment. It tests that every link is delivered once though processes are killed between them and the books are
 // away, that a refused link stops the order by name and goes on when it's put right, what a change does halfway and later, and that a chain which
-// ends in the shop doesn't go round. It needs only Node, uses ports 8021 to 8023 and one from 8787 on, and deletes what it makes.
+// ends in the shop doesn't go round. Then with an online service as the third app, lookups and a way back. It needs only Node, uses ports 8021 to 8024, 8786 and two from 8787 on, and deletes what it makes.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +19,7 @@ export interface Response<T> { sent?: T }
 const routes: [string, RegExp, (req: any) => Promise<unknown>][] = [];
 const add = (verb: string) => (path: string, does: (req: any) => Promise<unknown>) => { routes.push([verb, new RegExp('^' + path.replace(':id', '([^/]+)') + '$'), does]); };
 export const app = { get: add('GET'), post: add('POST'), patch: add('PATCH') };
-export const state: { asked: string[][]; hold: number; key: string; refuse: string; rows: any[]; seen: Record<string, unknown> } = existsSync('state.json') ? JSON.parse(readFileSync('state.json', 'utf8')) : { asked: [], hold: 0, key: '', refuse: '', rows: [], seen: {} };
+export const state: { asked: string[][]; hold: number; key: string; refuse: string; rows: any[]; seen: Record<string, unknown>; heard: string[] } = existsSync('state.json') ? JSON.parse(readFileSync('state.json', 'utf8')) : { asked: [], hold: 0, key: '', refuse: '', rows: [], seen: {}, heard: [] };
 export const keep = () => { writeFileSync('state.new', JSON.stringify(state)); renameSync('state.new', 'state.json'); };
 export function repository<T extends { id: string }>() {
   return {
@@ -31,9 +32,10 @@ export const listen = (port: number) => createServer(async (req, res) => {
   for await (const part of req) parts.push(part as Buffer);
   const text = Buffer.concat(parts).toString(), body = text ? JSON.parse(text) : undefined;
   if (req.url === '/test') { Object.assign(state, body); keep(); return res.end(JSON.stringify(state)); }
+  state.heard.push([req.headers.authorization ?? '', req.headers['x-api-key'] ?? ''].join('|'));
   const key = String(req.headers['idempotency-key'] ?? ''), known = req.method + ' ' + key;
   if (key) { state.asked.push([req.method!, req.url!, key, String(req.headers['x-api-key'] ?? ''), String(req.headers['bloodline-echo'] ?? '')]); keep(); }
-  if (key && state.key && req.headers['x-api-key'] !== state.key) { res.writeHead(401); return res.end('who are you?'); }
+  if ((key || req.url!.startsWith('/zones/')) && state.key && req.headers['x-api-key'] !== state.key) { res.writeHead(401); return res.end('who are you?'); }
   if (key && state.refuse && text.includes(state.refuse)) { res.writeHead(422, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ message: state.refuse + ' has no account' })); }
   for (const [verb, path, does] of routes) {
     const m = path.exec(req.url!);
@@ -156,8 +158,71 @@ listen(PORT);
 `,
 };
 
+// The third app of the second part is an online service, known only by its description: a person signs in there with OAuth 2, and it takes forms.
+const AT = 'http://127.0.0.1:8024';
+const form = (schema) => ({ required: true, content: { 'application/x-www-form-urlencoded': { schema } } });
+const gives = (name) => ({ description: 'ok', content: { 'application/json': { schema: { $ref: '#/components/schemas/' + name } } } });
+const INVOICE = { type: 'object', required: ['reference', 'account', 'total', 'shipmentNumber'], properties: { reference: { type: 'string', description: 'The id of the order' }, account: { type: 'string' }, total: { type: 'number' }, shipmentNumber: { type: 'string' }, zone: { type: 'string' } } };
+const LEDGER = JSON.stringify({
+  openapi: '3.0.0', info: { title: 'Ledger', version: '1' }, servers: [{ url: AT + '/v1' }], security: [{ person: ['invoices'] }],
+  paths: {
+    '/invoices': { post: { requestBody: form({ $ref: '#/components/schemas/InvoiceIn' }), responses: { 201: gives('Invoice') } } },
+    '/invoices/{id}': { patch: { parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], requestBody: form({ $ref: '#/components/schemas/InvoiceIn' }), responses: { 200: gives('Invoice') } } },
+  },
+  components: {
+    schemas: { InvoiceIn: INVOICE, Invoice: { type: 'object', properties: { id: { type: 'string' }, number: { type: 'string' } } } },
+    securitySchemes: { person: { type: 'oauth2', flows: { authorizationCode: { authorizationUrl: AT + '/authorize', tokenUrl: AT + '/token', scopes: { invoices: 'Write invoices' } } } } },
+  },
+});
+const SERVICE = `import { createServer } from 'node:http';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+const s = existsSync('state.json') ? JSON.parse(readFileSync('state.json', 'utf8')) : { asked: [], heard: [], looked: [], codes: {}, tokens: {}, refresh: {}, rows: [], seen: {}, slowDown: 0, until: 0, early: 0, tooMany: 0, bad: [] };
+const keep = () => { writeFileSync('state.new', JSON.stringify(s)); renameSync('state.new', 'state.json'); };
+const send = (res, status, body, headers = {}) => { keep(); res.writeHead(status, { 'content-type': 'application/json', ...headers }); res.end(JSON.stringify(body)); };
+const secret = (what) => what + '-' + randomBytes(9).toString('hex');
+createServer(async (req, res) => {
+  let text = '';
+  for await (const part of req) text += part;
+  const url = new URL(req.url, '${AT}'), form = new URLSearchParams(text);
+  if (url.pathname === '/test') { Object.assign(s, JSON.parse(text)); return send(res, 200, s); }
+  if (url.pathname === '/openapi.json') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(readFileSync('openapi.json')); }
+  if (url.pathname === '/authorize') { const code = secret('co'); s.codes[code] = url.searchParams.get('code_challenge'); keep(); res.writeHead(302, { location: url.searchParams.get('redirect_uri') + '?' + new URLSearchParams({ code, state: url.searchParams.get('state') }) }); return res.end(); }
+  if (url.pathname === '/token') {
+    const old = form.get('refresh_token'), code = form.get('code');
+    if (code ? s.codes[code] !== createHash('sha256').update(form.get('code_verifier')).digest('base64url') : !s.refresh[old]) return send(res, 400, { error: 'invalid_grant', error_description: 'the yes was taken back' });
+    delete s.codes[code]; delete s.refresh[old];
+    const access = secret('at'), refresh = secret('rt');
+    s.tokens[access] = 1; s.refresh[refresh] = 1;
+    return send(res, 200, { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: 600 });
+  }
+  s.heard.push([req.headers.authorization ?? '', req.headers['x-api-key'] ?? ''].join('|'));
+  if (!s.tokens[(req.headers.authorization ?? '').replace('Bearer ', '')]) return send(res, 401, { message: 'the token is no good' });
+  if (url.pathname === '/v1/accounts') { const mail = url.searchParams.get('email'); s.looked.push(mail); return send(res, 200, { data: [{ id: 'A-' + mail.split('@')[0] }] }); }
+  const key = req.headers['idempotency-key'];
+  s.asked.push([req.method, url.pathname, key]);
+  if (Date.now() < s.until) { s.early++; return send(res, 429, {}, { 'retry-after': '1' }); }
+  if (s.slowDown) { s.slowDown = 0; s.tooMany++; s.until = Date.now() + 2000; return send(res, 429, { message: 'slow down' }, { 'retry-after': '2' }); }
+  if (req.headers['content-type'] !== 'application/x-www-form-urlencoded') s.bad.push(req.headers['content-type']);
+  if (req.method === 'POST') { if (!s.seen[key]) { const n = String(s.rows.length + 1); s.rows.push(s.seen[key] = { ...Object.fromEntries(form), id: 'L' + n, number: 'R-' + n }); } return send(res, 201, s.seen[key]); }
+  return send(res, 200, Object.assign(s.rows.find((r) => r.id === url.pathname.split('/').pop()), Object.fromEntries(form)));
+}).listen(8024, '127.0.0.1');
+`;
+// The same shop and depot, where a shipment that leaves gets a code that the shop wants to know, and the depot wants a key.
+const change2 = (text, ...pairs) => pairs.reduce((t, [a, b]) => { assert(t.includes(a), a); return t.replaceAll(a, b); }, text);
+const SECOND = {
+  ...Object.fromEntries(Object.entries(FILES).filter(([n]) => !n.startsWith('books/'))),
+  'shop/order.ts': change2(FILES['shop/order.ts'], ['invoiceNumber?: string', 'trackingCode?: string']),
+  'depot/shipment.ts': change2(FILES['depot/shipment.ts'], ['  city: string;\n', '  city: string;\n  zone?: string;\n'], ['  handledBy: string;\n', '  handledBy: string;\n  trackingCode?: string;\n']),
+  'depot/server.ts': change2(FILES['depot/server.ts'], ['const PORT', `app.post('/shipments/:id/leave', async (req: Request) => changeShipment((req.params as any).id, { trackingCode: 'T-' + (req.params as any).id }));
+app.get('/zones/:id', async (req: Request) => ({ zone: 'Z-' + (req.params as any).id }));
+const PORT`]),
+  'ledger/service.mjs': SERVICE,
+  'ledger/openapi.json': LEDGER,
+};
+
 const exe = join(dirname(fileURLToPath(import.meta.url)), '..', 'bloodline' + (process.platform === 'win32' ? '.exe' : '')), work = mkdtempSync(join(tmpdir(), 'bloodline-chain-'));
-const PORTS = { shop: 8021, depot: 8022, books: 8023 }, running = new Set();
+const PORTS = { shop: 8021, depot: 8022, books: 8023, ledger: 8024 }, running = new Set();
 let log = '';
 const run = (cmd, args, cwd) => { const c = spawn(cmd, args, { cwd: join(work, cwd), stdio: ['ignore', 'ignore', 'pipe'] }); c.stderr.on('data', (d) => { log += d; }); running.add(c); return c; };
 const stop = (c) => c.exitCode !== null || c.signalCode ? null : new Promise((r) => { c.once('exit', r); c.kill('SIGKILL'); running.delete(c); });
@@ -180,12 +245,13 @@ const forget = () => Promise.all(['shop', 'depot', 'books'].map((a) => state(a, 
 /** Every order has one shipment and one invoice with its number. */
 const whole = async (ids) => { for (const id of ids) { const [s, ...more] = await of('depot', id), [i, ...others] = await of('books', id); assert(s && i && !more.length && !others.length, id); assert.equal(i.shipmentNumber, s.number, id); } };
 /** Answers the questions of `connect` by what they ask, each answer once, and gives back all that it said. */
-const connect = (words, args = ['connect', 'shop', 'depot', 'link'], env = {}) => new Promise((done, fail) => {
+const connect = (words, args = ['connect', 'shop', 'depot', 'link'], env = {}, on = () => {}) => new Promise((done, fail) => {
   const c = spawn(exe, args, { cwd: work, env: { SystemRoot: process.env.SystemRoot ?? '', BLOODLINE_HOME: join(work, 'home'), ...env } });
   let all = '', since = 0;
   const limit = setTimeout(() => { c.kill(); fail(new Error(all)); }, 20000);
   for (const o of [c.stdout, c.stderr]) o.on('data', (d) => {
     all += d;
+    on(all);
     if (!/[>\]] $/.test(all)) return;
     const question = all.slice(since), known = words.findIndex(([about]) => question.includes(about));
     since = all.length;
@@ -363,6 +429,109 @@ console.log(JSON.stringify({ is_error: false, subtype: 'success', total_cost_usd
   assert.equal((await state('shop')).asked.length, 1);
   assert.match(await says('versions', 'link'), /books\.only: added.*\n.*order: added after books, order\.ts:OrderPatch of shop at PATCH/);
   said('a chain that ends in the shop doesn\'t go round, a condition leaves out one link and what needs its answer, and versions tells which links came');
+  // The second part: the third app is a service on the internet. Everything is new but the ports.
+  await Promise.all([...running].map(stop));
+  log = '';
+  for (const [name, text] of Object.entries(SECOND)) { mkdirSync(dirname(join(work, 'two', name)), { recursive: true }); writeFileSync(join(work, 'two', name), text); }
+  const heard = [];
+  const hook = createServer(async (q, r) => { let t = ''; for await (const p of q) t += p; heard.push(JSON.parse(t)); r.end(); });
+  await new Promise((r) => hook.listen(0, '127.0.0.1', r));
+  hook.unref();
+  const ledgerRun = () => run(process.execPath, ['service.mjs'], 'two/ledger');
+  const web = () => JSON.parse(readFileSync(join(work, 'two/web/contract.json'), 'utf8'));
+  const webStatus = () => call(`http://127.0.0.1:${web().port}/status`);
+  const webRun = async () => { const c = run(exe, ['run', 'two/web'], '.'); await until('bloodline', webStatus); return c; };
+  const quiet = (sent, failed = 0) => until(`${sent} sent, ${failed} failed, nothing on its way back`, async () => { const { counts: n, back } = await webStatus(); return n.pending === 0 && n.sent === sent && n.failed === failed && (back?.counts.pending ?? 0) === 0; });
+  const ledgerOf = async (id) => (await state('ledger')).rows.filter((r) => r.reference === id);
+  const leave = async (id) => { const [s] = await of('depot', id); await call(`http://127.0.0.1:8022/shipments/${s.id}/leave`, 'POST', {}); return 'T-' + s.id; };
+  const orderOf = async (id) => (await state('shop')).rows.find((r) => r.id === id);
+  // The test is the person's browser: it opens the address and goes where the service sends it.
+  const browser = () => { let opened = false; return (all) => { const page = /\n {2}(http:\S+\/authorize\S+)\n/.exec(all); if (page && !opened) { opened = true; fetch(page[1]).catch(() => {}); } }; };
+  let ledger = ledgerRun();
+  await until('the ledger', () => state('ledger'));
+  const page = 'the number of a line to change', args = ['connect', 'two/shop', 'two/depot', 'two/web'];
+  const online = await connect([[page, `lookup zone http://127.0.0.1:8022/zones/{city} zone`], [page, '3'], ['zone  text', '@zone'], [page, ''], [page, ''], ['Does it want a key', 'X-Api-Key'], ['should its Order in shop change too', 'y'], ['From depot, does', AT + '/openapi.json'],
+    ['account  text', '-'], [page, `lookup account ${AT}/v1/accounts?email={email} data[]`], [page, '2'], ['account  text', '@account.id'], ['client id', 'person'], ['client secret', ''], ['Start it now', 'n']], args, {}, browser());
+  assert(!online.includes('may lack'), online);
+  assert.match(online, /Signed in at http:\/\/127\.0\.0\.1:8024\/token\. What it gave is in two\/web\/then\/\w+\/tokens/, online);
+  let w = web();
+  const third = w.then[0].name;
+  assert.deepEqual([w.then[0].to.body, w.then[0].to.login.kind, w.then[0].to.url, w.back.url], ['form', 'authorization_code', AT + '/v1/invoices', 'http://127.0.0.1:8021/orders/{@key}'], online);
+  assert.deepEqual(Object.fromEntries(w.then[0].fields.map((r) => [r.to, r.from[0]])), { reference: 'id', account: '@account.id', total: 'total', shipmentNumber: '@to.number', zone: undefined }, online);
+  writeFileSync(join(work, 'two/web/key'), 'd-1\n');
+  writeFileSync(join(work, 'two/web/tell'), `http://127.0.0.1:${hook.address().port}/x\n`);
+  // A lookup on the server of one destination is for its own rules: another one has no business with its key.
+  const mixed = structuredClone(w);
+  Object.assign(mixed.then[0].fields.find((r) => r.to === 'zone'), { status: 'ok', from: ['@zone'] });
+  writeFileSync(join(work, 'two/web/contract.json'), JSON.stringify(mixed));
+  assert.match(await says('run', 'two/web'), /@zone is looked up on the server of depot, which gets its key only for its own rules/);
+  w.tell = [{ form: 'json', file: 'tell' }];
+  writeFileSync(join(work, 'two/web/contract.json'), JSON.stringify(w, null, 2));
+  assert.match(await says('check', 'two/web'), /0 breaks \(!\)/);
+  said('the third app is an online service: connect takes its description, a person signs in in the browser, and it asks for a form; a lookup there is one line on its page');
+
+  const second = async (app) => { const c = run(process.execPath, ['--no-warnings', 'server.ts'], 'two/' + app); await until(app, () => state(app)); return c; };
+  await second('shop');
+  await second('depot');
+  await state('depot', { key: 'd-1' });
+  let bl = await webRun();
+  await state('ledger', { slowDown: 1 });
+  await buy('s1');
+  await until('the ledger asked for rest', async () => (await webStatus()).latest.some((r) => r.error.startsWith(third + ': ') && /slow down|left alone/.test(r.error)));
+  // Halfway: the shipment leaves, and the order says so though its invoice still waits.
+  const code = await leave('s1');
+  await until('the code in the order', async () => (await orderOf('s1')).trackingCode === code);
+  assert.deepEqual([(await webStatus()).counts.sent, (await ledgerOf('s1')).length], [0, 0]);
+  await quiet(1);
+  const [i1] = await ledgerOf('s1'), [s1] = await of('depot', 's1');
+  assert.deepEqual([i1.account, i1.shipmentNumber, i1.total, s1.zone], ['A-s1', s1.number, '10', 'Z-Rome']);
+  let l = await state('ledger');
+  assert.deepEqual([l.tooMany, l.early, l.bad, l.asked.map((a) => a[2])], [1, 0, [], [`web:s1/${third}`, `web:s1/${third}`]]);
+  assert.equal((await state('depot')).asked.length, 1);
+  said('it asks for two seconds of rest and gets them; meanwhile the shipment leaves and the order says so, though its invoice is still to come');
+
+  // Over: what comes back changes the order, and that is no news for either app.
+  await buy('s2');
+  await quiet(2);
+  const later = await leave('s2');
+  await until('the code in the order', async () => (await orderOf('s2')).trackingCode === later);
+  await change('s2', { total: 77 });
+  await quiet(3);
+  assert.equal((await ledgerOf('s2'))[0].total, '77');
+  await new Promise((r) => setTimeout(r, 1500));
+  await quiet(3);
+  assert.deepEqual([(await state('shop')).asked.length, (await state('depot')).asked.length, (await state('ledger')).asked.length], [2, 2, 4]);
+  said('once the chain is over a change comes back too, a later change reaches only the invoice, and nothing goes round');
+
+  // The yes is taken back while Bloodline is off and orders wait.
+  await stop(bl);
+  await state('ledger', { tokens: {}, refresh: {} });
+  bl = await webRun();
+  await buy('s3');
+  await quiet(3, 1);
+  const told = await says('status', 'two/web');
+  assert.match(told, new RegExp(`s3: ${third}: can't sign in at .*invalid_grant, the yes was taken back.*wants you to sign in, in the browser: run .bloodline connect. again on the same two as for two/web`), told);
+  const alert = await until('somebody hears of it', () => heard.find((h) => h.what === 'stopped'));
+  assert.match(alert.text, new RegExp(`The last one: ${third}: not signed in: a person has to sign in again`));
+  assert(!/invalid_grant|s3|token/.test(JSON.stringify(heard)), JSON.stringify(heard));
+  assert.equal((await of('depot', 's3')).length, 1);
+  const signed = await connect([['Start it now', 'n']], args, {}, browser());
+  assert.match(signed, /Signed in at/, signed);
+  await says('retry', 'two/web');
+  await quiet(4);
+  assert.deepEqual([(await ledgerOf('s3')).length, (await state('depot')).asked.length], [1, 3]);
+  said('when the service takes the yes back, status and the alert name it and say what to do; the same command signs in again, and only the invoice goes');
+
+  // Each key and token went to the server that it belongs to, and nowhere else.
+  l = await state('ledger');
+  assert(l.heard.length > 6 && l.looked.length > 2 && l.heard.every((h) => /^Bearer at-\w+\|$/.test(h)), JSON.stringify(l.heard));
+  const dep = (await state('depot')).heard;
+  assert(dep.filter((h) => h === '|d-1').length >= 5 && dep.every((h) => h === '|d-1' || h === '|'), JSON.stringify(dep));
+  assert((await state('shop')).heard.every((h) => h === '|'));
+  const leaks = readdirSync(join(work, 'two/web'), { recursive: true }).map(String).filter((f) => !/(^|[\\/])(key|tokens)$/.test(f) && statSync(join(work, 'two/web', f)).isFile() && /at-\w{18}|rt-\w{18}|d-1\b/.test(readFileSync(join(work, 'two/web', f), 'latin1')));
+  assert.deepEqual([leaks, /at-\w{18}|rt-\w{18}|d-1\b/.test(log)], [[], false]);
+  if (process.platform !== 'win32') assert.equal(statSync(join(work, 'two/web/then', third, 'tokens')).mode & 0o777, 0o600);
+  said('lookups included, the depot\'s key only ever went to the depot and the service\'s tokens only to the service; neither is in a contract, a queue or the log');
 } finally {
   await Promise.all([...running].map(stop));
   rmSync(work, { recursive: true, force: true, maxRetries: 5 });
