@@ -1,0 +1,137 @@
+namespace bloodline
+
+priv fn runlog_rows(path: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("select key, what, try, status, took, version, why from runlog order by id")?
+    std.text.join([std.text.join([(if rows.cell(i, k) is .Some(v) { if v.as_str() is .Some(s) { s.clone() } else { "${v.as_i64() ?? -1}" } } else { "?" }) for k in 0..7], " ") for i in 0..rows.len()], "\n")
+}
+
+priv fn runlog_state_of(path: str, key: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let r = db.query_params("select state, made, body, sent from events where key = ?", [bsqlite.OwnedVal.text(key)])?
+    "${text_at(r, 0, 0)} ${text_at(r, 0, 1)} ${text_at(r, 0, 2)}${if number_at(r, 0, 3) > 0 { " once" } else { "" }}"
+}
+
+test "the run log says what happened to each event, and nothing of a record" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        set_up(path)?
+        let _ = store(path, "a", "{\"n\":1}", 0)?
+        settle(path, "a", .Again { wait_ms: 10 }, 1, Reached { status: 503, why: "secret words" }, RunlogTry { why: "the destination answered 503", took_ms: 40, version: 2 })?
+        settle(path, "a", .Failed, 2, Reached { status: 422, why: "more secret words" }, RunlogTry { why: "the destination answered 422, about email", took_ms: 7000, version: 2 })?
+        assert put_back(path, "a", 0, 1)? == 1
+        settle(path, "a", .Sent, 1, Reached { status: 201, why: "" }, RunlogTry { took_ms: 5, version: 3 })?
+        // The parts with fewer arguments, as older callers have them.
+        let _ = store(path, "r", "1", 1)?
+        settle(path, "r", .Failed, 1, Reached { status: 400, why: "no" })?
+        let _ = store(path, "r", "2", 2)?
+        settle(path, "r#2", .Sent, 1, Reached { status: 200, why: "" })?
+        assert runlog_rows(path)? == "a came 0 0 0 0 \na waits 1 503 40 2 the destination answered 503\na stopped 2 422 7000 2 the destination answered 422, about email\na back 0 0 0 0 \na sent 1 201 5 3 \nr came 0 0 0 0 \nr stopped 1 400 0 0 \nr#2 came 0 0 0 0 \nr#2 sent 1 200 0 0 \nr replaced 0 0 0 0 "
+        let m = metrics(path, "shop \"x\"", now_ms())?
+        assert m.contains("bloodline_events{integration=\"shop \\\"x\\\"\",state=\"delivered\"} 2\n") && m.contains("state=\"stopped\"} 0\n")
+        assert m.contains("bloodline_try_seconds_bucket{integration=\"shop \\\"x\\\"\",le=\"0.05\"} 4\n") && m.contains("le=\"10\"} 5\n") && m.contains("le=\"+Inf\"} 5\n") && m.contains("bloodline_try_seconds_sum{integration=\"shop \\\"x\\\"\"} 7.045\n")
+        assert m.contains("events_received_total{integration=\"shop \\\"x\\\"\"} 3\n") && m.contains("oldest_waiting_seconds{integration=\"shop \\\"x\\\"\"} 0\n")
+        // Setting it up again counts nothing twice.
+        set_up(path)?
+        assert metrics(path, "shop \"x\"", now_ms())? == m
+        let _ = store(path, "late", "{}", 0)?
+        std.sys.Clock.Test.advance(std.time.seconds(90))
+        assert metrics(path, "s", now_ms())?.contains("oldest_waiting_seconds{integration=\"s\"} 90\n")
+    }
+}
+
+test "the run log is forgotten after its days, and the events stay" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        set_up(path)?
+        let _ = store(path, "old", "{}", 0)?
+        settle(path, "old", .Failed, 1, Reached { status: 422, why: "no" })?
+        std.sys.Clock.Test.advance(std.time.seconds(3 * 86400))
+        let _ = store(path, "new", "{}", 0)?
+        let _ = sweep(path, 0, now_ms(), 0)?
+        assert runlog_rows(path)?.split("\n").len() == 3
+        let _ = sweep(path, 0, now_ms(), 2)?
+        assert runlog_rows(path)? == "new came 0 0 0 0 " && runlog_state_of(path, "old")? == "failed  {}"
+    }
+}
+
+test "a reason has no word of the destination but the names that the rules have" {
+    let c = pair([step("join", " ")])
+    c.fields[0].to = "consignee.country"
+    c.fields.push(Rule { to: "consignee", ..c.fields[0].clone() })
+    let got = Reached { status: 422, why: "the destination answered 422: consignee.country: it got \"Anna Rossi, consignee.countryside\"\n{\"mail\":\"anna@example.com\"}" }
+    assert runlog_why(c, "422", got) == "the destination answered 422, about consignee.country"
+    assert runlog_why(c, "422", Reached { status: 422, why: "the destination answered 422: Anna is taken" }) == "the destination answered 422"
+    assert runlog_why(c, "200 but refused", Reached { status: 200, counts: 422, why: "the destination refused it: Anna" }) == "the destination refused it"
+    assert runlog_why(c, "can't fill consignee", Reached { status: 0, why: "consignee: no case for \"Anna\"" }) == "can't fill consignee"
+    assert runlog_why(c, "201", Reached { status: 201, why: "" }) == ""
+}
+
+test "times as people say them" {
+    assert span_ms("2h") == .Some(7200000) && span_ms("90s") == .Some(90000) && span_ms("7d") == .Some(7 * DAY_MS)
+    for bad in ["", "h", "2", "-2h", "2x", "1.5h", "99999999d"] { assert span_ms(bad) is .None }
+    assert runlog_moment("1m", 100000) == .Some(40000) && runlog_moment("1970-01-02", 5) == .Some(DAY_MS) && runlog_moment("1970-01-01T01:00:00Z", 5) == .Some(3600000) && runlog_moment("tomorrow", 5) is .None
+    assert span_text(340) == "0.3 s" && span_text(65000) == "65 s" && span_text(600000) == "10 min" && span_text(DAY_MS) == "24 h" && span_text(3 * DAY_MS) == "3 days"
+}
+
+test "a delivered event goes again on purpose, and stays delivered when that fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        set_up(path)?
+        let c = pair([step("join", " ")])
+        c.to.change = .Some(Later { method: "PATCH", url: "http://h/{@id}" })
+        let _ = store(path, "r", "1", 1)?
+        settle(path, "r", .Sent, 1, Reached { status: 201, why: "", made: "P7" })?
+        let _ = store(path, "x", "1", 1)?
+        settle(path, "x", .Sent, 1, Reached { status: 201, why: "", made: "P8" })?
+        let _ = store(path, "x", "2", 2)?
+        settle(path, "x#2", .Sent, 1, Reached { status: 200, why: "" })?
+        let all = AgainAsk { since: 1, delivered: true }
+        // Not the first version of x, which would undo the second.
+        let which = "state = 'sent' and body <> '' and $AGAIN_LATEST"
+        assert again_count(path, all, which)? == 2 && again_count(path, AgainAsk { key: "x" }, which)? == 0
+        assert again_put(path, AgainAsk { key: "r" }, which)? == 1 && event_state(path, "r")? == "pending"
+        let e = next_due(path, c, []) ?? .None
+        assert e is .Some(j) && j.key == "r" && !j.again
+        settle(path, "r", .Failed, 1, Reached { status: 500, why: "no" })?
+        assert runlog_state_of(path, "r")? == "failed P7 1 once"
+        // A change that comes now is one of the record that is there.
+        let _ = store(path, "r", "3", 3)?
+        let f = next_due(path, c, []) ?? .None
+        assert f is .Some(j) && j.key == "r#2" && j.again && j.made == "P7"
+        settle(path, "r#2", .Sent, 1, Reached { status: 200, why: "" })?
+        assert runlog_state_of(path, "r")? == "sent P7 1 once"
+    }
+}
+
+test "an event that is dropped is gone for good, and its values with it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        set_up(path)?
+        let _ = store(path, "a", "{\"n\":1}", 1, "{}")?
+        assert !drop_event(path, "a", "why")?
+        settle(path, "a", .Failed, 1, Reached { status: 422, why: "Anna" })?
+        assert drop_event(path, "a", "made by hand")? && !drop_event(path, "a", "twice")?
+        assert runlog_state_of(path, "a")? == "dropped  "
+        let q = queue(path, "'pending', 'sent', 'failed'")?
+        assert q.counts.failed == 0 && q.counts.pending == 0 && q.latest.is_empty()
+        assert runlog_rows(path)?.ends_with("a dropped 0 0 0 0 made by hand")
+        // The same once more, also from a sender that now sends other values, isn't a new one; a later version is.
+        assert store(path, "a", "{\"n\":1}", 2, "{\"n\":true}")? == .Same && event_state(path, "a")? == "dropped"
+        assert store(path, "a", "{\"n\":2}", 3)? == .New
+        let e = next_due(path, pair([step("join", " ")]), []) ?? .None
+        assert e is .Some(j) && j.key == "a#2" && !j.again
+        // One that had arrived before it was sent again is delivered, not gone.
+        settle(path, "a#2", .Sent, 1, Reached { status: 201, why: "" })?
+        assert event_state(path, "a")? == "dropped"
+        let _ = again_put(path, AgainAsk { key: "a#2" }, "state = 'sent'")?
+        settle(path, "a#2", .Failed, 1, Reached { status: 422, why: "no" })?
+        assert drop_event(path, "a#2", "it's there")? && event_state(path, "a#2")? == "sent"
+    }
+}

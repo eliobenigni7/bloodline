@@ -871,7 +871,7 @@ fn write_folder(dir: str, d: Draft, from: Side, to: Side) needs { std.sys.Fs } f
     let send = sender(is_py(from.place), d.contract)
     std.sys.write_text("$dir/${send.0}", send.1)?
     // The key to the destination and people's data don't belong in version control.
-    std.sys.write_text("$dir/.gitignore", "key\nevents.db*\n*.lock\n")?
+    std.sys.write_text("$dir/.gitignore", "key\nevents.db*\n*.lock\ntell\ntell-*\nversions/\n")?
     let django = is_py(to.place) && !django_module(to.root, to.place.split(":")[0]).is_empty()
     if is_py(to.place) { std.sys.write_text("$dir/once_per_key.py", if django { ONCE_DJANGO } else { ONCE_PY })? } else { std.sys.write_text("$dir/once-per-key.ts", ONCE_TS)? }
     std.sys.write_text("$dir/README.md", guide(d, from, to, django))?

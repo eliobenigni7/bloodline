@@ -1,0 +1,287 @@
+/// The run log of a queue: for each event when it came, each try, what came of it and when it was settled. It's in `events.db`, beside
+/// what it is about, and holds no body and nothing of what a destination wrote back: that may have people's data in it.
+namespace bloodline
+
+/// `runlog` has a row for each thing that happened to an event: `came`, `sent`, `waits` (no clear answer yet), `stopped`, `back` (put back in
+/// the queue), `dropped` and `replaced` (a later version of the record arrived first). `version` is that of the contract it left with: see
+/// `versions.blood`. What isn't a try the triggers write, whoever makes it happen, the window too.
+/// `meter` counts them since the queue was made, for the metrics: `le` holds the tries that took up to `top` milliseconds.
+/// `alarm` and `alarm_told` belong to `alert.blood`.
+const RUNLOG_TABLES: str = """
+begin immediate;
+create table if not exists runlog(id integer primary key, at integer not null, key text not null, what text not null, try integer not null default 0, status integer not null default 0, took integer not null default 0, version integer not null default 0, why text not null default '');
+create index if not exists runlog_key on runlog(key);
+create index if not exists events_waiting on events(id) where state = 'pending' and sent is null;
+create table if not exists meter(name text not null, top integer not null default 0, n integer not null default 0, primary key(name, top)) without rowid;
+insert or ignore into meter(name, top) values ('came', 0), ('sent', 0), ('waits', 0), ('stopped', 0), ('back', 0), ('dropped', 0), ('replaced', 0), ('ms', 0), ('le', 50), ('le', 100), ('le', 250), ('le', 500), ('le', 1000), ('le', 2500), ('le', 5000), ('le', 10000), ('le', 30000);
+insert or ignore into tally values ('dropped', 0);
+create table if not exists alarm(kind text primary key, since integer not null, over integer not null default 0) without rowid;
+create table if not exists alarm_told(kind text not null, file text not null, n integer not null, at integer not null, primary key(kind, file)) without rowid;
+create trigger if not exists runlog_came after insert on events begin
+    insert into runlog(at, key, what) values (new.received, new.key, 'came');
+end;
+create trigger if not exists runlog_back after update of state on events when new.state = 'pending' and old.state <> 'pending' begin
+    insert into runlog(at, key, what) values (new.due, new.key, 'back');
+end;
+create trigger if not exists runlog_counts after insert on runlog begin
+    update meter set n = n + 1 where name = new.what;
+end;
+create trigger if not exists runlog_times after insert on runlog when new.try > 0 begin
+    update meter set n = n + new.took where name = 'ms';
+    update meter set n = n + 1 where name = 'le' and top >= new.took;
+end;
+commit;
+"""
+
+/// How long the run log is kept at most, and how many rows go in one write.
+const RUNLOG_MOST_DAYS: u64 = 3650
+const RUNLOG_AT_ONCE: i64 = 1000
+
+/// How many events a person sees unless they say otherwise, and how many are read in one go.
+const RUNLOG_SHOWN: u64 = 50
+const RUNLOG_PAGE: u64 = 200
+
+/// What `settle` can't know about a try: why it failed in words that are safe to keep, how long it took and which version of the contract
+/// it went with.
+struct RunlogTry { why: str = "", took_ms: i64 = 0, version: i64 = 0 }
+
+/// Why a try failed, without what the destination wrote. `short` is what this process says of it by itself. Of the answer only those
+/// names are taken that the rules have too, since they come from the contract and not from a record.
+fn runlog_why(c: Contract, short: str, got: Reached) -> str {
+    if got.why.is_empty() { return "" }
+    let said = match got.status {
+        0 => if short.is_empty() { "the body isn't valid JSON" } else { short.clone() }
+        s => if short.starts_with("$s") { "the destination ${if got.counts == 0 { "answered $s" } else { "refused it" }}" } else { short.clone() }
+    }
+    if got.status == 0 || got.status == 401 || got.status == 403 { return said }
+    let about = [r.to.clone() for r in c.active() if runlog_names(got.why.split("\n")[0], r.to)]
+    // `consignee` is no news beside `consignee.country`.
+    let all = about.clone()
+    about.retain { a => !all.any({ b => b != a && b.starts_with(a) }) }
+    about.truncate(3)
+    if about.is_empty() { said } else { "$said, about ${std.text.join(about, " and ")}" }
+}
+
+/// Whether `text` has `name` as a word of its own.
+fn runlog_names(text: str, name: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = text.find_from(name, from) ?? return false
+        let end = at + name.len()
+        if (at == 0 || !runlog_in_name(text.byte(at - 1))) && (end == text.len() || !runlog_in_name(text.byte(end)) || text.byte(end) == '.' && (end + 1 == text.len() || text.byte(end + 1) == ' ')) { return true }
+        from = end
+    }
+}
+
+fn runlog_in_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b is '_' | '-' | '.' }
+
+/// Notes a try, in the write that `settle` has begun, and whether the destination can be reached, for the alerts and for `health`.
+fn runlog_tried(mut db: bsqlite.Database, key: str, next: Next, tries: i64, got: Reached, run: RunlogTry, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let what = match next {
+        .Sent => "sent"
+        .Again { .. } => "waits"
+        .Failed => "stopped"
+    }
+    let _ = db.exec_params("insert into runlog(at, key, what, try, status, took, version, why) values (?, ?, ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(what), bsqlite.OwnedVal.Int(tries), bsqlite.OwnedVal.Int(got.status.to_i64())
+        bsqlite.OwnedVal.Int(std.num.max(run.took_ms, 0)), bsqlite.OwnedVal.Int(run.version), bsqlite.OwnedVal.text(run.why)])?
+    if next is .Again { .. } {
+        // An outage begins with the first try that gets nowhere after one that got through.
+        let _ = db.exec("insert into alarm(kind, since) values ('down', $now) on conflict(kind) do update set since = case when over = 1 then excluded.since else since end, over = 0")?
+    } else if got.status != 0 && after(got.status, 1) is .Sent | .Failed {
+        // It answered, if only to say no.
+        let _ = db.exec("update alarm set over = 1 where kind = 'down' and over = 0")?
+    }
+}
+
+/// Notes something that a person or another event did to this one.
+fn runlog_note(mut db: bsqlite.Database, key: str, what: str, why: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("insert into runlog(at, key, what, why) values (?, ?, ?, ?)", [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(what), bsqlite.OwnedVal.text(why)])?
+}
+
+/// Forgets what is older than `days`, a part at a time; 0 keeps it. Whether there is more to forget.
+fn runlog_sweep(mut db: bsqlite.Database, days: u64, now: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if days == 0 { return false }
+    let first = number_at(db.query("select id from runlog order by id limit 1")?, 0, 0)
+    let n = db.exec_params("delete from runlog where id < ${first + RUNLOG_AT_ONCE} and at < ?", [bsqlite.OwnedVal.Int(now - days.to_i64() * DAY_MS)])?
+    n == RUNLOG_AT_ONCE
+}
+
+// Looking at it.
+
+/// One thing that happened to an event.
+@derive(std.Json)
+struct RunlogRow { at: str, key: str, what: str, try: i64, status: i64, took_ms: i64, version: i64, why: str }
+
+/// One event, with its last try. `settled` is empty while it waits.
+@derive(std.Json)
+struct RunlogEvent { key: str, record: str, state: str, came: str, settled: str, tries: i64, status: i64, took_ms: i64, version: i64, why: str }
+
+/// What to look at: the state as the queue calls it, or empty for all, and the time in which the events came.
+struct RunlogAsk { state: str = "", since: i64 = 0, until: i64 = std.i64.MAX, most: u64 = 0, json: bool = false }
+
+/// The states as people call them.
+const RUNLOG_STATES: [(str, str); 4] = [("waiting", "pending"), ("delivered", "sent"), ("stopped", "failed"), ("dropped", "dropped")]
+
+fn runlog_state(said: str) -> Option<str> {
+    for s in RUNLOG_STATES { if s.0 == said { return .Some(s.1.clone()) } }
+    .None
+}
+
+fn runlog_called(state: str) -> str {
+    for s in RUNLOG_STATES { if s.1 == state { return s.0.clone() } }
+    state.clone()
+}
+
+/// A moment as a person says it: `2h` ago, a day, or an ISO moment.
+fn runlog_moment(said: str, now: i64) -> Option<i64> {
+    if span_ms(said) is .Some(ago) { return .Some(now - ago) }
+    let whole = if said.len() == 10 { "${said}T00:00:00Z" } else { said.clone() }
+    let at = std.time.parse_rfc3339(whole) ?? return .None
+    .Some(at.ns / 1000000)
+}
+
+/// A length of time: a number and `s`, `m`, `h` or `d`.
+fn span_ms(said: str) -> Option<i64> {
+    if said.len() < 2 || said.len() > 6 { return .None }
+    let unit: i64 = match said.byte(said.len() - 1) { 's' => 1000, 'm' => 60000, 'h' => 3600000, 'd' => DAY_MS, _ => return .None }
+    if !all_digits(said[0..said.len() - 1]) { return .None }
+    .Some((std.num.parse_i64(said[0..said.len() - 1]) ?? return .None) * unit)
+}
+
+fn moment_text(ms: i64) -> str { if ms == 0 { "" } else { std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1000000000 }) } }
+
+/// `0.3 s`, `12 s`, `4 min`, `3 h` or `2 days`.
+fn span_text(ms: i64) -> str {
+    if ms < 10000 { "${Decimal { units: ms / 100, places: 1 }.fixed(1)} s" } else if ms < 120000 { "${ms / 1000} s" } else if ms < 7200000 { "${ms / 60000} min" } else if ms < 2 * DAY_MS { "${ms / 3600000} h" } else { "${ms / DAY_MS} days" }
+}
+
+/// `log DIR [KEY] [--state STATE] [--since WHEN] [--until WHEN] [--last N] [--json]`
+fn runlog_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let ask = RunlogAsk { most: RUNLOG_SHOWN }
+    let key = ""
+    let i: u64 = 2
+    if i < a.len() && !a[i].starts_with("--") {
+        key = a[i].clone()
+        i += 1
+    }
+    let limited = false
+    while i < a.len() {
+        if a[i] == "--json" {
+            ask.json = true
+            if !limited { ask.most = 0 }
+            i += 1
+            continue
+        }
+        if i + 1 == a.len() { return usage() }
+        match a[i] {
+            "--state" if a[i + 1] == "replaced" => { ask.state = "replaced" }
+            "--state" => { ask.state = runlog_state(a[i + 1]) ?? return usage() }
+            "--since" => { ask.since = runlog_moment(a[i + 1], now_ms()) ?? return usage() }
+            "--until" => { ask.until = runlog_moment(a[i + 1], now_ms()) ?? return usage() }
+            "--last" => {
+                ask.most = std.num.parse_u64(a[i + 1]) ?? return usage()
+                limited = true
+            }
+            _ => return usage()
+        }
+        i += 2
+    }
+    let path = "${a[1]}/events.db"
+    if !has_queue(path) { return 1 }
+    try {
+        if !key.is_empty() { return runlog_of(path, key, ask.json)? }
+        if ask.state == "replaced" { runlog_replaced(path, ask)? } else { runlog_list(path, ask)? }
+    } catch {
+        bsqlite.Error.NotFound => {
+            note("this queue was made by an older Bloodline: starting the integration brings it up to date")
+            1
+        }
+        e => refused(path, e)
+    }
+}
+
+/// The events, the latest first, a page at a time so that a long log can go through a pipe.
+fn runlog_list(path: str, ask: RunlogAsk) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let before = std.i64.MAX
+    let done: u64 = 0
+    loop {
+        let page = if ask.most == 0 { RUNLOG_PAGE } else { std.num.min(RUNLOG_PAGE, ask.most - done) }
+        if page == 0 { break }
+        let out: Vec<str> = []
+        // Closed again before anything is written: whoever reads the pipe may take their time.
+        let last = runlog_page(path, ask, before, page, mut out)?
+        if !out.is_empty() && report(std.text.join(out, "\n")) != 0 { return 1 }
+        done += out.len()
+        before = last
+        if out.len() < page { break }
+    }
+    if done == 0 && !ask.json { return report("nothing in the log for that") }
+    0
+}
+
+fn runlog_page(path: str, ask: RunlogAsk, before: i64, page: u64, mut out: Vec<str>) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let state = if ask.state.is_empty() { "" } else { " and state = '${ask.state}'" }
+    let rows = db.query("select id, key, record, state, received, tries, answer from events where id < $before$state and received >= ${ask.since} and received <= ${ask.until} order by id desc limit $page")?
+    let last = before
+    for i in 0..rows.len() {
+        last = number_at(rows, i, 0)
+        let key = text_at(rows, i, 1)
+        let e = RunlogEvent { key: key.clone(), record: text_at(rows, i, 2), state: runlog_called(text_at(rows, i, 3)), came: moment_text(number_at(rows, i, 4)), settled: "", tries: number_at(rows, i, 5), status: number_at(rows, i, 6), took_ms: 0, version: 0, why: "" }
+        let run = db.query_params("select at, what, took, version, why from runlog where key = ? and what <> 'came' order by id desc limit 1", [bsqlite.OwnedVal.text(key)])?
+        if !run.is_empty() {
+            if e.state != "waiting" { e.settled = moment_text(number_at(run, 0, 0)) }
+            e.took_ms = number_at(run, 0, 2)
+            e.version = number_at(run, 0, 3)
+            e.why = text_at(run, 0, 4)
+        }
+        out.push(if ask.json { std.json.encode(e) } else { e.line() })
+    }
+    last
+}
+
+fn RunlogEvent.line(e: RunlogEvent) -> str {
+    let times = if e.tries == 0 { "" } else if e.tries == 1 { ", 1 try" } else { ", ${e.tries} tries" }
+    shown("${e.came}  ${e.key}  ${e.state}$times${if e.settled.is_empty() { "" } else { ", ${e.settled}" }}${if e.version == 0 { "" } else { ", version ${e.version}" }}${if e.why.is_empty() { "" } else { ": ${e.why}" }}")
+}
+
+/// Those that a later version of the same record overtook: they're only in the log.
+fn runlog_replaced(path: str, ask: RunlogAsk) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let limit = if ask.most == 0 { "" } else { " limit ${ask.most}" }
+    let rows = db.query("select at, key, what, try, status, took, version, why from runlog where what = 'replaced' and at >= ${ask.since} and at <= ${ask.until} order by id desc$limit")?
+    if rows.is_empty() && !ask.json { return report("nothing in the log for that") }
+    runlog_print(rows, ask.json, true)
+}
+
+/// All that happened to one event, and to the later versions of its record.
+fn runlog_of(path: str, key: str, json: bool) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let mine = bsqlite.OwnedVal.text(key)
+    let rows = db.query_params("select at, key, what, try, status, took, version, why from runlog where key = ? or key in (select key from events where record = ?) order by id", [mine.clone(), mine])?
+    if rows.is_empty() {
+        note("nothing in the log for $key")
+        return 1
+    }
+    runlog_print(rows, json, false)
+}
+
+priv fn runlog_print(rows: bsqlite.RowSet, json: bool, named: bool) -> u8 needs { std.sys.Stdio } {
+    let out: Vec<str> = []
+    let same = true
+    for i in 1..rows.len() { if text_at(rows, i, 1) != text_at(rows, 0, 1) { same = false } }
+    for i in 0..rows.len() {
+        let r = RunlogRow { at: moment_text(number_at(rows, i, 0)), key: text_at(rows, i, 1), what: text_at(rows, i, 2), try: number_at(rows, i, 3), status: number_at(rows, i, 4), took_ms: number_at(rows, i, 5), version: number_at(rows, i, 6), why: text_at(rows, i, 7) }
+        if json {
+            out.push(std.json.encode(r))
+            continue
+        }
+        let said = match r.what { "sent" => "delivered", "waits" => "no clear answer, it goes again", "back" => "back in the queue", "replaced" => "a later version of the record arrived, so this one won't go", w => w }
+        out.push(shown("${r.at}  ${if same && !named { "" } else { "${r.key}  " }}$said${if r.try == 0 { "" } else { ", try ${r.try}, ${span_text(r.took_ms)}" }}${if r.version == 0 { "" } else { ", version ${r.version}" }}${if r.why.is_empty() { "" } else { ": ${r.why}" }}"))
+    }
+    if out.is_empty() { 0 } else { report(std.text.join(out, "\n")) }
+}
