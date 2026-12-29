@@ -175,6 +175,8 @@ A type that Bloodline can't read by itself, such as a body checked by hand, the 
 
 With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Prisma, TypeORM, Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along, with Prisma only the values that the rules use. Prisma doesn't say when a transaction ends, so the file listens inside it: that works with versions 4 to 7, and a version where it no longer does is in the app's log. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
 
+When it finds no place but an endpoint that lists the records, or you'd rather leave the source's code alone, Bloodline [fetches them by itself](#without-touching-the-source-app).
+
 **GraphQL.** When the destination has a schema, in `.graphql` files or in its TypeScript, its mutations are offered like any other type: a `Buyer` becomes `createCustomer`, and the values fill `input.firstName` and the rest. `connect` asks at which path GraphQL is answered, since no schema says it, and proposes what it finds in the code. A GraphQL server also says no with status 200. So the request asks for the type of the answer and for `errors`, `userErrors` or `success` where the schema has them, and only the answer that is the record counts as delivered. `EmailInUse` stops the event, and the window says why. An app that keeps its schema only in code, as NestJS, type-graphql, Strawberry and Graphene can, has to write it to a file first: `connect` says how.
 
 **Signing in.** Many apps have no key to give out, only a login. `connect` looks for it in the code: a type with a name and a password at an endpoint such as `/auth/signin`, a GraphQL mutation, the token views of Django REST, FastAPI's form. You confirm the place and give the name and the password once. Bloodline then signs in by itself, keeps the token in memory only, and gets a new one before it runs out, or when the destination stops taking it. The record that was refused for it goes again at once. When signing in itself is refused, `status` says why; that isn't tried again for 5 minutes, or until you change the file `key`, so that the account doesn't get locked. Then `./bloodline retry my-integration` sends what stopped. Give Bloodline an account of its own, with no more rights than it needs.
@@ -280,6 +282,50 @@ $ ./bloodline check my-integration
 It ends with 1 when something breaks, so it can stop a pull request. In the repository of one app, name that app and only its end is checked: `./bloodline check my-integration --from .`
 
 It also reads the sender in the source app, and says so when it leaves out a value that a rule uses. `?` is what Bloodline can't tell by reading. It never stops anything. `shapes.txt`, written by `make`, holds what the apps looked like when you agreed. After a change that's fine, `--accept` writes it again. Lines that begin with `change` are about what a [later change](#records-that-change) sends.
+
+### Without touching the source app
+
+The source app may have no good place for a line, be somebody else's, or be written in a language that Bloodline doesn't read well. Then nothing goes into it. `connect` proposes this when it finds no place that saves the record but an endpoint that lists it, and also after you answer `none` or say no to the lines. One question decides: `5m` reads the list every 5 minutes, `webhook` takes what is posted. Enter is `5m` when there was no place, and changes nothing after a no. When it finds neither, type the path of a list, or `webhook`, where it asks for a line of code.
+
+**Reading a list.** Bloodline asks for the list every so often, `5m` or `1h`, or at set times: `daily 06:00 Europe/Rome`, `mon 08:00 Europe/Rome`. It finds the parameters for pages and for what changed in the endpoint's code, and asks where the app answers and whether it wants a key.
+
+```json
+"start": {"by": "poll", "every": "5m", "url": "https://shop.example.com/api/orders", "items": "rows", "key": "id",
+          "since": "updated_since=updatedAt", "pages": "page page", "all": false}
+```
+
+| In `start` | What it says |
+|---|---|
+| `items` | Where the list is in the answer, as `data.orders`. Empty looks under the usual names |
+| `key` | The value that tells one record from the others |
+| `since` | The parameter that asks only for what changed, and the value of a record that goes in it. Empty reads the whole list each time |
+| `pages` | How to get the rest: `next` or `next PATH` for a link in the answer, `link` for the `Link` header, `page PARAMETER`, `offset PARAMETER`, `cursor PARAMETER` or `cursor PARAMETER PATH`, and `one` when there's no more. Empty follows a link to the next page if there is one |
+| `all` | Whether the records that are there at the first look go too. Usually they don't, and when one of them changes, `status` counts it as left alone |
+
+- A record that has the same values as before, as far as the rules use them, sends nothing. One that changed is a new version, and goes the way of [records that change](#records-that-change).
+- The place to go on from moves only after a whole look, and the next one goes back 5 minutes further. So a look that was cut short is done again, and the queue knows what it already has.
+- When the source is off or refuses, Bloodline asks again after 1 second, then 2, up to every 5 minutes, for as long as it takes. `status` says why and when it's next.
+- When an answer says that there are more pages but not where, Bloodline stops and says so rather than leaving some out.
+- `from` takes `auth` and `login` as [`to` does](#in-a-script-or-by-hand). The key, or the name and the password, go into the file `from/key` of the integration's folder. A link to the next page is followed only at the same address, so the key goes nowhere else.
+- `./bloodline try my-integration` reads the first page now and shows what its first record becomes, without sending it.
+
+**Taking messages.** The source, or a service such as Stripe, GitHub or Shopify, posts its own JSON to `http://127.0.0.1:8787/hooks/shop`. For a service outside this computer, let a tunnel or a proxy hand on that path and no other.
+
+```json
+"start": {"by": "webhook", "url": "/hooks/shop", "sign": "stripe", "items": "data.object", "key": "id",
+          "since": "created", "type": "type", "types": ["invoice.paid"]}
+```
+
+`sign` says how the messages are signed, with the secret in the file `from/key`:
+
+| `sign` | The signature |
+|---|---|
+| `stripe` | `Stripe-Signature`. A message signed more than 5 minutes ago, or ahead, is refused |
+| `github` | `X-Hub-Signature-256` |
+| `hex HEADER`, `base64 HEADER` | The HMAC-SHA256 of the body in a header of its own, such as `base64 X-Shopify-Hmac-SHA256` |
+| `none` | Nothing is signed: any program on this computer can post one. It has to be said, or the integration doesn't start |
+
+`items` is the path to the record in the message, or to a list of them, and `key` a value of that record. `type` says where the message has its type, as `type` or `header X-GitHub-Event`, and `types` which ones to take. `since` is a value of the whole message that grows with each change, such as `created`: with it a message that comes late never undoes a later one, and without it the last to arrive counts. A message is answered once it's on the disk. One that is refused is in `status`, with the reason.
 
 ### Records that change
 
@@ -410,6 +456,8 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 
 ## Limits
 
+- When Bloodline [reads a list](#without-touching-the-source-app), what appears and disappears between two looks is never seen, and a deleted record stays at the destination. The first whole look decides what was there before: a record made before it, also while the source couldn't be reached yet, stays out. The list has to be JSON over `GET`. An answer that is cut off and doesn't say so, such as one that always stops at 50, passes for the whole list. `since` counts on the source to move that value with every change.
+- With webhooks the first message about a record makes it at the destination, also when the record is older than the integration: choose `types` with care. Only the signatures above are known, and only Stripe's has a time in it, so somebody who caught another service's message could send it again. The signatures were checked against the examples in the services' documentation and with messages of our own, not with real accounts.
 - Codex and the built-in Claude were tested only against stand-ins, not with a real account. For Codex we also checked its sandbox for real on Linux. On Windows, `claude` and `codex` installed with npm aren't found, since those are scripts and not programs.
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST, and mutations in GraphQL schemas.
 - With GraphQL one record becomes one mutation. It can't look a record up first, and a change of a delivered record stops, since the mutation would make a second one. Mutations grouped under another field aren't found. Errors that say `INTERNAL_SERVER_ERROR` or that there were too many requests are tried again; all others, also those without a code, stop the event.
@@ -443,11 +491,11 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `connect FROM_APP TYPE TO_APP TYPE` | Shows proposed matches without writing anything |
 | `make DIR FROM_APP TYPE TO_APP TYPE` | Writes an integration to `DIR` |
 | `approve DIR (--all \| VALUE...)` | Approves rules |
-| `try DIR RECORD.json` | Shows what a record becomes, waiting rules included |
+| `try DIR [RECORD.json]` | Shows what a record becomes, waiting rules included. Without a file, the first one of the [list that is read](#without-touching-the-source-app) |
 | `check DIR [--from APP] [--to APP] [--accept]` | Says which rules no longer fit the apps' code |
-| `sender DIR [--from APP]` | Brings the sender in the source app up to date with the rules |
+| `sender DIR [--from APP]` | Brings the sender in the source app up to date with the rules, if it has one |
 | `run DIR...` | Receives and delivers events until you stop it, for one integration or several |
-| `status DIR`, `retry DIR` | Counts events, with the changed records that were left alone, and sends the stopped ones again |
+| `status DIR`, `retry DIR` | Counts events, with the changed records that were left alone, and sends the stopped ones again. `status` also says how reading a list or taking messages goes |
 
 `bloodline-city [--reduced-motion] [DIR... | --showcase]` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation. Without a folder it opens those in `~/Bloodline`, or in `BLOODLINE_HOME` if that is set, and those opened before with **Open one**.
 
@@ -461,7 +509,7 @@ blood lint
 
 CI runs these and all the demos below. `node demo/test-ai.mjs` plays the three AIs with stand-ins, so it costs nothing; not on Windows. `python demo/test-django.py` connects a small Django app and checks what it sends, changes included (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-openapi.mjs` connects a shop to three services known only by their descriptions, with OAuth 2 whose tokens run out, too many requests, a signature, and processes that are killed; it needs `city-check` and uses ports 8005 and 8786. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-openapi.mjs` connects a shop to three services known only by their descriptions, with OAuth 2 whose tokens run out, too many requests, a signature, and processes that are killed; it needs `city-check` and uses ports 8005 and 8786. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-start.mjs` connects a shop that nobody changes: it reads its list page by page while processes are killed and the shop is off, then posts signed, forged and stale messages; it uses ports 8005 and 8006. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 

@@ -280,6 +280,7 @@ pub fn problems(c: Contract) -> Vec<str> {
     for w in login_problems(c) { out.push(w.clone()) }
     for w in service_problems(c) { out.push(w.clone()) }
     for w in change_problems(c) { out.push(w.clone()) }
+    for w in start_problems(c) { out.push(w.clone()) }
     let rules = c.active()
     if rules.is_empty() { out.push("no rule is \"ok\", so there is nothing to send") }
     for name in holes(c.to.url) { if !rules.any({ r => r.to == name && depth(name) == 0 }) { out.push("to.url needs $name, but no rule that is \"ok\" makes it a single value") } }
@@ -889,16 +890,19 @@ fn queue(path: str, states: str) -> Queue needs { std.sys.Clock, std.sys.Fs } fa
 
 // Receiving.
 
-/// What `/status` answers. `folder` tells which integration this is; `contract` is empty when the one on disk is in force.
+/// What `/status` answers. `folder` tells which integration this is; `contract` is empty when the one on disk is in force, and `start` when the source app sends.
 @derive(std.Json)
-struct Status { name: str, folder: str, contract: str, counts: Counts, latest: Vec<Row> }
+struct Status { name: str, folder: str, contract: str, start: str, counts: Counts, latest: Vec<Row> }
 
-layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.sys.Clock, std.sys.Fs } {
+layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Post, "/events", 1u32)?
         b.add(http.Method.Get, "/status", 2u32)?
+        b.add(http.Method.Post, "$START_HOOKS{name}", 3u32)?
     }
     fn handle(mut req: http.Request) -> http.Response {
+        // What comes from outside, through a proxy, asks for another name: its signature tells who it is.
+        if req.route_id == 3 { return start_hooked(dir, port, req) catch { e => http.Response.text(503, "the queue can't be used now: ${bsqlite.error_text(e)}") } }
         // A web page can point its own name at this computer; the name it asks for gives it away.
         let host = (req.header("Host") ?? "").lower()
         if host != "127.0.0.1:$port" && host != "localhost:$port" { return http.Response.text(403, "wrong Host") }
@@ -912,7 +916,7 @@ layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.
                 }
                 2 => {
                     let q = queue("$dir/events.db", "'pending', 'sent', 'failed'")?
-                    http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), counts: q.counts, latest: q.latest.clone() })
+                    http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), start: start_status(dir)?, counts: q.counts, latest: q.latest.clone() })
                 }
                 _ => if req.match_status == 405 { http.Response.wrong_method(req.allow) } else { http.Response.status(req.match_status) }
             }
@@ -1370,6 +1374,8 @@ fn usable(dir: str) -> Contract needs { std.sys.Fs } fails { Unusable } {
     let wrong = problems(c)
     let missing = lacks(dir, c)
     if !missing.is_empty() { wrong.push(missing) }
+    let wanting = start_lacks(dir, c)
+    if !wanting.is_empty() { wrong.push(wanting) }
     if !wrong.is_empty() { fail Unusable { why: std.text.join(wrong, "\n") } }
     c
 }
@@ -1435,11 +1441,13 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std
     provide { http.DnsLookup, http.ClientFetch(net), Intake(c.name, dir, folder, c.port) } {
         scope {
             let t = fork { deliver(c, dir, c.port) }
+            let p = fork { start_polling(c, dir) }
             try { http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_BODY } }, |_ms: u64| -> http.TickAction { .Continue })? } catch {
                 std.sys.IoError { kind, .. } => note("the server stopped: $kind")
                 e => note("the server stopped: $e")
             }
             std.tasks.Task.cancel(move t)
+            std.tasks.Task.cancel(move p)
         }
     }
     1
@@ -1550,6 +1558,8 @@ pub fn status(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
         let out = "${q.counts.pending} pending, ${q.counts.sent} sent, ${q.counts.failed} failed"
         let old = left_alone(path)?
         if old > 0 { out.push("\n$old ${if old == 1 { "record" } else { "records" }} from before the integration changed, and ${if old == 1 { "was" } else { "were" }} left alone") }
+        let start = start_status(dir)?
+        if !start.is_empty() { out.push("\n${shown(start)}") }
         for r in q.latest { out.push("\n${shown(r.key)}: ${shown(r.error.split("\n")[0])}") }
         report(out)
     } catch { e => refused(path, e) }

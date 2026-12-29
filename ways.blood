@@ -120,7 +120,7 @@ fn nest_way(mut s: Shelf, file: str, at: u64) -> Option<Way> needs { std.sys.Fs 
     let ctl: Option<u64> = .None
     for i in starts(text, "@Controller(") { if i < sub { ctl = .Some(i) } }
     let .Some(c) = ctl else { return .None }
-    if !(verb is "Post" | "Put" | "Patch") { return .None }
+    if !(verb is "Get" | "Post" | "Put" | "Patch") { return .None }
     let head = text[c + 11..closing(text, c + 11)].clone()
     let base = literal_at(head, 1) ?? literal_after(head, 0, "path:", head.len()) ?? ""
     let version = literal_after(head, 0, "version:", head.len()) ?? ""
