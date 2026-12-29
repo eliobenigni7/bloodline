@@ -40,6 +40,11 @@ pub struct Join {
     apps: Vec<bloodline.Pickable> = []
     routes: Vec<bloodline.Pickable> = []
     aim: u64 = 0
+    /// Whether the integration takes in a new contract by this, so that one that runs has to begin anew; and whether the page goes away by itself
+    /// when all went well, with one line as `farewell`.
+    renews: bool = false
+    brief: bool = false
+    farewell: str = ""
 }
 
 fn three_boxes() -> Vec<ui.TextField> { [ui.TextField {}, ui.TextField {}, ui.TextField {}] }
@@ -376,7 +381,7 @@ fn draw_said(said: Vec<str>, plain: ui.StyleId, d: Desk, mut v: ui.View<Msg>) {
     let i: u64 = 0
     while i < said.len() {
         let end = i
-        while end < said.len() && (said[end].starts_with("  ") || said[end].contains("  ←  ")) { end += 1 }
+        while end < said.len() && is_code(said[end]) { end += 1 }
         if end > i {
             v.col("code $i", ui.Box { gap: 2.0, style: slab }) { mut v => for k in i..end { v.text_box("l $k", laid_line(said[k]), .Fill, .Hug, if goes_out(said[k]) { d.meta } else if said[k].starts_with("    ") { d.code } else { d.strong }) } }
             i = end
@@ -389,6 +394,9 @@ fn draw_said(said: Vec<str>, plain: ui.StyleId, d: Desk, mut v: ui.View<Msg>) {
         space(mut v, "after said $i", 8.0)
     }
 }
+
+/// Whether a line belongs in the slab: code, a rule, or a record laid out as JSON.
+fn is_code(line: str) -> bool { line.starts_with("  ") || line.contains("  ←  ") || line is "{" | "}" | "[" | "]" }
 
 /// A line of the slab. One that is only a path may be broken after a `/`.
 fn laid_line(line: str) -> str {
@@ -568,7 +576,7 @@ fn draw_talk(j: Join, busy: bool, d: Desk, mut v: ui.View<Msg>) {
             if j.over == .Some(false) && !j.check { v.text_box("failed", if j.said.is_empty() { "That stopped without a word." } else { "It stopped here." }, .Fill, .Hug, d.amber) }
             space(mut v, "gap", 14.0)
             v.row("do", ui.Box { gap: 12.0 }) { mut v =>
-                press(mut v, d, "close", "Back to the integrations", "", d.works, .Leave)
+                press(mut v, d, "close", if j.dir.is_empty() { "Back to the integrations" } else { "Back to it" }, "", d.works, .Leave)
                 if j.check && j.over == .Some(false) { press(mut v, d, "accept", "Take the types as they are now", "after you have looked at what changed", d.act, .Do(.Tool { line: line_none(), what: "accept" })) }
             }
         }

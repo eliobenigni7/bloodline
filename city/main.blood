@@ -86,7 +86,7 @@ fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
 }
 
 fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
-    if s.demo && m is .Approve { .. } | .ApproveAll { .. } | .SendAgain { .. } | .Connect | .Discover | .OpenOne | .Do(_) {
+    if s.demo && m is .Approve { .. } | .ApproveAll { .. } | .SendAgain { .. } | .Connect | .Discover | .OpenOne | .Hold { .. } | .Do(_) {
         s.notice = "Showcase is read-only."
         return
     }
@@ -188,7 +188,18 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
         .Fit => { s.fold_section(); s.pan = .None; s.moved = false }
         .Approve { line, to } => s.todo.push(.Approve { line, to: move to })
         .ApproveAll { line } => s.todo.push(.ApproveAll { line })
-        .SendAgain { line, key } => s.todo.push(.SendAgain { line, key: move key })
+        .SendAgain { line, key, back } => s.todo.push(.SendAgain { line, key: move key, back })
+        .Log { line, state, back } => if s.desk_line(line, back) is .Some(l) {
+            // The same number again puts it away.
+            let shut = l.more.log.open && l.more.log.state == state
+            s.set_log(line, back, Log { open: !shut, state: move state })
+        }
+        .MoreLog { line, back } => if s.desk_line(line, back) is .Some(l) { s.set_log(line, back, Log { most: l.more.log.most + LOG_ROWS, ..l.more.log.clone() }) }
+        .Tries { line, key, back } => if s.desk_line(line, back) is .Some(l) { s.set_log(line, back, Log { open: true, key: if l.more.log.key == key { "" } else { move key }, tries: [], ..l.more.log.clone() }) }
+        .Past { line } => if line < s.world.lines.len() {
+            if s.world.lines[line].more.past.open { s.world.lines[line].more.past = Past {} } else { s.todo.push(.Past { line }) }
+        }
+        .Hold { line, on } => s.todo.push(.Hold { line, on })
         .Connect => {
             if s.busy { s.deeds.push(.Quiet) }
             s.page(Join {}, mut c)
@@ -219,6 +230,19 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
         .Asked => c.focus(s.join.first_stop())
         .Do(x) => s.deeds.push(move x)
     }
+}
+
+/// The line that a part of the page is about: the integration, or what comes back.
+fn State.desk_line(s: State, line: u64, back: bool) -> Option<Line> {
+    if line >= s.world.lines.len() { return .None }
+    if !back { return .Some(s.world.lines[line].clone()) }
+    if s.world.lines[line].back.is_empty() { .None } else { .Some(s.world.lines[line].back[0].clone()) }
+}
+
+/// Shows another part of the log, which is read after this frame.
+fn State.set_log(mut s: State, line: u64, back: bool, log: Log) {
+    if back { s.world.lines[line].back[0].more.log = log.clone() } else { s.world.lines[line].more.log = log.clone() }
+    if log.open { s.todo.push(.MoreLog { line, back }) }
 }
 
 fn State.page(mut s: State, j: Join, mut c: ui.Cmds<Msg>) {
@@ -273,6 +297,12 @@ fn State.choose(mut s: State, p: Pick) {
     if s.section.is_some() { s.fold_section() }
     s.hover = .Nothing
     if !s.pinned { s.collapsed = false; s.quiet_since = 0 }
+    // What was read for the page that is left isn't kept up to date for nobody.
+    if s.pick is .Line(i) && i < s.world.lines.len() {
+        s.world.lines[i].more.log = Log {}
+        s.world.lines[i].more.past = Past {}
+        for b in mut s.world.lines[i].back { b.more.log = Log {} }
+    }
     s.pick = p
     s.open = []
     s.sheet = Sheet {}
@@ -289,9 +319,21 @@ fn State.carry_out(mut s: State) -> bool needs { std.sys.Clock, std.sys.Fs } {
         match m {
             // An empty name would say yes to all.
             .Approve { line, to } => if to.is_empty() { s.notice = "This rule has no name. Correct contract.json first." } else { s.approve_rules(line, [to.clone()], to) }
-            .ApproveAll { line } => if line < s.world.lines.len() { s.approve_rules(line, [r.to.clone() for r in s.world.lines[line].contract.fields if r.status == "confirm"], "") }
-            .SendAgain { line, key } => if line < s.world.lines.len() {
-                let wrong = send_again(mut s.world, line, key)
+            .ApproveAll { line } => if line < s.world.lines.len() { s.approve_rules(line, [r.name.clone() for r in s.world.lines[line].all_rules() if r.rule.status == "confirm"], "") }
+            .MoreLog { line, back } => if line < s.world.lines.len() {
+                if back { for b in mut s.world.lines[line].back { b.show_log() } } else { s.world.lines[line].show_log() }
+                s.world.changes += 1
+            }
+            .Past { line } => if line < s.world.lines.len() {
+                s.world.lines[line].show_past()
+                s.world.changes += 1
+            }
+            .Hold { line, on } => {
+                let wrong = hold_old(mut s.world, line, on)
+                s.notice = if !wrong.is_empty() { bloodline.shown(wrong) } else if on { "Paused. What is new goes on." } else { "They go on, behind what is new." }
+            }
+            .SendAgain { line, key, back } => if line < s.world.lines.len() {
+                let wrong = send_again(mut s.world, line, key, back)
                 if wrong.is_empty() { s.again = .Some((line, key.clone())) }
                 s.notice = if !wrong.is_empty() { bloodline.shown(wrong) } else if s.world.lines[line].live { "Back in the queue." } else { "Back in the queue. It goes out when the integration runs." }
             }
@@ -324,7 +366,7 @@ fn State.follow_up(mut s: State, news: Vec<News>) {
 /// `to` is empty for all of `rules`.
 fn State.approve_rules(mut s: State, line: u64, rules: Vec<str>, to: str) needs { std.sys.Clock, std.sys.Fs } {
     if line >= s.world.lines.len() { return }
-    let waits = [r.to.clone() for r in s.world.lines[line].contract.fields if r.status == "confirm" && rules.contains(r.to)]
+    let waits = [r.name.clone() for r in s.world.lines[line].all_rules() if r.rule.status == "confirm" && rules.contains(r.name)]
     if waits.is_empty() { return }
     let wrong = approve(mut s.world, line, to)
     if !wrong.is_empty() {
@@ -384,7 +426,7 @@ fn State.auto_hide(mut s: State, now: u64) -> bool {
     if s.pinned || s.demo { return false }
     let before = s.collapsed
     if s.pick != .Nothing || !s.notice.is_empty() || s.world.lines.is_empty() ||
-        s.world.lines.any({ l => !l.live || l.slow || !l.issue.is_empty() || l.held() > 0 || gate_count(l) > 0 }) {
+        s.world.lines.any({ l => !l.live || l.slow || l.held() > 0 || l.intervention() }) {
         s.quiet_since = 0
         s.collapsed = false
     } else if s.quiet_since == 0 { s.quiet_since = now }
@@ -468,7 +510,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
     }
     let home = bloodline.home_folder()
     if dirs.is_empty() && !demo { dirs = bloodline.known(home) }
-    let world = if demo { World { demo: true, ..showcase_world() } } else { open_world(dirs) }
+    let world = if demo { World { demo: true, ..showcase_world() } } else { open_world(with_places(dirs)) }
     let city = City.new(world)
     let s = State { demo, reduced, world: move world, city: move city, dirs: move dirs, home }
     // With nothing to show there is one thing to do.

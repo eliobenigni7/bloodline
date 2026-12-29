@@ -86,7 +86,7 @@ test "the window is drawn anew when it changes size" {
 test "the keyboard reaches the values of a type" {
     provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
         let k = desktop(fixture(), .Line(1), 820.0)
-        assert k.reach(page_id().child("route").child("from").child("words").child("values link").child("values"))
+        assert k.reach(page_id().child("route").child("from").child("stop").child("words").child("values link").child("values"))
         k.key(.Enter)
         assert k.s.pick == .House(k.s.world.lines[1].from) && k.w.focused() == page_id()
     }

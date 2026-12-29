@@ -347,21 +347,22 @@ fn pipe(mut v: ui.View<Msg>, key: str, live: bool, h: ui.Sizing) {
 }
 
 /// A pair of sockets and a crossbar. The inlet lines up with the name, even if it wraps.
-fn terminal(mut v: ui.View<Msg>, l: Line, top: bool) {
+/// The inlet and the outlet are there when the route comes from above and goes on below.
+fn terminal(mut v: ui.View<Msg>, l: Line, inlet: bool, outlet: bool) {
     let live = l.live
     let socket = v.style(ui.Style { bg: .Some(hex(if live { BLOOD } else { PANEL })), border_w: 2.0, border: .Some(hex(INK)), radius: 0.0 })
     v.col("rail", ui.Box { w: .Fixed(18.0), h: .Fill, align: .Center }) { mut v =>
-        if top { space(mut v, "top", 4.0) } else { pipe(mut v, "in", live, .Fixed(4.0)) }
+        if inlet { pipe(mut v, "in", live, .Fixed(4.0)) } else { space(mut v, "top", 4.0) }
         v.rect("socket", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: socket })
-        if top { pipe(mut v, "out", live, .Fill) }
+        if outlet { pipe(mut v, "out", live, .Fill) }
     }
 }
 
-fn Line.intervention(l: Line) -> bool { !l.issue.is_empty() || gate_count(l) > 0 }
+fn Line.intervention(l: Line) -> bool { !l.issue.is_empty() || gate_count(l) > 0 || l.back_asks() > 0 || !l.troubles().is_empty() || l.more.old.unsure > 0 }
 
-fn checkpoint(mut v: ui.View<Msg>, l: Line) {
+fn checkpoint(mut v: ui.View<Msg>, l: Line, link: u64) {
     let live = l.live
-    let blocked = l.intervention()
+    let blocked = l.shut(link) || link == 0 && l.back_asks() > 0
     let plate = filled(mut v, if blocked { WORKS } else { QUIET })
     let notch = filled(mut v, GROUND)
     v.col("gate", ui.Box { w: .Fixed(18.0), h: .Fixed(14.0), align: .Center }) { mut v =>
@@ -387,6 +388,7 @@ fn draw_row(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
             let state = letters(mut v, 14.0, MONO, if l.live { INK } else { QUIET })
             let number = letters(mut v, 14.0, MONO, if l.live { HOT } else { QUIET })
             v.text("ref", "#${serial(i)}", number)
+            seat_plate(mut v, l.more.seat)
             v.text_box("state", std.text.upper(l.state()).replace(", ", " / "), .Fill, .Hug, state)
             v.canvas_static("go", ui.Size { w: 18.0, h: 14.0 }) { mut c =>
                 let ink = ui.canvas.StrokeStyle { width: 1.6, ink: hex(INK) }
@@ -401,13 +403,12 @@ fn draw_row(l: Line, i: u64, d: Desk, mut v: ui.View<Msg>) {
             v.text_box("title", l.title(), .Fill, .Hug, d.name)
             v.text_box("path", at_slashes(bloodline.shown(l.dir), PATH_WIDE), .Fill, .Hug, d.meta)
         } else {
-            for source in [true, false] {
-                if !source {
-                    v.row("cross", ui.Box {}) { mut v => checkpoint(mut v, l) }
-                }
-                let end = if source { l.contract.from } else { l.contract.to }
-                v.row(if source { "source" } else { "destination" }, ui.Box { gap: 10.0 }) { mut v =>
-                    terminal(mut v, l, source)
+            let links = l.contract.then.len()
+            for k in 0..links + 2 {
+                if k > 0 { v.row("cross $k", ui.Box {}) { mut v => checkpoint(mut v, l, k - 1) } }
+                let end = if k == 0 { l.contract.from } else { l.contract.link(k - 1).to }
+                v.row("stop $k", ui.Box { gap: 10.0 }) { mut v =>
+                    terminal(mut v, l, k > 0, k <= links)
                     v.row("port", ui.Box { gap: 6.0, align: .Baseline }) { mut v =>
                         v.text_box("app", app_name(end.app), .Fill, .Hug, d.name)
                         v.text_box("type", type_said(end.type), .Fill, .Hug, tech)

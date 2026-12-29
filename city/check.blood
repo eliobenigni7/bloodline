@@ -34,6 +34,7 @@ fn answer(mut w: city.World, ask: str, live: Vec<bool>) -> Answer needs { std.sy
         .Arrived { key, .. } => "+$key"
         .Delivered { key, .. } => ">$key"
         .Refused { key, .. } => "!$key"
+        .Lost { key, .. } => "~$key"
     } for n in news]
     Answer { news: told, us, changes: w.changes, towns: ["${t.name} ${t.houses.len()} ${t.issue}" for t in w.towns], lines: [seen(l) for l in w.lines], said }
 }

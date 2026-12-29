@@ -1,0 +1,132 @@
+/// What happened to the events and what people did, read from the run log, the kept contracts and the trail while the page shows them.
+namespace city
+
+/// How many rows of one event's log are shown: the latest.
+const TRIES_SHOWN: u64 = 60
+/// How many of the things that people did.
+const DEEDS_SHOWN: u64 = 40
+/// Changes of one version beyond these are counted.
+const CHANGES_SHOWN: u64 = 12
+
+/// Reads the part of the log that is on show again. Whether it's another.
+fn Line.read_log(mut l: Line, mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !l.more.log.open { return false }
+    let log = l.more.log.clone()
+    log.rows.clear()
+    log.tries.clear()
+    let which = if log.state.is_empty() { "" } else { " where state = ?" }
+    // What the conditions left out at the first look at a list never had a try, and nothing happened to it.
+    let seen = "${if which.is_empty() { " where" } else { " and" }} (state <> 'left' or tries > 0)"
+    let given: Vec<bsqlite.OwnedVal> = if log.state.is_empty() { [] } else { [bsqlite.OwnedVal.text(log.state)] }
+    let rows = db.query_params("select key, state, received, tries, substr(body, 1, $BODY_SHOWN), error from events$which$seen order by id desc limit ${log.most + 1}", given)?
+    log.more = rows.len() > log.most
+    for i in 0..std.num.min(rows.len(), log.most) {
+        let key = bloodline.text_at(rows, i, 0)
+        let run = db.query_params("select at, why from runlog where key = ? and what <> 'came' and item = '' order by id desc limit 1", [bsqlite.OwnedVal.text(key)])?
+        log.rows.push(Logged { name: called(l.contract, bloodline.text_at(rows, i, 4)), key, state: bloodline.text_at(rows, i, 1), came_ms: bloodline.number_at(rows, i, 2), tries: bloodline.number_at(rows, i, 3), at_ms: bloodline.number_at(run, 0, 0), why: bloodline.text_at(run, 0, 1) })
+    }
+    if !log.key.is_empty() {
+        let mine = bsqlite.OwnedVal.text(log.key)
+        let some = db.query_params("select at, what, item, try, took, version, why from (select * from runlog where key = ? or key in (select key from events where record = ?) order by id desc limit $TRIES_SHOWN) order by id", [mine.clone(), mine])?
+        for i in 0..some.len() {
+            let item = bloodline.text_at(some, i, 2)
+            let what = bloodline.text_at(some, i, 1)
+            // With several destinations each has said it already.
+            if item.is_empty() && !l.contract.then.is_empty() && what is "sent" | "stopped" | "waits" && bloodline.text_at(some, i, 6).contains(": ") { continue }
+            let who = if item.starts_with("@") { item[1..item.len()].clone() } else if item.is_empty() { "" } else { "Item $item" }
+            log.tries.push(Tried { at_ms: bloodline.number_at(some, i, 0), what, who, try: bloodline.number_at(some, i, 3), took_ms: bloodline.number_at(some, i, 4), version: bloodline.number_at(some, i, 5), why: bloodline.text_at(some, i, 6) })
+        }
+    }
+    if log == l.more.log { return false }
+    l.more.log = move log
+    true
+}
+
+/// The same when somebody has just asked for it. The next look tries again if the queue is in use.
+fn Line.show_log(mut l: Line) needs { std.sys.Fs } {
+    let path = "${l.dir}/${l.look.file}"
+    if bloodline.stamp(path) is .None { return }
+    let _ = (try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        l.read_log(mut db)?
+    }).ok()
+    l.look.again = true
+}
+
+/// The contracts that were in force with who changed them, and what else people did.
+fn Line.show_past(mut l: Line) needs { std.sys.Fs } {
+    let trail = bloodline.audit_lines(l.dir)
+    let lines: Vec<bloodline.AuditLine> = []
+    for t in trail { if (try std.json.decode<bloodline.AuditLine>(t)) is .Ok(x) { lines.push(x.clone()) } }
+    let out = Past { open: true }
+    let was: Option<bloodline.Contract> = .None
+    for v in bloodline.versions_in(l.dir) {
+        let c: Option<bloodline.Contract> = (try std.json.decode<bloodline.Contract>((try v.read()).ok() ?? "")).ok()
+        let changes: Vec<str> = if was is .Some(a) && c is .Some(b) { [bloodline.shown(x) for x in bloodline.version_changes(a, b)] } else { [] }
+        if c is .None { changes.push("It can't be read.") } else if was is .Some(_) && changes.is_empty() { changes.push("Only the notes beside the rules changed") }
+        if changes.len() > CHANGES_SHOWN {
+            let more = changes.len() - CHANGES_SHOWN
+            changes.truncate(CHANGES_SHOWN)
+            changes.push("and $more more")
+        }
+        // The first line that has the number is about the change; later ones only ran with it.
+        let by = lines.find_index({ x => x.version == v.n && !x.contract.is_empty() })
+        out.versions.push(Seen { n: v.n, at: v.at.clone(), who: if by is .Some(k) { who_did(lines[k]) } else { "" }, what: if by is .Some(k) { did(lines[k]) } else { "" }, changes })
+        if c is .Some(_) { was = c.clone() }
+    }
+    out.versions.reverse()
+    lines.reverse()
+    for x in lines {
+        if out.deeds.len() == DEEDS_SHOWN { break }
+        if x.version > 0 && !x.changes.is_empty() && x.what != "key" { continue }
+        out.deeds.push(Did { at: x.at.clone(), who: who_did(x), what: did(x) })
+    }
+    let wrong = if trail.is_empty() && bloodline.audit_last(l.dir) is .None { [] } else { bloodline.audit_wrong(trail, bloodline.audit_last(l.dir)) }
+    out.wrong = bloodline.shown(std.text.join(wrong, "; "))
+    l.more.past = move out
+}
+
+priv fn who_did(l: bloodline.AuditLine) -> str { if l.who.is_empty() { "somebody" } else { bloodline.shown(l.who) } }
+
+/// What a person did, as they'd say it.
+priv fn did(l: bloodline.AuditLine) -> str {
+    let about = l.about.split(" ")
+    let what = match l.what {
+        "connect" | "make" | "discover" => "connected it"
+        "approve" => "said yes to rules"
+        "restore" => if l.about.is_empty() { "put a version back" } else { "put version ${l.about} back" }
+        "promote" => "put it in force in live"
+        "retry" => if l.about.is_empty() || l.about.starts_with("--") { "sent events again" } else { "sent ${about[0]} again" }
+        "drop" => if l.about.is_empty() { "gave an event up" } else { "gave up ${about[0]}" }
+        "history" => if l.about.contains("--pause") { "paused the old records" } else if l.about.contains("--resume") { "let the old records go on" } else if l.about.contains("--cancel") { "called the old records off" } else { "sent the old records" }
+        "key" => "wrote a key"
+        "tell" => "said who is told"
+        "contract" => "gave it another contract"
+        "running" => "started it"
+        "stopped" => "stopped it"
+        w => w
+    }
+    bloodline.shown(what)
+}
+
+/// Holds the old records back, or lets them go on. Gives back what went wrong, or nothing.
+fn hold_old(mut w: World, line: u64, on: bool) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if line >= w.lines.len() { return "This integration isn't here any more." }
+    let path = "${w.lines[line].dir}/events.db"
+    let wrong = noted(w.lines[line].dir, "history", if on { "--pause" } else { "--resume" }) { =>
+        if bloodline.stamp(path) is .None { "There is no queue yet." } else {
+            try {
+                let db = bloodline.open(path, CLICK_TRIES)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("update history set held = ${if on { "1" } else { "0" }}, tries = 0, again = 0")?
+                ""
+            } catch {
+                bsqlite.Error.Busy => "The queue is in use right now. Try again in a moment."
+                e => "The queue can't be changed: ${bsqlite.error_text(e)}."
+            }
+        }
+    }
+    w.lines[line].look.again = true
+    wrong
+}
