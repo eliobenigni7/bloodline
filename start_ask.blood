@@ -1,0 +1,368 @@
+/// `connect` for a source whose code nobody touches: finds the endpoint that lists its records, asks how often to read it or how its
+/// messages are signed, and says afterwards how that stands.
+namespace bloodline
+
+/// An endpoint of the source that lists the records, with what its code tells of the way to read it.
+struct StartWay { path: str, place: str, items: str = "", since: str = "", pages: str = "" }
+
+/// The names of a value that says when a record last changed, and of the parameters that ask for those changed since.
+const START_CHANGED: str = "updatedat updated modifiedat modified lastmodified changedat updatedon modifiedon lastupdated lastupdatedat dateupdated datemodified"
+const START_ASKED: str = "updatedsince updatedafter updatedfrom modifiedsince modifiedafter changedsince updatedgte updatedatgte updatedatmin since"
+
+/// Where a type holds a list of the records of `from`, such as `items` in a page of orders.
+fn start_held(app: App, ty: str, near: str, from: Side) -> Option<str> {
+    let some = [l.path.clone() for l in from.leaves if !l.path.contains(".")]
+    if some.len() < 2 { return .None }
+    for w in ty.split_whitespace() {
+        if !is_word(w) || w == type_name(from.spec) { continue }
+        let spec = named_in(app, w, near)
+        if spec.is_empty() { continue }
+        let all = leaves(app, spec)
+        for l in all {
+            let cut = l.path.find("[].") ?? continue
+            let list = l.path[0..cut].clone()
+            if some.all({ p => all.any({ x => x.path == "$list[].$p" }) }) { return .Some(list) }
+        }
+    }
+    .None
+}
+
+/// Whether a type names more than one record of `name`.
+fn start_many(ty: str, name: str) -> bool {
+    let w = ty.split_whitespace()
+    w.contains(name) && (ty.contains("[") || w.any({ x => x is "list" | "List" | "Sequence" | "Array" | "ReadonlyArray" | "Iterable" }))
+}
+
+/// Whether the last part of a path is the plural of the record's name, as `/orders` for `OrderResponse`.
+fn start_names(path: str, name: str) -> bool {
+    let parts = [p.clone() for p in path.split("/") if !p.is_empty()]
+    if parts.is_empty() { return false }
+    let said = split_name(parts[parts.len() - 1])
+    let own = [w.clone() for w in split_name(name) if !is_role(w) && !(w is "out")]
+    if own.is_empty() || said.len() != own.len() || said[said.len() - 1] == own[own.len() - 1] { return false }
+    for i in 0..own.len() { if singular(said[i]) != singular(own[i]) && !(said[i].ends_with("ies") && own[i].ends_with("y") && said[i][0..said[i].len() - 3] == own[i][0..own[i].len() - 1]) { return false } }
+    true
+}
+
+/// What the handler's code says about pages and changes. Django's own pages give a link to the next.
+fn StartWay.reads(w: StartWay, code: str, from: Side) -> StartWay {
+    let out = StartWay { path: w.path.clone(), place: w.place.clone(), items: w.items.clone() }
+    let words: Vec<str> = []
+    let word = ""
+    for i in 0..code.len() + 1 {
+        if i < code.len() && is_word_byte(code.byte(i)) { word.push(code[i..i + 1]) } else if !word.is_empty() {
+            words.push(word.clone())
+            word = ""
+        }
+    }
+    let cursor = [x.clone() for x in words if x == "cursor"]
+    let number = [x.clone() for x in words if x is "page" | "page_number" | "pageNumber"]
+    let offset = [x.clone() for x in words if x is "offset" | "skip"]
+    if !cursor.is_empty() { out.pages = "cursor cursor" } else if !number.is_empty() { out.pages = "page ${number[0]}" } else if !offset.is_empty() { out.pages = "offset ${offset[0]}" }
+    let value = known_as([l.path.clone() for l in from.leaves if !l.path.contains(".") && !l.path.contains("[")], START_CHANGED)
+    let asks = known_as(words, START_ASKED)
+    if !value.is_empty() && !asks.is_empty() { out.since = "$asks=$value" }
+    out
+}
+
+/// The endpoints of the source that list the records of `from`, the likeliest first.
+fn start_ways(app: App, root: str, from: Side) -> Vec<StartWay> needs { std.sys.Fs } {
+    let name = type_name(from.spec)
+    let s = Shelf { root: root.clone(), files: [f.clone() for f in app.files if !"/$f".contains("/test") && !f.contains("e2e") && !f.contains(".spec.") && !f.contains(".test.")], read: Map.new() }
+    let sure: Vec<StartWay> = []
+    let likely: Vec<StartWay> = []
+    // FastAPI, Express and the like.
+    for r in app.routes {
+        if r.verb != "get" || !r.path.starts_with("/") || r.path.contains("{") || r.path.contains(":") || r.path.contains("*") || !s.files.contains(r.file) { continue }
+        let end = u64.MAX
+        for o in app.routes { if o.file == r.file && o.line > r.line && o.line < end { end = o.line } }
+        let front = if r.file.ends_with(".py") { fastapi_front(mut s, r.file, "", 6) } else { "" }
+        let way = StartWay { path: if front.is_empty() { r.path.clone() } else { tidy("$front${r.path}") }, place: "${r.file}:${r.line}" }
+        let is_sure = false
+        for u in app.uses {
+            if !u.out || u.file != r.file || u.line < r.line || u.line >= end { continue }
+            if start_many(u.ty, name) { is_sure = true } else if start_held(app, u.ty, r.file, from) is .Some(list) {
+                is_sure = true
+                way.items = list
+            }
+        }
+        if !is_sure && !start_names(r.path, name) { continue }
+        let lines = s.text(r.file).split("\n")
+        let at = std.num.min(r.line - 1, lines.len())
+        let code = std.text.join(lines.slice(at, std.num.min(std.num.min(lines.len(), at + 30), if end == u64.MAX { lines.len() } else { std.num.max(end - 1, at) })), "\n")
+        if is_sure { sure.push(way.reads(code, from)) } else { likely.push(way.reads(code, from)) }
+    }
+    let files = s.files.clone()
+    for f in files {
+        let text = s.text(f)
+        if f.ends_with(".ts") && text.contains("@Controller(") {
+            for at in starts(text, "@Get(") {
+                let w = nest_way(mut s, f, at + 1) ?? continue
+                if w.method != "GET" || w.path.contains("{") { continue }
+                let rest = text[at + 1..text.len()].clone()
+                let code = rest.split("\n  @")[0].clone()
+                let way = StartWay { path: w.path.clone(), place: "$f:${starts(text[0..at].clone(), "\n").len() + 1}" }
+                if code.contains("$name[]") || code.contains("Array<$name>") { sure.push(way.reads(code, from)) } else if start_names(w.path, name) { likely.push(way.reads(code, from)) }
+            }
+        }
+        if f.ends_with(".py") && text.contains("rest_framework") && has_word(text, name) {
+            for at in starts(text, name) {
+                let view = class_around(text, at)
+                if view.is_empty() || view == name { continue }
+                for v in heirs(app, view) {
+                    let head = (text.split("class $v(").get(1) ?? "").split(")")[0].clone()
+                    if !["ModelViewSet", "ListAPIView", "ListCreateAPIView", "ListModelMixin"].any({ w => head.contains(w) }) { continue }
+                    let paths = django_ways(mut s, v)
+                    for p in paths { if !p.contains("{") && !sure.any({ x => x.path == p }) { sure.push(StartWay { path: p.clone(), place: "$f, $v" }) } }
+                }
+            }
+        }
+    }
+    sure.sort_by { a, b => a.path.len().cmp(b.path.len()) }
+    likely.sort_by { a, b => a.path.len().cmp(b.path.len()) }
+    for w in likely { if !sure.any({ x => x.path == w.path }) { sure.push(w.clone()) } }
+    sure
+}
+
+/// What the wizard says of the way that it found.
+fn StartWay.said(w: StartWay, key: str) -> str {
+    let more: Vec<str> = []
+    if !w.items.is_empty() { more.push("the records are in ${w.items}") }
+    if !key.is_empty() { more.push("$key tells them apart") }
+    if !w.since.is_empty() { more.push("${w.since.split("=")[0]} asks for what changed") }
+    if !w.pages.is_empty() { more.push("${w.pages.split(" ")[1]} turns the pages") }
+    "GET ${w.path}${if w.place.is_empty() { "" } else { "  (${w.place})" }}${if more.is_empty() { "" } else { ": ${std.text.join(more, ", ")}" }}"
+}
+
+/// Puts the pieces into the apps, or has Bloodline fetch the records when the source's code has no place for a line, or the person wants none there.
+fn Talk.start_or_install(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App, from: Side, spot: Option<Emit>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let source = short_name(c.from.app)
+    let name = type_name(c.from.type)
+    if c.start_by() != "app" { return t.install(c, from_app, to_app, from, spot)? }
+    let placed = spot is .Some(_) || places(from_app, from).any({ s => s.bad.is_empty() })
+    let ways = if senders_in(c.from.app, from_app.files, c).is_empty() { start_ways(from_app, c.from.app, from) } else { [] }
+    if !placed && !ways.is_empty() {
+        say("")?
+        say("The code doesn't tell me where $source has a new $name complete and saved.")?
+        if t.start_with(dir, mut c, from_app, from, ways)? { return t.install(c, from_app, to_app, from, spot)? }
+        ways = []
+    }
+    t.start = ""
+    let ready = t.install(c, from_app, to_app, from, spot)?
+    // What was typed in the place of a line: `webhook`, or the path of a list.
+    if !t.start.is_empty() {
+        let said = t.start.clone()
+        t.start = ""
+        let own = if said == "webhook" { t.start_webhook(dir, mut c, from)? } else { t.start_polled(dir, mut c, from_app, from, StartWay { path: said, place: "" }, "")? }
+        return if own { t.install(c, from_app, to_app, from, spot)? } else { false }
+    }
+    if ready || ways.is_empty() || !senders_in(c.from.app, from_app.files, c).is_empty() { return ready }
+    say("")?
+    say("The code of $source can stay as it is.")?
+    if t.start_with(dir, mut c, from_app, from, ways)? { t.install(c, from_app, to_app, from, spot)? } else { ready }
+}
+
+/// The one question that decides: how often, or by webhook, or not at all.
+fn Talk.start_with(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, ways: Vec<StartWay>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let source = short_name(c.from.app)
+    let name = type_name(c.from.type)
+    let way = ways[0].clone()
+    loop {
+        say("Bloodline can ask $source for them by itself, at ${way.said(start_id(from))}.")?
+        let said = t.put("How often? Enter for every 5 minutes, or 1m, 1h, daily 06:00 Europe/Rome, mon 08:00 Europe/Rome, another path such as /api/orders, webhook if something posts them to Bloodline, or none >", Form { kind: "one", title: "How often should Bloodline ask $source for each new $name?", note: "GET ${way.path}. Nothing goes into the code of $source.", options: [Pickable { say: "5m", name: "Every 5 minutes" }, Pickable { say: "1m", name: "Every minute" }, Pickable { say: "1h", name: "Every hour" }, Pickable { say: "webhook", name: "They are posted to Bloodline", note: "a webhook, signed with a secret" }, Pickable { say: "none", name: "Not at all", note: "a line in the code of $source sends them" }], usual: "5m", free: "Such as daily 06:00 Europe/Rome, mon 08:00 Europe/Rome, or another path such as /api/orders" })?
+        if said == "none" { return false }
+        if said == "webhook" { return t.start_webhook(dir, mut c, from)? }
+        if said.starts_with("/") && !said.contains("{") && !start_tells(said) && (try http.parse_url("http://x$said")) is .Ok {
+            way = StartWay { path: said, place: "" }
+            for w in ways { if w.path == way.path { way = w.clone() } }
+            continue
+        }
+        if said.is_empty() { said = "5m" }
+        if start_next(said, START_SOME_DAY) is .Some(_) { return t.start_polled(dir, mut c, app, from, way, said)? }
+        say(if t.forms { "? That's neither a time that I know nor a path." } else { "  such as 5m, 1h, daily 06:00 or mon 08:00, with a time zone if you like, or a path" })?
+    }
+}
+
+/// What tells the records of a type apart.
+fn start_id(from: Side) -> str { key_name(from.leaves) }
+
+fn Talk.start_keyed(mut t: Talk, from: Side) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let key = start_id(from)
+    while !is_sound(key) || key.contains("[]") { key = t.put("Which value tells one ${type_name(from.spec)} from the others, such as id >", text_form("Which value tells one ${type_name(from.spec)} from the others?", "", "Such as id."))? }
+    key
+}
+
+/// Where the source answers, and what it wants to let a request in. The rest is known from its code, or found in its answers.
+fn Talk.start_polled(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, way: StartWay, how_often: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let source = short_name(c.from.app)
+    let name = type_name(c.from.type)
+    let every = how_often.clone()
+    while start_next(every, START_SOME_DAY) is .None {
+        every = t.put("How often should Bloodline ask $source? Enter for every 5 minutes, or 1h, daily 06:00 Europe/Rome, mon 08:00 Europe/Rome >", text_form("How often should Bloodline ask $source?", "5m", "Such as 5m, 1h, daily 06:00 Europe/Rome or mon 08:00 Europe/Rome."))?
+        if every.is_empty() { every = "5m" }
+    }
+    let at = ""
+    while at.is_empty() {
+        let likely = base_of(c.from.app, app)
+        let said = t.put("Where does $source answer? Enter for $likely >", text_form("Where does $source answer?", likely, "Its address, without a path."))?
+        let u = if said.is_empty() { likely } else if said.ends_with("/") { said[0..said.len() - 1].clone() } else { said }
+        if is_base(u) && u.split("://").len() == 2 { at = u } else { say(if t.forms { "? That isn't one address: write it like https://shop.example.com" } else { "  a full address, such as https://shop.example.com" })? }
+    }
+    let own = c.start_side()
+    own.to.auth = ""
+    own.to.login = .None
+    let doors = doors_of(app, own, at)
+    if !doors.is_empty() { say("  $source lets people in at ${doors[0].said()}")? }
+    let folder = start_folder(dir)
+    loop {
+        let said = t.put("Does $source want a key for that? Enter for no, the header it goes in, such as Authorization: Bearer, or login to sign in with a name and a password >", Form { kind: "one", title: "Does $source want a key for that?", options: [Pickable { say: "", name: "No" }, Pickable { say: "Authorization: Bearer", name: "A key or token", note: "Authorization: Bearer ..." }, Pickable { say: "X-Api-Key", name: "A key in X-Api-Key" }, Pickable { say: "login", name: "A name and a password", note: "Bloodline signs in by itself" }], usual: if doors.is_empty() { "" } else { "login" }, free: "Another header, such as Authorization: Token" })?
+        if said.is_empty() { break }
+        std.sys.Fs.make_dir_all(folder)?
+        if std.text.lower(said) == "login" {
+            t.login(folder, mut own, doors, at)?
+            break
+        }
+        let auth = if said.contains("{key}") { said } else if said.contains(":") { "$said {key}" } else { "$said: {key}" }
+        if header_of(auth, "x") is .Some(_) {
+            own.to.auth = auth
+            t.start_secret("The key of $source", dir)?
+            break
+        }
+        say("  the name of a header, then : and what comes before the key")?
+    }
+    let key = t.start_keyed(from)?
+    let all = t.yes("Should those that are there already go too? Otherwise only what comes from now on does.", false, "Should each $name that is there already go too?", "Send those too", "Only new ones")?
+    c.from.auth = own.to.auth.clone()
+    c.from.login = own.to.login.clone()
+    c.start = .Some(Start { by: "poll", every, url: "$at${way.path}", items: way.items.clone(), key, since: way.since.clone(), pages: way.pages.clone(), all })
+    t.start_written(dir, c)?
+}
+
+/// A secret goes into the file `from/key` from the window; at a terminal, where it would show, the person writes it there.
+fn Talk.start_secret(mut t: Talk, what: str, dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let folder = start_folder(dir)
+    std.sys.Fs.make_dir_all(folder)?
+    let key = if t.forms { t.put("", Form { kind: "secret", title: what.clone(), note: "It's kept in $folder/key, which git leaves out. Leave it empty to write it there yourself." })? } else { "" }
+    if !key.is_empty() { keep_secret(folder, "$key\n")? }
+    say(if key.is_empty() { "  write it in $folder/key: git leaves it out" } else { "  kept in $folder/key, which git leaves out" })?
+}
+
+/// How the messages are signed, and where they have the record.
+fn Talk.start_webhook(mut t: Talk, dir: str, mut c: Contract, from: Side) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let name = type_name(c.from.type)
+    let s = Start { by: "webhook", url: "$START_HOOKS${slug(short_name(c.from.app))}" }
+    while start_signed(s.sign) is .None {
+        s.sign = t.put("How are the messages signed? stripe, github, hex or base64 with the header that has the signature, such as base64 X-Shopify-Hmac-SHA256, or none if they aren't >", Form { kind: "one", title: "How are the messages signed?", options: [Pickable { say: "stripe", name: "As Stripe does" }, Pickable { say: "github", name: "As GitHub does" }, Pickable { say: "base64 X-Shopify-Hmac-SHA256", name: "As Shopify does" }, Pickable { say: "none", name: "They aren't", note: "then any program on this computer can post one" }], free: "HMAC-SHA256 in a header of its own: hex X-Signature, or base64 X-Signature" })?
+    }
+    let usual = if s.sign == "stripe" { "data.object" } else { "" }
+    loop {
+        let said = t.put("Where in a message is the $name? ${if usual.is_empty() { "Enter if the message is the $name itself, or a path such as data.object" } else { "Enter for $usual, or another path" }} >", text_form("Where in a message is the $name?", usual, "A path such as data.object. Leave it empty if the message is the $name itself."))?
+        s.items = if said.is_empty() { usual.clone() } else { said }
+        if s.items.is_empty() || is_sound(s.items) && !s.items.contains("[]") { break }
+        say("  names with a point between them, such as data.object")?
+    }
+    s.key = t.start_keyed(from)?
+    let what = match s.sign { "github" => "header X-GitHub-Event", "stripe" => "type", _ => if s.sign.lower().contains("shopify") { "header X-Shopify-Topic" } else { "type" } }
+    loop {
+        let said = t.put("Which messages count? Enter for all, or where their type is and which to take, such as $what = order.created, order.updated >", text_form("Which messages count?", "", "Where their type is, and which to take, such as $what = order.created, order.updated. Leave it empty for all."))?
+        if said.is_empty() { break }
+        let two = said.split("=")
+        s.type = two[0].trim()
+        s.types = if two.len() == 2 { [x.trim() for x in two[1].split(",") if !x.trim().is_empty()] } else { [] }
+        let wrong = start_problems(Contract { start: .Some(s.clone()), ..c.clone() })
+        if wrong.is_empty() && !s.types.is_empty() { break }
+        s.type = ""
+        s.types = []
+        say("  such as $what = order.created")?
+    }
+    // Stripe says when each thing happened, and may deliver them in another order.
+    if s.sign == "stripe" { s.since = "created" }
+    if s.sign != "none" { t.start_secret("The secret that signs the messages", dir)? }
+    c.start = .Some(s.clone())
+    say("  They go to http://127.0.0.1:${c.port}${s.url}. For a service outside this computer, let a tunnel or a proxy hand on that path and no other.")?
+    t.start_written(dir, c)?
+}
+
+/// Writes down what was chosen. No sender is needed any more, and the folder's README says so.
+fn Talk.start_written(t: Talk, dir: str, c: Contract) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    write_contract(dir, c)?
+    for f in SENDERS { if is_sender_of(std.bytes.to_str(std.sys.Fs.read("$dir/$f") ?? []) ?? "", c) { std.sys.Fs.remove("$dir/$f")? } }
+    let text = std.bytes.to_str(std.sys.Fs.read("$dir/README.md") ?? []) ?? ""
+    let a = text.find("\n3. ") ?? return true
+    let b = text.find("\n4. ") ?? return true
+    if a < b { std.sys.write_text("$dir/README.md", "${text[0..a]}\n${start_guide(c)}${text[b..text.len()]}")? }
+    true
+}
+
+fn start_guide(c: Contract) -> str {
+    let .Some(s) = c.start else { return "" }
+    if s.by == "webhook" { return "3. Nothing goes into the source app. What is posted to `http://127.0.0.1:${c.port}${s.url}` comes in, ${if s.sign == "none" { "from any program on this computer, since `start.sign` says that nothing is signed" } else { "if it's signed (`${s.sign}`) with the secret in the file `from/key`, which git leaves out" }}. A service outside this computer needs a tunnel or a proxy that hands on that path and no other." }
+    "3. Nothing goes into the source app. Bloodline reads `${start_shown(s.url)}` (`${s.every}`) and sends what is new or changed. If it wants a key, `from.auth` in `contract.json` says in which header, and the key is in the file `from/key`, which git leaves out. `bloodline try DIR` shows what the first record there becomes, without sending it."
+}
+
+// Afterwards.
+
+/// What `check` says of an integration without a sender: the values that it reads by, the endpoint, and a sender that was left behind.
+fn start_check(c: Contract, was: Vec<Leaf>, now: Vec<Leaf>, app: App, root: str) -> Finding needs { std.sys.Fs } {
+    let out = Finding { }
+    let .Some(s) = c.start else { return out }
+    let paths: Vec<(str, str)> = [(s.key.clone(), "start.key")]
+    if s.by == "poll" && start_since(s.since) is .Some(x) { paths.push((x.1.clone(), "start.since")) }
+    for p in paths {
+        if !(standing(now, p.0) is .Gone) { continue }
+        if !was.is_empty() && standing(was, p.0) is .Gone { out.unsure.push("from ${p.0} isn't in the code, and wasn't before: ${p.1} names it") } else {
+            out.breaks.push("from ${p.0} is gone, and ${p.1} names it${heir(p.0, was, now, c.from.type)}")
+            out.fixable += 1
+        }
+    }
+    if s.by == "poll" {
+        let side = Side { root: root.clone(), spec: c.from.type.clone(), place: "", leaves: [l.clone() for l in now] }
+        let path = start_shown(s.url)
+        let ways = start_ways(app, root, side)
+        if !ways.is_empty() && !ways.any({ w => (std.text.strip_suffix(path, "/") ?? path).ends_with(std.text.strip_suffix(w.path, "/") ?? w.path) }) { out.unsure.push("start.url: the code has no list at ${std.text.strip_prefix(path, std.text.join(path.split("/").slice(0, 3), "/")) ?? path}, but at ${ways[0].path} (${ways[0].place})") }
+    }
+    for f in senders_in(root, app.files, c) { out.unsure.push("$root/${f.0} still sends to Bloodline, which gets the records by itself now: take it out") }
+    out
+}
+
+/// Tells that there's no sender to bring up to date.
+fn start_no_sender(c: Contract) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(s) = c.start else { return 0 }
+    say(if s.by == "webhook" { "${short_name(c.from.app)} has no sender: what is posted to ${s.url} comes in, and Bloodline keeps only what the rules use" } else { "${short_name(c.from.app)} has no sender: Bloodline reads ${start_shown(s.url)} by itself, and keeps only what the rules use" })?
+    0
+}
+
+/// The record in what somebody saved from a list or a message, or else all of it.
+fn start_record(c: Contract, v: std.json.Value) -> std.json.Value {
+    let .Some(s) = c.start else { return v.clone() }
+    if s.by == "app" { return v.clone() }
+    if s.items.is_empty() && !start_key(v, s.key).is_empty() { return v.clone() }
+    if s.by == "webhook" && !s.items.is_empty() && start_at(v, s.items) is .Some(x) && x.is_object() { return x }
+    if start_list(v, s.items) is .Some(l) && !l.is_empty() { l[0].clone() } else { v.clone() }
+}
+
+/// `try DIR` without a record: reads the list as it is now and shows what its first record becomes. Nothing is kept or sent.
+fn start_try(dir: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let c = load(dir)?
+    let .Some(s) = c.start else {
+        std.sys.Stdio.eprintln("name a record to try: bloodline try $dir RECORD.json")
+        return 1
+    }
+    if s.by != "poll" {
+        std.sys.Stdio.eprintln("name a ${if s.by == "webhook" { "message" } else { "record" }} to try: bloodline try $dir RECORD.json")
+        return 1
+    }
+    let lost = start_lacks(dir, c)
+    let pass = Pass { }
+    let got = if lost.is_empty() { start_fetch(mut pass, c.start_side(), dir, s.url) } else { StartAnswer { why: lost } }
+    if !got.why.is_empty() {
+        std.sys.Stdio.eprintln(shown("can't read ${start_shown(s.url)}: ${got.why}"))
+        return 1
+    }
+    let list = start_list(std.json.Value.parse(std.text.from_utf8_lossy(got.body.view_of()))?, s.items) ?? []
+    if list.is_empty() {
+        std.sys.Stdio.eprintln(shown("there's no record at ${start_shown(s.url)} now"))
+        return 1
+    }
+    try_event(c, list[0])
+}

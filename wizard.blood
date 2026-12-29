@@ -6,8 +6,8 @@ namespace bloodline
 @derive(Copy, Show)
 struct Gone { }
 
-/// What the person has typed and wasn't read yet, and whether a window asks the questions: see `forms.blood`.
-struct Talk { held: Vec<u8> = [], forms: bool = false }
+/// What the person has typed and wasn't read yet, and whether a window asks the questions: see `forms.blood`. `start` is what they said instead of a line to send from.
+struct Talk { held: Vec<u8> = [], forms: bool = false, start: str = "" }
 
 /// One answer, without the spaces around it.
 fn Talk.ask(mut t: Talk, question: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
@@ -662,7 +662,9 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
     let source = short_name(c.from.app)
     let target = short_name(c.to.app)
     let name = type_name(c.from.type)
-    let all_sites: Vec<Site> = if spot is .Some(s) { [Site { emit: s.clone(), saved: s.quote.clone() }] } else { places(from_app, from) }
+    // Bloodline gets the records by itself: nothing goes into the source app.
+    let own = c.start_by() != "app"
+    let all_sites: Vec<Site> = if own { [] } else if spot is .Some(s) { [Site { emit: s.clone(), saved: s.quote.clone() }] } else { places(from_app, from) }
     let sites = [s.clone() for s in all_sites if s.bad.is_empty()]
     let send: Option<Vec<Change>> = .None
     let at: Vec<Site> = []
@@ -687,13 +689,17 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
             }
             if !at.is_empty() { break }
         }
-    } else if sites.len() == 1 { at.push(sites[0].clone()) } else {
+    } else if sites.len() == 1 { at.push(sites[0].clone()) } else if !own {
         say("")?
         for s in all_sites { say("${s.emit.file}:${s.emit.line} saves a new $name, but ${s.bad}.")? }
         if all_sites.is_empty() { say("The code doesn't tell me where $source has a new $name complete and saved.")? }
         loop {
-            let said = t.put("The line, and what holds it there, such as src/orders.ts:62 order, or Enter to do it yourself >", text_form("After which line is a new $name saved, and what holds it there?", "", "Such as src/orders.ts:62 order. Leave it empty to add the line yourself."))?
+            let said = t.put("The line, and what holds it there, such as src/orders.ts:62 order, or Enter to do it yourself. To leave the code alone: the path of a list to read, such as /orders, or webhook >", text_form("After which line is a new $name saved, and what holds it there?", "", "Such as src/orders.ts:62 order. Leave it empty to add the line yourself. To leave the code alone, write the path of a list for Bloodline to read, such as /orders, or webhook."))?
             if said.is_empty() { break }
+            if said == "webhook" || said.starts_with("/") && !said.contains(" ") && !said.contains("{") && !start_tells(said) {
+                t.start = said
+                return false
+            }
             let two = said.split_whitespace()
             let k = std.text.rfind(two[0], ":") ?? 0
             if two.len() == 2 && k > 0 && is_expr(two[1]) && from_app.files.contains(two[0][0..k]) {
@@ -716,7 +722,7 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         for w in gone { if !at[i].lines.any({ l => (l.contains("fetchGraph(") || l.contains(" include: { ")) && l.contains(w) }) && !lost.contains(w) { lost.push(w.clone()) } }
     }
     if !at.is_empty() { send = sending(from_app, c.from.app, at, c) }
-    let follows = c.to.change is .Some(_) && (sites.is_empty() || !at.is_empty())
+    let follows = !own && c.to.change is .Some(_) && (sites.is_empty() || !at.is_empty())
     let moves: Vec<Site> = if follows { t.where_changed(from_app, from, c)? } else { [] }
     if !moves.is_empty() {
         let both = at.clone()
@@ -756,9 +762,9 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         }
         say("Written.")?
     }
-    if send is .None { say("The line that sends is yours to add where a new ${type_name(c.from.type)} is complete and saved: step 3 of the integration's README.md has it.")? }
+    if send is .None && !own { say("The line that sends is yours to add where a new ${type_name(c.from.type)} is complete and saved: step 3 of the integration's README.md has it.")? }
     if guard is .None { say("After a crash Bloodline may repeat a request, with the same Idempotency-Key header: $target should recognise it, see step 4 of the integration's README.md.")? }
-    send is .Some(_)
+    send is .Some(_) || own
 }
 
 /// What the AI proposes to connect, if the person says yes to it. The types that only it could read are then part of the apps.
@@ -875,10 +881,12 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? }
         t.changes(dir, mut c, to_app, p.from)?
         // The answers decide what the source app sends.
-        let own = sender(is_py(p.from.place), c)
-        std.sys.write_text("$dir/${own.0}", own.1)?
+        if c.start_by() == "app" {
+            let own = sender(is_py(p.from.place), c)
+            std.sys.write_text("$dir/${own.0}", own.1)?
+        }
         t.mark(step_form("code"))?
-        let ready = t.install(c, from_app, to_app, p.from, spot)?
+        let ready = t.start_or_install(dir, mut c, from_app, to_app, p.from, spot)?
         say("")?
         let wrong = problems(c)
         if !wrong.is_empty() {
@@ -886,12 +894,12 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             say("It can't start yet. ${if t.forms { "What you said is kept: choose Go on when you know more." } else { "To go on from here, run the same command again." }}")?
             return t.over(dir, false)?
         }
-        if !ready || !lacks(dir, c).is_empty() {
+        if !ready || !lacks(dir, c).is_empty() || !start_lacks(dir, c).is_empty() {
             say("The integration is in $dir. When that is done${if t.forms { ", start it" } else { ": bloodline run $dir" }}")?
             return t.over(dir, false)?
         }
         say("Done: every new ${type_name(c.from.type)} of $source goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}. The integration is in $dir.")?
-        say("Restart both apps, so that they run the new lines. ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
+        say("${if c.start_by() == "app" { "Restart both apps, so that they run the new lines." } else { "Restart $target if lines went into it." }} ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
         if t.forms { return t.over(dir, true)? }
         if t.yes("Start it now?", true)? { dir } else { "" }
     } catch {
