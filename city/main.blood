@@ -396,7 +396,11 @@ fn State.approve_rules(mut s: State, line: u64, rules: Vec<str>, to: str) needs 
 fn State.at(s: State, x: f32, y: f32) -> Pick {
     let cam = s.view(s.size)
     // Without the time here, the number of a crowd is taken as over: it lasts seconds, and once gone it must not catch clicks.
-    sign_at(signs(s.city, s.world, cam, s.size, s.pick, s.hover, 18446744073709551615), x, y) ?? s.city.under(cam, s.size, x, y)
+    if sign_at(signs(s.city, s.world, cam, s.size, s.pick, s.hover, 18446744073709551615), x, y) is .Some(p) { return p }
+    let under = s.city.under(cam, s.size, x, y)
+    // A mark stands a little off its artery, in front of what is behind it.
+    for i in 0..s.world.lines.len() { for m in s.city.marks(s.world.lines[i], i, cam, s.size) { if flat_distance(m.at, P2 { x, y }) <= m.r { return .Line(m.line) } } }
+    under
 }
 
 /// How many frames a click tries in: each waits for up to a third of a second.

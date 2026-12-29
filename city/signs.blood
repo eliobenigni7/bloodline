@@ -115,6 +115,11 @@ fn signs(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick,
         }
         if best is .Some(s) { out.push(s.clone()) }
     }
+    // What stands beside an artery says what it is as soon as somebody points at it or has chosen it.
+    for i in 0..w.lines.len() {
+        if hover != .Line(i) && pick != .Line(i) || dense || w.lines[i].replay() { continue }
+        for m in c.marks(w.lines[i], i, cam, size) { put(mut out, busy, m.foot, m.word, .Name, .Line(i), size, true) }
+    }
     // The projected stencil identifies the type. Only active inspections
     // need a floating board with the exact spelling from the source code.
     if pick != .Nothing {

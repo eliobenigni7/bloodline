@@ -259,3 +259,23 @@ test "a server without encryption and a sign-in that is refused each say what to
     let wrong = kept_from("crm", "can't sign in: the password is refused. It's tried again when the file `key` changes", false)
     assert wrong.troubles()[0].deed == "key to" && wrong.troubles()[0].label == "Write the key again"
 }
+
+test "what stands beside an artery says what it is when it's pointed at or chosen, and a plain one has nothing" {
+    let w = made_chain()
+    w.lines[0].contract.start = .Some(bloodline.Start { by: "poll", every: "5m" })
+    w.lines[0].contract.only = [bloodline.Test { value: "status", is: "is", arg: "paid" }]
+    w.lines[0].more.old = Old { state: .Sending, all: 9 }
+    let c = City.new(w)
+    let cam = c.fit(VIEW)
+    let words: Vec<str> = ["leaves some out", "old records", "looks here every so often", "comes back"]
+    assert [m.word.clone() for m in c.marks(w.lines[0], 0, cam, VIEW)] == words
+    assert signs(c, w, cam, VIEW, .Nothing, .Nothing, 0).all({ s => !words.contains(s.text) })
+    assert [s.text.clone() for s in signs(c, w, cam, VIEW, .Nothing, .Line(0), 0) if words.contains(s.text)].len() == 4
+    // Pointing at the mark itself is enough.
+    let s = State { world: w.clone(), city: c.clone(), size: VIEW }
+    for m in c.marks(w.lines[0], 0, s.view(VIEW), VIEW) { assert s.at(m.at.x, m.at.y) == .Line(0) }
+    // One source, one destination, and nothing else.
+    let plain = made_pair()
+    let d = City.new(plain)
+    for i in 0..plain.lines.len() { assert d.marks(plain.lines[i], i, d.fit(VIEW), VIEW).is_empty() }
+}

@@ -13,12 +13,15 @@ fn State.work(mut s: State, mut h: Hands) -> (bool, bool) needs { std.sys.Clock,
     if !h.talk.is_empty() {
         let (lines, ended) = h.hear()
         if !lines.is_empty() { asked = s.join.hear(lines) }
-        if ended is .Some(good) && s.join.over is .None {
+        if ended is .Some(well) && s.join.over is .None {
+            // Whoever said no got what they wanted, though a command ends as if it had failed.
+            let no = s.join.said.any({ l => l.starts_with("Nothing was changed") })
+            let good = well || no
             s.join.over = .Some(good)
             news = true
             // It ended before there was an integration, so there is none to go back to.
             if !good && !(std.sys.Fs.exists("${s.join.dir}/contract.json") ?? false) { s.join.dir = "" }
-            if good && s.join.brief { s.hurry_back() }
+            if good && (s.join.brief || no) { s.hurry_back() }
         }
         if !lines.is_empty() { news = true }
         if ended is .Some(_) { h.hang() }

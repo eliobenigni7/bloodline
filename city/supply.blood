@@ -57,6 +57,43 @@ fn lanes(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick,
     }
 }
 
+/// Something beside an artery that isn't a gate, with the word for it: nobody should need the key to know what it is. `at` is its middle and `r`
+/// how far from there it can be pointed at.
+struct Mark { line: u64, foot: P2, at: P2, r: f32, word: str }
+
+/// The marks of one integration, where `supplies` and `lanes` draw them.
+fn City.marks(c: City, l: Line, line: u64, cam: Camera, size: ui.Size) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    if cam.zoom < 9.0 { return out }
+    let z = cam.zoom
+    for t in c.near.tubes {
+        if t.line != line { continue }
+        let conditions = if t.link == 0 { l.contract.only.len() } else if t.link <= l.contract.then.len() { l.contract.then[t.link - 1].only.len() } else { 0 }
+        if conditions > 0 {
+            let d = t.drain_at(z)
+            let p = cam.show(size, seen(d.x, d.y, d.z))
+            out.push(Mark { line, foot: p, at: p, r: 0.5 * z, word: "leaves some out" })
+        }
+        if t.link > 0 { continue }
+        if l.more.old.goes() {
+            let p = t.point(t.tank_at()).0
+            let foot = cam.show(size, seen(p.x, p.y, p.z + TUBE_R))
+            out.push(Mark { line, foot: P2 { x: foot.x, y: foot.y - 1.83 * z }, at: P2 { x: foot.x, y: foot.y - 1.05 * z }, r: 0.95 * z, word: if l.more.old.held { "old records, paused" } else { "old records" } })
+        }
+        if l.contract.start_by() != "app" {
+            let p = t.point(std.num.min(1.15, t.gate * 0.4)).0
+            let q = cam.show(size, seen(p.x, p.y, p.z + TUBE_R + 0.42))
+            out.push(Mark { line, foot: P2 { x: q.x, y: q.y - 0.4 * z }, at: q, r: 0.55 * z, word: if l.contract.start_by() == "poll" { "looks here every so often" } else { "messages come in" } })
+        }
+        if !l.back.is_empty() {
+            let p = t.lane_point(t.far[t.far.len() - 1] * 0.7)
+            let q = cam.show(size, p)
+            out.push(Mark { line, foot: q, at: q, r: 5.0, word: "comes back" })
+        }
+    }
+    out
+}
+
 /// How the records get in, and what else stands at the source.
 fn supplies(c: City, w: World, cam: Camera, size: ui.Size, mut v: ui.View<Msg>) {
     if cam.zoom < 9.0 { return }
