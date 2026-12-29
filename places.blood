@@ -43,13 +43,38 @@ fn place_text(text: str, what: str, ways: Vec<PlaceWay>, mut gaps: Vec<PlaceGap>
     if text.is_empty() { return "" }
     let best: Option<PlaceWay> = .None
     for w in ways {
-        let fits = text == w.here || text.starts_with(w.here) && is_base(w.here) && text.byte(w.here.len()) is '/' | '?'
+        let fits = text == w.here || text.starts_with(w.here) && (is_base(w.here) || is_data(w.here)) && text.byte(w.here.len()) is '/' | '?'
         if fits && (if best is .Some(b) { w.here.len() > b.here.len() } else { true }) { best = .Some(w.clone()) }
     }
     if best is .Some(b) { return "${b.live}${text[b.here.len()..text.len()]}" }
-    let gap = if is_url(text) { std.text.join(text.split("?")[0].split("/").slice(0, 3), "/") } else { text.clone() }
+    // Which database or mail server it is stands in the file `key`, and each place has its own.
+    if data_is_far(text) { return text.clone() }
+    let gap = if !place_file(text).is_empty() { place_file(text) } else if is_url(text) { std.text.join(text.split("?")[0].split("/").slice(0, 3), "/") } else { text.clone() }
     if !gaps.any({ g => g.text == gap }) { gaps.push(PlaceGap { text: gap, what: what.clone() }) }
     text.clone()
+}
+
+/// The file that an address of data leads to, without the table and the rest: `sqlite:/data/shop.db`. Empty for anything else.
+fn place_file(url: str) -> str {
+    if data_is_far(url) { return "" }
+    let u = DataUrl.of(url) ?? return ""
+    "${u.kind}:${data_path_text(u.place)}"
+}
+
+/// The path in what `place_file` gives, which has no table that would have to come off.
+fn place_file_path(at: str) -> str { oas_percent(data_file(at)) }
+
+/// `app` where it's a file: the same one as in the address.
+fn place_app(app: str, ways: Vec<PlaceWay>) -> str {
+    if !is_data(app) || data_is_far(app) { return app.clone() }
+    let kind = data_kind(app)
+    for w in ways {
+        if w.here != "$kind:${data_path_text(data_file(app))}" { continue }
+        let path = place_file_path(w.live)
+        // The ending may not tell the kind there.
+        return if data_kind(path) == kind && !path.contains("*") { path } else { "$kind:$path" }
+    }
+    app.clone()
 }
 
 /// A header of the contract. One with nothing but a key in it is the same everywhere: the key is what differs.
@@ -64,7 +89,7 @@ fn place_login(l: Option<Login>, who: str, ways: Vec<PlaceWay>, mut gaps: Vec<Pl
 
 fn place_end(e: End, who: str, ways: Vec<PlaceWay>, mut gaps: Vec<PlaceGap>) -> End {
     let change: Option<Later> = if e.change is .Some(l) { .Some(Later { url: place_text(l.url, "where $who answers", ways, mut gaps), ..l.clone() }) } else { .None }
-    End { url: place_text(e.url, "where $who answers", ways, mut gaps), headers: [place_header(h, "a header for $who", ways, mut gaps) for h in e.headers], login: place_login(e.login, who, ways, mut gaps), change, ..e.clone() }
+    End { app: place_app(e.app, ways), url: place_text(e.url, "where $who answers", ways, mut gaps), headers: [place_header(h, "a header for $who", ways, mut gaps) for h in e.headers], login: place_login(e.login, who, ways, mut gaps), change, ..e.clone() }
 }
 
 /// The contract as it is there, and what nobody said yet of the addresses in it.
@@ -95,17 +120,41 @@ fn place_wrong(p: Place) -> str {
     ""
 }
 
+/// The address of the file at `said`, in the place of `here`, or why it can't be. The folder has to be there: one that is mistyped would only
+/// come out with the first record.
+fn place_path(here: str, said: str) -> Result<str, str> needs { std.sys.Fs } {
+    let old = place_file_path(here)
+    let path = data_file(said)
+    let last = std.path.file_name(old) ?? ""
+    // A folder stands for the files in it, as `connect` takes it.
+    if last.starts_with("*") && !path.contains("*") { path = std.path.join(path, last) }
+    if path.is_empty() || path.contains("://") || path.contains("*") != last.starts_with("*") { return .Err("the path of a file, as $old is one") }
+    let above = std.path.parent(path) ?? ""
+    if !above.is_empty() && !(std.sys.Fs.exists(above) ?? false) { return .Err("there's no folder $above") }
+    let full = std.sys.Fs.resolve(if above.is_empty() { "." } else { above }) ?? return .Err("there's no folder $above")
+    .Ok("${data_kind(here)}:${data_path_text(std.path.join(full, std.path.file_name(path) ?? ""))}")
+}
+
 /// Asks what stands `there` (`in live`, or `for tests`) for each of `gaps`.
-fn Talk.place_ways(mut t: Talk, gaps: Vec<PlaceGap>, there: str, had: Vec<PlaceWay>) -> Vec<PlaceWay> needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+fn Talk.place_ways(mut t: Talk, gaps: Vec<PlaceGap>, there: str, had: Vec<PlaceWay>) -> Vec<PlaceWay> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let out: Vec<PlaceWay> = []
     for g in gaps {
         loop {
             // What is on this computer is seldom the same for both, so that has to be said.
-            let same = !is_url(g.text) || !is_here(g.text)
-            let said = t.ask("${g.text} is ${g.what}. What is it $there?${if same { " Enter for the same" } else { "" }} >")?
+            let file = is_data(g.text) && !data_is_far(g.text)
+            let same = !file && (!is_url(g.text) || !is_here(g.text))
+            let said = t.ask("${if file { place_file_path(g.text) } else { g.text }} is ${g.what}. What is it $there?${if same { " Enter for the same" } else { "" }} >")?
             if said.ends_with("/") && is_url(said) { said = said[0..said.len() - 1].clone() }
             if said.is_empty() && same { said = g.text.clone() }
-            if is_url(g.text) && !is_base(said) || !is_url(g.text) && said.contains(":") != g.text.contains(":") {
+            if file {
+                match place_path(g.text, said) {
+                    .Ok(at) => { said = at }
+                    .Err(why) => {
+                        say("  $why")?
+                        continue
+                    }
+                }
+            } else if is_url(g.text) && !is_base(said) || !is_url(g.text) && said.contains(":") != g.text.contains(":") {
                 say(if is_url(g.text) { "  a full address, such as https://warehouse.example.com" } else { "  all of it, as it is here" })?
                 continue
             }
@@ -156,17 +205,26 @@ fn Talk.place_key(mut t: Talk, folder: str, lack: str, lines: u64, there: str) n
     say("  kept in $folder/key, which git leaves out")?
 }
 
+/// Where an end really is. Of a database or a mail server that's in `key`: the server and the name, whoever signs in there.
+fn place_spot(dir: str, e: End) -> str needs { std.sys.Fs } {
+    if !data_is_far(e.url) { return if place_file(e.url).is_empty() { std.text.join(e.url.split("/").slice(0, 3), "/") } else { place_file(e.url) } }
+    let key = key_in(dir)
+    let v = std.url.parse_view(key) ?? return ""
+    "${data_kind(e.url)}:${v.host.lower()}:${if v.port is .Some(p) { "$p" } else { "" }}${v.path}"
+}
+
 /// What is worth a word because test and live share it.
 fn place_shared(here: (str, Contract), there: (str, Contract)) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     // The two have the same links, since one was made from the other.
     for i in 0..=here.1.then.len() {
         let (a, b) = (here.1.link(i).to, there.1.link(i).to)
-        let same_place = !a.url.is_empty() && a.url.split("/").slice(0, 3) == b.url.split("/").slice(0, 3)
+        let spot = place_spot(chain_dir(here.0, here.1.link_name(i)), a)
+        let same_place = !spot.is_empty() && spot == place_spot(chain_dir(there.0, there.1.link_name(i)), b)
         let key = key_in(chain_dir(here.0, here.1.link_name(i)))
         let same_key = !key.is_empty() && key == key_in(chain_dir(there.0, there.1.link_name(i)))
         let who = short_name(a.app)
-        if same_place && (same_key || !a.wants_key() && a.login is .None) { out.push("! test and live deliver to the same place at $who, so what you try ends up among the real records") } else if same_key { out.push("! test and live have the same key for $who") }
+        if same_place && (same_key || is_data(a.url) || !a.wants_key() && a.login is .None) { out.push("! test and live deliver to the same place at $who, so what you try ends up among the real records") } else if same_key { out.push("! test and live have the same key for $who") }
     }
     out
 }

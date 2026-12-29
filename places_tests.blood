@@ -92,3 +92,28 @@ test "places: a further destination has an address and a key of its own in eithe
         for bad in ["other", "../..", "books/..", ""] { assert key_command(["key", "/w/link", "--of", bad.clone()])? == 1 }
     }
 }
+
+test "places: a file or a table of the test never goes live unsaid" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        for d in ["/w/link/then/books", "/in", "/real/in", "/w/link/from"] { std.sys.Fs.make_dir_all(d)? }
+        let rule = Rule { to: "code", status: "ok", required: true, kind: "text", from: ["a"] }
+        let c = Contract {
+            name: "link", scope: "link", from: End { app: "csv:/in/*.csv", type: "O" }, start: .Some(Start { by: "poll", every: "5m", url: "csv:/in/*.csv?separator=tab", key: "a" })
+            to: End { app: "/in/shop.db", type: "P", method: "PUT", url: "sqlite:/in/shop.db/orders?code={code}" }, fields: [rule.clone()]
+            then: [Then { name: "books", to: End { app: "postgres:books", type: "I", method: "PUT", url: "postgres:books/items?code={code}" }, fields: [rule] }]
+        }
+        assert problems(c).is_empty() && [g.text.clone() for g in c.placed([]).1] == ["sqlite:/in/shop.db", "csv:/in/*.csv"]
+        write_contract("/w/link", c)?
+        keep_secret("/w/link/then/books", "postgres://t:x@db/books\n")?
+        // Enter isn't enough for a file, nor is one in a folder that isn't there.
+        std.sys.Stdio.Capture.feed_text("n\n\n/nowhere/shop.db\n/real/shop.db\n/real/in\npostgres://l:y@DB/books\ny\n")
+        assert promote_command(["promote", "/w/link"], [])? == 0
+        let live = load("/w/link/live")?
+        assert live.to.app == "/real/shop.db" && live.to.url == "sqlite:/real/shop.db/orders?code={code}" && live.from.app == "csv:/real/in/*.csv" && live.start is .Some(s) && s.url == "csv:/real/in/*.csv?separator=tab"
+        assert live.then[0].to == c.then[0].to && key_in("/w/link/live/then/books") == "postgres://l:y@DB/books"
+        // The same database under another name to sign in with is the same place, and that is said.
+        let said = std.sys.Stdio.Capture.stdout_text()?
+        assert said.contains("there's no folder /nowhere") && said.contains("deliver to the same place at books") && !said.contains("same place at shop")
+    }
+}

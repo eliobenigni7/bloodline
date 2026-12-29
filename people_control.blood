@@ -215,6 +215,8 @@ fn people_do(p: Person, home: str, ask: PeopleAsk, served: Vec<(str, str)>) -> (
     // A file is read where the person is, and its text is `given`. A name of one here would let them read this computer's.
     if what == "contract" && args.len() > 2 && !(args.len() > 3 && args[2] == "--set" && args[3] == "-") { return people_no(400, "the text of the contract has to come along") }
     if what == "promote" && !people_reaches(dir, served) { return people_no(403, "live isn't run by this Bloodline, or nobody said yet where it is: promote it on the computer itself") }
+    let far = people_files(dir, args, ask.given)
+    if !far.is_empty() { return people_no(403, far) }
     if what == "status" {
         let out = people_status(args[1], dir).replace(dir, served[k].0)
         // The rest is what the destination or the source said, and that may quote a record.
@@ -233,6 +235,53 @@ fn people_do(p: Person, home: str, ask: PeopleAsk, served: Vec<(str, str)>) -> (
         return (200, done.called(dir, served[k].0))
     }
     (200, people_asked(p.name, home, args, ask).called(dir, served[k].0))
+}
+
+/// The files on this computer that a contract reads or writes, with which of the two it does. One that it reads isn't to be written because
+/// of that, nor the other way round.
+fn people_named(c: Contract) -> Vec<str> {
+    let out: Vec<str> = []
+    let ends: Vec<(str, str)> = [("read", people_app_file(c.from.app)), ("read", people_url_file(c.from.url))]
+    if c.start is .Some(s) { ends.push(("read", people_url_file(s.url))) }
+    for l in c.lookup { ends.push(("read", people_url_file(l.url))) }
+    if c.back is .Some(b) { ends.push(("write", people_url_file(b.url))) }
+    for i in 0..=c.then.len() {
+        let to = c.link(i).to
+        ends.push(("write", people_app_file(to.app)))
+        ends.push(("write", people_url_file(to.url)))
+        if to.change is .Some(l) { ends.push(("write", people_url_file(l.url))) }
+    }
+    for e in ends { if !e.1.is_empty() && !out.contains("${e.0} ${e.1}") { out.push("${e.0} ${e.1}") } }
+    out
+}
+
+/// The path in `to.app` or `from.app` is as a person writes it, and the one in an address as an address has it.
+fn people_app_file(app: str) -> str { if !is_data(app) || data_is_far(app) { "" } else { data_file(app) } }
+
+fn people_url_file(url: str) -> str { if !is_data(url) || data_is_far(url) { "" } else if DataUrl.of(url) is .Some(u) { u.place.clone() } else { url.clone() } }
+
+/// Why this command would lead to a file that isn't named yet, or nothing. A role is no account on this computer: with a file of their choice in a
+/// contract somebody could read or write over whatever the account that runs Bloodline can.
+fn people_files(dir: str, args: Vec<str>, given: str) -> str needs { std.sys.Fs } {
+    if args[0] == "key" { return if given.lines().any({ l => DataUrl.of(l.trim()) is .Some(_) && !data_is_far(l.trim()) }) { "a key can't be the path of a file" } else { "" } }
+    let live = dir.clone()
+    let next: Option<Contract> = .None
+    if args[0] == "contract" && args.contains("--set") { next = (try std.json.decode<Contract>(given)).ok() } else if args[0] == "restore" && args.len() > 2 {
+        for v in versions_in(dir) { if "${v.n}" == args[2] { next = (try std.json.decode<Contract>((try v.read()).ok() ?? "")).ok() } }
+    } else if args[0] == "promote" {
+        let here: Option<Contract> = try load(dir)
+        let place: Option<Place> = (try place_of(dir)).ok() ?? .None
+        if here is .Some(c) && place is .Some(p) {
+            live = "$dir/${p.folder}"
+            next = .Some(c.placed(p.addresses).0)
+        }
+    } else { return "" }
+    // One that can't be read is refused by the command itself.
+    let .Some(n) = next else { return "" }
+    let now: Option<Contract> = try load(live)
+    let known: Vec<str> = if now is .Some(c) { people_named(c) } else { [] }
+    for f in people_named(n) { if !known.contains(f) { return "the contract would ${shown(f)}, which the one in force doesn't: a file has to be set on the computer itself" } }
+    ""
 }
 
 /// Whether the live place of the one in `dir` is run by this process too. A role here says nothing about what somebody else runs, which may be

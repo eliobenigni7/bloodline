@@ -177,6 +177,15 @@ try {
   await until('the new contract', () => read(link).fields[0].steps.length === 1);
   assert.equal(as('rob', ['retry', 'link', 'c4']).status, 0);
   await until('c4', () => trial.got.some((p) => p.label === 'good'));
+  // Whoever may change everything still can't have a file of that computer read, or written over, by naming it in a contract.
+  const loot = join(work, 'loot.csv'), sure = readFileSync(join(link, 'contract.json'), 'utf8');
+  writeFileSync(loot, 'label,mail\n');
+  for (const to of [{ app: loot, url: `csv:${loot}` }, { app: join(work, 'x.db'), url: `sqlite:${join(work, 'x.db')}/t?label={label}`, method: 'PUT' }]) {
+    writeFileSync(paper, JSON.stringify({ ...mild, to: { type: 'P', method: 'POST', ...to } }));
+    const no = as('chi', ['contract', 'link', '--set', paper, '--yes']);
+    assert(no.status === 1 && no.all.includes('a file has to be set on the computer itself'), no.all);
+  }
+  assert(readFileSync(join(link, 'contract.json'), 'utf8') === sure && readFileSync(loot, 'utf8') === 'label,mail\n');
   // Stopped, it stays so when the computer starts again, and what is posted meanwhile isn't taken.
   const off = as('rob', ['stop', 'link']);
   assert(off.status === 0 && /stopped by rob/.test(as('lea', ['status']).out), off.all);

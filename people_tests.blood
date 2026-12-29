@@ -95,3 +95,35 @@ test "people: a role for the test is none for a live one that runs elsewhere" {
         assert !people_reaches("/w/link/test", one) && people_reaches("/w/link/test", both)
     }
 }
+
+fn people_filed(url: str, app: str) -> Contract { Contract { name: "l", from: End { app: "shop", type: "O" }, to: End { app: app.clone(), type: "P", method: "POST", url: url.clone() }, fields: [] } }
+
+test "people: nobody gets at a file of the computer by naming it in a contract" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        std.sys.Fs.make_dir_all("/w/link/live")?
+        let c = people_filed("csv:/data/out.csv?separator=tab", "/data/out.csv")
+        write_contract("/w/link", c)?
+        assert people_named(c) == ["write /data/out.csv"]
+        let put: Vec<str> = ["contract", "/w/link", "--set", "-"]
+        // The same file, said in another way.
+        assert people_files("/w/link", put, std.json.encode(people_filed("csv:/data/%6Fut.csv", "csv:/data/out.csv"))).is_empty()
+        for x in ["csv:/etc/passwd", "lines:/data/../etc/x", "sqlite:/home/a/.db/t?k={k}", "csv:/data/out.csv.bak"] { assert people_files("/w/link", put, std.json.encode(people_filed(x, "/data/out.csv"))).contains("on the computer itself") }
+        // By the source, a further destination or a lookup, and not even the same file the other way round.
+        let from = Contract { from: End { app: "/data/out.csv", type: "O" }, start: .Some(Start { by: "poll", url: "csv:/data/out.csv", key: "id" }), ..c.clone() }
+        assert people_files("/w/link", put, std.json.encode(from)).contains("read /data/out.csv")
+        let on = Contract { then: [Then { name: "x", to: people_filed("lines:/b.jsonl", "/b.jsonl").to, fields: [] }], ..c.clone() }
+        assert people_files("/w/link", put, std.json.encode(on)).contains("write /b.jsonl")
+        let far = people_filed("postgres:shop/orders?code={code}", "postgres:shop")
+        assert people_files("/w/link", put, std.json.encode(far)).is_empty()
+        // An earlier version, and what a test has.
+        assert version_kept("/w/link", people_filed("csv:/old.csv", "/old.csv")).0 == 1
+        assert !people_files("/w/link", ["restore", "/w/link", "1"], "").is_empty() && people_files("/w/link", ["restore", "/w/link", "9"], "").is_empty()
+        place_keep("/w/link", Place { folder: "live", addresses: [PlaceWay { here: "csv:/data/out.csv", live: "csv:/real/out.csv" }] })?
+        write_contract("/w/link/live", people_filed("csv:/other.csv", "/other.csv"))?
+        assert people_files("/w/link", ["promote", "/w/link"], "").contains("write /real/out.csv")
+        write_contract("/w/link/live", people_filed("csv:/real/out.csv", "/real/out.csv"))?
+        assert people_files("/w/link", ["promote", "/w/link"], "").is_empty()
+        assert !people_files("/w/link", ["key", "/w/link"], "csv:/etc/passwd\n").is_empty() && people_files("/w/link", ["key", "/w/link"], "pass.db\n").is_empty() && people_files("/w/link", ["key", "/w/link"], "postgres://a:b@h/d\n").is_empty()
+    }
+}
