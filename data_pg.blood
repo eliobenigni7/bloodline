@@ -146,13 +146,13 @@ fn data_pg_read(u: DataUrl, address: str) -> (u16, str) needs { std.sys.Clock, s
                     given.push(pg.Param.text(data_early(a.since)))
                 }
             }
-            data_pg_ask(mut c, "select row_to_json(t)::text, ${if a.by.is_empty() { "''" } else { "to_json($by)::text" }}, to_json($id)::text from $table t$where_text order by ${if a.by.is_empty() { id } else { "$by, $id" }} limit $DATA_PAGE", given)?
+            data_pg_ask(mut c, "select row_to_json(t)::text, ${if a.by.is_empty() { "''" } else { "to_json($by)::text" }}, to_json($id)::text, to_json(now()) #>> '{}' from $table t$where_text order by ${if a.by.is_empty() { id } else { "$by, $id" }} limit $DATA_PAGE", given)?
         }?
         let out = [data_pg_cell(r, i, 0) ?? "{}" for i in 0..r.rows.len()]
         let last: Vec<std.json.Value> = []
         if !out.is_empty() { for k in 1..3u64 { if k == 1 && a.by.is_empty() { continue }
              last.push(std.json.Value.parse(data_pg_cell(r, out.len() - 1, k) ?? "null") ?? .Null) } }
-        (200, data_page(out, last))
+        (200, data_page(out, last, data_pg_cell(r, 0, 3) ?? ""))
     } catch { e => data_pg_fault(e) }
 }
 

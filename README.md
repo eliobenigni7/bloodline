@@ -352,7 +352,7 @@ The source app may have no good place for a line, be somebody else's, or be writ
 | `key` | The value that tells one record from the others |
 | `since` | The parameter that asks only for what changed, and the value of a record that goes in it. Empty reads the whole list each time |
 | `pages` | How to get the rest: `next` or `next PATH` for a link in the answer, `link` for the `Link` header, `page PARAMETER`, `offset PARAMETER`, `cursor PARAMETER` or `cursor PARAMETER PATH`, and `one` when there's no more. Empty follows a link to the next page if there is one |
-| `all` | Whether the records that are there at the first look go too. Usually they don't, and when one of them changes, `status` counts it as left alone |
+| `all` | Whether the records that are there at the first look go too, [behind what is new](#what-was-there-before). Usually they don't, and when one of them changes, `status` counts it as left alone |
 
 - A record that has the same values as before, as far as the rules use them, sends nothing. One that changed is a new version, and goes the way of [records that change](#records-that-change).
 - The place to go on from moves only after a whole look, and the next one goes back 5 minutes further. So a look that was cut short is done again, and the queue knows what it already has.
@@ -412,6 +412,51 @@ Some destinations know a record by a value of yours, and make or change it at th
 ```
 
 `{client_reference}` is a value that the rules fill. Values may stand only after the host, so a record never decides where it's sent.
+
+### What was there before
+
+An integration starts with what comes from then on. When Bloodline [reads a list](#without-touching-the-source-app), what is in it already can go too: `connect` asks, and later there's a command for it.
+
+```
+$ ./bloodline history my-integration --since 2026-01-01
+3013 records are at https://shop.example.com/api/orders, and 2950 of them would go to warehouse: 13 came to Bloodline already, 50 aren't from that time, going by created_at.
+The first 3 become:
+...
+Send these 2950, after whatever is new? [y/N]
+```
+
+It says how many there are, shows what three of them become, and how many would stop because a rule finds nothing in them. Nothing goes before your yes. Then:
+
+- **What is new comes first.** An old record leaves only when nothing of the day is due, and the old ones take up half of `at_once` at most.
+- **Nothing goes twice.** What Bloodline delivered already is left out. A record that changes while it waits goes once, as it is then. What the destination has from elsewhere Bloodline can't know, so it would make a second one of that: it says so.
+- **It goes on** after a crash, a restart or an outage. `history my-integration` and `status` say how far it is.
+- **You stay in charge.** `--pause` holds the old ones back, `--resume` lets them go on, and `--cancel` leaves the rest out as if you had never asked. What was delivered stays there.
+- **They are events like any other**, with the same log, retries, messages and [conditions](#only-some-records-looked-up-values-a-record-per-item).
+
+`--since` and `--until` take a day, a moment or a time ago, and go by when a record was made or, where it doesn't say, by when it changed. `--by placedAt` names another value. Without a list to read, as when a line in the source app sends its records, `history` says in one line what is missing.
+
+With [files and tables](#files-databases-and-mail) it's the same. Of files every row that is still in them can go, but not twice from two files with the same content; wrong rows were told of when the file came in. Of a table every row can go, read by the column that grows. It also says beforehand what your yes does at the destination: a row of a table with the same key is written over, and by mail each old record is a message to somebody.
+
+**If the first look is cut short.** At the first start Bloodline looks at the whole list to tell what was there. It notes each page at once, with the moment when it began, by the source's own clock. So a crash or a stop halfway loses nothing: what came meanwhile goes when it's back. It tells by the time at which a record was made, such as `created_at`. Where a list has no such time, Bloodline can't tell a new record from an old one that it hadn't reached yet. Then it doesn't guess: it says how many there are, in its log and in `status`, and `./bloodline history my-integration --unsure` sends just those. Files help it: what is in one that nobody touched since the look began was there.
+
+**Many in one request.** Some destinations have an endpoint for that. `connect` finds it in the code of an app when it says what became of each record, and offers it for the old ones. In `contract.json` it's `batch`:
+
+```json
+"to": {"app": "path/to/warehouse", "type": "models.py:ShipmentIn", "method": "POST", "url": "http://127.0.0.1:8001/shipments",
+       "batch": {"url": "http://127.0.0.1:8001/shipments/bulk", "items": "shipments", "most": 100, "wait": "", "results": "results"}}
+```
+
+| In `batch` | What it says |
+|---|---|
+| `url` | The endpoint, on the same server as `to.url` |
+| `items` | Where the list goes in the body, as `data.shipments`. Empty when the body is the list |
+| `most` | How many go together: 100 unless you say otherwise, at most 1000 |
+| `wait` | How long a record of the day waits for others, such as `5s`. Empty, only the old records go in lists |
+| `results` | Where the answer tells of each record, or `[]` when the answer is that list. Empty when it doesn't tell: then a yes is for all of them |
+| `match` | How to tell the results apart when they aren't in the order in which the records were sent: `client_reference=reference` is a value that is sent and the one in a result that is the same |
+| `error` | The value that a result has only when its record was refused. Empty, Bloodline goes by a `status`, `ok`, `success`, `error` or `errors` in it |
+
+Each record keeps its own outcome. One that is refused stops alone, with its reason, and the others are delivered, each with the id that later [changes](#records-that-change) need. A list without a clear answer goes again just as it was, under the same `Idempotency-Key`, also after a crash. One that is refused as a whole, without a word on which record is to blame, goes record by record. So does whatever is sent again later, and every change. In the log and the numbers each record of a list counts as a try. Lists don't go together with GraphQL, forms, `PUT`, a record per item, a further destination, or a file, a table or mail as the destination, and `check` doesn't look at their endpoint.
 
 ### What comes back
 
@@ -537,7 +582,7 @@ docker build -t bloodline . && docker run -d --name my-integration --restart unl
 
 Bloodline listens on `127.0.0.1` only, in a container too. So it shares the network of the computer, as here, or that of the source app's own container with `--network container:shop`.
 
-Told to stop (SIGTERM, or Ctrl+C), it takes no more events, finishes the requests that are under way, at most 30 seconds for each, and ends. The rest goes at the next start: of an order whose lines are records of their own, the lines that are left. Only the first look at a [list that it reads](#without-touching-the-source-app) is always finished, since it tells the records that were there before from those that come. Killed outright, it sends again what it can't know about, with the same `Idempotency-Key`.
+Told to stop (SIGTERM, or Ctrl+C), it takes no more events, finishes the requests that are under way, at most 30 seconds for each, and ends. The rest goes at the next start: of an order whose lines are records of their own, the lines that are left. A first look at a [list that it reads](#without-touching-the-source-app) is finished too if that takes less than 20 seconds, and goes on at the next start otherwise, [without losing what came meanwhile](#what-was-there-before). Killed outright, it sends again what it can't know about, with the same `Idempotency-Key`.
 
 **What happened.** `log` shows the latest events, each with its last try. With a key it shows all that happened to that one:
 
@@ -644,7 +689,7 @@ The first line shows anna's token, once. Only its digest is kept, in `~/Bloodlin
 | Role | May |
 |---|---|
 | `look` | `status`, `health`, `log`, `versions`, `contract`, `audit` |
-| `run` | that, and `start`, `stop`, `retry`, `drop`, and `history` once there is such a command. `status` then also has the destination's own words about what stopped, which may quote a value of the record |
+| `run` | that, and `start`, `stop`, `retry`, `drop` and `history`, which shows what three of the old records become. `status` then also has the destination's own words about what stopped, which may quote a value of the record |
 | `change` | all of that, and `approve`, `restore`, `promote`, `key`, `contract --set FILE`, `people` |
 
 People then use the commands from their own computer, with the name of the folder there and `--at`:
@@ -776,17 +821,19 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 
 ## Limits
 
-- When Bloodline [reads a list](#without-touching-the-source-app), what appears and disappears between two looks is never seen, and a deleted record stays at the destination. The first whole look decides what was there before: a record made before it, also while the source couldn't be reached yet, stays out, unless a [condition](#only-some-records-looked-up-values-a-record-per-item) leaves it out then and it meets that later. The list has to be JSON over `GET`. An answer that is cut off and doesn't say so, such as one that always stops at 50, passes for the whole list. `since` counts on the source to move that value with every change.
+- When Bloodline [reads a list](#without-touching-the-source-app), what appears and disappears between two looks is never seen, and a deleted record stays at the destination. The first look decides what was there before: a record made before it began stays out, unless you [ask for it](#what-was-there-before), or a [condition](#only-some-records-looked-up-values-a-record-per-item) leaves it out then and it meets that later. The list has to be JSON over `GET`. An answer that is cut off and doesn't say so, such as one that always stops at 50, passes for the whole list. `since` counts on the source to move that value with every change.
 - With webhooks the first message about a record makes it at the destination, also when the record is older than the integration: choose `types` with care. Only the signatures above are known, and only Stripe's has a time in it, so somebody who caught another service's message could send it again. The signatures were checked against the examples in the services' documentation and with messages of our own, not with real accounts.
 - Codex and the built-in Claude were tested only against stand-ins, not with a real account. For Codex we also checked its sandbox for real on Linux. On Windows, `claude` and `codex` installed with npm aren't found, since those are scripts and not programs.
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST, mutations in GraphQL schemas, and routes written by hand in TypeScript in the form `if (req.method === 'PATCH' && match)`. There the path has to be a text, or a `const` matched with a regular expression from `^` to `$` whose groups are one step of the path each, such as `([^/]+)`; with `||`, `startsWith` or a `switch` it isn't taken.
 - With GraphQL one record becomes one mutation. A lookup is a `GET`, so it can't ask GraphQL, and a change of a delivered record stops, since the mutation would make a second one. Mutations grouped under another field aren't found. Errors that say `INTERNAL_SERVER_ERROR` or that there were too many requests are tried again; all others, also those without a code, stop the event.
 - Senders made by earlier versions keep their limits until you [bring them up to date](#after-updating-bloodline). Those made before each integration had a folder of its own share `bloodline-unsent`, so with two of them in one app records meant for one may reach the other: `check` says so. What waited in the shared folder until then goes to whichever looks first.
 - Integrations are told apart by the name in `contract.json`, which `connect` takes from the folder. Two with the same name in one app count as one. When two end up on the same port, records of the one that isn't running wait in the source app, whose log says so, until you give one of them another `port`.
-- `make` doesn't take a service as the source: `connect` does. With a service, files (`multipart/form-data`) can't be sent, nor lists of records in one request, and values with a point in their name, such as `card.number`, are left out. A value that is required but may be null counts as one that may be missing. Of a description in several files only the first is read. YAML tags and `<<` are refused.
+- `make` doesn't take a service as the source: `connect` does. With a service, files (`multipart/form-data`) can't be sent, and values with a point in their name, such as `card.number`, are left out. A value that is required but may be null counts as one that may be missing. Of a description in several files only the first is read. YAML tags and `<<` are refused.
 - What a description doesn't say, Bloodline can't know: that a service recognises repeats, takes a signature of something other than the body, or wants more than it declares. A service that says no with status 200 is understood only when its answer has `"ok": false` or `"success": false`.
 - OAuth 2 needs a client id from the service, and the port 8786 free while you say yes. It was tested against a stand-in, not with the real sign-in of any service.
 - Changes go only to destinations with a REST endpoint for them, and one that answers a new record with its id. With GraphQL they stop. Records delivered before you turned changes on have no id kept, so their changes stop too. A value that is left out because it's empty now isn't emptied at a destination that takes `PATCH`, and one that takes `PUT` may empty what the rules don't fill, also when somebody wrote it there by hand: `connect` says so. A deleted record stays there. What changes a record without saving it through your code's models, such as plain SQL, isn't found.
+- Of the records that were [there before](#what-was-there-before) Bloodline only knows what the list still has, as it is now. While they go it reads the list a second time, from the beginning after a crash. An old record that was made and one that was imported with an old date look the same: if the import falls into a first look that was cut short, it stays out. A list that isn't cut has a small gap too: a record that comes while it's read and has no time in it passes for an old one. Lists for the destination were tried with an app written for the tests, not with a public service, and `connect` doesn't offer them for a service: write `batch` by hand.
+- With [lists](#what-was-there-before), an answer that names only the records that were refused can't be read: `results` has to tell of each. If one result says that the server was too busy, that record goes again by itself, under a key of its own.
 - With files, PostgreSQL, SQLite and mail:
   - A row that is deleted is never seen, nor a file that comes and goes between two looks. A file may have 500 MB at most, since it's held in memory whole. The first look keeps a digest of every row that is there, and once a day a table is read whole, so one with many millions of rows takes a while.
   - Days such as `31/12/2026` in a file stay texts as they are. A number that a rule made into a text, as with `fixed`, keeps its point in a file with decimal commas: add `replace`. A cell that begins with `=` isn't changed, and a spreadsheet may take it for a formula.
@@ -795,7 +842,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
   - Two integrations that go round, from a table to an app and from that app to the table, aren't recognised as a loop: nothing in a table says who wrote a row.
   - Certificates of an authority of your own have to be among those that this computer trusts. Servers that only know TLS 1.2 don't work.
   - Mail is plain text without attachments, to addresses in ASCII. The sign-in is a name and a password, not OAuth 2. Receiving mail isn't there. If this computer stops in the moment in which the mail server takes a message, it goes out twice, with the same `Message-ID`. It was tested against a stand-in, not with a real mail provider.
-- It sends JSON or a form over HTTP, one event at a time. It can't sign in with a second step, a cookie or a single sign-on page. `connect` asks for more headers only when a service's description says that they're needed: for an app that wants one besides the token, such as BigCapital with `organization-id`, add it to `headers`. The address of a new record can only use values that the record has.
+- It sends JSON or a form over HTTP, one event at a time unless you use lists. It can't sign in with a second step, a cookie or a single sign-on page. `connect` asks for more headers only when a service's description says that they're needed: for an app that wants one besides the token, such as BigCapital with `organization-id`, add it to `headers`. The address of a new record can only use values that the record has.
 - When Bloodline [reads a list or takes messages](#without-touching-the-source-app), nothing in the source marks what came back. Bloodline then knows it by the values that it wrote. If the source changes another value along with them that the rules use, such as a revision, the record goes to the destination once more and ends there, because the destination has its mark. Where the destination takes no changes, that event stops: leave such a value out of the rules.
 - What comes back needs a REST endpoint in the source that knows the record by its id, and a destination that answers a new record with its id; GraphQL has no way back. Records delivered before you turned it on have no id kept, unless changes went there already, so they are left alone. Every change brings back all the values of the rules, so what somebody wrote over them in the source is written over again. The two sides aren't merged: where both change the same value, the last one to arrive stays.
 - Bloodline knows its own changes by the request in which they were saved. An app that answers first and saves later, in another process such as a queue's worker, loses that mark. If both apps do, a change goes round until both sides say the same, or until Bloodline [stops it](#what-comes-back). Where such changes would have ended by themselves, the record is stopped all the same when it's changed about ten times within an hour. The mark needs Node.js 18 or later with HTTP/1, or FastAPI, Starlette or Django. What else the app changes by itself in the same request, such as a time, reaches the other side with the next change.
@@ -835,6 +882,8 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `sender DIR [--from APP \| --to APP]` | Brings the sender in the source app up to date with the rules, if it has one, and the one in the destination if changes come back. Naming where one app is brings only that one up to date |
 | `run DIR... [--control [ADDRESS:]PORT] [--behind https://NAME]` | Receives and delivers events until you stop it, for one integration or several. `--control` lets [other people](#several-people-one-bloodline) use it |
 | `status DIR` | Counts events, with the changed records that were left alone and those that the conditions left out, says why the latest stopped and how reading a list or taking messages goes |
+| `history DIR [--since WHEN] [--until WHEN] [--by VALUE] [--unsure] [--yes]` | Counts the records that [were there before](#what-was-there-before) and sends them after a yes, or says how far they are. `--unsure` takes only those that may be new |
+| `history DIR --pause \| --resume \| --cancel` | Holds the old records back, lets them go on, or leaves the rest out |
 | `log DIR [KEY] [--state STATE] [--since WHEN] [--until WHEN] [--last N] [--json]` | Shows [what happened](#leave-it-running) to the events, or to one. The states are `waiting`, `delivered`, `stopped`, `left` out by the conditions, `dropped` and `replaced`, for those that a later version of the record overtook; `WHEN` is `2h` ago, a day or a moment |
 | `retry DIR [KEY \| --since WHEN --until WHEN] [--delivered] [--back] [--yes]` | Sends stopped events again, or also delivered ones. One that stopped between two destinations goes on from there. With `--back`, those of the way back |
 | `drop DIR KEY --why REASON [--back] [--yes]` | Gives up on a stopped event |

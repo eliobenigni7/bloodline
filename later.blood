@@ -11,7 +11,7 @@ const WRAPS: str = "data result item record payload response"
 /// The contract as it is for a change of a record that the destination calls `id`.
 fn Contract.for_change(c: Contract, id: str) -> Contract {
     let .Some(l) = c.to.change else { return c.clone() }
-    let to = End { method: l.method.clone(), url: l.url.replace(ITS_ID, escaped(id)), change: .None, ..c.to.clone() }
+    let to = End { method: l.method.clone(), url: l.url.replace(ITS_ID, escaped(id)), change: .None, batch: .None, ..c.to.clone() }
     if !l.type.is_empty() { to.type = l.type.clone() }
     if !l.body.is_empty() { to.body = if l.body == "json" { "" } else { l.body.clone() } }
     Contract { to, fields: if l.fields.is_empty() { [r.clone() for r in c.fields] } else { [r.clone() for r in l.fields] }, ..c.clone() }

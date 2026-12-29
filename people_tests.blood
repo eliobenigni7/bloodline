@@ -116,6 +116,13 @@ test "people: nobody gets at a file of the computer by naming it in a contract" 
         let lost = people_filed("csv:/nowhere/out.csv", "/nowhere/out.csv")
         assert people_new_file(lost, lost).contains("no telling")
         for x in ["CSV:/data/out.csv", "csv:", "sqlite:x"] { assert !people_new_file(c, people_filed(x, "/data/out.csv")).is_empty() }
+        // Where lists go counts as well, though a contract with a file there is refused besides.
+        let lists = Contract { to: End { app: "depot", type: "P", method: "POST", url: "https://depot.example.com/p", batch: .Some(Batch { url: "https://depot.example.com/bulk" }) }, ..c.clone() }
+        assert people_new_file(c, lists).is_empty()
+        for x in ["lines:/etc/passwd", "csv:/data/other.csv", "sqlite:/home/a/.db/t"] {
+            let odd = Contract { to: End { batch: .Some(Batch { url: x.clone() }), ..lists.to.clone() }, ..lists.clone() }
+            assert !people_new_file(c, odd).is_empty() && !problems(odd).is_empty()
+        }
     }
 }
 

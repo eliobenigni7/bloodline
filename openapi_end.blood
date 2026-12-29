@@ -12,16 +12,19 @@ pub shareable service Abroad {
     fn consent(l: Login, k: OauthKeys) -> OauthGot;
     /// The tables of the database at an address, or why they can't be had.
     fn tables(_address: str) -> Result<Vec<DataSqlTable>, str> { .Err("there's no network here") }
+    /// Counts the records that are in the source already, and shows what three of them become. `None` when its list can't be read now.
+    fn past(_dir: str, _c: Contract) -> Option<u64> { .None }
     /// Whether the database or the mail server at an address lets one in, and what is to be known of the connection.
     fn knock(_address: str) -> Result<str, str> { .Err("there's no network here") }
 }
 
-pub layer Abroad.Live: Abroad needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+pub layer Abroad.Live: Abroad needs { http.Client, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
     fn text(url: str) -> Result<str, str> { fetched(url) }
     fn enter(l: Login, k: OauthKeys) -> OauthGot { oauth_ask(l, k, if l.kind == "refresh_token" { [("grant_type", "refresh_token"), ("refresh_token", k.refresh.clone())] } else { oauth_first(l) }) }
     fn consent(l: Login, k: OauthKeys) -> OauthGot { oauth_consent(l, k) }
     fn tables(address: str) -> Result<Vec<DataSqlTable>, str> { data_pg_tables(address) }
     fn knock(address: str) -> Result<str, str> { if data_kind(address) == "mail" { data_mail_knock(address) } else { data_pg_knock(address) } }
+    fn past(dir: str, c: Contract) -> Option<u64> { provide { DataEnds(dir) } { if history_shown(dir, c, HistoryAsk { }) is .Some(n) { .Some(n.goes) } else { .None } } }
 }
 
 /// Nothing can be reached.

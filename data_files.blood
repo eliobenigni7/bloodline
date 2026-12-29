@@ -68,13 +68,13 @@ fn data_sum(b: [u8]) -> str { hex(std.crypto.sha256(b)) }
 fn data_used(c: Contract) -> Vec<str> { if c.used() is .Object { keys, .. } { [k.clone() for k in keys.view_of()] } else { [] } }
 
 /// What came of one look at the files. `why` holds when it broke off.
-struct DataRound { news: u64 = 0, wrong: u64 = 0, before: Vec<StartRecord> = [], left: Vec<StartRecord> = [], took: Vec<(str, DataFile)> = [], why: str = "", cut: bool = false }
+struct DataRound { news: u64 = 0, wrong: u64 = 0, took: Vec<(str, DataFile)> = [], why: str = "", cut: bool = false }
 
 /// One whole look at the files of `s.url`. As with a list, the first one notes what is there, unless that should go too.
 fn data_files_look(path: str, c: Contract, s: Start, mut st: StartState, stop: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bsqlite.Error } {
     let u = DataUrl.of(s.url) ?? return
     let begun = now_ms()
-    let note_only = st.of != s.key && !s.all
+    let look = history_look(path, s, st.of != s.key)?
     let out = DataRound { }
     let files = data_paths(u.place) catch { std.sys.IoError { .. } => {
         out.why = "there's no folder ${std.path.parent(u.place) ?? u.place}"
@@ -91,22 +91,23 @@ fn data_files_look(path: str, c: Contract, s: Start, mut st: StartState, stop: s
         // Whoever writes a file may still be at it.
         std.tasks.sleep(std.time.millis(DATA_STILL_MS)) catch { std.tasks.Cancelled { .. } => return }
         for d in due {
-            if stop.load(.Acquire) && !note_only || !out.why.is_empty() { break }
-            if data_stamp(d.0) == d.1 { data_file_read(path, c, s, u, d.0, d.1, note_only, mut out, stop)? }
+            if stop.load(.Acquire) && look.how != .First || !out.why.is_empty() { break }
+            if data_stamp(d.0) == d.1 { data_file_read(path, c, s, u, d.0, d.1, mut look, mut out, stop)? }
         }
     }
     if out.news > 0 { note("${c.name}: ${out.news} new or changed in ${data_shown(u)}") }
     if out.cut { return }
     if !out.why.is_empty() { return start_failed(path, c, s, mut st, out.why, 0)? }
-    if note_only { note("${c.name}: ${out.before.len()} records were in ${data_shown(u)} already and stay out: only those that come from now on go${if out.left.is_empty() { "" } else { ", and ${out.left.len()} more when they meet the conditions" }}") }
+    if look.how is .First { note("${c.name}: ${look.said(c, s, std.text.strip_suffix(path, "/events.db") ?? path)}") }
     st.of = s.key.clone()
     st.begun = begun
     st.seen = true
     st.tries = 0
     st.error = ""
-    start_keep(path, st, out.before, c.used().encode(), out.left)?
+    start_keep(path, st, [], "")?
     // After the records, so that a crash in between only reads them again.
     for t in out.took { data_file_keep(path, t.0, t.1)? }
+    if look.how is .All { history_read(path, c, look.wave)? }
 }
 
 fn data_shown(u: DataUrl) -> str { u.place.clone() }
@@ -121,8 +122,11 @@ fn data_line_key(name: str, line: u64) -> str {
 }
 
 /// Reads one file from where the last look ended, or from its start when what was read isn't there any more as it was.
-fn data_file_read(path: str, c: Contract, s: Start, u: DataUrl, file: str, stamp: str, note_only: bool, mut out: DataRound, stop: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+fn data_file_read(path: str, c: Contract, s: Start, u: DataUrl, file: str, stamp: str, mut look: HistoryLook, mut out: DataRound, stop: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     let name = std.path.file_name(file) ?? file
+    let note_only = look.how is .First
+    // What nobody touched since the first look began was there, whatever its rows say.
+    look.old = note_only && data_touched(file) < look.began
     let raw = std.sys.Fs.read_regular_bounded(file, DATA_LARGEST) catch { std.sys.IoError { .. } => {
         // One that was taken away meanwhile is no fault.
         if !data_stamp(file).is_empty() { out.why = "$name can't be read, or has more than ${DATA_LARGEST / 1000000} MB" }
@@ -166,9 +170,9 @@ fn data_file_read(path: str, c: Contract, s: Start, u: DataUrl, file: str, stamp
     while fault.is_empty() {
         let row = r.next()
         if batch.len() == DATA_BATCH || row is .None {
-            if note_only { for x in batch { if surely_out(c, x.whole) { out.left.push(x.bare()) } else { out.before.push(x.bare()) } } } else { out.news += start_store(path, batch, used)? }
+            out.news += look.page(path, c, s, batch, used, now_ms())?
             batch.clear()
-            if stop.load(.Acquire) && !note_only {
+            if stop.load(.Acquire) && !note_only || !look.goes_on(path, "")? {
                 out.cut = true
                 return
             }

@@ -86,6 +86,7 @@ fn again(dir: str, path: str, ask: AgainAsk) -> u8 needs { std.sys.Clock, std.sy
 fn again_warning(n: i64, c: Option<Contract>) -> str {
     let many = "$n ${if n == 1 { "event that was delivered goes" } else { "events that were delivered go" }} out again, with the same Idempotency-Key as before."
     if c is .Some(x) && x.to.method != "POST" { return "$many The destination writes the same record again at its address, over what somebody may have changed there since." }
+    if c is .Some(x) && x.to.batch is .Some(_) { return "$n ${if n == 1 { "event that was delivered goes" } else { "events that were delivered go" }} out again, each by itself. What went in a list then has another Idempotency-Key now, so not even a guard knows it: IT BECOMES A SECOND RECORD." }
     "$many A destination with the guard that `connect` adds knows the key, answers as it did then and makes nothing. ONE WITHOUT A GUARD MAKES A SECOND RECORD."
 }
 

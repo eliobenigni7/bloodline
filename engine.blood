@@ -298,6 +298,7 @@ pub fn problems(c: Contract) -> Vec<str> {
     for w in chain_problems(c) { out.push(w.clone()) }
     for w in logic_problems(c) { out.push(w.clone()) }
     for w in start_problems(c) { out.push(w.clone()) }
+    for w in batch_problems(c) { out.push(w.clone()) }
     for w in data_problems(c) { out.push(w.clone()) }
     let rules = c.active()
     if rules.is_empty() { out.push("no rule is \"ok\", so there is nothing to send") }
@@ -814,6 +815,7 @@ fn make_tables(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Er
     let _ = db.exec("create index if not exists events_made on events(made) where made <> ''")?
     let _ = db.exec(ALARM_TABLES)?
     let _ = db.exec(RUNLOG_TABLES)?
+    history_set_up(mut db)?
     if db.query("select id from origin limit 1")?.is_empty() { let _ = db.exec_params("insert into origin(id) values (?)", [bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns)])? }
 }
 
@@ -838,7 +840,8 @@ fn digest(body: str) -> str { hex(std.crypto.sha256(std.bytes.of_str(body))) }
 /// the body holds, in the form of `Contract.used`, and is empty for all of it.
 /// A `change` of a record that never came as a new one was there before the integration: it makes nothing in the destination, which may
 /// have it from elsewhere. It's kept apart for a day, in case the new one is only late.
-fn store(path: str, key: str, body: str, version: i64, used: str = "", change: bool = false) -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+/// With a `wave` it's from the history, and goes behind the day's: see `history.blood`.
+fn store(path: str, key: str, body: str, version: i64, used: str = "", change: bool = false, wave: i64 = 0) -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     // Nobody may write between the look and the insert. Closing without a commit takes everything back.
@@ -859,11 +862,17 @@ fn store(path: str, key: str, body: str, version: i64, used: str = "", change: b
         }
         if version == 0 { return .Other }
         if version <= number_at(old, 0, 2) { return .Old }
+        if history_overtaken(mut db, text_at(old, 0, 3), body, sum, version, used, wave)? {
+            let _ = db.exec("commit")?
+            return .New
+        }
         let n: u64 = 2
         while !db.query_params("select 1 from events where key = ?", [bsqlite.OwnedVal.text("$key#$n")])?.is_empty() { n += 1 }
         name = "$key#$n"
     }
     let now = bsqlite.OwnedVal.Int(now_ms())
+    let behind = wave > 0 && old.is_empty()
+    let heard = if behind { number_at(db.query("select since from alarm where kind = 'came'")?, 0, 0) } else { 0 }
     if old.is_empty() {
         let early = db.query_params("select body, version, used from alone where record = ?", [bsqlite.OwnedVal.text(key)])?
         let later = !early.is_empty() && number_at(early, 0, 1) > version
@@ -877,12 +886,14 @@ fn store(path: str, key: str, body: str, version: i64, used: str = "", change: b
             let text = text_at(early, 0, 0)
             let _ = db.exec_params("insert into events(key, body, due, received, record, version, digest, used) values (?, ?, ?, ?, ?, ?, ?, ?)", [
                 bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(text), now.clone(), now, bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.Int(number_at(early, 0, 1)), bsqlite.OwnedVal.text(digest(text)), bsqlite.OwnedVal.text(text_at(early, 0, 2))])?
+            if behind { history_mark(mut db, key, wave, heard)? }
             let _ = db.exec("commit")?
             return .New
         }
     }
     let _ = db.exec_params("insert into events(key, body, due, received, record, version, digest, used) values (?, ?, ?, ?, ?, ?, ?, ?)", [
         bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(body), now.clone(), now, bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.Int(version), bsqlite.OwnedVal.text(sum), bsqlite.OwnedVal.text(used)])?
+    if behind { history_mark(mut db, key, wave, heard)? }
     let _ = db.exec("commit")?
     .New
 }
@@ -932,7 +943,7 @@ fn queue(path: str, states: str) -> Queue needs { std.sys.Clock, std.sys.Fs } fa
 
 /// What `/status` answers. `folder` tells which integration this is; `contract` is empty when the one on disk is in force, and `start` when the source app sends.
 @derive(std.Json)
-struct Status { name: str, folder: str, contract: str, start: str, counts: Counts, latest: Vec<Row>, back: Option<Queue> }
+struct Status { name: str, folder: str, contract: str, start: str, @std.Json(omit_empty) history: str, counts: Counts, latest: Vec<Row>, back: Option<Queue> }
 
 layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -961,7 +972,7 @@ layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.
                 }
                 2 => {
                     let q = queue("$dir/events.db", "'pending', 'sent', 'failed'")?
-                    http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), start: start_status(dir)?, counts: q.counts, latest: q.latest.clone(), back: if (try std.sys.Fs.lstat("$dir/back.db")) is .Ok { .Some(queue("$dir/back.db", "'pending', 'sent', 'failed'")?) } else { .None } })
+                    http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), start: start_status(dir)?, history: history_said(dir)?, counts: q.counts, latest: q.latest.clone(), back: if (try std.sys.Fs.lstat("$dir/back.db")) is .Ok { .Some(queue("$dir/back.db", "'pending', 'sent', 'failed'")?) } else { .None } })
                 }
                 ROUTE_HEALTH | ROUTE_READY | ROUTE_METRICS => running_answer(req.route_id, name, dir, port)?
                 _ => if req.match_status == 405 { http.Response.wrong_method(req.allow) } else { http.Response.status(req.match_status) }
@@ -1014,8 +1025,8 @@ fn after(status: u16, tries: i64) -> Next {
 /// `why` is one line for a person. When that leaves out part of what the destination wrote, its own words are on a second one.
 /// `counts` is what the answer comes down to where that isn't its status, else 0: a GraphQL server also says no with 200.
 /// `who` holds when it's about who asks, not about what. `made` is the id that the destination gave a new record, and `rest_ms` how long it asks
-/// to be left alone. `kept` is what later links of a chain use of the answer, and `names` those in it when it lacks some of that.
-struct Reached { status: u16, why: str, counts: u16 = 0, who: bool = false, made: str = "", rest_ms: i64 = 0, kept: str = "", names: str = "" }
+/// to be left alone. `said` is the whole answer, where somebody asked for it, `kept` is what later links of a chain use of the answer, and `names` those in it when it lacks some of that.
+struct Reached { status: u16, why: str, counts: u16 = 0, who: bool = false, made: str = "", rest_ms: i64 = 0, kept: str = "", names: str = "", said: str = "" }
 
 /// A longer answer isn't looked into, and of a list of faults only the first ones are told.
 const MAX_ANSWER: u64 = 100000
@@ -1127,8 +1138,8 @@ fn fault(x: std.json.Value) -> str {
 }
 
 /// What a request needs besides the record: `echo` is the sender that what it changes isn't news for, `id` where the answer has the id, and `keep` the form
-/// of what is kept of it.
-struct Aside { echo: str = "", id: Option<str> = .None, keep: Option<std.json.Value> = .None }
+/// of what is kept of it. With `whole` all of the answer is wanted, since it tells of many records.
+struct Aside { echo: str = "", id: Option<str> = .None, keep: Option<std.json.Value> = .None, whole: bool = false }
 
 /// One request; redirects aren't followed.
 fn send(to: End, url: str, key: str, secret: str, body: std.json.Value, more: Aside) -> Reached needs { http.Client, std.sys.Clock } {
@@ -1158,9 +1169,10 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value, more: As
             got.names = names
         }
         got.rest_ms = rest_in(r.headers.entries(), now_ms())
+        if more.whole { got.said = oauth_hushed(std.text.from_utf8_lossy(r.body.view_of()), secret.split("\n")) }
         got
     } catch {
-        http.ClientError.Response { status, headers, body: said, .. } => Reached { rest_ms: rest_in(headers.entries(), now_ms()), ..answered(status, said) }
+        http.ClientError.Response { status, headers, body: said, .. } => Reached { rest_ms: rest_in(headers.entries(), now_ms()), said: if more.whole { oauth_hushed(std.text.from_utf8_lossy(said.view_of()), secret.split("\n")) } else { "" }, ..answered(status, said) }
         http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
     }
     // A destination may write back what it was shown.
@@ -1172,13 +1184,15 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value, more: As
 /// the id that this got. Where every item of a list is a record, `print` tells what the item was like when it arrived.
 /// `stop` is why it must not go at all. `version` says which of the contracts that were in force this one is. `linked` holds when some link of a chain
 /// has had this record; for one link of it, `link` is its name, `echo` the sender that must not take it for news and `keep` what is kept of its answer.
-struct Errand { contract: Contract, key: str, record: str, body: str, used: str, tries: i64, again: bool, made: str = "", print: str = "", version: i64 = 0, stop: str = "", linked: bool = false, link: str = "", echo: str = "", keep: Option<std.json.Value> = .None }
+/// `list` are others that go in the same request, `sent` that request if it went out before, and `alone` holds for one that mustn't go with others.
+struct Errand { contract: Contract, key: str, record: str, body: str, used: str, tries: i64, again: bool, made: str = "", print: str = "", version: i64 = 0, stop: str = "", linked: bool = false, link: str = "", echo: str = "", keep: Option<std.json.Value> = .None, list: Vec<Errand> = [], sent: Option<BatchSent> = .None, alone: bool = false }
 
 /// What the tasks that deliver share: the contract in force, the records that one of them has in hand, until when there was nothing to
 /// do, when the bodies of old events were last looked at and whether the destination asked for some rest: `at` is who asked. `rests` has that of the
 /// further destinations, by name.
-/// `back` holds for those that bring changes back, whose queue is made ready when the contract first asks for it.
-struct Desk { force: InForce, busy: Vec<str> = [], idle_until: i64 = 0, swept: i64 = 0, back: bool = false, ready: bool = false, rest: Rest = Rest { }, rests: Map<str, Rest> = Map.new(), at: str = "" }
+/// `back` holds for those that bring changes back, whose queue is made ready when the contract first asks for it. `old` are records from the
+/// history, and `extra` those that go along in a list with another.
+struct Desk { force: InForce, busy: Vec<str> = [], old: Vec<str> = [], extra: u64 = 0, idle_until: i64 = 0, swept: i64 = 0, back: bool = false, ready: bool = false, rest: Rest = Rest { }, rests: Map<str, Rest> = Map.new(), at: str = "" }
 
 /// The event to send next, now in hand, or `None` when none is due or enough are under way.
 fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
@@ -1205,7 +1219,7 @@ fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys
         d.rests = Map.new()
         d.at = c.ends()
     }
-    if d.busy.len() >= c.at_once || d.resting(now) { return .None }
+    if d.busy.len() - d.extra >= c.at_once || d.resting(now) { return .None }
     if now - d.swept >= SWEEP_MS || now < d.swept {
         // Whatever is left goes at the next look, so that nobody waits long.
         let s = sweep(path, c.keep_days, now, c.log_days, if d.back { LATE_MS } else { DAY_MS })?
@@ -1215,16 +1229,17 @@ fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys
             if s.loose { try { compact(path)? } catch { e => note("can't take what was forgotten out of $path, trying again tomorrow: ${bsqlite.error_text(e)}") } }
         }
     }
-    let job = next_due(path, c, d.busy, d.force.version)?
+    let job = d.next(path, c, now)?
     let .Some(j) = job else {
-        d.idle_until = now + IDLE_MS
+        // While old records are on their way there may be more of them, which only wait for one to be over.
+        if d.old.is_empty() { d.idle_until = now + IDLE_MS }
         return .None
     }
     // The desk of the way there keeps the versions, and this one looks its number up.
     if d.back && d.force.version == 0 { d.force.version = version_now(dir, d.force.contract) }
     let ready = Errand { version: d.force.version, stop: goes_round(dir, j, d.back)?, ..if d.back { j.addressed(dir)? } else { j.clone() } }
     // Last, since what fails above has to leave the record free.
-    d.busy.push(j.record.clone())
+    d.hand_out(j)
     .Some(ready)
 }
 
@@ -1313,6 +1328,7 @@ fn attempt(j: Errand, spots: Vec<Spot>, mut looks: Looks, path: str, desk: std.s
 /// several destinations after the link under way. `gates` are for the further destinations what `door` is for the first.
 fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.Mutex<Pass>, gates: Vec<std.sync.Mutex<Pass>>, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let dir = std.text.strip_suffix(path, if is_back_queue(path) { "/back.db" } else { "/events.db" }) ?? path
+    if !j.list.is_empty() { return batch_deliver(j, path, desk, door, stop) }
     // Also where the further destinations were taken out while it was halfway: what arrived must not go again.
     let bad = data_wrong(j.body) is .Some(_)
     let linked = !bad && j.contract.each.is_empty() && !is_back_queue(path) && (j.linked || !j.contract.then.is_empty())
@@ -1344,14 +1360,15 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.
 fn note(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(shown(s)) }
 
 /// The pending event whose time comes first, if it has come. The versions of one record go in order and one at a time: one waits while
-/// an earlier one is pending or in `busy` hands.
-fn next_due(path: str, c: Contract, busy: Vec<str>, version: i64 = 0) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+/// an earlier one is pending or in `busy` hands. `lane` is 0 for the day's events, 1 and 2 for those from the history. With `gather`, those that
+/// could go in a list wait for others.
+fn next_due(path: str, c: Contract, busy: Vec<str>, version: i64 = 0, lane: i64 = 0, gather: bool = false) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     let now = now_ms()
     for page in 0..DUE_PAGES {
         // Sorting by `id` too would read every pending row.
-        let rows = db.query("select id, key, record, tries, due from events where state = 'pending' order by due limit $DUE_PAGE offset ${page * DUE_PAGE}")?
+        let rows = db.query("select id, key, record, tries, due, alone from events where state = 'pending' and past = $lane order by due limit $DUE_PAGE offset ${page * DUE_PAGE}")?
         for i in 0..rows.len() {
             // No wait is longer than LONGEST_WAIT_MS: a later time means that the computer's clock was put back.
             let wait_ms = number_at(rows, i, 4) - now
@@ -1361,6 +1378,8 @@ fn next_due(path: str, c: Contract, busy: Vec<str>, version: i64 = 0) -> Option<
             let record = text_at(rows, i, 2)
             if record.is_empty() { record = key.clone() }
             if busy.contains(record) { continue }
+            let alone = number_at(rows, i, 5) == 1 || number_at(rows, i, 3) > 0 || key != record || lane == 2
+            if gather && !alone || batch_has(mut db, key)? { continue }
             let mine = bsqlite.OwnedVal.text(record)
             if !db.query_params("select 1 from events where record = ? and state = 'pending' and id < $id limit 1", [mine.clone()])?.is_empty() { continue }
             // One given up after a day without a clear answer may have arrived. One with a time in `sent` did, whatever came of sending it again.
@@ -1368,7 +1387,7 @@ fn next_due(path: str, c: Contract, busy: Vec<str>, version: i64 = 0) -> Option<
             let held = db.query("select body, used from events where id = $id")?
             let made = if again && c.to.change is .Some(_) { text_at(db.query_params("select made from events where record = ? and made <> '' order by id desc limit 1", [bsqlite.OwnedVal.text(record)])?, 0, 0) } else { "" }
             let linked = !db.query_params("select 1 from chain where record = ? limit 1", [bsqlite.OwnedVal.text(record)])?.is_empty()
-            return .Some(Errand { linked, made, contract: c.clone(), key, record, body: text_at(held, 0, 0), used: text_at(held, 0, 1), tries: number_at(rows, i, 3), again, version })
+            return .Some(Errand { linked, made, contract: c.clone(), key, record, body: text_at(held, 0, 0), used: text_at(held, 0, 1), tries: number_at(rows, i, 3), again, version, alone: alone || linked })
         }
         if rows.len().to_i64() < DUE_PAGE { break }
     }
@@ -1382,14 +1401,19 @@ fn next_due(path: str, c: Contract, busy: Vec<str>, version: i64 = 0) -> Option<
 fn settle(path: str, key: str, next: Next, tries: i64, got: Reached, run: RunlogTry = RunlogTry { }) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
-    let now = now_ms()
+    let _ = db.exec("begin immediate")?
+    settle_in(mut db, key, next, tries, got, run, now_ms())?
+    let _ = db.exec("commit")?
+}
+
+/// The same in a write that somebody else has begun.
+fn settle_in(mut db: bsqlite.Database, key: str, next: Next, tries: i64, got: Reached, run: RunlogTry, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let state = match next {
         .Sent => "sent"
         .Again { .. } => "pending"
         .Failed => "failed"
         .Left => "left"
     }
-    let _ = db.exec("begin immediate")?
     let _ = db.exec_params("update events set state = ?, tries = ?, due = ?, error = ?, answer = ?, sent = coalesce(?, sent), made = coalesce(nullif(?, ''), made) where key = ?", [
         bsqlite.OwnedVal.text(state), bsqlite.OwnedVal.Int(tries), bsqlite.OwnedVal.Int(if next is .Again { wait_ms } { now + wait_ms } else { now }),
         bsqlite.OwnedVal.text(got.why), if got.status == 0 { .Null } else { .Int(got.status.to_i64()) },
@@ -1399,7 +1423,6 @@ fn settle(path: str, key: str, next: Next, tries: i64, got: Reached, run: Runlog
         let _ = db.exec_params("update events set state = 'sent' where key = ? and record <> '' and sent is not null and state <> 'sent'", [bsqlite.OwnedVal.text(key)])?
         overtake(mut db, key, next is .Left, now)?
     }
-    let _ = db.exec("commit")?
 }
 
 /// Leaves behind the earlier versions of the record that `key` is one of: see `settle`. `left` holds when its conditions left it out.
@@ -1608,6 +1631,7 @@ fn serve_one(dir: str, stop: std.sync.Atomic<bool>) -> u8 needs { std.sys.Clock,
     defer std.sys.Net.close_quiet(move listener)
     try {
         set_up(path)?
+        batch_wake(path)?
         std.sys.Fs.truncate(held, 0)?
         let _ = std.sys.Fs.write_at(held, 0, "${c.port}")?
         note("${c.name}: ${c.from.app} ${c.from.type} -> ${c.to.app} ${c.to.type}, listening on 127.0.0.1:${c.port}")
@@ -1635,6 +1659,7 @@ fn serve_one(dir: str, stop: std.sync.Atomic<bool>) -> u8 needs { std.sys.Clock,
             let r = fork { deliver(c, dir, c.port, stop, true) }
             let p = fork { start_polling(c, dir, stop) }
             let u = fork { keep_telling(c, dir, stop) }
+            let h = fork { history_reading(c, dir, stop) }
             try { http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_BODY }, tick_ms: .Some(STOP_LOOK_MS.to_u64()) }, |_ms: u64| -> http.TickAction { if stop.load(.Acquire) { .Stop } else { .Continue } })? } catch {
                 std.sys.IoError { kind, .. } => note("the server stopped: $kind")
                 e => note("the server stopped: $e")
@@ -1645,12 +1670,14 @@ fn serve_one(dir: str, stop: std.sync.Atomic<bool>) -> u8 needs { std.sys.Clock,
                 std.tasks.Task.join_ok(move r)
                 std.tasks.Task.join_ok(move p)
                 std.tasks.Task.join_ok(move u)
+                std.tasks.Task.join_ok(move h)
                 code = 0
             } else {
                 std.tasks.Task.cancel(move t)
                 std.tasks.Task.cancel(move r)
                 std.tasks.Task.cancel(move p)
                 std.tasks.Task.cancel(move u)
+                std.tasks.Task.cancel(move h)
             }
         }
     }
@@ -1775,6 +1802,8 @@ pub fn status(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
         if old > 0 { out.push("\n$old ${if old == 1 { "record" } else { "records" }} from before the integration changed, and ${if old == 1 { "was" } else { "were" }} left alone") }
         let start = start_status(dir)?
         if !start.is_empty() { out.push("\n${shown(start)}") }
+        let old_ones = history_said(dir)?
+        if !old_ones.is_empty() { out.push("\n$old_ones") }
         for r in q.latest { out.push("\n${shown(r.key)}: ${shown(r.error.split("\n")[0])}") }
         out.push(back_status(dir)?)
         let now: Option<Contract> = try load(dir)

@@ -1,0 +1,295 @@
+namespace bloodline
+
+/// The moment, in microseconds, at which the looks of these tests began.
+priv fn history_at(t: str) -> i64 { (history_moment(t) ?? (0, 0)).0 }
+
+priv fn history_told(v: str, since: str, again: bool) -> HistoryWhen { history_when(start_json(v), since, history_at("2026-07-01T10:00:00.000Z"), again) }
+
+test "what a record says of its time tells whether it was there" {
+    for again in [false, true] {
+        assert history_told(r#"{"created_at":"2026-07-01T09:59:59.999Z","updated_at":"2026-07-01T11:00:00Z"}"#, "updated_at", again) == .Before
+        assert history_told(r#"{"createdAt":"2026-07-01T12:00:00+02:00"}"#, "", again) == .Since && history_told(r#"{"createdAt":"2026-07-01T11:59:59+02:00"}"#, "", again) == .Before
+        // Without a time zone it's only clear from far away.
+        assert history_told(r#"{"created":"2026-07-01T12:00:00"}"#, "", again) == .Unsure && history_told(r#"{"created":"2026-06-29T12:00:00"}"#, "", again) == .Before && history_told(r#"{"created":"2026-07-03T12:00:00"}"#, "", again) == .Since
+        assert history_told(r#"{"created":1782900000}"#, "", again) == .Since && history_told(r#"{"created":1782899999}"#, "", again) == .Before && history_told(r#"{"created":1782899999999}"#, "", again) == .Before
+        // One that changed since may be new, or old and changed.
+        assert history_told(r#"{"touched":"2026-07-01T10:00:01Z"}"#, "touched", again) == .Unsure && history_told(r#"{"updated_at":"2026-07-01T09:00:00Z"}"#, "", again) == .Before
+    }
+    // A number that counts something, a day and nothing at all say nothing. Only after a cut does that matter.
+    for v in [r#"{"created":7}"#, r#"{"created":"2026-07-01"}"#, r#"{"created":null}"#, r#"{"id":1}"#, "3"] { assert history_told(v, "", false) == .Before && history_told(v, "", true) == .Unsure }
+}
+
+priv const HISTORY_FORM: str = r#"{"code":true}"#
+
+priv fn history_contract() -> Contract { start_contract(Start { by: "poll", every: "5m", url: "https://shop.test/orders", key: "id" }) }
+
+/// Records as `1 2026-07-01T09:00:00Z`, with an own time or without one.
+priv fn history_list(all: Vec<str>) -> Vec<StartRecord> {
+    let out: Vec<StartRecord> = []
+    for a in all {
+        let w = a.split(" ")
+        out.push(StartRecord.new(w[0], start_json("{\"id\":\"${w[0]}\",\"code\":\"${w[0]}${if w.len() > 2 { w[2] } else { "" }}\"${if w.len() > 1 && !w[1].is_empty() { ",\"created_at\":\"${w[1]}\"" } else { "" }}}"), start_json(HISTORY_FORM)))
+    }
+    out
+}
+
+priv fn history_first_look(path: str, pages: Vec<Vec<str>>, over: bool) -> HistoryLook needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let c = history_contract()
+    let .Some(s) = c.start else { return HistoryLook { } }
+    let l = history_look(path, s, true)?
+    l.hear(path, now_ms(), "")?
+    for p in pages { let _ = l.page(path, c, s, history_list(p), start_json(HISTORY_FORM), now_ms())? }
+    if over { start_keep(path, StartState { of: "id", seen: true, begun: now_ms() }, [], "")? }
+    l
+}
+
+test "a first look that was cut goes on from the moment when it began, and loses nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "/events.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1782900000))
+        set_up(path)?
+        // Two pages, then the end of the process.
+        let cut = history_first_look(path, [["1 2026-01-01T00:00:00Z", "2 2026-01-01T00:00:00Z"], ["3 "]], false)?
+        assert !cut.again && cut.before == 3 && start_read(path)?.of.is_empty()
+        std.sys.Clock.Test.advance(std.time.seconds(600))
+        // Meanwhile 5 came, 2 changed, and 6 doesn't say when it was made.
+        let l = history_first_look(path, [["1 2026-01-01T00:00:00Z", "2 2026-01-01T00:00:00Z new"], ["3 ", "4 2026-02-01T00:00:00Z"], ["5 2026-07-01T10:05:00Z", "6 "]], true)?
+        assert l.again && l.began == cut.began && l.came == 1 && l.before == 5 && l.unsure == 1
+        assert start_queue(path)? == r#"5 {"code":"5"}"# && left_alone(path)? == 1
+        let said = history_said("")?
+        assert said.is_empty() || said.contains("1 of them may have come")
+        // It's over: another one begins at its own time.
+        assert !history_first_look(path, [], false)?.again
+    }
+}
+
+test "the source's own clock counts when it's another one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1782900000))
+        set_up("/events.db")?
+        let l = HistoryLook { how: .First, began: 1782900000000000 }
+        let same = l.clone()
+        same.hear("/events.db", now_ms(), "Wed, 01 Jul 2026 09:59:59 GMT")?
+        l.hear("/events.db", now_ms(), "Wed, 01 Jul 2026 08:00:00 GMT")?
+        assert same.began == 1782900000000000 && l.began == 1782892800000000
+        // Once is enough: the look goes on while the clock does.
+        l.hear("/events.db", now_ms(), "Wed, 01 Jul 2026 12:00:00 GMT")?
+        assert l.began == 1782892800000000
+    }
+}
+
+priv fn history_put_in(path: str, all: Vec<str>, a: HistoryAsk) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let l = HistoryLook { how: .Past, wave: history_state(path)?.began, ask: a.clone() }
+    l.put(path, history_contract(), history_list(all), start_json(HISTORY_FORM), now_ms())?
+}
+
+/// What a look for news puts in.
+priv fn history_day(path: str, all: Vec<str>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } { start_store(path, history_list(all), start_json(HISTORY_FORM))? }
+
+/// The key of the next event to go, as the desk hands it out.
+priv fn history_next(mut d: Desk, path: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let j = d.next(path, d.force.contract.clone(), now_ms())? ?? return ""
+    d.hand_out(j)
+    "${j.key}${if j.body.contains("new") { " new" } else { "" }}"
+}
+
+test "old records go behind the day's, once, in their latest version" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "/events.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1782900000))
+        set_up(path)?
+        let _ = history_first_look(path, [["1 2026-01-01T00:00:00Z", "2 2026-02-01T00:00:00Z", "3 2026-03-01T00:00:00Z", "4 2026-04-01T00:00:00Z"]], true)?
+        // Before anyone asks for it, a change of an old record makes nothing.
+        let _ = history_day(path, ["1 x new"])?
+        assert left_alone(path)? == 1 && start_queue(path)? == ""
+        history_begin(path, HistoryAsk { }, 4)?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        // The page was read before the change came in.
+        let l = HistoryLook { how: .Past, wave: history_state(path)?.began }
+        assert l.put(path, history_contract(), history_list(["1 x", "2 x", "3 x", "4 x"]), start_json(HISTORY_FORM), now_ms() - 5000)? == 4
+        assert start_queue(path)? == r#"1 {"code":"1new"}; 2 {"code":"2"}; 3 {"code":"3"}; 4 {"code":"4"}"# && left_alone(path)? == 0
+        assert history_put_in(path, ["1 x", "2 x"], HistoryAsk { })? == 0
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert history_day(path, ["9 x", "3 x new"])? == 2 && start_queue(path)?.split(";").len() == 5
+        let d = Desk { force: InForce { contract: Contract { at_once: 4, ..history_contract() } } }
+        // What changed since is the day's now. Of the others half as many as may be under way go at once.
+        assert history_next(mut d, path)? == "3 new" && history_next(mut d, path)? == "9" && history_next(mut d, path)? == "1 new" && history_next(mut d, path)? == "2" && history_next(mut d, path)? == ""
+        // One that went out isn't touched any more: its change comes after it, and doesn't wait for the others.
+        assert history_day(path, ["2 x new"])? == 1 && start_queue(path)?.contains(r#"2 {"code":"2"}"#) && start_queue(path)?.contains(r#"2#2 {"code":"2new"}"#)
+        settle(path, "1", .Sent, 1, Reached { status: 201, why: "" })?
+        d.busy = []
+        history_hold(path, true)?
+        assert history_next(mut d, path)? == "2" && history_next(mut d, path)? == "3 new" && history_next(mut d, path)? == "9" && history_next(mut d, path)? == ""
+        history_hold(path, false)?
+        assert history_said("")? == "history: 1 of about 4 old records delivered, 3 waiting. The list is still being read"
+        assert history_off(path)? == 1 && !start_queue(path)?.contains("4 ") && history_said("")? == "history: 1 old records delivered, 2 waiting. The rest was called off"
+        // It's there from before again, and no news.
+        assert history_day(path, ["4 x"])? == 0
+        history_begin(path, HistoryAsk { }, 1)?
+        assert history_put_in(path, ["1 x", "4 x"], HistoryAsk { })? == 1
+    }
+}
+
+test "only the old records that were asked for go, and one that a person puts back waits no longer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "/events.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1782900000))
+        set_up(path)?
+        let all: Vec<str> = ["1 2026-01-31T23:59:59Z", "2 2026-02-01T00:00:00Z", "3 2026-02-28T23:00:00Z", "4 2026-03-01T00:00:00Z", "5 "]
+        let _ = history_first_look(path, [all.clone()], true)?
+        history_begin(path, HistoryAsk { }, 2)?
+        assert history_put_in(path, all, HistoryAsk { since: history_at("2026-02-01T00:00:00Z"), until: history_at("2026-03-01T00:00:00Z"), by: "created_at" })? == 2
+        assert start_queue(path)? == r#"2 {"code":"2"}; 3 {"code":"3"}"#
+        assert history_put_in(path, all, HistoryAsk { unsure: true })? == 0
+        let d = Desk { force: InForce { contract: history_contract() } }
+        assert history_next(mut d, path)? == "2"
+        settle(path, "2", .Failed, 1, Reached { status: 422, why: "no" })?
+        history_hold(path, true)?
+        d.busy = []
+        assert put_back(path, "2", 0, 1)? == 1 && history_next(mut d, path)? == "2" && history_next(mut d, path)? == ""
+    }
+}
+
+test "that old records come in is no sign of life" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        set_up("q.db")?
+        let _ = store("q.db", "a", "1", 1)?
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        let _ = store("q.db", "b", "1", 1, "", false, 7)?
+        let db = open("q.db", LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        assert alert_heard(mut db, "poll")? == 1000000
+    }
+}
+
+priv fn history_files_contract(url: str) -> Contract { Contract { from: End { app: url.split("?")[0].clone(), type: "Rows" }, ..start_contract(Start { by: "poll", every: "1m", url: url.clone(), key: "code" }) } }
+
+/// One look at the files, as the running process does.
+priv fn history_files_seen(c: Contract, stop: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bsqlite.Error } {
+    let .Some(s) = c.start else { return }
+    let st = start_read("/d/events.db")?
+    data_files_look("/d/events.db", c, s, mut st, stop)?
+}
+
+priv fn history_files_read(c: Contract, how: HistoryHow, a: HistoryAsk) -> HistoryLook needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(s) = c.start else { return HistoryLook { } }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let path = "/d/events.db"
+    let l = HistoryLook { how, ask: a.clone(), wave: history_state(path)?.began, seen: stamp("/d/contract.json"), strict: start_read(path)?.of == s.key }
+    let _ = history_files(path, "/d", c, s, mut l, stop)?
+    l
+}
+
+test "the old rows of files go when somebody asks, and no copy, new line or wrong row with them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let path = "/d/events.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1782900000))
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.write_text("/in/a.csv", "code,town\nA1,Rome\nA2,Turin\nA2,Milan\nA3,Bari\n")?
+        std.sys.write_text("/in/copy.csv", "code,town\nA1,Rome\nA2,Turin\nA2,Milan\nA3,Bari\n")?
+        set_up(path)?
+        let c = history_files_contract("csv:/in/*.csv")
+        // Before the first start everything there would go.
+        let count = history_files_read(c, .Count, HistoryAsk { })?.sum
+        assert count.records == 3 && count.goes == 3 && count.some[0].encode() == r#"{"code":"A1","town":"Rome"}"#
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        history_files_seen(c, stop)?
+        assert start_queue(path)? == "" && std.sys.Stdio.Capture.stderr_text()?.contains("records were in /in/*.csv already and stay out")
+        // A line that came since is for the look for news, and one that isn't ended yet for nobody.
+        std.sys.write_text("/in/a.csv", "code,town\nA1,Rome\nA2,Turin\nA2,Milan\nA3,Bari\nA4,Pisa\nA5")?
+        history_begin(path, HistoryAsk { }, 3)?
+        assert history_files_read(c, .Count, HistoryAsk { })?.sum.records == 3
+        let _ = history_files_read(c, .Past, HistoryAsk { })?
+        assert start_queue(path)? == r#"A1 {"code":"A1"}; A2 {"code":"A2"}; A3 {"code":"A3"}"#
+        assert history_count_of(path)? == 3
+    }
+}
+
+priv fn history_count_of(path: str) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    history_count(mut db, history_state_began(mut db)?)?.pending
+}
+
+priv fn history_state_began(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } { number_at(db.query("select began from history")?, 0, 0) }
+
+test "a file that nobody touched since a cut first look began was there, and of another it's said" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "/events.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1782900000))
+        set_up(path)?
+        let c = history_files_contract("csv:/in/*.csv")
+        let .Some(s) = c.start else { return }
+        let _ = history_look(path, s, true)?
+        let l = history_look(path, s, true)?
+        l.old = true
+        let _ = l.page(path, c, s, history_list(["1 ", "2 "]), start_json(HISTORY_FORM), now_ms())?
+        assert l.again && l.before == 2 && l.unsure == 0
+        l.old = false
+        let _ = l.page(path, c, s, history_list(["2 ", "3 ", "4 2026-07-01T11:00:00Z"]), start_json(HISTORY_FORM), now_ms())?
+        assert l.unsure == 1 && l.came == 1 && start_queue(path)? == r#"4 {"code":"4"}"#
+    }
+}
+
+test "old rows of a table are read page by page, in the time that was asked for" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "/events.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1782900000))
+        set_up(path)?
+        {
+            let db = bsqlite.Database.open_rw("/shop.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("create table sales(code text primary key, created_at text not null)")?
+            let _ = db.exec("insert into sales values ('a', '2026-01-01 10:00:00'), ('b', '2026-03-01 10:00:00'), ('c', '2026-05-01 10:00:00')")?
+        }
+        let (_, text) = data_lite_read(DataUrl.of("sqlite:/shop.db/sales?by=created_at&id=code") ?? DataUrl { kind: "", place: "" })
+        let used = start_json(HISTORY_FORM)
+        let all = [StartRecord.new(start_key(v, "code"), v, used) for v in start_list(start_json(text), "") ?? []]
+        history_begin(path, HistoryAsk { }, 1)?
+        let l = HistoryLook { how: .Past, wave: history_state(path)?.began, ask: HistoryAsk { since: history_at("2026-02-01T00:00:00Z"), until: history_at("2026-04-01T00:00:00Z"), by: "created_at" } }
+        assert l.put(path, history_contract(), all, used, now_ms())? == 1 && start_queue(path)? == r#"b {"code":"b"}"#
+        // What the database says of its time counts, not this computer's clock.
+        let first = HistoryLook { how: .First, began: 1782900000000000 }
+        first.hear(path, now_ms(), "2026-07-01T09:00:00.123456+00:00")?
+        assert first.began < 1782896401000000
+    }
+}
+
+priv fn history_told_of(app: str, url: str) -> str {
+    let c = start_contract(Start { by: "poll" })
+    history_twice(Contract { to: End { app: app.clone(), url: url.clone(), ..c.to.clone() }, ..c.clone() })
+}
+
+test "who says yes is told what it does to a table, a file or a mailbox" {
+    assert history_told_of("postgres:books", "postgres:books/orders?code={code}").contains("already under the same code is written over")
+    assert history_told_of("mail:example", "mail:example?from=a@b.it").contains("a message to somebody") && history_told_of("/data/out.csv", "csv:/data/out.csv").contains("would have twice")
+}
+
+test "the trail has what somebody decided about old records, and of what was typed only what is known" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        std.sys.Fs.make_dir_all("/d")?
+        write_contract("/d", Contract { start: .Some(Start { by: "poll", every: "5m", url: "https://shop.test/orders", key: "id", since: "updated_since=changed" }), ..history_contract() })?
+        std.sys.write_text("/d/$SHAPES", "from text placed\nfrom text buyer.town\nto text sent\n")?
+        for known in ["placed", "buyer.town", "changed", "id"] { assert history_knows(["history", "/d", "--since", "2h", "--by", known.clone()]) }
+        for x in ["sent", "S3cr3tMark", "place", ""] { assert !history_knows(["history", "/d", "--by", x.clone()]) }
+        assert !history_knows(["history", "/d", "--by"]) && !history_knows(["history", "/none", "--by", "placed"]) && !history_knows(["history", "/d"])
+        let path = "/d/events.db"
+        let me = Actor { name: "anna" }
+        // Counting and looking on is no decision.
+        assert audit_command_run(me, ["history", "/d"]) { => 0 } == 0 && audit_lines("/d").is_empty()
+        history_ready(path)?
+        assert audit_command_run(me, ["history", "/d"]) { => 0 } == 0 && audit_lines("/d").is_empty()
+        let begin: Vec<str> = ["history", "/d", "--since", "2h", "--by", "placed", "--yes"]
+        assert audit_command_run(me, begin) { => if (try history_begin(path, HistoryAsk { by: "placed" }, 3)) is .Ok { 0 } else { 1 } } == 0
+        assert audit_command_run(me, ["history", "/d", "--pause"]) { => history_change("/d", "--pause") ?? 9 } == 0
+        assert audit_command_run(me, ["history", "/d"]) { => 0 } == 0
+        assert audit_command_run(me, ["history", "/d", "--cancel"]) { => history_change("/d", "--cancel") ?? 9 } == 0
+        assert audit_command_run(me, ["history", "/d", "--cancel"]) { => history_change("/d", "--cancel") ?? 9 } == 1
+        let all = [std.json.decode<AuditLine>(l)? for l in audit_lines("/d")]
+        assert [(l.what.clone(), l.about.clone()) for l in all] == [("history", "--since 2h --by placed"), ("history", "--pause"), ("history", "--cancel")]
+    }
+}

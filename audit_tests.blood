@@ -93,11 +93,13 @@ test "audit: nothing that was typed is kept, but what is known to be harmless" {
     let all: Vec<Vec<str>> = [
         ["connect", "postgres://u:$m@h/db", "smtp://u:$m@h"], ["connect", "https://u:$m@h/o.json", "https://h/o.yaml?token=$m", "d", "--url", "http://h/$m", "--agent", "$m"], ["discover", "$m", "--agent", "$m"]
         ["make", "d", "$m", "$m", "$m", "$m", "--url", "$m"], ["approve", "d", "$m"], ["approve", "d", "$m", "--all"], ["restore", "d", "$m"], ["restore", "d", "1", "$m"], ["retry", "d", "--since", "$m"], ["retry", "d", "k", "$m", "--until", "$m"], ["retry", "d", "--$m"]
-        ["drop", "d", "k", "--why", "$m"], ["drop", "d", "k", "--why", "$m", "--back", "--yes"], ["history", "d", "$m", "--file", "$m", "--since", "$m"], ["tell", "d", "https://hooks.example.com/$m"], ["tell", "d", "$m"]
+        ["drop", "d", "k", "--why", "$m"], ["drop", "d", "k", "--why", "$m", "--back", "--yes"], ["history", "d", "$m", "--file", "$m", "--since", "$m"], ["history", "d", "--by", "$m", "--since", "2h"], ["history", "d", "--until", "$m", "--by", "$m", "--unsure", "$m"], ["history", "d", "--pause", "$m"], ["tell", "d", "https://hooks.example.com/$m"], ["tell", "d", "$m"]
         ["key", "d", "$m"], ["key", "d", "--of", "$m"], ["key", "d", "--of", "to", "$m"], ["contract", "d", "--set", "$m"], ["contract", "d", "--set", "-", "$m"], ["promote", "d", "$m"], ["people", "$m"], ["people", "add", "a", "$m"], ["people", "add", "a", "run", "--until", "$m"]
         ["people", "remove", "a", "$m"], ["sender", "d", "--from", "$m"], ["start", "d", "$m"], ["stop", "d", "$m"], ["check", "$m"], ["$m", "$m"]]
     for a in all { assert !audit_about(a, 1000).contains(m) }
     assert audit_about(["drop", "d", "k", "--why", "--delivered", "--back"], 1000) == "k --back" && audit_about(["retry", "d", "--since", "2h", "--delivered"], 1000) == "--since 2h --delivered"
+    assert audit_about(["history", "d", "--since", "2h", "--by", "placed", "--unsure", "--yes"], 1000) == "--since 2h --unsure" && audit_about(["history", "d", "--since", "2h", "--by", "placed"], 1000, true) == "--since 2h --by placed"
+    for x in ["--pause", "--resume", "--cancel"] { assert audit_about(["history", "d", x.clone()], 1000) == x }
     assert audit_about(["people", "add", "anna", "run", "--until", "1970-02-01"], 1000) == "add anna run until 1970-02-01T00:00:00Z" && audit_about(["restore", "d", "12"], 1000) == "12"
     for app in ["https://$m@api.example.com/o.json", "https://u:$m@api.example.com:81/o.json", "https://api.example.com/o.json?key=$m", "postgres://u:$m@h/db", "postgres:shop?x=$m", "/apps/shop?$m"] { assert !audit_app(app).contains(m) }
     assert audit_app("https://u:x@api.example.com:81/o.json") == "api.example.com" && audit_app("path/to/shop/") == "shop" && audit_app("postgres:shop") == "shop"
@@ -109,7 +111,7 @@ test "audit: of a contract it says which parts changed, and never to what" {
     let e = Contract {
         at_once: 2, name: "x$m", from: End { app: "/$m", type: "$m", url: "http://h/$m", headers: ["A: $m"], ..c.from.clone() }, tell: [Tell { file: "tell-$m" }], only: [Test { value: "$m", is: "is", arg: "$m" }]
         lookup: [Lookup { name: "who", url: "http://u:$m@h/?k=$m" }], start: .Some(Start { by: "poll", url: "http://h/?key=$m", key: "id" }), back: .Some(Back { method: "PUT", url: "http://h/$m", headers: ["B: $m"], fields: [Rule { to: "b", status: "ok", required: false, kind: "text", steps: [Step { op: "const", arg: "$m" }] }] })
-        to: End { app: "https://$m@h/o.json", type: "$m", method: "POST", url: "http://h/?token=$m", auth: "Authorization: Basic $m{key}", headers: ["X-Key: $m"], sign: "$m", body: "$m", login: .Some(Login { url: "http://$m", send: "password=$m" }), mutation: "$m", change: .Some(Later { method: "PATCH", url: "http://h/$m", fields: [Rule { to: "l", status: "ok", required: false, kind: "text", why: "$m", steps: [Step { op: "map", cases: [Case { is: "$m", then: "$m" }] }] }] }) }
+        to: End { app: "https://$m@h/o.json", type: "$m", method: "POST", url: "http://h/?token=$m", batch: .Some(Batch { url: "http://h/bulk?token=$m", items: "$m", results: "$m", match_by: "$m=$m", error: "$m", wait: "$m" }), auth: "Authorization: Basic $m{key}", headers: ["X-Key: $m"], sign: "$m", body: "$m", login: .Some(Login { url: "http://$m", send: "password=$m" }), mutation: "$m", change: .Some(Later { method: "PATCH", url: "http://h/$m", fields: [Rule { to: "l", status: "ok", required: false, kind: "text", why: "$m", steps: [Step { op: "map", cases: [Case { is: "$m", then: "$m" }] }] }] }) }
         then: [Then { name: "books", to: End { app: "$m", type: "$m", url: "http://h/$m" }, fields: [Rule { to: "t", status: "confirm", required: false, kind: "text", steps: [Step { op: "const", arg: "$m" }] }] }]
         fields: [Rule { steps: [Step { op: "const", arg: "\"$m\"" }], ..c.fields[0].clone() }]
     }
@@ -117,7 +119,7 @@ test "audit: of a contract it says which parts changed, and never to what" {
         assert !x.is_empty() && !std.text.join(x, "\n").contains(m)
     }
     let told = audit_changes(c, e)
-    for x in ["at_once: 2, it was 8", "to.url: changed", "to.headers: added", "lookup: added", "books: added", "v: changed", "b on the way back: added", "l when a record changes: added"] { assert told.contains(x) }
+    for x in ["at_once: 2, it was 8", "to.url: changed", "to.headers: added", "to.batch: added", "lookup: added", "books: added", "v: changed", "b on the way back: added", "l when a record changes: added"] { assert told.contains(x) }
     let waits = Contract { fields: [Rule { status: "confirm", ..c.fields[0].clone() }], ..c.clone() }
     assert audit_changes(waits, c) == ["v: approved"] && audit_changes(c, waits) == ["v: waiting for a yes"]
 }

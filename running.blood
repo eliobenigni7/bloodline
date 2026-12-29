@@ -160,8 +160,9 @@ fn metrics(path: str, name: str, now: i64, polled: bool = true, way: str = "") -
     let all = metrics_count(meter, "sent") + metrics_count(meter, "waits") + metrics_count(meter, "stopped")
     for i in 0..meter.len() { if text_at(meter, i, 0) == "le" { out.push("bloodline_try_seconds_bucket{$me,le=\"${Decimal { units: number_at(meter, i, 1), places: 3 }.shortest()}\"} ${number_at(meter, i, 2)}\n") } }
     out.push("bloodline_try_seconds_bucket{$me,le=\"+Inf\"} $all\nbloodline_try_seconds_sum{$me} ${Decimal { units: metrics_count(meter, "ms"), places: 3 }.shortest()}\nbloodline_try_seconds_count{$me} $all\n")
-    // One that was delivered and goes out again on purpose has an old date, and says nothing of a delay.
-    let oldest = number_at(db.query("select received from events where state = 'pending' and sent is null order by id limit 1")?, 0, 0)
+    // One that was delivered and goes out again on purpose has an old date, and says nothing of a delay. Nor do the old records, which wait
+    // behind the day's.
+    let oldest = number_at(db.query("select received from events where state = 'pending' and past = 0 and sent is null order by id limit 1")?, 0, 0)
     metrics_head(mut out, "oldest_waiting_seconds", "gauge", "Age of the oldest event that waits, 0 when none does.")
     out.push("bloodline_oldest_waiting_seconds{$me} ${if oldest == 0 { 0 } else { std.num.max(now - oldest, 0) / 1000 }}\n")
     let down = out_of_reach(mut db, now)? > 0

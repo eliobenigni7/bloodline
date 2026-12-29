@@ -1,0 +1,489 @@
+/// The records that were in the source before the integration. They're read from the source's list, once a person says so, and wait in the
+/// queue behind the day's: from then on they are events like any other. Here too is the first look at a list, which has to tell what was
+/// there from what came since, also when it's cut short.
+namespace bloodline
+
+/// `history` is the last time that somebody asked for them: `state` is `reading`, `sending`, `done` or `off`, and `held` while it's paused.
+/// `began` tells its events from those of another time. `total` is what was counted before, and what it really was once the list is read.
+/// `history_first` is a first look that isn't over: `of` is the list, `began` the moment by the source's clock, in microseconds.
+/// `history_unsure` holds the records that may have come while a first look was cut short.
+/// `lists` are requests with many records that have no clear answer yet, and `listed` the events in each: see `batch.blood`.
+const HISTORY_TABLES: str = """
+create table if not exists history(id integer primary key check (id = 1), state text not null, held integer not null default 0, began integer not null, since integer not null default 0, until integer not null default 0, going_by text not null default '', unsure integer not null default 0, total integer not null default 0, tries integer not null default 0, again integer not null default 0, error text not null default '');
+create table if not exists history_first(id integer primary key check (id = 1), of text not null, began integer not null, heard integer not null default 0);
+create table if not exists history_unsure(record text primary key) without rowid;
+create table if not exists lists(id integer primary key autoincrement, key text not null unique, how text not null, body text not null, due integer not null);
+create table if not exists listed(event text primary key, list integer not null, place integer not null) without rowid;
+"""
+
+/// `past` is the lane of an event: 0 for the day's, 1 for one from the history that has never gone out, 2 for one that has. `wave` is the
+/// `began` of the history that brought it. `alone` holds when it mustn't go in a list with others: it may have gone out by itself.
+/// One that a person puts back is no longer kept waiting.
+const HISTORY_LANES: str = """
+create index if not exists events_lane on events(state, past, due);
+create index if not exists events_wave on events(wave, state);
+create trigger if not exists history_back after update of state on events when new.state = 'pending' and old.state <> 'pending' and new.past = 2 begin
+    update events set past = 0 where id = new.id;
+end;
+"""
+
+fn history_set_up(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(HISTORY_TABLES)?
+    for name in ["past", "wave", "alone"] { if !has_column(mut db, name)? { let _ = db.exec("alter table events add column $name integer not null default 0")? } }
+    let _ = db.exec(HISTORY_LANES)?
+}
+
+// A look at the list.
+
+/// `Day` takes what is new. `First` notes what is there. `All` is a first look where that goes too, and `Past` reads it once more
+/// because somebody asked for it later. `Count` only counts what would go.
+@derive(Copy, Eq)
+enum HistoryHow { Day, First, All, Past, Count }
+
+/// What one look knows and finds. `again` holds when an earlier one was cut short, and `began` is when the first of them did. The numbers
+/// are for the log. `wave` marks what goes behind the day's records, and `seen` the contract that a slow look began with.
+/// With `old` all of a page was surely there before, and with `strict` a record that nobody knows is left to the look for news.
+struct HistoryLook { how: HistoryHow = .Day, began: i64 = 0, heard: bool = false, again: bool = false, wave: i64 = 0, ask: HistoryAsk = HistoryAsk { }, before: u64 = 0, left: u64 = 0, came: u64 = 0, unsure: u64 = 0, seen: Option<Stamp> = .None, old: bool = false, strict: bool = false, sum: HistorySum = HistorySum { } }
+
+/// Which records a person wants: those whose value `by` lies between two moments, in microseconds, or only those that may be new.
+struct HistoryAsk { since: i64 = 0, until: i64 = 0, by: str = "", unsure: bool = false }
+
+fn HistoryAsk.ranged(a: HistoryAsk) -> bool { a.since > 0 || a.until > 0 }
+
+/// The look that is due. When it's the first one, the moment is on the disk before anything is asked: what comes later is new, whatever happens.
+fn history_look(path: str, s: Start, first: bool) -> HistoryLook needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if !first { return HistoryLook { } }
+    let db = start_open(path)?
+    defer bsqlite.Database.close(move db)
+    let old = db.query("select state, began from history")?
+    if s.all && text_at(old, 0, 0) != "off" {
+        let wave = number_at(old, 0, 1)
+        if !(text_at(old, 0, 0) is "reading" | "sending") {
+            wave = now_ms()
+            let _ = db.exec("insert or replace into history(id, state, began) values (1, 'reading', $wave)")?
+        }
+        return HistoryLook { how: .All, wave }
+    }
+    let of = "${s.key} ${s.url}"
+    let row = db.query("select of, began, heard from history_first")?
+    if !row.is_empty() && text_at(row, 0, 0) == of { return HistoryLook { how: .First, began: number_at(row, 0, 1), heard: number_at(row, 0, 2) == 1, again: true } }
+    let began = now_ms() * 1000
+    let _ = db.exec_params("insert or replace into history_first(id, of, began) values (1, ?, ?)", [bsqlite.OwnedVal.text(of), bsqlite.OwnedVal.Int(began)])?
+    HistoryLook { how: .First, began }
+}
+
+/// How long a first look may still take once the process is told to stop. With the request under way that's less than what `service` and the
+/// Dockerfile's README ask the system to wait.
+const HISTORY_STOP_MS: i64 = 20000
+
+/// How far two clocks may be apart and still count as one: an answer tells the source's time only in whole seconds.
+const HISTORY_SAME_MS: i64 = 2000
+
+/// Takes the source's own clock for the moment when the first look began, from its first answer. The records have their times from it.
+/// `date` is as HTTP writes it, or as a database does.
+fn HistoryLook.hear(mut l: HistoryLook, path: str, asked: i64, date: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if l.how != .First || l.heard { return }
+    l.heard = true
+    let there = http.parse_date(date)
+    if there is .None { there = (try std.time.parse_rfc3339(date)).ok() }
+    if there is .Some(at) {
+        let ahead = at.ns / 1000000 - now_ms()
+        if ahead > HISTORY_SAME_MS || ahead < -HISTORY_SAME_MS { l.began += ahead * 1000 }
+    }
+    let db = start_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("update history_first set began = ${l.began}, heard = 1")?
+}
+
+/// Whether to ask for the next page. What was called off or paused stops here, and so does a slow look whose contract is no longer in force.
+fn HistoryLook.goes_on(l: HistoryLook, path: str, dir: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if l.how is .Day | .First | .Count { return true }
+    if l.how is .Past && stamp("$dir/contract.json") != l.seen { return false }
+    let db = start_open(path)?
+    defer bsqlite.Database.close(move db)
+    let h = db.query("select state, held, began from history")?
+    text_at(h, 0, 0) == "reading" && number_at(h, 0, 2) == l.wave && (l.how is .All || number_at(h, 0, 1) == 0)
+}
+
+/// Deals with the records of one page, which was asked for at `asked`. Gives back how many went into the queue.
+fn HistoryLook.page(mut l: HistoryLook, path: str, c: Contract, s: Start, all: Vec<StartRecord>, used: std.json.Value, asked: i64) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    match l.how {
+        .Day => start_store(path, all, used)?
+        .All => start_store(path, all, used, l.wave)?
+        .First => l.note(path, c, s, all, used)?
+        .Past => l.put(path, c, all, used, asked)?
+        .Count => l.count(path, c, s, all, used)?
+    }
+}
+
+/// What a record's own times say of when it came.
+@derive(Copy, Eq, Show)
+enum HistoryWhen { Before, Since, Unsure }
+
+const HISTORY_MADE: str = "createdat created createdon datecreated creationdate createdtime createtime insertedat orderedat placedat"
+
+/// The names at the top of a record.
+fn history_names(v: std.json.Value) -> Vec<str> { if v is .Object { keys, .. } { [k.clone() for k in keys.view_of()] } else { [] } }
+
+/// The time that `text` stands for, as the first microsecond that it can be and the first that it no longer can. One without a time zone may
+/// be meant anywhere on Earth.
+fn history_moment(text: str) -> Option<(i64, i64)> {
+    // As SQLite writes it.
+    if text.len() > 10 && text.byte(10) == ' ' { return history_moment("${text[0..10]}T${text[11..text.len()]}") }
+    if text.is_empty() { return .None }
+    let (at, loose) = start_moment(text) ?? return .None
+    // A small number counts something else.
+    if start_whole(text) is .Some(n) { return if n < 1000000000 { .None } else { .Some((at, at + loose)) } }
+    let fine = if text.contains(".") { 1000 } else { loose }
+    if (try std.time.parse_rfc3339(text)) is .Ok { .Some((at, at + fine)) } else { .Some((at - 50400000000, at + fine + 50400000000)) }
+}
+
+/// Whether a record that nobody has seen before was there at `began`. `again` holds when the look at it isn't the first: then one that says
+/// nothing of its time may have come in between.
+fn history_when(v: std.json.Value, moment: str, began: i64, again: bool) -> HistoryWhen {
+    let names = history_names(v)
+    let made = known_as(names, HISTORY_MADE)
+    if !made.is_empty() && history_moment(start_text(start_at(v, made))) is .Some((from, to)) { return if to <= began { .Before } else if from >= began { .Since } else { .Unsure } }
+    let changed = if moment.is_empty() { known_as(names, START_CHANGED) } else { moment.clone() }
+    // Changed since, it may be new, or old and changed.
+    if !changed.is_empty() && history_moment(start_text(start_at(v, changed))) is .Some((_, to)) { return if to <= began { .Before } else { .Unsure } }
+    if again { .Unsure } else { .Before }
+}
+
+/// Notes one page of a first look, at once, so that the next start knows what this one saw. What came since the look began is news.
+fn HistoryLook.note(mut l: HistoryLook, path: str, c: Contract, s: Start, all: Vec<StartRecord>, used: std.json.Value) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let form = used.encode()
+    let moment = if start_since(s.since) is .Some(x) { x.1 } else { "" }
+    let news: Vec<StartRecord> = []
+    let before: Vec<StartRecord> = []
+    let out: Vec<StartRecord> = []
+    {
+        let db = start_open(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("begin immediate")?
+        for r in all {
+            let mine = bsqlite.OwnedVal.text(r.key)
+            let queued = db.query_params("select state, body from events where record = ? order by version desc, id desc limit 1", [mine.clone()])?
+            if !queued.is_empty() || !db.query_params("select 1 from start_before where record = ?", [mine.clone()])?.is_empty() {
+                if queued.is_empty() { l.before += 1 } else if text_at(queued, 0, 0) == "left" && text_at(queued, 0, 1).is_empty() { l.left += 1 }
+                news.push(r.clone())
+                continue
+            }
+            let when = if l.old { HistoryWhen.Before } else { history_when(r.whole, moment, l.began, l.again) }
+            if when is .Since {
+                l.came += 1
+                news.push(r.clone())
+            } else if surely_out(c, r.whole) {
+                // Whenever it came, it goes once it meets the conditions.
+                l.left += 1
+                out.push(r.bare())
+            } else {
+                l.before += 1
+                before.push(r.bare())
+                if when is .Unsure {
+                    l.unsure += 1
+                    let _ = db.exec_params("insert or ignore into history_unsure(record) values (?)", [mine])?
+                }
+            }
+        }
+        start_note(mut db, before, form, out)?
+        let _ = db.exec("commit")?
+    }
+    start_store(path, news, used)?
+}
+
+/// What the log says when a first look is over.
+fn HistoryLook.said(l: HistoryLook, c: Contract, s: Start, dir: str) -> str {
+    let out = "${l.before} records were ${history_place(s)} already and stay out: only those that come from now on go${if l.left == 0 { "" } else { ", and ${l.left} more when they meet the conditions" }}"
+    if l.came > 0 { out.push(". ${l.came} came since that look began, at ${start_time(l.began / 1000)}, and ${if l.came == 1 { "goes" } else { "go" }}") }
+    if l.unsure > 0 { out.push(". ${history_unsure_said(l.unsure.to_i64(), c, dir)}") }
+    out
+}
+
+fn history_unsure_said(n: i64, c: Contract, dir: str) -> str {
+    let it = if n == 1 { "it" } else { "them" }
+    "$n of them may have come while the list was first read, and nothing in $it says for sure. ${if n == 1 { "It stays" } else { "They stay" }} out of ${short_name(c.to.app)}, unless you say otherwise: bloodline history $dir --unsure"
+}
+
+// Putting old records into the queue.
+
+/// What to do with a record of the list when somebody asked for the old ones. `News` is one that neither the queue nor the first look knows.
+@derive(Copy, Eq, Show)
+enum HistoryVerdict { Goes, Known, Out, Elsewhen, News, Renew, Revive }
+
+/// Whether the record lies in the time that was asked for. One that doesn't say when it was isn't in it.
+fn HistoryAsk.has(a: HistoryAsk, v: std.json.Value) -> bool {
+    if !a.ranged() { return true }
+    let (from, _) = history_moment(start_text(start_at(v, a.by))) ?? return false
+    from >= a.since && (a.until == 0 || from < a.until)
+}
+
+fn history_judge(mut db: bsqlite.Database, c: Contract, r: StartRecord, a: HistoryAsk, form: str) -> HistoryVerdict needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mine = bsqlite.OwnedVal.text(r.key)
+    let old = db.query_params("select state, body, used, past from events where record = ? order by version desc, id desc limit 1", [mine.clone()])?
+    let revive = text_at(old, 0, 0) == "left" && text_at(old, 0, 1).is_empty()
+    // Still waiting, with the values that other rules asked for.
+    if text_at(old, 0, 0) == "pending" && number_at(old, 0, 3) == 1 && text_at(old, 0, 2) != form { return .Renew }
+    if !old.is_empty() && !revive { return .Known }
+    if surely_out(c, r.whole) { return .Out }
+    if !a.has(r.whole) { return .Elsewhen }
+    if a.unsure && db.query_params("select 1 from history_unsure where record = ?", [mine.clone()])?.is_empty() { return .Elsewhen }
+    if revive { return .Revive }
+    if db.query_params("select 1 from start_before where record = ?", [mine])?.is_empty() { .News } else { .Goes }
+}
+
+/// Puts what goes of one page behind the day's records. It carries the time at which the page was asked for as its version, so that a change
+/// which came in meanwhile stays the later one.
+fn HistoryLook.put(mut l: HistoryLook, path: str, c: Contract, all: Vec<StartRecord>, used: std.json.Value, asked: i64) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let form = used.encode()
+    let what: Vec<HistoryVerdict> = []
+    {
+        let db = start_open(path)?
+        defer bsqlite.Database.close(move db)
+        for r in all { what.push(history_judge(mut db, c, r, l.ask, form)?) }
+    }
+    let n: u64 = 0
+    for i in 0..all.len() {
+        let r = all[i]
+        match what[i] {
+            .Goes => { if store(path, r.key, r.text, asked * 1000, form, false, l.wave)? is .New { n += 1 } }
+            .Renew => { let _ = store(path, r.key, r.text, asked * 1000, form, false, l.wave)? }
+            .Revive => { if history_revive(path, r, asked, form, l.wave)? { n += 1 } }
+            // The look for news finds it too, unless it slipped through between two pages.
+            .News => if !l.strict { n += start_store(path, [r.clone()], used)? }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// One that the conditions left out at the first look, when nobody kept what was in it.
+fn history_revive(path: str, r: StartRecord, asked: i64, form: str, wave: i64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    db.exec_params("update events set state = 'pending', body = ?, digest = ?, used = ?, version = max(version + 1, ?), due = ?, received = ?, past = 1, wave = ? where key = ? and state = 'left' and body = ''", [
+        bsqlite.OwnedVal.text(r.text), bsqlite.OwnedVal.text(r.sum), bsqlite.OwnedVal.text(form), bsqlite.OwnedVal.Int(asked * 1000), bsqlite.OwnedVal.Int(now_ms()), bsqlite.OwnedVal.Int(now_ms()), bsqlite.OwnedVal.Int(wave), bsqlite.OwnedVal.text(r.key)])? > 0
+}
+
+/// In `store`, when a later version of a record comes: one from the history that has never gone out makes room for it, and it goes with the
+/// day's. True when that was all. One that did go out has to be settled first, so it doesn't wait behind the day's any more.
+fn history_overtaken(mut db: bsqlite.Database, key: str, body: str, sum: str, version: i64, used: str, wave: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = db.exec_params("update events set body = ?, digest = ?, version = ?, used = ?, past = ? where key = ? and state = 'pending' and past = 1", [
+        bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.text(sum), bsqlite.OwnedVal.Int(version), bsqlite.OwnedVal.text(used), bsqlite.OwnedVal.Int(if wave > 0 { 1 } else { 0 }), bsqlite.OwnedVal.text(key)])?
+    if n > 0 { return true }
+    let _ = db.exec_params("update events set past = 0 where key = ? and state = 'pending' and past = 2", [bsqlite.OwnedVal.text(key)])?
+    false
+}
+
+/// In `store`, after an event went in: puts it behind the day's. That it came is no sign that the source still sends news.
+fn history_mark(mut db: bsqlite.Database, key: str, wave: i64, heard: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("update events set past = 1, wave = ? where key = ?", [bsqlite.OwnedVal.Int(wave), bsqlite.OwnedVal.text(key)])?
+    let _ = if heard > 0 { db.exec("update alarm set since = $heard where kind = 'came'")? } else { db.exec("delete from alarm where kind = 'came'")? }
+}
+
+// Its turn.
+
+/// The next event to send. The day's come first, always. Of the old ones, those that went out already come before the others,
+/// and they take up half of what may be under way at most, so that a record of the day never waits for all of them.
+fn Desk.next(mut d: Desk, path: str, c: Contract, now: i64) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if batch_open(path, c, d.busy, d.force.version, now)? is .Some(j) { return .Some(j) }
+    if next_due(path, c, d.busy, d.force.version, 0, batch_waits(path, c, 0, now)?)? is .Some(j) { return .Some(batch_with(path, c, d.busy, j)?) }
+    d.old.retain { r => d.busy.contains(r) }
+    if d.old.len() >= std.num.max(c.at_once / 2, 1) || history_rests(path)? { return .None }
+    let job = next_due(path, c, d.busy, d.force.version, 2)?
+    if job is .None { job = next_due(path, c, d.busy, d.force.version, 1, batch_waits(path, c, 1, now)?)? }
+    let .Some(j) = job else { return .None }
+    let out = batch_with(path, c, d.busy, j)?
+    let keys = [m.key.clone() for m in out.list]
+    keys.push(out.key.clone())
+    history_out(path, keys)?
+    d.old.push(out.record.clone())
+    .Some(out)
+}
+
+/// Notes the record as under way, with the others of its list, which are one request together.
+fn Desk.hand_out(mut d: Desk, j: Errand) {
+    d.busy.push(j.record.clone())
+    for m in j.list { d.busy.push(m.record.clone()) }
+    d.extra += j.list.len()
+}
+
+/// The others of a list are free again; whoever took `j` lets go of the first itself.
+fn Desk.take_back(mut d: Desk, j: Errand) {
+    for m in j.list { d.busy.retain { r => r != m.record } }
+    d.extra -= j.list.len()
+}
+
+/// Whether the old records have to wait, because somebody paused them, or because there are none.
+fn history_rests(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    number_at(db.query("select held from history")?, 0, 0) == 1 || db.query("select 1 from events where state = 'pending' and past = 1 limit 1")?.is_empty() && db.query("select 1 from events where state = 'pending' and past = 2 limit 1")?.is_empty()
+}
+
+/// Notes that they may be in the destination from now on, before they leave.
+fn history_out(path: str, keys: Vec<str>) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("begin immediate")?
+    for k in keys { let _ = db.exec_params("update events set past = 2 where key = ? and past = 1", [bsqlite.OwnedVal.text(k)])? }
+    let _ = db.exec("commit")?
+}
+
+// How far it is.
+
+struct HistoryState { state: str = "", held: bool = false, began: i64 = 0, ask: HistoryAsk = HistoryAsk { }, total: i64 = 0, tries: i64 = 0, again: i64 = 0, error: str = "" }
+
+fn history_state(path: str) -> HistoryState needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    // A queue made by an older Bloodline has no such table until the next `run`.
+    let r = db.query("select state, held, began, since, until, going_by, unsure, total, tries, again, error from history") catch { bsqlite.Error.NotFound => return HistoryState { }, e => fail e }
+    HistoryState { state: text_at(r, 0, 0), held: number_at(r, 0, 1) == 1, began: number_at(r, 0, 2), ask: HistoryAsk { since: number_at(r, 0, 3), until: number_at(r, 0, 4), by: text_at(r, 0, 5), unsure: number_at(r, 0, 6) == 1 }, total: number_at(r, 0, 7), tries: number_at(r, 0, 8), again: number_at(r, 0, 9), error: text_at(r, 0, 10) }
+}
+
+/// Whether it's under way, if only paused.
+fn HistoryState.goes(h: HistoryState) -> bool { h.state is "reading" | "sending" }
+
+/// How many of its events are in each state.
+@derive(Copy)
+struct HistoryCount { all: i64 = 0, sent: i64 = 0, failed: i64 = 0, pending: i64 = 0, rest: i64 = 0 }
+
+fn history_count(mut db: bsqlite.Database, wave: i64) -> HistoryCount needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query("select state, count(*) from events where wave = $wave and wave > 0 group by state")?
+    let out = HistoryCount { }
+    for i in 0..r.len() {
+        let n = number_at(r, i, 1)
+        out.all += n
+        match text_at(r, i, 0) { "sent" => { out.sent = n }, "failed" => { out.failed = n }, "pending" => { out.pending = n }, _ => { out.rest += n } }
+    }
+    out
+}
+
+/// How far it is, for a person, and how many records may be new and stay out. Nothing when there's nothing of either.
+fn history_said(dir: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let path = "$dir/events.db"
+    let h = history_state(path)?
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let out: Vec<str> = []
+    if !h.state.is_empty() {
+        let n = history_count(mut db, h.began)?
+        let all = std.num.max(h.total, n.all)
+        let line = "history: ${n.sent}${if h.state == "off" { "" } else { " of ${if h.state == "reading" { "about " } else { "" }}$all" }} old records delivered"
+        if n.pending > 0 { line.push(", ${n.pending} waiting") }
+        if n.failed > 0 { line.push(", ${n.failed} stopped") }
+        if n.rest > 0 { line.push(", ${n.rest} left out or dropped") }
+        if h.state == "off" { line.push(". The rest was called off") } else if h.state == "done" { line.push(". That's all of them") } else if h.held { line.push(". Paused: bloodline history $dir --resume") } else if h.state == "reading" { line.push(if h.tries > 0 { ". Its list can't be read: ${h.error}. Tried ${h.tries} times, next at ${start_time(h.again)}" } else { ". The list is still being read" }) }
+        out.push(line)
+    }
+    let unsure = number_at(db.query("select count(*) from history_unsure where record not in (select record from events)") catch { bsqlite.Error.NotFound => return std.text.join(out, "\n"), e => fail e }, 0, 0)
+    if unsure > 0 {
+        let c: Option<Contract> = (try load(dir)).ok()
+        if c is .Some(x) { out.push("${if unsure == 1 { "A record was" } else { "Records were" }} there at the first look: ${history_unsure_said(unsure, x, dir)}") }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Writes down that somebody wants the old records, and which. The process that runs the integration sees it by itself.
+fn history_begin(path: str, a: HistoryAsk, total: i64) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = start_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("insert or replace into history(id, state, began, since, until, going_by, unsure, total) values (1, 'reading', ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.Int(now_ms()), bsqlite.OwnedVal.Int(a.since), bsqlite.OwnedVal.Int(a.until), bsqlite.OwnedVal.text(a.by), bsqlite.OwnedVal.Int(if a.unsure { 1 } else { 0 }), bsqlite.OwnedVal.Int(total)])?
+}
+
+fn history_hold(path: str, on: bool) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("update history set held = ${if on { "1" } else { "0" }}, tries = 0, again = 0")?
+}
+
+/// Calls it off, all or nothing. Those that never went out are there before the integration again; those that may have arrived go on until
+/// that's clear. Gives back how many stay out.
+fn history_off(path: str) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = start_open(path)?
+    defer bsqlite.Database.close(move db)
+    let now = now_ms()
+    let _ = db.exec("begin immediate")?
+    let _ = db.exec("insert or ignore into start_before(record, digest, used) select record, digest, used from events where state = 'pending' and past = 1")?
+    let _ = db.exec("insert into news(state, key) select 'gone', key from events where state = 'pending' and past = 1")?
+    let _ = db.exec("insert into runlog(at, key, what, why) select $now, key, 'dropped', 'the old records were called off' from events where state = 'pending' and past = 1")?
+    let n = db.exec_params("delete from events where state = 'pending' and past = ?", [bsqlite.OwnedVal.Int(1)])?
+    let _ = db.exec("update events set past = 0 where state = 'pending' and past = 2")?
+    let _ = db.exec("update history set state = 'off', held = 0, tries = 0, error = ''")?
+    let _ = db.exec("delete from history_unsure")?
+    let _ = db.exec("commit")?
+    n
+}
+
+// Reading.
+
+/// Reads the old records whenever somebody has asked for them, beside the looks for news, until it's told to stop.
+fn history_reading(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let path = "$dir/events.db"
+    let c = first.clone()
+    let seen: Option<Stamp> = .None
+    let pass = Pass { }
+    while !stop.load(.Acquire) {
+        let now = stamp("$dir/contract.json")
+        if now is .None || now != seen {
+            // The task that delivers tells what is wrong with it.
+            let next = try usable(dir)
+            seen = if next is .Ok { settled(now) } else { .None }
+            if next is .Ok(x) { c = x.clone() }
+        }
+        try { history_step(path, dir, c, now, mut pass, stop)? } catch { e => note("the queue can't be used now: ${bsqlite.error_text(e)}") }
+        std.tasks.sleep(std.time.millis(5 * IDLE_MS)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+fn history_step(path: str, dir: str, c: Contract, seen: Option<Stamp>, mut pass: Pass, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let h = history_state(path)?
+    if !h.goes() || h.held { return }
+    if h.state == "sending" { return history_end(path, c, h)? }
+    let .Some(s) = c.start else { return }
+    let now = now_ms()
+    // A time further off means that the computer's clock was put back.
+    if s.by != "poll" || h.again > now && h.again <= now + LONGEST_WAIT_MS { return }
+    // The first look tells what was there from what is news. Where everything goes, it's the first look that reads.
+    let st = start_read(path)?
+    if st.of != s.key { return }
+    let look = HistoryLook { how: .Past, wave: h.began, ask: h.ask.clone(), seen }
+    let got = StartRound { }
+    for _ in 0..START_ROUNDS {
+        got = history_round(path, dir, c, s, mut look, mut pass, stop)?
+        if got.cut || !got.why.is_empty() || got.news == 0 || got.pages < 2 || !start_shifts(s.pages) { break }
+    }
+    if got.cut { return }
+    if !got.why.is_empty() {
+        let db = open(path, LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        let wait_ms = FIRST_WAIT_MS
+        for _ in 0..std.num.min(h.tries, 20) { wait_ms = std.num.min(wait_ms * 2, LONGEST_WAIT_MS) }
+        wait_ms = std.num.max(wait_ms, std.num.min(got.rest_ms, LONGEST_WAIT_MS))
+        let _ = db.exec_params("update history set tries = tries + 1, again = ?, error = ? where state = 'reading' and began = ${h.began}", [bsqlite.OwnedVal.Int(now_ms() + wait_ms), bsqlite.OwnedVal.text(got.why)])?
+        note("${c.name}: can't read the old records ${history_place(s)}, trying again in ${wait_ms / 1000} s: ${got.why}")
+        return
+    }
+    history_read(path, c, h.began)?
+}
+
+/// Notes that the whole list is in the queue, and how many of it that are.
+fn history_read(path: str, c: Contract, wave: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let n = history_count(mut db, wave)?
+    let _ = db.exec("update history set state = 'sending', total = ${n.all}, tries = 0, error = '' where state = 'reading' and began = $wave")?
+    note("${c.name}: ${n.all} old records are in the queue, behind what is new")
+}
+
+/// Says so when the last one is settled.
+fn history_end(path: str, c: Contract, h: HistoryState) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    if !db.query("select 1 from events where wave = ${h.began} and state = 'pending' limit 1")?.is_empty() { return }
+    let n = history_count(mut db, h.began)?
+    let _ = db.exec("update history set state = 'done' where state = 'sending' and began = ${h.began}")?
+    note("${c.name}: the old records are done: ${n.sent} delivered, ${n.failed} stopped${if n.rest > 0 { ", ${n.rest} left out or dropped" } else { "" }}")
+}

@@ -210,7 +210,8 @@ const AUDIT_ALWAYS: str = "retry drop history people start stop"
 
 /// What the trail says of a command besides its name: the arguments whose meaning is known, each held against that. Anything else is left out
 /// without a word, whatever it looks like: somebody may type a password where none belongs. Of `drop` the log has the reason.
-fn audit_about(a: Vec<str>, now: i64) -> str {
+/// `knows` holds when what follows `--by` is the name of a value that the integration knows.
+fn audit_about(a: Vec<str>, now: i64, knows: bool = false) -> str {
     if a.len() < 2 { return "" }
     let out: Vec<str> = []
     match a[0] {
@@ -221,6 +222,11 @@ fn audit_about(a: Vec<str>, now: i64) -> str {
             if a.len() > 2 && a[0] != "history" && !a[2].starts_with("--") { out.push(clean(a[2], MAX_KEY)) }
             for i in 2..a.len() {
                 if a[i] is "--left" | "--delivered" | "--back" && a[i - 1] != "--why" { out.push(a[i].clone()) }
+                if a[0] == "history" && a[i] is "--unsure" | "--pause" | "--resume" | "--cancel" { out.push(a[i].clone()) }
+                if a[0] == "history" && knows && i + 1 < a.len() && a[i] == "--by" {
+                    out.push("--by")
+                    out.push(a[i + 1].clone())
+                }
                 if i + 1 < a.len() && a[i] is "--since" | "--until" && a[i - 1] != "--why" && runlog_moment(a[i + 1], now) is .Some(_) {
                     out.push(a[i].clone())
                     out.push(a[i + 1].clone())
@@ -325,7 +331,14 @@ fn audit_command_run(who: Actor, a: Vec<str>, work: () -> u8 from { work }) -> u
         _ => []
     }
     if dirs.is_empty() && what != "discover" { return work() }
-    let (code, lost) = audited(dirs, who, what, audit_about(a, now_ms()), work)
+    // To ask how far the old records are is looking too, though the command is the one that sends them.
+    let was: Option<str> = if what == "history" { history_decided(a[1]) } else { .None }
+    let real: u8 = 0
+    let (_, lost) = audited(dirs, who, what, audit_about(a, now_ms(), what == "history" && history_knows(a))) { =>
+        real = work()
+        if real == 0 && was is .Some(_) && history_decided(a[1]) == was { 1 } else { real }
+    }
+    let code = real
     if what == "discover" {
         // Those that weren't there before.
         for e in std.sys.Fs.list(home_folder()) ?? [] {

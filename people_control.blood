@@ -249,6 +249,7 @@ fn people_named(c: Contract) -> Vec<PeopleFile> needs { std.sys.Fs } {
         ends.push(("write", people_app_file(to.app)))
         ends.push(("write", people_url_file(to.url)))
         if to.change is .Some(l) { ends.push(("write", people_url_file(l.url))) }
+        if to.batch is .Some(b) { ends.push(("write", people_url_file(b.url))) }
     }
     [PeopleFile { how: e.0.clone(), said: e.1.clone(), real: people_real(e.1) } for e in ends if !e.1.is_empty()]
 }

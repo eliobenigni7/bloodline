@@ -23,7 +23,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | works | operations |
 | Chains over more than two apps | works | chains |
 | Files (CSV, JSON lines) and SQL databases (PostgreSQL, SQLite) as source and destination, mail as destination | works | data |
-| The records that were there before, and lists in bulk | being built | history |
+| The records that were there before, and lists in bulk | works | history |
 | People, roles, an audit trail, test and live environments | works | governance |
 | All of the above seen and handled in the city | second wave | city |
 
@@ -66,7 +66,7 @@ Each part settles its fields and writes them here; these names are the start.
 
 ```
 Contract.then:   Vec<Then>           chains      Then { name, to: End, only: Vec<Test>, fields: Vec<Rule> }     further destinations in order; rules read earlier answers as `@to.path` and `@name.path`
-End.batch:       Option<Batch>       history     Batch { items, most, wait, results }     many records in one request
+End.batch:       Option<Batch>       history     Batch { url, items, most, wait, results, match, error }     many records in one request; `match` is `match_by` in the code
 ```
 
 **Chains.** In the code each link is a contract of its own, as if it were the only destination (`Contract.link`), so what works on a contract works on it: rules, problems, sign-in, `attempt`. The first is link 0, called `to`. Its folder is the integration's, that of the others `then/NAME`, laid out the same: `key`, `tokens`, `shapes.txt`, `to/` with the copy of a description. Whoever looks at `c.to` has to ask whether the others matter too: `for i in 1..=c.then.len()`. What arrived is in the table `chain` of `events.db`, one row for each event and link, with only those values of the answer that later rules use (`Contract.link_wanted`). An event is settled once, after its last link. In the run log a link is an `item` that begins with `@`, and its outages are alarms of their own, `down @NAME`: see `CHAIN_ALARMS`. The rest that a link asks for is in `Desk.rests`. `then` doesn't go with `each`.
@@ -79,7 +79,11 @@ End.batch:       Option<Batch>       history     Batch { items, most, wait, resu
 
 **The control interface** (governance) runs the commands themselves, with their output kept. `PEOPLE_MAY` has every command that may be used that way, with the role it needs; `history` is in it already. A command there never prints a key or a value of a record, unless its role is above `look`, and never takes the name of a file on that computer. A command that writes a contract or a key is told by `Reach` whether it comes from elsewhere. What may be in a contract from there is decided in `version_put`, on the very text that is written, and what can't be told is refused: a check of one reading before another is no check. A field that names a file has to be added to `people_named`.
 
-**One key per delivery.** A link of a chain (`KEY/NAME`), a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
+**History** adds three columns to `events`: `past` is the lane (0 the day's, 1 an old record that never went out, 2 one that did), `wave` which history brought it, `alone` that it mustn't go in a list. `Desk.next` picks from the lanes, and `next_due` takes the lane as an argument: whoever writes another way to pick has to keep the day's first. `store` with a `wave` puts an event behind the day's, and a later version of one that never went out takes its place. What is asked for is a row in the table `history`, so that a command and the running process needn't talk. Every look at a list goes through `HistoryLook.page`, which says what a page is for: a first look notes it at once in `start_before`, and `history_when` tells news from old by the record's own time. A list that is read in another way than over HTTP has no `date` in its `StartAnswer`: then a page may say what time it is there in `now`, as those of PostgreSQL do, or else this computer's clock counts. The old rows of files are read by `history_files.blood`, since a look for news only opens a file that changed. `Abroad.past` counts and shows for `connect`.
+
+**Lists** are kept in `lists` and `listed` before they leave, with their key and body, until every record in them has a clear answer. `settle_in` settles an event inside a write that has begun. `batch` doesn't go with a file, a table or mail as the destination, nor with `then`, nor in a link of it: a link goes one by one, and a record that is halfway through a chain is never in a list.
+
+**One key per delivery.** For a list it's the key of the list, which is never used for another one. A link of a chain (`KEY/NAME`), a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
 
 ## Who touches what
 

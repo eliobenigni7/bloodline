@@ -89,7 +89,9 @@ fn place_login(l: Option<Login>, who: str, ways: Vec<PlaceWay>, mut gaps: Vec<Pl
 
 fn place_end(e: End, who: str, ways: Vec<PlaceWay>, mut gaps: Vec<PlaceGap>) -> End {
     let change: Option<Later> = if e.change is .Some(l) { .Some(Later { url: place_text(l.url, "where $who answers", ways, mut gaps), ..l.clone() }) } else { .None }
-    End { app: place_app(e.app, ways), url: place_text(e.url, "where $who answers", ways, mut gaps), headers: [place_header(h, "a header for $who", ways, mut gaps) for h in e.headers], login: place_login(e.login, who, ways, mut gaps), change, ..e.clone() }
+    let url = place_text(e.url, "where $who answers", ways, mut gaps)
+    let batch: Option<Batch> = if e.batch is .Some(b) { .Some(Batch { url: place_text(b.url, "where $who takes lists", ways, mut gaps), ..b.clone() }) } else { .None }
+    End { app: place_app(e.app, ways), url, batch, headers: [place_header(h, "a header for $who", ways, mut gaps) for h in e.headers], login: place_login(e.login, who, ways, mut gaps), change, ..e.clone() }
 }
 
 /// The contract as it is there, and what nobody said yet of the addresses in it.

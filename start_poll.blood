@@ -19,7 +19,7 @@ struct StartState { of: str = "", asked: str = "", mark: str = "", begun: i64 = 
 
 fn start_open(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
-    try { let _ = db.exec(START_TABLES)? } catch { e => {
+    try { let _ = db.exec("$START_TABLES$HISTORY_TABLES")? } catch { e => {
         bsqlite.Database.close(move db)
         fail e
     } }
@@ -40,6 +40,16 @@ fn start_keep(path: str, s: StartState, before: Vec<StartRecord>, used: str, out
     let db = start_open(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("begin immediate")?
+    start_note(mut db, before, used, out)?
+    if s.tries == 0 && !s.of.is_empty() { let _ = db.exec("delete from history_first")? }
+    let _ = db.exec_params("insert or replace into start(id, of, asked, mark, begun, seen, tries, again, error) values (1, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(s.of), bsqlite.OwnedVal.text(s.asked), bsqlite.OwnedVal.text(s.mark), bsqlite.OwnedVal.Int(s.begun), bsqlite.OwnedVal.Int(if s.seen { 1 } else { 0 }), bsqlite.OwnedVal.Int(s.tries), bsqlite.OwnedVal.Int(s.again), bsqlite.OwnedVal.text(s.error)])?
+    alarm_source(mut db, s.tries > 0, now_ms())?
+    let _ = db.exec("commit")?
+}
+
+/// Notes in a write that has begun which records were there `before` the first look, and which the conditions left `out` then.
+fn start_note(mut db: bsqlite.Database, before: Vec<StartRecord>, used: str, out: Vec<StartRecord>) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     for r in before { let _ = db.exec_params("insert or replace into start_before(record, digest, used) values (?, ?, ?)", [bsqlite.OwnedVal.text(r.key), bsqlite.OwnedVal.text(r.sum), bsqlite.OwnedVal.text(used)])? }
     if !out.is_empty() {
         let last = number_at(db.query("select id from news order by id desc limit 1")?, 0, 0)
@@ -47,10 +57,6 @@ fn start_keep(path: str, s: StartState, before: Vec<StartRecord>, used: str, out
         // Nothing happened to them that a window should show.
         let _ = db.exec("delete from news where id > $last")?
     }
-    let _ = db.exec_params("insert or replace into start(id, of, asked, mark, begun, seen, tries, again, error) values (1, ?, ?, ?, ?, ?, ?, ?, ?)", [
-        bsqlite.OwnedVal.text(s.of), bsqlite.OwnedVal.text(s.asked), bsqlite.OwnedVal.text(s.mark), bsqlite.OwnedVal.Int(s.begun), bsqlite.OwnedVal.Int(if s.seen { 1 } else { 0 }), bsqlite.OwnedVal.Int(s.tries), bsqlite.OwnedVal.Int(s.again), bsqlite.OwnedVal.text(s.error)])?
-    alarm_source(mut db, s.tries > 0, now_ms())?
-    let _ = db.exec("commit")?
 }
 
 // Putting records into the queue.
@@ -98,8 +104,9 @@ fn start_judge(mut db: bsqlite.Database, r: StartRecord, used: std.json.Value, u
     .Send { version: std.num.max(if r.at > 0 { r.at } else { now }, version + 1), change: false }
 }
 
-/// Stores the records that are new or changed, and gives back how many those were. On the disk when this returns.
-fn start_store(path: str, all: Vec<StartRecord>, used: std.json.Value) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+/// Stores the records that are new or changed, and gives back how many those were. On the disk when this returns. With a `wave` they were there
+/// before, and go behind the day's.
+fn start_store(path: str, all: Vec<StartRecord>, used: std.json.Value, wave: i64 = 0) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let text = used.encode()
     let due: Vec<(u64, StartVerdict)> = []
     {
@@ -119,7 +126,7 @@ fn start_store(path: str, all: Vec<StartRecord>, used: std.json.Value) -> u64 ne
             let .Send { version, change } = v else { break }
             // No sender marks what Bloodline itself wrote in the source.
             if is_own_write(std.text.strip_suffix(path, "/events.db") ?? ".", r.key, r.text)? && is_no_news(path, r.key, r.text, version, change, text)? { break }
-            let got = store(path, r.key, r.text, version, text, change)?
+            let got = store(path, r.key, r.text, version, text, change, wave)?
             if got is .New | .Alone { news += 1 }
             if got is .Old {
                 let db = start_open(path)?
@@ -141,8 +148,8 @@ fn start_store(path: str, all: Vec<StartRecord>, used: std.json.Value) -> u64 ne
 // Asking.
 
 /// An answer of the source, or `why` there's none that can be used. `who` holds when it's about who asks, and `rest_ms`
-/// is how long it wants to be left alone.
-struct StartAnswer { body: Vec<u8> = [], link: str = "", why: str = "", who: bool = false, rest_ms: i64 = 0 }
+/// is how long it wants to be left alone. `date` is what time it was there.
+struct StartAnswer { body: Vec<u8> = [], link: str = "", why: str = "", who: bool = false, rest_ms: i64 = 0, date: str = "" }
 
 /// One request; redirects aren't followed, so the key goes nowhere else.
 fn start_ask(from: End, url: str, secret: str) -> StartAnswer needs { http.Client, std.sys.Clock } {
@@ -159,7 +166,7 @@ fn start_ask(from: End, url: str, secret: str) -> StartAnswer needs { http.Clien
     }
     let said = try {
         let r = http.Client.execute(ready.with_timeout(limit).with_max_response_bytes(START_LARGEST))?
-        if r.status >= 200 && r.status < 300 { return StartAnswer { link: r.header("Link") ?? "", body: r.body } }
+        if r.status >= 200 && r.status < 300 { return StartAnswer { link: r.header("Link") ?? "", date: r.header("Date") ?? "", body: r.body } }
         Reached { rest_ms: rest_in(r.headers.entries(), now_ms()), ..answered(r.status, r.body) }
     } catch {
         http.ClientError.Response { status, headers, body, .. } => if status >= 200 && status < 300 { Reached { status, why: "its answer broke off, or is too long" } } else { Reached { rest_ms: rest_in(headers.entries(), now_ms()), ..answered(status, body) } }
@@ -186,23 +193,27 @@ fn start_fetch(mut pass: Pass, own: Contract, dir: str, url: str) -> StartAnswer
     got
 }
 
-/// What came of one time through the pages. `left` are those of the first look that don't meet the conditions. `why` holds when it broke off, `cut` when the process was told to stop, and `odd` when some of it can't be right.
-struct StartRound { news: u64 = 0, pages: u64 = 0, records: u64 = 0, mark: str = "", before: Vec<StartRecord> = [], left: Vec<StartRecord> = [], why: str = "", odd: str = "", cut: bool = false, rest_ms: i64 = 0 }
+/// What came of one time through the pages. `why` holds when it broke off, `cut` when the process was told to stop, and `odd` when some of it can't be right.
+struct StartRound { news: u64 = 0, pages: u64 = 0, records: u64 = 0, mark: str = "", why: str = "", odd: str = "", cut: bool = false, rest_ms: i64 = 0 }
 
-fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str, note_only: bool, mut pass: Pass, stop: std.sync.Atomic<bool>) -> StartRound needs { http.Client, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str, mut look: HistoryLook, mut pass: Pass, stop: std.sync.Atomic<bool>) -> StartRound needs { http.Client, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let out = StartRound { mark: mark.clone() }
     let own = c.start_side()
     let used = c.used()
     let moment = if start_since(s.since) is .Some(x) { x.1 } else { "" }
     let at = first.clone()
     let last = ""
+    // When it was told to stop.
+    let told: i64 = 0
     while !at.is_empty() {
-        // The next start does this look again, and the queue knows what it has. The first look isn't cut short: what turns up before it's done
-        // again would pass for a record that was there before.
-        if !note_only && stop.load(.Acquire) {
+        // The next start does this look again, and the queue knows what it has. A first look is finished if it can be: from a list that says
+        // nothing of times, only one that wasn't cut can tell what was there. What it saw is noted page by page all the same.
+        if stop.load(.Acquire) && told == 0 { told = now_ms() }
+        if told > 0 && (look.how != .First || now_ms() - told > HISTORY_STOP_MS) || !look.goes_on(path, dir)? {
             out.cut = true
             return out
         }
+        let asked = now_ms()
         let got = start_fetch(mut pass, own, dir, at)
         out.why = got.why.clone()
         out.rest_ms = got.rest_ms
@@ -212,6 +223,7 @@ fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str
             out.why = "its answer isn't JSON"
             return out
         } }
+        look.hear(path, asked, if is_data(first) { start_text(start_at(v, "now")) } else { got.date })?
         let .Some(items) = start_list(v, s.items) else {
             out.why = "there's no list${if s.items.is_empty() { "" } else { " at ${s.items}" }} in the answer, which has ${clean(names_of(v), 300)}. Say where it is in start.items"
             return out
@@ -241,7 +253,7 @@ fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str
             if !moment.is_empty() { out.mark = if is_data(first) { data_later(out.mark, start_at(x, moment), now_ms()) } else { start_later(out.mark, start_text(start_at(x, moment)), now_ms()) } }
             batch.push(r)
         }
-        if note_only { for r in batch { if surely_out(c, r.whole) { out.left.push(r.bare()) } else { out.before.push(r.bare()) } } } else { out.news += start_store(path, batch, used)? }
+        out.news += look.page(path, c, s, batch, used, asked)?
         let next = start_after(s.pages, first, at, v, got.link, items.len(), out.pages, out.records)
         out.why = next.why.clone()
         if !out.why.is_empty() { return out }
@@ -262,21 +274,21 @@ fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mu
         st.asked = asked
         st.mark = ""
     }
-    let note_only = st.of != s.key && !s.all
+    let look = history_look(path, s, st.of != s.key)?
     let url = s.url.clone()
     if start_since(s.since) is .Some(x) && !st.mark.is_empty() { url = start_with(url, x.0, if is_data(s.url) { data_since(st.mark, st.begun, begun) } else { start_from(st.mark) }) }
     let news: u64 = 0
     let got = StartRound { }
     for _ in 0..START_ROUNDS {
-        got = start_round(path, dir, c, s, url, st.mark, note_only, mut pass, stop)?
+        got = start_round(path, dir, c, s, url, st.mark, mut look, mut pass, stop)?
         news += got.news
         // While this one read, a record may have moved to a page that it had behind it.
-        if got.cut || !got.why.is_empty() || got.news == 0 || got.pages < 2 || !start_shifts(s.pages) { break }
+        if got.cut || look.how is .First || !got.why.is_empty() || got.news == 0 || got.pages < 2 || !start_shifts(s.pages) { break }
     }
     if news > 0 { note("${c.name}: $news new or changed at ${start_shown(s.url)}") }
     if got.cut { return }
     if !got.why.is_empty() { return start_failed(path, c, s, mut st, got.why, got.rest_ms)? }
-    if note_only { note("${c.name}: ${got.before.len()} records were at ${start_shown(s.url)} already and stay out: only those that come from now on go${if got.left.is_empty() { "" } else { ", and ${got.left.len()} more when they meet the conditions" }}") }
+    if look.how is .First { note("${c.name}: ${look.said(c, s, dir)}") }
     if !got.odd.is_empty() && got.odd != st.error { note("${c.name}: ${start_shown(s.url)}: ${got.odd}") }
     // What was wrong with a record may be put right without a trace in what changed since.
     if got.odd.is_empty() { st.mark = got.mark.clone() }
@@ -285,7 +297,8 @@ fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mu
     st.seen = true
     st.tries = 0
     st.error = got.odd.clone()
-    start_keep(path, st, got.before, c.used().encode(), got.left)?
+    start_keep(path, st, [], "")?
+    if look.how is .All { history_read(path, c, look.wave)? }
 }
 
 /// Notes a look that broke off, and when to try again.

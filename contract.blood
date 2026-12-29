@@ -46,7 +46,17 @@ pub struct End {
     login: Option<Login> = .None
     mutation: str = ""
     change: Option<Later> = .None
+    @std.Json(omit_empty) batch: Option<Batch> = .None
 }
+
+/// How new records go to the destination many at a time: at `url`, `most` of them in one request. `items` is where the body has the list, as
+/// `orders`, and empty when the body is the list. `results` is where the answer tells of each record, `[]` when the answer is that list, and empty
+/// when it doesn't tell: then a yes is for all of them. They're in the order in which the records were sent, unless `match` says how to tell them
+/// apart, as `client_reference=reference`: a value that is sent, and the one in a result that is the same. `error` is what a result has only when its
+/// record was refused; when it's empty, the names that apps use for that are tried. `wait` is how long a record of the day waits for others, as `5s`.
+/// Without it only the old records go in lists: see `history.blood`.
+@derive(std.Json, Eq)
+pub struct Batch { url: str, items: str = "", most: u64 = 100, wait: str = "", results: str = "", @std.Json(rename: "match", omit_empty) match_by: str = "", @std.Json(omit_empty) error: str = "" }
 
 /// How a record that was delivered before is changed there. `url` may have `{@id}`, the id that the destination gave the record when it
 /// was made; `id` says where that answer has it, as `data.id`, and when it's empty the names that apps use for it are tried. `fields` are
