@@ -1340,9 +1340,9 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.
 fn note(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(shown(s)) }
 
 /// The pending event whose time comes first, if it has come. The versions of one record go in order and one at a time: one waits while
-/// an earlier one is pending or in `busy` hands. `lane` is 0 for the day's events, 1 and 2 for those from the history. With `held`, those that
+/// an earlier one is pending or in `busy` hands. `lane` is 0 for the day's events, 1 and 2 for those from the history. With `gather`, those that
 /// could go in a list wait for others.
-fn next_due(path: str, c: Contract, busy: Vec<str>, version: i64 = 0, lane: i64 = 0, held: bool = false) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+fn next_due(path: str, c: Contract, busy: Vec<str>, version: i64 = 0, lane: i64 = 0, gather: bool = false) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     let now = now_ms()
@@ -1359,7 +1359,7 @@ fn next_due(path: str, c: Contract, busy: Vec<str>, version: i64 = 0, lane: i64 
             if record.is_empty() { record = key.clone() }
             if busy.contains(record) { continue }
             let alone = number_at(rows, i, 5) == 1 || number_at(rows, i, 3) > 0 || key != record || lane == 2
-            if held && !alone || batch_has(mut db, key)? { continue }
+            if gather && !alone || batch_has(mut db, key)? { continue }
             let mine = bsqlite.OwnedVal.text(record)
             if !db.query_params("select 1 from events where record = ? and state = 'pending' and id < $id limit 1", [mine.clone()])?.is_empty() { continue }
             // One given up after a day without a clear answer may have arrived. One with a time in `sent` did, whatever came of sending it again.
