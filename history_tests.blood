@@ -123,6 +123,8 @@ test "old records go behind the day's, once, in their latest version" {
         history_hold(path, false)?
         assert history_said("")? == "history: 1 of about 4 old records delivered, 3 waiting. The list is still being read"
         assert history_off(path)? == 1 && !start_queue(path)?.contains("4 ") && history_said("")? == "history: 1 old records delivered, 2 waiting. The rest was called off"
+        // What is left of a page that was read before stays out as well.
+        assert l.put(path, history_contract(), history_list(["4 x"]), start_json(HISTORY_FORM), now_ms())? == 0 && !start_queue(path)?.contains("4 ")
         // It's there from before again, and no news.
         assert history_day(path, ["4 x"])? == 0
         history_begin(path, HistoryAsk { }, 1)?

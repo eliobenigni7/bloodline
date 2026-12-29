@@ -846,6 +846,8 @@ fn store(path: str, key: str, body: str, version: i64, used: str = "", change: b
     defer bsqlite.Database.close(move db)
     // Nobody may write between the look and the insert. Closing without a commit takes everything back.
     let _ = db.exec("begin immediate")?
+    // Called off since its page was read, which may hold thousands: the rest of them stays where it is.
+    if wave > 0 && !db.query("select 1 from history where state = 'off' and began = $wave")?.is_empty() { return .Same }
     let sum = digest(body)
     let name = key.clone()
     let old = db.query_params("select body, digest, version, key, used, state from events where record = ? order by version desc, id desc limit 1", [bsqlite.OwnedVal.text(key)])?
