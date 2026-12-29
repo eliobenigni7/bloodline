@@ -108,9 +108,9 @@ test "where GraphQL is answered is only suggested" {
 }
 
 test "what counts as made is the same here as in the guards" {
-    // The guards against repeats go through the same list, in demo/test-node-guard.mjs and demo/test-django-guard.py.
+    // The guards against repeats go through the same list, in tests/node-guard.mjs and tests/django-guard.py.
     provide { std.sys.SystemFs } {
-        let all = std.json.Value.parse(std.sys.Fs.read_text("demo/graphql-answers.json")?)?
+        let all = std.json.Value.parse(std.sys.Fs.read_text("tests/graphql-answers.json")?)?
         assert all.len() > 20
         for i in 0..all.len() {
             let .Some(one) = all.at_view(i) else { continue }

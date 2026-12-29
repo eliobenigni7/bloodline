@@ -1,4 +1,4 @@
-// node demo/test.mjs : connects copies of the two apps with `bloodline connect`, and tests real deliveries and failures.
+// node tests/connect.mjs : connects copies of the two apps with `bloodline connect`, and tests real deliveries and failures.
 // Uses ports 3001, 8001 and 8787. At the end it stops what it started and deletes the copies.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const demo = dirname(fileURLToPath(import.meta.url)), ext = process.platform === 'win32' ? '.exe' : '', exe = join(demo, '..', 'bloodline' + ext), work = mkdtempSync(join(tmpdir(), 'bloodline-demo-'));
+const here = dirname(fileURLToPath(import.meta.url)), demo = join(here, '..', 'demo'), ext = process.platform === 'win32' ? '.exe' : '', exe = join(here, '..', 'bloodline' + ext), work = mkdtempSync(join(tmpdir(), 'bloodline-demo-'));
 for (const d of ['storefront', 'warehouse']) cpSync(join(demo, d), join(work, d), { recursive: true, filter: (f) => !/\.db|__pycache__/.test(f) });
 const edit = (file, from, to) => { const t = readFileSync(join(work, file), 'utf8'); assert(t.includes(from), file); writeFileSync(join(work, file), t.replace(from, to)); };
 
@@ -32,7 +32,7 @@ const warehouse = () => run('python', ['-B', 'main.py'], 'warehouse', { PORT: '8
 const bloodline = () => run(exe, ['run', 'integration'], '.');
 const call = async (url, body, headers = {}) => { const r = await fetch(url, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }); const t = await r.text(); try { return { status: r.status, body: JSON.parse(t) }; } catch { return { status: r.status, body: t }; } };
 const until = async (what, test, ms = 15000) => { for (const end = Date.now() + ms; ; ) { try { const v = await test(); if (v) return v; } catch {} if (Date.now() > end) throw new Error('never happened: ' + what); await new Promise((r) => setTimeout(r, 50)); } };
-const load = (n) => JSON.parse(readFileSync(join(demo, 'expected', n + '.json'), 'utf8'));
+const load = (n) => JSON.parse(readFileSync(join(here, 'expected', n + '.json'), 'utf8'));
 const plain = (v) => JSON.parse(JSON.stringify(v, (_, x) => (x === null ? undefined : x)));
 const day = (iso) => new Intl.DateTimeFormat('it-IT', { timeZone: 'Europe/Rome', day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date(iso));
 const at = (o, p) => p.split('.').reduce((x, k) => x[k], o);

@@ -8,58 +8,58 @@ blood test
 blood lint
 ```
 
-CI runs these and every demo below, on Ubuntu; `test.mjs` and `test-city.mjs` run on Windows too. A demo is a script that starts real processes, does to them what a bad day does, and counts what arrived. `node demo/NAME` runs one, `python` those in Python; most need a built `bloodline`, Node 24 and Python with `demo/warehouse/requirements.txt`, and those of the window `blood build city.check.main -o city-check` (`city-check.exe` on Windows).
+CI runs these and every test below, on Ubuntu; `connect.mjs` and `city.mjs` run on Windows too. A test in `tests/` is a script that starts real processes, does to them what a bad day does, and counts what arrived. `node tests/NAME` runs one, `python` those in Python; most need a built `bloodline`, Node 24 and Python with `demo/warehouse/requirements.txt`, and those of the window `blood build city.check.main -o city-check` (`city-check.exe` on Windows).
 
 ### Connect and deliver
 
-| Demo | What it goes through | What it needs |
+| Test | What it goes through | What it needs |
 |---|---|---|
-| [`test.mjs`](../demo/test.mjs) | Copies of the demo apps, connected with `connect`; real orders while processes are killed and the warehouse stops | ports 3001, 8001, 8787 |
-| [`test-two.mjs`](../demo/test-two.mjs) | One shop to a warehouse and twice to a CRM: each gets its own while it is killed | also port 8002 |
-| [`test-changes.mjs`](../demo/test-changes.mjs) | Orders that move and are paid after delivery, with one side off | port 8004 |
-| [`test-back.mjs`](../demo/test-back.mjs) | Shipments whose news comes back to the order, and a change that would go round for ever | ports 3001, 8001, 8005 to 8007 |
-| [`test-chain.mjs`](../demo/test-chain.mjs) | An order through three apps, killed between them; then an online service as the third | only Node; ports 8021 to 8024, 8786 |
-| [`test-logic.mjs`](../demo/test-logic.mjs) | Conditions, a lookup that fails for a while, a record for every line of an order | port 8005 |
+| [`connect.mjs`](../tests/connect.mjs) | Copies of the demo apps, connected with `connect`; real orders while processes are killed and the warehouse stops | ports 3001, 8001, 8787 |
+| [`two.mjs`](../tests/two.mjs) | One shop to a warehouse and twice to a CRM: each gets its own while it is killed | also port 8002 |
+| [`changes.mjs`](../tests/changes.mjs) | Orders that move and are paid after delivery, with one side off | port 8004 |
+| [`back.mjs`](../tests/back.mjs) | Shipments whose news comes back to the order, and a change that would go round for ever | ports 3001, 8001, 8005 to 8007 |
+| [`chain.mjs`](../tests/chain.mjs) | An order through three apps, killed between them; then an online service as the third | only Node; ports 8021 to 8024, 8786 |
+| [`logic.mjs`](../tests/logic.mjs) | Conditions, a lookup that fails for a while, a record for every line of an order | port 8005 |
 
 ### Other sources and destinations
 
-| Demo | What it goes through | What it needs |
+| Test | What it goes through | What it needs |
 |---|---|---|
-| [`test-start.mjs`](../demo/test-start.mjs) | A shop that nobody changes: its list read page by page, then signed, forged and stale messages | ports 8005, 8006 |
-| [`test-history.mjs`](../demo/test-history.mjs) | 3,000 old orders behind the new ones, many in one request, with a first look that is cut short | ports 8015, 8016 |
-| [`test-openapi.mjs`](../demo/test-openapi.mjs) | Three services known only by their descriptions: OAuth 2, too many requests, a signature | `city-check`; ports 8005, 8006, 8786 |
-| [`test-data.mjs`](../demo/test-data.mjs) | Files, SQLite, mail to a stand-in, and PostgreSQL. With names after it, such as `mail`, only those | `POSTGRES_URL` for PostgreSQL |
-| [`test-graphql.mjs`](../demo/test-graphql.mjs) | Two mutations of one schema, and a refusal with status 200 | npm; port 4001 |
-| [`test-login.mjs`](../demo/test-login.mjs) | An app that wants a login, forgets its tokens and changes its password | port 8003 |
+| [`start.mjs`](../tests/start.mjs) | A shop that nobody changes: its list read page by page, then signed, forged and stale messages | ports 8005, 8006 |
+| [`history.mjs`](../tests/history.mjs) | 3,000 old orders behind the new ones, many in one request, with a first look that is cut short | ports 8015, 8016 |
+| [`openapi.mjs`](../tests/openapi.mjs) | Three services known only by their descriptions: OAuth 2, too many requests, a signature | `city-check`; ports 8005, 8006, 8786 |
+| [`data.mjs`](../tests/data.mjs) | Files, SQLite, mail to a stand-in, and PostgreSQL. With names after it, such as `mail`, only those | `POSTGRES_URL` for PostgreSQL |
+| [`graphql.mjs`](../tests/graphql.mjs) | Two mutations of one schema, and a refusal with status 200 | npm; port 4001 |
+| [`login.mjs`](../tests/login.mjs) | An app that wants a login, forgets its tokens and changes its password | port 8003 |
 
 ### Look after it
 
-| Demo | What it goes through | What it needs |
+| Test | What it goes through | What it needs |
 |---|---|---|
-| [`test-operations.mjs`](../demo/test-operations.mjs) | A destination that goes away, stopped and dropped events, a rule put back under load, an end in the middle of requests | only Node |
-| [`test-governance.mjs`](../demo/test-governance.mjs) | From test to live, three people with three roles, an attacker, a trail that was changed | only Node and `openssl` |
+| [`operations.mjs`](../tests/operations.mjs) | A destination that goes away, stopped and dropped events, a rule put back under load, an end in the middle of requests | only Node |
+| [`governance.mjs`](../tests/governance.mjs) | From test to live, three people with three roles, an attacker, a trail that was changed | only Node and `openssl` |
 
 ### The window
 
-| Demo | What it goes through | What it needs |
+| Test | What it goes through | What it needs |
 |---|---|---|
-| [`test-city.mjs`](../demo/test-city.mjs) | What the window would show while `test.mjs` happens | `city-check`; ports as `test.mjs` |
-| [`test-window.mjs`](../demo/test-window.mjs) | Two apps connected with what the buttons do | `city-check` |
-| [`test-desk.mjs`](../demo/test-desk.mjs) | An operator's day, by pressing the words on the pages | `city-check`; ports 8031 to 8037 and from 8787 on |
-| [`test-discover.mjs`](../demo/test-discover.mjs) | The first launch, from finding the apps to taking an idea, with a stand-in for the AI | not on Windows |
-| [`test-ai.mjs`](../demo/test-ai.mjs) | The three AIs, with stand-ins: it costs nothing | not on Windows |
+| [`city.mjs`](../tests/city.mjs) | What the window would show while `connect.mjs` happens | `city-check`; ports as `connect.mjs` |
+| [`window.mjs`](../tests/window.mjs) | Two apps connected with what the buttons do | `city-check` |
+| [`desk.mjs`](../tests/desk.mjs) | An operator's day, by pressing the words on the pages | `city-check`; ports 8031 to 8037 and from 8787 on |
+| [`discover.mjs`](../tests/discover.mjs) | The first launch, from finding the apps to taking an idea, with a stand-in for the AI | not on Windows |
+| [`ai.mjs`](../tests/ai.mjs) | The three AIs, with stand-ins: it costs nothing | not on Windows |
 
 ### What goes into your apps
 
-| Demo | What it goes through | What it needs |
+| Test | What it goes through | What it needs |
 |---|---|---|
-| [`test-django.py`](../demo/test-django.py) | A small Django app, and what it sends | Django, Django REST framework |
-| [`test-django-guard.py`](../demo/test-django-guard.py), [`test-node-guard.mjs`](../demo/test-node-guard.mjs) | Repeated requests to the guards, and servers killed halfway | Django and gunicorn for the first |
-| [`test-prisma.mjs`](../demo/test-prisma.mjs), [`test-typeorm.mjs`](../demo/test-typeorm.mjs), [`test-knex.mjs`](../demo/test-knex.mjs) | Only what a transaction keeps is sent. They get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm, or the versions named as arguments | npm; also PostgreSQL with `POSTGRES_URL`, in a schema of their own that they delete |
+| [`django-app.py`](../tests/django-app.py) | A small Django app, and what it sends | Django, Django REST framework |
+| [`django-guard.py`](../tests/django-guard.py), [`node-guard.mjs`](../tests/node-guard.mjs) | Repeated requests to the guards, and servers killed halfway | Django and gunicorn for the first |
+| [`prisma.mjs`](../tests/prisma.mjs), [`typeorm.mjs`](../tests/typeorm.mjs), [`knex.mjs`](../tests/knex.mjs) | Only what a transaction keeps is sent. They get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm, or the versions named as arguments | npm; also PostgreSQL with `POSTGRES_URL`, in a schema of their own that they delete |
 
 ## How the city is drawn
 
-The root package stays graphics-free and can run on a server. [The window](../city/main.blood) uses Blood's existing UI package and system fonts. No new graphics dependency or font download is required.
+The engine in `core/` stays graphics-free and can run on a server. [The window](../city/main.blood) uses Blood's existing UI package and system fonts. No new graphics dependency or font download is required.
 
 - [Layout](../city/plan.blood) places districts and routes. [Construction](../city/build.blood) builds two levels of geometry including [facades, rooftop equipment and shadows](../city/architecture.blood). Camera moves reuse that geometry.
 - [Inspection](../city/inspection.blood) uses the field order from each type and the source and target paths from the contract. The [exploded view](../city/plates.blood) draws the same plate geometry used for hit testing. Its conduit shows a field mapping even when the integration is offline.

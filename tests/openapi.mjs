@@ -1,4 +1,4 @@
-// node demo/test-openapi.mjs : connects a shop to services known only by their OpenAPI descriptions, and tests that every record arrives once
+// node tests/openapi.mjs : connects a shop to services known only by their OpenAPI descriptions, and tests that every record arrives once
 // while tokens run out, there are too many requests, the services forget who is signed in and processes are killed, and that no secret leaks.
 // The services are stand-ins in one process: parcels (OpenAPI 3.0 in YAML, OAuth 2 as an app), notes (3.1 in JSON, OAuth 2 with a person and
 // PKCE) and letters (Swagger 2 in YAML, a form, a key and a signature). A courier, whose code is here, changes parcels back. It needs Node 22.18 or later, a built `bloodline` and `city-check`,

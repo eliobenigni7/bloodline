@@ -1,4 +1,4 @@
-// node demo/test-graphql.mjs : connects the front desk of a clinic to its records and to its accounts, two mutations of one real Apollo
+// node tests/graphql.mjs : connects the front desk of a clinic to its records and to its accounts, two mutations of one real Apollo
 // Server, and tests that each patient arrives once in both, also when a process is killed, and that a "no" with status 200 stops a record.
 // It needs Node 22.18 or later, gets Apollo Server and Express from npm, uses port 4001 and two from 8787 on, and deletes what it makes.
 import assert from 'node:assert/strict';

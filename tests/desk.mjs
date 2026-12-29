@@ -1,4 +1,4 @@
-// node demo/test-desk.mjs : an operator's day at the window. Three apps in a chain with a way back, a list, a folder of files, a database and a
+// node tests/desk.mjs : an operator's day at the window. Three apps in a chain with a way back, a list, a folder of files, a database and a
 // service that posts messages are connected with what its buttons do, and then everything that the page of an integration offers is
 // pressed by the words on it: what stopped and why, its tries, giving it up, the numbers, a rule and the way back to the version before, the old
 // records with their count, pause and end, who is told, and a test that is put in force in live. What the page says is held against what the
@@ -42,7 +42,7 @@ export const listen = (port: number) => createServer(async (req, res) => {
   res.writeHead(404); res.end();
 }).listen(port, '127.0.0.1');
 `;
-const demo = dirname(fileURLToPath(import.meta.url)), exe = join(demo, '..', 'city-check' + (process.platform === 'win32' ? '.exe' : '')), work = realpathSync(mkdtempSync(join(tmpdir(), 'bloodline-desk-')));
+const here = dirname(fileURLToPath(import.meta.url)), exe = join(here, '..', 'city-check' + (process.platform === 'win32' ? '.exe' : '')), work = realpathSync(mkdtempSync(join(tmpdir(), 'bloodline-desk-')));
 const at = (...p) => join(work, ...p), write = (p, t) => { mkdirSync(dirname(at(p)), { recursive: true }); writeFileSync(at(p), t); };
 /** An app that keeps one type of record: made, changed and listed. */
 const app = (dir, port, type, fields, more) => {

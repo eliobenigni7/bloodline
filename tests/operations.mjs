@@ -1,4 +1,4 @@
-// node demo/test-operations.mjs : leaves an integration running and does to it what happens in a year: an outage, a refusal, a rule that was
+// node tests/operations.mjs : leaves an integration running and does to it what happens in a year: an outage, a refusal, a rule that was
 // wrong and is put back under load, a stop in the middle of deliveries. Checks that nothing is lost, that a trouble makes one alert, and
 // that neither the log nor an alert has anybody's data in it. Everything here is made for the test; it takes free ports and needs only Node.
 import assert from 'node:assert/strict';

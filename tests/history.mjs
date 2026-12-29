@@ -1,4 +1,4 @@
-// node demo/test-history.mjs : a shop with 3000 old orders and a depot that takes many at once. The first look at the shop's list is cut
+// node tests/history.mjs : a shop with 3000 old orders and a depot that takes many at once. The first look at the shop's list is cut
 // halfway, by a kill and by a stop, while new orders come in; then the old ones follow, behind the new ones, through kills, a pause, and a
 // depot that refuses some records of a list. It needs Node 22.18 or later and FastAPI, uses ports 8015, 8016 and some from 8787 on, and
 // deletes what it makes. A part of them is sent from elsewhere, by somebody with the role for it. At the end the same with files and with a

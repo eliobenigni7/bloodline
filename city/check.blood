@@ -1,5 +1,5 @@
-/// The data without the window, for `demo/test-city.mjs`: `check DIR...` answers each line it reads with one line of JSON.
-/// The lines are `look`, `approve LINE [VALUE]` and `again LINE [KEY]`. With `--window`, for `demo/test-window.mjs`, it does what the window
+/// The data without the window, for `tests/city.mjs`: `check DIR...` answers each line it reads with one line of JSON.
+/// The lines are `look`, `approve LINE [VALUE]` and `again LINE [KEY]`. With `--window`, for `tests/window.mjs`, it does what the window
 /// does with its buttons: `begin`, which is what it does when it opens, `find`, `new`, `box N TEXT`, `go`, `say TEXT`, `leave`, `start LINE`, `stop LINE`, `resume LINE` and `tool LINE WHAT`.
 /// It also draws the page as the window does: `read` gives all that a screen reader finds in it, `press TEXT` presses what begins with these
 /// words, `nth N TEXT` the one after N others, and `turn LINE` opens the page of an integration.

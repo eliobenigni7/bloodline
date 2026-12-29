@@ -1,4 +1,4 @@
-// node demo/test-ai.mjs : the three ways to have an AI help, each played by a stand-in, so that it costs nothing and needs no account:
+// node tests/ai.mjs : the three ways to have an AI help, each played by a stand-in, so that it costs nothing and needs no account:
 // a server that answers like Claude's, and programs called codex and claude. Two small apps, one of which checks its body by hand, so that
 // only the AI can read it. Uses no fixed port; at the end it deletes the copies. First: blood build bloodline.main. Not on Windows, where
 // a script can't stand in for a program.

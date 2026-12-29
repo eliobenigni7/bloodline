@@ -1,5 +1,5 @@
 # Connects a small Django REST shop to the demo warehouse with `bloodline connect`, then checks what the shop really sends.
-# From the root of the repository: python demo/test-django.py   (needs Django and Django REST framework)
+# From the root of the repository: python tests/django-app.py   (needs Django and Django REST framework)
 import json
 import os
 import pathlib

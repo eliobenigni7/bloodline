@@ -1,4 +1,4 @@
-// node demo/test-login.mjs : connects a front desk to an office that lets nobody in without a name and a password, and tests that every
+// node tests/login.mjs : connects a front desk to an office that lets nobody in without a name and a password, and tests that every
 // record arrives once while tokens run out, are forgotten, the password changes and processes are killed, and that no password leaks.
 // It needs FastAPI as the other demos do, uses port 8003 and one from 8787 on, and deletes what it makes.
 import assert from 'node:assert/strict';

@@ -1,4 +1,4 @@
-// node demo/test-back.mjs : what changes in the destination comes back to the source, tested with real processes that are killed in between.
+// node tests/back.mjs : what changes in the destination comes back to the source, tested with real processes that are killed in between.
 // First a shop and a depot that `connect` joins by itself, each writing a value that the other one's rules read, so that a change would go
 // round for ever if Bloodline didn't know its own. Then the demo shop and warehouse: a shipment leaves, and its order says shipped.
 // It needs FastAPI as the other demos do, uses ports 3001, 8001, 8005 to 8007 and two from 8787 on, and deletes what it makes.
@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const demo = dirname(fileURLToPath(import.meta.url)), exe = join(demo, '..', 'bloodline' + (process.platform === 'win32' ? '.exe' : '')), work = mkdtempSync(join(tmpdir(), 'bloodline-back-'));
+const here = dirname(fileURLToPath(import.meta.url)), demo = join(here, '..', 'demo'), exe = join(here, '..', 'bloodline' + (process.platform === 'win32' ? '.exe' : '')), work = mkdtempSync(join(tmpdir(), 'bloodline-back-'));
 
 // What both small apps are made with: routes, and a file that survives a kill. `/test` sets what they do and tells what they were asked.
 const WEB = `import { createServer } from 'node:http';
@@ -513,7 +513,7 @@ try {
   const shop = async () => { const p = run(process.execPath, ['--no-warnings', 'src/server.ts'], 'storefront', { PORT: '3001', DATABASE_PATH: 'demo.db' }); await until('the shop', () => call(WEB_SHOP + '/health')); return p; };
   const warehouse = async () => { const p = run('python', ['-B', 'main.py'], 'warehouse', { PORT: '8001', WAREHOUSE_DB: join(work, 'w.db') }); await until('the warehouse', () => call(WH + '/health')); return p; };
   [s, d, b] = [await shop(), await warehouse(), await bloodline('goods')];
-  const bought = async (n) => (await call(WEB_SHOP + '/checkout', 'POST', JSON.parse(readFileSync(join(demo, 'expected', `order-${n}.json`), 'utf8')))).id;
+  const bought = async (n) => (await call(WEB_SHOP + '/checkout', 'POST', JSON.parse(readFileSync(join(here, 'expected', `order-${n}.json`), 'utf8')))).id;
   const ship = async (id) => { const { orderNumber } = await call(`${WEB_SHOP}/orders/${id}`); const [x] = await until('a shipment', async () => { const l = await call(`${WH}/shipments?client_reference=${orderNumber}`); return l.length && l; }); await call(`${WH}/shipments/${x.id}/ship`, 'POST', {}); };
   const marked = (id) => until('the order says shipped', async () => (await call(`${WEB_SHOP}/orders/${id}`)).status === 'shipped');
   const one = await bought(1), two = await bought(2);

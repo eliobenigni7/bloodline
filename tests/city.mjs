@@ -1,4 +1,4 @@
-// node demo/test-city.mjs : the two real apps and Bloodline, with city/check.blood watching them as the window does. What it tells
+// node tests/city.mjs : the two real apps and Bloodline, with city/check.blood watching them as the window does. What it tells
 // must be what happened. Uses ports 3001, 8001 and 8787; at the end it stops what it started and deletes the copies.
 // First: blood build bloodline.main ; blood build city.check.main -o city-check (on Windows, -o city-check.exe).
 import assert from 'node:assert/strict';
@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const demo = dirname(fileURLToPath(import.meta.url)), ext = process.platform === 'win32' ? '.exe' : '', exe = join(demo, '..', 'bloodline' + ext), work = mkdtempSync(join(tmpdir(), 'bloodline-city-'));
+const here = dirname(fileURLToPath(import.meta.url)), demo = join(here, '..', 'demo'), ext = process.platform === 'win32' ? '.exe' : '', exe = join(here, '..', 'bloodline' + ext), work = mkdtempSync(join(tmpdir(), 'bloodline-city-'));
 const at = (...p) => join(work, 'demo', ...p), dir = at('integration'), file = join(dir, 'contract.json');
 for (const d of ['storefront', 'warehouse', 'integration']) cpSync(join(demo, d), at(d), { recursive: true, filter: (f) => !/\.db|\.lock$|__pycache__/.test(f) });
 const edit = (f, from, to) => { const t = readFileSync(f, 'utf8'); assert(t.includes(from), f); writeFileSync(f, t.replace(from, to)); };
@@ -28,7 +28,7 @@ const bloodline = () => run(exe, ['run', dir], work);
 const get = async (u) => (await fetch(u)).json();
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (what, test, ms = 15000) => { for (const end = Date.now() + ms; ; ) { const v = await Promise.resolve().then(test).catch(() => null); if (v) return v; if (Date.now() > end) throw new Error('never happened: ' + what + '\n' + JSON.stringify(line, null, 1)); await wait(50); } };
-const order = async (n) => { const r = await fetch(SHOP + '/checkout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: readFileSync(join(demo, 'expected', `order-${n}.json`)) }); assert.equal(r.status, 201); return r.json(); };
+const order = async (n) => { const r = await fetch(SHOP + '/checkout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: readFileSync(join(here, 'expected', `order-${n}.json`)) }); assert.equal(r.status, 201); return r.json(); };
 const shipments = (o) => get(`${WH}/shipments?client_reference=${o.orderNumber}`);
 const contract = (change) => { const c = JSON.parse(readFileSync(file, 'utf8')); change(c); writeFileSync(file, JSON.stringify(c, null, 2)); };
 const rule = (c, to) => c.fields.find((f) => f.to === to);
@@ -37,7 +37,7 @@ const said = (s) => console.log('ok  ' + s);
 
 // Every question to check is also a look: what is new piles up in `news`.
 let news = [], times = [], line;
-const eye = run(join(demo, '..', 'city-check' + ext), [dir], work, {}, ['pipe', 'pipe', 'inherit']);
+const eye = run(join(here, '..', 'city-check' + ext), [dir], work, {}, ['pipe', 'pipe', 'inherit']);
 const answers = createInterface({ input: eye.stdout })[Symbol.asyncIterator]();
 const ask = async (q = 'look') => { eye.stdin.write(q + '\n'); const a = JSON.parse((await answers.next()).value); if (a.changes === ask.last) times.push(a.us); ask.last = a.changes; news.push(...a.news); line = a.lines[0]; return a; };
 const see = (what, test, ms) => until(what, async () => test(await ask()), ms);

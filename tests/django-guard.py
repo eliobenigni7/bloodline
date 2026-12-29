@@ -1,5 +1,5 @@
 # Repeats requests to a small Django shop that has the guard, under gunicorn with several processes, and kills one of them halfway.
-# From the root of the repository: python demo/test-django-guard.py   (needs Django and gunicorn, so not Windows)
+# From the root of the repository: python tests/django-guard.py   (needs Django and gunicorn, so not Windows)
 import collections
 import json
 import os
@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHOP = {
     "shop/__init__.py": "",
-    "shop/once_per_key.py": (ROOT / "guard_django.blood").read_text().split('ONCE_DJANGO: str = r#"')[1].split('"#')[0],
+    "shop/once_per_key.py": (ROOT / "core/connect/guard_django.blood").read_text().split('ONCE_DJANGO: str = r#"')[1].split('"#')[0],
     "shop/settings.py": """
 SECRET_KEY = "x"
 ALLOWED_HOSTS = ["*"]
@@ -81,10 +81,10 @@ def check(what, true):
 
 # The rule for GraphQL's answers, which the guard for FastAPI and Starlette has too.
 starlette = {}
-exec((ROOT / "make.blood").read_text().split('ONCE_PY: str = r#"')[1].split('"#')[0], starlette)
+exec((ROOT / "core/connect/make.blood").read_text().split('ONCE_PY: str = r#"')[1].split('"#')[0], starlette)
 django_guard = {}
 exec("import json\ndef is_refused" + SHOP["shop/once_per_key.py"].split("def is_refused")[1].split("\n\n\ndef find")[0], django_guard)
-for one in json.loads((ROOT / "demo/graphql-answers.json").read_text()):
+for one in json.loads((ROOT / "tests/graphql-answers.json").read_text()):
     for guard in starlette, django_guard:
         assert guard["is_refused"]("application/graphql-response+json", json.dumps(one["answer"]).encode()) != one["made"], one
         assert not guard["is_refused"]("application/json", b"{}")

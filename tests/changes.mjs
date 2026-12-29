@@ -1,4 +1,4 @@
-// node demo/test-changes.mjs : connects a shop to a depot and changes orders that were delivered before, and tests that each change reaches
+// node tests/changes.mjs : connects a shop to a depot and changes orders that were delivered before, and tests that each change reaches
 // the parcel that the order became, in order and with the depot or Bloodline off, and that an order from before the integration makes nothing.
 // It needs FastAPI as the other demos do, uses port 8004 and one from 8787 on, and deletes what it makes.
 import assert from 'node:assert/strict';
