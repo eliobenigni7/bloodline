@@ -455,7 +455,7 @@ fn answering(w: World, live: std.sync.Mutex<Vec<(str, bool)>>) -> Vec<bool> {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots } {
     let args = std.os.args()
     let helped = provide { std.tasks.PoolTasks } { as_helper(args) }
     if helped is .Some(code) { return code }

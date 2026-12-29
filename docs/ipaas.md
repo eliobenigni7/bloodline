@@ -20,7 +20,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Starting from a schedule, from polling an API, from a signed webhook | works | triggers |
 | Conditions, looking values up, one record into many, richer steps | works | logic |
 | Services without code at hand, from their OpenAPI description; OAuth 2, signed requests, more headers | first wave | services |
-| Run log, alerts, versions and rollback, export of metrics, running as a service or container | first wave | operations |
+| Run log, alerts, versions and rollback, export of metrics, running as a service or container | works | operations |
 | Chains over more than two apps | second wave | chains |
 | Files (CSV, JSON lines), SQL databases, mail | second wave | data |
 | The records that were there before, and lists in bulk | second wave | history |
@@ -43,7 +43,8 @@ Contract.each_key: str               logic       the value that tells its items 
 End.headers:     Vec<str>            services    beside `auth`, with {key} where the secret goes
 End.login.kind:  str                 services    "" as today, or an OAuth 2 grant
 End.sign:        str                 services    how the request is signed
-Contract.tell:   Vec<Tell>           operations  who hears of a stopped event
+Contract.tell:   Vec<Tell>           operations  Tell { form: "json" | "slack" | "teams", file, down, quiet }     who hears of a stopped event; the address is in `file`
+Contract.log_days: u64                operations  how long the run log is kept
 ```
 
 **Return.** The destination app gets a sender as the source app has one, for changes only. It hands the changed record to the same port, at a path of its own. Bloodline knows which source record it became, since it keeps the id the destination gave, and changes that one at `back.url`, where `{@key}` is the source's key. The way back has a queue of its own, `back.db`, with the same functions as `events.db`.
@@ -51,6 +52,8 @@ Contract.tell:   Vec<Tell>           operations  who hears of a stopped event
 **Triggers** put events into `events.db` through `store`, as the listener does. Nothing after the queue knows where an event came from. What lets Bloodline into the source is in `Contract.from`, an `End` like the destination, with its key in `from/key`: `Contract.start_side` turns the contract round, so that `login.blood` works for both. `start_ask` is the source's counterpart of `send`, and what `End` gets for signing and headers has to go in there too.
 
 **Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error: its `state` in `events.db` is `left`. A lookup asks for itself, in `ask_for` of `logic_lookup.blood`, with the header of `to.auth` when it's on the destination's own server: whatever `send` learns about headers and signatures has to be added there too.
+
+**Operations** keep the log in the queue's own file. Whatever settles an event through `settle` is in the log, and whatever comes in through `store`. A new state of an event has to be known to `RUNLOG_STATES`, and has its row in `tally`.
 
 **Services** give the same `App` that reading code gives, so that matching, the wizard and `check` work on them unchanged.
 
@@ -64,6 +67,6 @@ Names are global in the namespace, tests included, so new names start from the p
 | triggers | `start*.blood`, `demo/test-start.mjs` | `engine.blood`: `serve`; the wizard's choice of the source |
 | logic | `logic*.blood`, `demo/test-logic.mjs` | `engine.blood`: `deliver_one`, `Step.apply`, `Step.problem` |
 | services | `openapi*.blood`, `oauth*.blood`, `demo/test-openapi.mjs` | `shape.blood`, `login.blood`, `engine.blood`: `send` |
-| operations | `runlog*.blood`, `alert*.blood`, `versions*.blood`, `demo/test-operations.mjs` | `engine.blood`: `settle`; `main.blood` |
+| operations | `runlog*.blood`, `alert*.blood`, `versions*.blood`, `running*.blood`, `Dockerfile`, `demo/test-operations.mjs` | `engine.blood`: `settle`; `main.blood` |
 
 Each part is a branch from this one and a pull request into it. The README section of a part is written with it, and its row above is updated.

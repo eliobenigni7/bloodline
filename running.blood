@@ -1,0 +1,248 @@
+/// What it takes to leave an integration running: stopping it without loss, saying how it is, its numbers for Prometheus, and a service
+/// that starts it with the computer.
+namespace bloodline
+
+/// The routes of the listener that are about the process itself.
+const ROUTE_HEALTH: u32 = 101
+const ROUTE_READY: u32 = 102
+const ROUTE_METRICS: u32 = 103
+
+/// How often it's looked at whether the process has to stop.
+const STOP_LOOK_MS: i64 = 100
+
+// Stopping.
+
+/// Runs `work` and tells it through the flag when somebody asks this process to end, with Ctrl+C or as systemd and Docker do. Then it takes
+/// no more events, finishes the requests that are under way and ends. What didn't get that far is in the queue, and goes out at
+/// the next start under the same key.
+fn until_told(work: std.sync.Atomic<bool> -> u8 from { work }) -> u8 needs { std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let ears = std.sys.Signals.open([.Term, .Int]) catch {
+        // It then ends at once, as it would if it were killed: nothing is lost either way.
+        std.sys.IoError { .. } => return work(stop)
+    }
+    let code: u8 = 0
+    scope {
+        // The signals stay with the thread that asked for them.
+        let t = fork {
+            let n = work(stop)
+            done.store(true, .Release)
+            n
+        }
+        while !done.load(.Acquire) {
+            let heard = std.sys.Signals.wait(ears, .Some(STOP_LOOK_MS.to_u64() * 1000000)) ?? .None
+            if heard is .Some(_) && !stop.load(.Acquire) {
+                note("stopping: what is under way is finished first")
+                stop.store(true, .Release)
+            }
+        }
+        code = std.tasks.Task.join_ok(move t)
+    }
+    std.sys.Signals.close(move ears) ?? ()
+    code
+}
+
+// How it is.
+
+/// `alive` is that this process answers, `able` that events get through as far as it knows. `why` says what is in the way.
+@derive(std.Json)
+struct Health { alive: bool, able: bool, why: Vec<str>, pending: i64, stopped: i64 }
+
+/// Whether Bloodline reads the source's list by itself. Of a contract that can't be read now nobody knows: then what was noted counts.
+fn is_polled(dir: str) -> bool needs { std.sys.Fs } {
+    let c: Option<Contract> = try load(dir)
+    if c is .Some(x) { x.start_by() == "poll" } else { true }
+}
+
+fn health_of(dir: str, port: u16) -> Health needs { std.sys.Clock, std.sys.Fs } {
+    let h = Health { alive: true, able: true, why: [], pending: 0, stopped: 0 }
+    try {
+        let db = open("$dir/events.db", LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        let n = counts_in(db.query("select state, n from tally")?)
+        h.pending = n.pending
+        h.stopped = n.failed
+        let down = db.query("select since from alarm where kind = 'down' and over = 0")?
+        if !down.is_empty() && n.pending > 0 {
+            h.able = false
+            h.why.push("the destination hasn't taken anything since ${moment_text(number_at(down, 0, 0))}")
+        }
+        let blind = db.query("select since from alarm where kind = 'source' and over = 0")?
+        if !blind.is_empty() && is_polled(dir) {
+            h.able = false
+            h.why.push("the list of the source can't be read since ${moment_text(number_at(blind, 0, 0))}: `bloodline status` says why")
+        }
+    } catch {
+        e => {
+            h.able = false
+            h.why.push("the queue can't be used now: ${bsqlite.error_text(e)}")
+        }
+    }
+    // It goes on with the last contract that could be used, so this is worth knowing but no reason to call it unable.
+    let said = remark(dir, port)
+    if !said.is_empty() { h.why.push(said) }
+    h
+}
+
+/// `/health` is well while the process answers, so that nobody starts it again because the destination is down. `/ready` is well only when
+/// events get through.
+fn running_answer(route: u32, name: str, dir: str, port: u16) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if route == ROUTE_METRICS { return http.Response.text(200, metrics("$dir/events.db", name, now_ms(), is_polled(dir))?) }
+    let h = health_of(dir, port)
+    http.Response.json(if route == ROUTE_READY && !h.able { 503 } else { 200 }, h)
+}
+
+/// `health DIR [--ready]`: asks the process that runs `dir`. It ends with 1 when that doesn't answer or, with `--ready`, can't deliver.
+fn health_command(dir: str, ready: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    let said = std.sys.Fs.read_regular_bounded(lock_path(dir), 20) ?? std.bytes.Bytes.new()
+    let port = std.num.parse_u64(std.text.from_utf8_lossy(said.view_of())) ?? 0
+    let limit = http.ClientTimeout { connect_ms: 2 * ASK_MS, headers_ms: 5 * ASK_MS, total_ms: 5 * ASK_MS, idle_ms: 5 * ASK_MS }
+    // Another integration may have taken the port since.
+    let r: Option<http.ClientResponse> = if port > 0 && answers(dir) { (try http.Client.execute(http.ClientRequest.new(http.Method.Get, "http://127.0.0.1:$port/health").with_timeout(limit))).ok() } else { .None }
+    let h: Option<Health> = if r is .Some(x) { (try std.json.decode<Health>(std.text.from_utf8_lossy(x.body.view_of()))).ok() } else { .None }
+    let .Some(is) = h else {
+        note("$dir isn't running")
+        return 1
+    }
+    let _ = report("alive, and ${if is.able { "able to deliver" } else { "NOT able to deliver" }}: ${is.pending} waiting, ${is.stopped} stopped${std.text.join(["\n${shown(w)}" for w in is.why], "")}")
+    if ready && !is.able { 1 } else { 0 }
+}
+
+// Its numbers.
+
+fn metrics_label(s: str) -> str { shown(s).replace("\\", "\\\\").replace("\"", "\\\"") }
+
+/// The numbers of one integration in the text format of Prometheus. Those that only grow count since the queue was made, so a restart
+/// doesn't set them back.
+fn metrics(path: str, name: str, now: i64, polled: bool = true) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let me = "integration=\"${metrics_label(name)}\""
+    let out = ""
+    let tally = db.query("select state, n from tally order by state")?
+    metrics_head(mut out, "events", "gauge", "Events by state. A stopped one needs a person.")
+    for s in RUNLOG_STATES {
+        let n: i64 = 0
+        for i in 0..tally.len() { if text_at(tally, i, 0) == s.1 { n = number_at(tally, i, 1) } }
+        out.push("bloodline_events{$me,state=\"${s.0}\"} $n\n")
+    }
+    let meter = db.query("select name, top, n from meter order by name, top")?
+    metrics_head(mut out, "events_received_total", "counter", "Events that came in.")
+    out.push("bloodline_events_received_total{$me} ${metrics_count(meter, "came")}\n")
+    metrics_head(mut out, "tries_total", "counter", "Requests to the destination by what came of them.")
+    for r in ["sent", "waits", "stopped"] { out.push("bloodline_tries_total{$me,result=\"${match r { "sent" => "delivered", "waits" => "again", _ => "stopped" }}\"} ${metrics_count(meter, r)}\n") }
+    metrics_head(mut out, "try_seconds", "histogram", "How long a try took.")
+    let all = metrics_count(meter, "sent") + metrics_count(meter, "waits") + metrics_count(meter, "stopped")
+    for i in 0..meter.len() { if text_at(meter, i, 0) == "le" { out.push("bloodline_try_seconds_bucket{$me,le=\"${Decimal { units: number_at(meter, i, 1), places: 3 }.shortest()}\"} ${number_at(meter, i, 2)}\n") } }
+    out.push("bloodline_try_seconds_bucket{$me,le=\"+Inf\"} $all\nbloodline_try_seconds_sum{$me} ${Decimal { units: metrics_count(meter, "ms"), places: 3 }.shortest()}\nbloodline_try_seconds_count{$me} $all\n")
+    // One that was delivered and goes out again on purpose has an old date, and says nothing of a delay.
+    let oldest = number_at(db.query("select received from events where state = 'pending' and sent is null order by id limit 1")?, 0, 0)
+    metrics_head(mut out, "oldest_waiting_seconds", "gauge", "Age of the oldest event that waits, 0 when none does.")
+    out.push("bloodline_oldest_waiting_seconds{$me} ${if oldest == 0 { 0 } else { std.num.max(now - oldest, 0) / 1000 }}\n")
+    let down = !db.query("select 1 from alarm where kind = 'down' and over = 0")?.is_empty()
+    metrics_head(mut out, "destination_reachable", "gauge", "0 while the last tries got no clear answer.")
+    out.push("bloodline_destination_reachable{$me} ${if down { "0" } else { "1" }}\n")
+    let blind = polled && !db.query("select 1 from alarm where kind = 'source' and over = 0")?.is_empty()
+    metrics_head(mut out, "source_readable", "gauge", "0 while the list that is polled can't be read.")
+    out.push("bloodline_source_readable{$me} ${if blind { "0" } else { "1" }}\n")
+    out
+}
+
+fn metrics_head(mut out: str, what: str, kind: str, help: str) { out.push("# HELP bloodline_$what $help\n# TYPE bloodline_$what $kind\n") }
+
+fn metrics_count(meter: bsqlite.RowSet, what: str) -> i64 {
+    for i in 0..meter.len() { if text_at(meter, i, 0) == what && number_at(meter, i, 1) == 0 { return number_at(meter, i, 2) } }
+    0
+}
+
+/// Without zeros at the end.
+fn Decimal.shortest(d: Decimal) -> str { (Decimal.new(d.units, d.places) ?? d).text() }
+
+// A service of systemd.
+
+/// `s` as one word of a line in a unit, where quotes, `\`, `%` and `$` have a meaning of their own.
+fn unit_word(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("\u{24}", "\u{24}\u{24}")}\"" }
+
+fn service_name(dirs: Vec<str>) -> str { "bloodline-${std.text.join([slug(std.path.file_name(d) ?? "integration") for d in dirs], "-")}" }
+
+/// The unit, for the person's own services or, with `whole`, for those of the computer. `TimeoutStopSec` leaves the requests under way the
+/// time that they may take. A contract that can't be used ends the process with 1: it's tried again, but not in a hurry.
+fn service_unit(exe: str, dirs: Vec<str>, whole: bool, user: str) -> str {
+    """
+    [Unit]
+    Description=Bloodline ${std.text.join([shown(std.path.file_name(d) ?? "") .replace("%", "%%") for d in dirs], ", ")}
+    After=network.target
+    StartLimitIntervalSec=0
+
+    [Service]
+    ExecStart=${unit_word(exe)} run ${std.text.join([unit_word(d) for d in dirs], " ")}
+    Restart=on-failure
+    RestartSec=5
+    TimeoutStopSec=90
+    UMask=0077
+    NoNewPrivileges=yes
+    ${if whole { "User=$user\n" } else { "" }}
+    [Install]
+    WantedBy=${if whole { "multi-user.target" } else { "default.target" }}
+
+    """
+}
+
+/// `service DIR... [--print | --system] [--yes]`: makes the integrations run for good under the person's own systemd, after a yes. `--print` only
+/// shows the unit, and `--system` the one for the whole computer, which only its administrator can put in place.
+fn service_command(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let dirs: Vec<str> = []
+    let print = false
+    let whole = false
+    let sure = false
+    for x in a.slice(1, a.len()) {
+        match x {
+            "--print" => { print = true }
+            "--system" => { whole = true }
+            "--yes" => { sure = true }
+            _ => {
+                if x.starts_with("--") { return usage() }
+                if !std.sys.Fs.exists("$x/contract.json")? {
+                    note("there is no contract.json in $x")
+                    return 1
+                }
+                dirs.push(std.sys.Fs.resolve(x)?)
+            }
+        }
+    }
+    if dirs.is_empty() { return usage() }
+    let name = service_name(dirs)
+    let unit = service_unit(std.sys.Process.self_path()?, dirs, whole, std.sys.Env.var("USER") ?? "root")
+    if print || whole {
+        std.sys.Stdio.write_out(unit)?
+        if whole { note("Put it in place with: bloodline service ... --system | sudo tee /etc/systemd/system/$name.service && sudo systemctl enable --now $name") }
+        return 0
+    }
+    if std.sys.which("systemctl", .BinaryOnly) is .None {
+        note("this computer has no systemd. With Docker, see the Dockerfile; elsewhere let your own supervisor start: bloodline run ${std.text.join(dirs, " ")}")
+        return 1
+    }
+    let home = std.sys.Env.var("XDG_CONFIG_HOME") ?? "${user_folder()}/.config"
+    let file = "$home/systemd/user/$name.service"
+    say("This goes into $file:\n")?
+    std.sys.Stdio.write_out("$unit\n")?
+    if !agreed(sure, "Write it, and start it now and at every login?")? { return 1 }
+    std.sys.Fs.make_dir_all("$home/systemd/user")?
+    std.sys.write_text(file, unit)?
+    let steps: Vec<Vec<str>> = [["--user", "daemon-reload"], ["--user", "enable", name.clone()], ["--user", "restart", name.clone()]]
+    for args in steps {
+        let c = std.sys.command("systemctl")
+        for x in args { std.sys.arg(mut c, x) }
+        let _ = std.sys.Process.run(c) catch {
+            std.sys.Nonzero { output } => {
+                note("systemctl ${std.text.join(args, " ")} failed: ${output.stderr.trim()}")
+                return 1
+            }
+            _ => ?
+        }
+    }
+    say("It runs. What it says: journalctl --user -u $name. To stop it for good: systemctl --user disable --now $name")?
+    say("To have it run while you aren't logged in too: loginctl enable-linger")?
+    0
+}

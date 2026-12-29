@@ -40,6 +40,12 @@ pub struct Later { type: str = "", method: str, url: str, id: str = "", fields: 
 @derive(std.Json, Eq)
 pub struct Login { url: str, send: str, token: str = "" }
 
+/// Who hears of it when an event stops, when the destination has been out of reach, or a polled source couldn't be read, for as long as `down` says, and when nothing has come for
+/// as long as `quiet` says; and again when it's well. Both are a number and `s`, `m`, `h` or `d`, or empty for never. The address is a secret,
+/// as whoever has it can write there: it's in the file `file` beside the contract. `form` is what goes there: `json`, `slack` or `teams`.
+@derive(std.Json, Eq)
+pub struct Tell { form: str = "json", file: str = "tell", down: str = "10m", quiet: str = "" }
+
 /// A condition on a value of the record, or on one that was looked up. `is` is one of `TESTS`, and `arg` what the value is held against:
 /// for `one_of` several with commas between, or a JSON list of texts. With `confirm` as `status` a person still has to say yes, and until
 /// then the contract can't be used: without the condition records would go that shouldn't.
@@ -70,6 +76,7 @@ pub struct Start { by: str = "app", every: str = "", url: str = "", items: str =
 
 /// `port` is where the process listens, on this computer only. `at_once` is how many events may be on their way together, and
 /// `keep_days` how long the body of a delivered event is kept: 0 for ever.
+/// `log_days` is how long the run log is kept: see `runlog.blood`. `tell` says who hears of it when something needs a person.
 /// `scope` goes before each record's key on its way to the destination, which may get records with the same key from another integration.
 /// `to.url` may name destination values, as in `http://host/shipments/{client_reference}`: with `PUT` or `PATCH`, that is how a record
 /// that changes reaches the one it became.
@@ -78,4 +85,4 @@ pub struct Start { by: str = "app", every: str = "", url: str = "", items: str =
 /// without it their place in the list does.
 /// `to.mutation` is the GraphQL request that makes the record; the rules then fill its variables. What it asks of the answer tells whether the record was made: see `is_refused`.
 @derive(std.Json, Eq)
-pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", start: Option<Start> = .None, @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], @std.Json(omit_empty) each: str = "", @std.Json(omit_empty) each_key: str = "", fields: Vec<Rule> }
+pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", log_days: u64 = 30, @std.Json(omit_empty) tell: Vec<Tell> = [], start: Option<Start> = .None, @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], @std.Json(omit_empty) each: str = "", @std.Json(omit_empty) each_key: str = "", fields: Vec<Rule> }
