@@ -35,9 +35,11 @@ fn data_reach(host: str) -> Result<(DataReach, Vec<str>), str> needs { std.sys.D
 fn data_pg_fault(e: pg.Error) -> (u16, str) {
     match e {
         pg.Error.Server(s) => {
+            // Its own words have the name in them.
+            if s.code.starts_with("28") { return (401, "it doesn't take the name and the password") }
             let class = if s.code.len() == 5 { s.code[0..2].clone() } else { "" }
             let what = if s.column.is_empty() { "" } else { " (column ${s.column})" }
-            let status: u16 = if class == "28" { 401 } else if s.code == "42501" { 403 } else if class is "08" | "53" | "55" | "57" | "40" | "58" | "XX" { 503 } else { 422 }
+            let status: u16 = if s.code == "42501" { 403 } else if class is "08" | "53" | "55" | "57" | "40" | "58" | "XX" { 503 } else { 422 }
             (status, clean("${s.message}$what", 400))
         }
         pg.Error.Auth(_) => (401, "it doesn't let Bloodline in: it wants a sign-in that I don't know, or a password that isn't there")

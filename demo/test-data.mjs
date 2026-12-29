@@ -264,7 +264,7 @@ async function appToTables(order, pg) {
     const key = read('pg/key');
     writeFileSync(at('pg/key'), key.replace(/:[^:@]*@/, ':wrong@'));
     await send('POST', `${SHOP}/orders`, order(901));
-    await until('that the password is wrong', () => /password authentication failed/.test(asks('status', 'pg').text));
+    await until('that the password is wrong', () => /doesn't take the name and the password/.test(asks('status', 'pg').text));
     writeFileSync(at('pg/key'), key);
     asks('retry', 'pg');
     await until('the one that waited', async () => (await targets[1].rows()).some((r) => r.code === 'S-901'));
@@ -532,6 +532,7 @@ try {
     const t = readFileSync(at(dir, f));
     for (const s of [SECRET, encodeURIComponent(SECRET)]) assert(!t.includes(s), `${dir}/${f}`);
   }
+  if (pg) for (const who of [pg.writer, pg.reader]) assert(!Object.values(logs).join('').includes(who), who);
   assert(!Object.values(logs).join('').includes(SECRET) && !Object.values(logs).join('').includes(encodeURIComponent(SECRET)));
   said(`no password in a contract, a queue or the log${pg ? '' : ' (PostgreSQL not tried: POSTGRES_URL is missing)'}`);
 } finally {
