@@ -36,6 +36,8 @@ struct State {
     drag: Option<(f32, f32, f32, f32)> = .None
     /// The page that connects two apps, while it is on show, and whether a process is working for it.
     join: Join = shut()
+    /// The city that stands beside that page.
+    scene: Scene = Scene {}
     busy: bool = false
     /// When it began to.
     began: u64 = 0
@@ -50,13 +52,13 @@ fn State.view(s: State, size: ui.Size) -> Camera { if s.moved { s.cam } else { s
 
 fn draw(_w: Win, s: State, mut v: ui.View<Msg>) {
     if s.join.stage != .Shut {
-        v.row("window", ui.Box.fill()) { mut v => draw_join(s.join, s.busy, s.open, s.sheet, mut v) }
+        draw_joining(s, mut v)
         return
     }
     let ground = v.style(ui.Style { bg: .Some(hex(GROUND)) })
     v.row("window", ui.Box { h: .Fill, style: ground }) { mut v =>
         // Not `v.vp()`: only these two have the frame drawn anew when the window changes size.
-        let size = ui.Size { w: std.num.max(v.width() - (if s.collapsed { 0.0 } else { panel_width(v.width()) }), 1.0), h: v.height() }
+        let size = s.room(v.width(), v.height())
         v.stack("left", ui.Box.fill()) { mut v =>
             draw_city(s.world, s.city, s.view(size), s.pick, s.hover, s.section, size, mut v)
             tools(s, size, mut v)
@@ -87,6 +89,21 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
     if s.demo && m is .Approve { .. } | .ApproveAll { .. } | .SendAgain { .. } | .Connect | .Discover | .OpenOne | .Do(_) {
         s.notice = "Showcase is read-only."
         return
+    }
+    // Beside a page the city only answers with what is under the pointer.
+    if s.join.stage != .Shut {
+        match m {
+            .Press { x, y } => {
+                if s.pick_beside(x, y) is .Some(idea) { s.look_at_idea(idea, mut c) }
+                return
+            }
+            .Hover { x, y } => {
+                if !s.as_built() { s.hover = s.under_page(x, y) }
+                return
+            }
+            .Drag { .. } | .Drop | .Zoom { .. } => return
+            _ => {}
+        }
     }
     match move m {
         .Toggle => { s.collapsed = !s.collapsed; s.pinned = true }
@@ -196,6 +213,7 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
             c.focus(box_id(box))
         }
         .Tick { say } => if s.join.ticked.contains(say) { s.join.ticked = [t.clone() for t in s.join.ticked if t != say] } else { s.join.ticked.push(move say) }
+        .Aim { idea } => s.look_at_idea(idea, mut c)
         // With nothing typed, a value stays as it is, as at a terminal.
         .Send => if !s.join.typed(BOX_ANSWER).is_empty() || s.join.form is .Some(f) && f.kind == "value" && !f.usual.is_empty() { s.deeds.push(.Say { text: s.join.meant() }) }
         .Asked => c.focus(s.join.first_stop())
@@ -208,6 +226,13 @@ fn State.page(mut s: State, j: Join, mut c: ui.Cmds<Msg>) {
     s.show_page(j)
     s.deeds.push(.Look)
     c.focus(box_id(BOX_FROM))
+}
+
+/// Shows another proposal. The keyboard goes to the button that takes it.
+fn State.look_at_idea(mut s: State, idea: u64, mut c: ui.Cmds<Msg>) {
+    s.join.aim = idea
+    s.sheet = Sheet {}
+    c.focus(ask_id().child("take"))
 }
 
 fn State.focus(mut s: State) {
@@ -390,7 +415,7 @@ fn show(mut s: State, live: std.sync.Mutex<Vec<(str, bool)>>, exe: str) needs { 
     ) {
         now = r.now_ns()
         s.now = now
-        if r.window(.Main) is .Some(i) { s.size = ui.Size { w: std.num.max(i.w - (if s.collapsed { 0.0 } else { panel_width(i.w) }), 1.0), h: i.h } }
+        if r.window(.Main) is .Some(i) { s.size = s.room(i.w, i.h) }
         if !s.todo.is_empty() || now - looked >= LOOK_EVERY_NS {
             looked = now
             let changed = if s.demo { s.replay.advance(mut s.world, mut s.city, now, s.reduced) } else { s.catch_up(answering(s.world, live), now) }

@@ -30,6 +30,7 @@ fn State.work(mut s: State, mut h: Hands) -> (bool, bool) needs { std.sys.Clock,
         s.world.mine = mine
         news = true
     }
+    if s.redraw() { news = true }
     (news, asked)
 }
 
@@ -97,13 +98,14 @@ fn State.do_it(mut s: State, x: Deed, mut h: Hands) needs { std.sys.Clock, std.s
             }
         }
         .Go => s.go(mut h)
-        .Discover => s.ask(mut h, "Find connections", "", ["discover", "--forms"])
+        .Discover => s.ask(mut h, "Find ideas", "", ["discover", "--forms"])
         .Quiet => {
             h.hang()
             s.busy = false
         }
         .Say { text } => {
             h.tell(text)
+            s.join.keep_to(text)
             s.join.answered()
             s.busy = true
             s.began = s.now
@@ -194,7 +196,10 @@ fn State.go(mut s: State, mut h: Hands) needs { std.sys.Clock, std.sys.Env, std.
                 // `connect` says it when the folder can't be made.
                 let _ = (try std.sys.Fs.make_dir_all(s.home)).ok()
                 let dir = bloodline.free_folder(s.home, neat(from), neat(to))
+                let (apps, routes) = j.on_the_map()
                 s.ask(mut h, "Connect two apps", dir, ["connect", from, to, dir.clone(), "--forms"])
+                s.join.apps = apps
+                s.join.routes = routes
             }
         }
         .Open => {

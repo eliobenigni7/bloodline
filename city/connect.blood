@@ -36,6 +36,10 @@ pub struct Join {
     /// The last question and what was typed there: it goes back into the box if that didn't do.
     tried: Vec<str> = []
     beat: u64 = 0
+    /// What stands in the city beside the page: the apps, the connections between them, and which of these is looked at.
+    apps: Vec<bloodline.Pickable> = []
+    routes: Vec<bloodline.Pickable> = []
+    aim: u64 = 0
 }
 
 fn three_boxes() -> Vec<ui.TextField> { [ui.TextField {}, ui.TextField {}, ui.TextField {}] }
@@ -57,7 +61,7 @@ fn Join.first_stop(j: Join) -> ui.Id {
         "text" | "secret" | "value" => box_id(BOX_ANSWER)
         "rules" => ask_id().child("right")
         "apps" => ask_id().child("go")
-        "ideas" => list.index(0)
+        "ideas" => ask_id().child("take")
         "done" => ask_id().child("do").child(if f.usual == "start" { "start" } else { "later" })
         "many" => list.index(0)
         _ => if f.options.is_empty() { box_id(BOX_ANSWER) } else if f.options.len() == 2 && f.options[0].say == "y" { list.child(f.usual) } else if f.options.find_index({ o => o.say == f.usual }) is .Some(k) { list.index(k) } else { page_id() }
@@ -77,6 +81,7 @@ fn Join.hear(mut j: Join, lines: Vec<str>) -> bool {
             match f.kind {
                 "step" => {
                     j.step = f.title.clone()
+                    if j.step == "apps" { j.apps = []; j.routes = [] }
                     continue
                 }
                 "into" => {
@@ -84,11 +89,17 @@ fn Join.hear(mut j: Join, lines: Vec<str>) -> bool {
                     continue
                 }
                 "found" => {
-                    for o in f.options { j.found.push(o.clone()) }
+                    for o in f.options { j.found.push(o.clone()); j.apps.push(o.clone()) }
+                    continue
+                }
+                "route" => {
+                    j.settle_route(f.options)
                     continue
                 }
                 _ => {}
             }
+            if f.kind == "apps" { j.apps = f.options.clone() }
+            if f.kind == "ideas" { j.routes = f.options.clone(); j.aim = 0 }
             j.ticked = if f.kind == "apps" { [o.say.clone() for o in f.options if o.near] } else if f.kind == "many" && f.usual != "all" { [f.usual.clone()] } else if f.kind == "many" { [o.say.clone() for o in f.options] } else { [] }
             j.write(BOX_ANSWER, if j.tried.len() == 2 && j.tried[0] == f.title && f.kind != "secret" && j.said.any({ l => l.starts_with("? ") }) { j.tried[1].clone() } else if f.kind == "text" { f.usual.clone() } else { "" })
             j.form = .Some(f.clone())
@@ -112,6 +123,33 @@ fn Join.answered(mut j: Join) {
     j.said = []
     j.ticked = []
     j.write(BOX_ANSWER, "")
+}
+
+/// The city keeps only what the answer is about.
+fn Join.keep_to(mut j: Join, answer: str) {
+    let .Some(f) = j.form.clone() else { return }
+    if f.kind == "apps" {
+        let said = answer.split_whitespace()
+        if !said.is_empty() && said.all({ w => f.options.any({ o => o.say == w }) }) { j.apps = [a.clone() for a in f.options if said.contains(a.say)] }
+    } else if f.kind == "ideas" {
+        let some = [o.clone() for o in f.options if o.say == answer.trim()]
+        if !some.is_empty() { j.settle_route(some) } else if answer == "two" { j.routes = [] }
+    }
+}
+
+/// From here on it's about these two apps. What was known of their records stays when the news says less.
+fn Join.settle_route(mut j: Join, routes: Vec<bloodline.Pickable>) {
+    if routes.is_empty() || routes[0].parts.len() < 4 { return }
+    let r = routes[0].clone()
+    if j.routes.len() == 1 && j.routes[0].parts.len() == 4 && !j.routes[0].parts[2].is_empty() && !j.routes[0].parts[3].is_empty() {
+        // It has the names that the apps were found with.
+        if j.routes[0].sizes.len() != 2 || j.routes[0].sizes.contains(0) { j.routes[0].sizes = r.sizes.clone() }
+        return
+    }
+    if j.routes.len() == 1 && j.routes[0].parts.len() == 4 { r.parts = [j.routes[0].parts[0].clone(), j.routes[0].parts[1].clone(), r.parts[2].clone(), r.parts[3].clone()] }
+    j.apps = [a.clone() for a in j.apps if r.parts[0] == a.name || r.parts[1] == a.name]
+    j.routes = [r]
+    j.aim = 0
 }
 
 /// The options that go with what is typed. The likely ones come first by themselves.
@@ -138,10 +176,13 @@ fn Join.meant(j: Join) -> str {
 fn Join.filter(j: Join) -> str { if j.form is .Some(f) && f.kind is "value" | "rules" { j.typed(BOX_ANSWER) } else { "" } }
 
 fn draw_join(j: Join, busy: bool, open: Vec<str>, sheet: Sheet, mut v: ui.View<Msg>) {
-    let d = Desk.new(mut v, sheet, open)
+    let plain = Desk.new(mut v, sheet, open)
+    // The button to press keeps its colour with the keyboard on it, and has the edge that everything else has.
+    let works = ui.Style { pressed_bg: .Some(hex(BRIGHT)), pressed_color: .Some(hex(GROUND)), border: .Some(ui.Color.clear()), pressed_border: .Some(hex(INK)), border_w: 2.0, ..plain.works }
+    let d = Desk { title: letters(mut v, 27.0, SIGN_BOLD, INK), works, ..plain }
     let surface = filled(mut v, PANEL)
-    let wide = v.width()
-    v.stack("panel", ui.Box { h: .Fill, style: surface }) { mut v =>
+    let wide = desk_width(v.width())
+    v.stack("panel", ui.Box { w: .Fixed(wide), h: .Fill, style: surface }) { mut v =>
         let bar = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(hex(INK)), hover_bg: .Some(hex(ROOF)), border: .Some(ui.Color.clear()), pressed_border: .Some(hex(GROUND)), border_w: 2.0 })
         let name = letters(mut v, 17.0, SIGN_BOLD, GROUND)
         let label = letters(mut v, 14.0, MONO, PANEL)
@@ -154,10 +195,10 @@ fn draw_join(j: Join, busy: bool, open: Vec<str>, sheet: Sheet, mut v: ui.View<M
         v.describe(0u8, "Back to the integrations.")
         sheet_of(d, mut v) { mut v =>
             v.row("middle", ui.Box { justify: .Center }) { mut v =>
-                v.col("column", ui.Box { w: .Fixed(std.num.min(wide, 860.0)) }) { mut v =>
+                v.col("column", ui.Box { w: .Fixed(std.num.min(wide, 640.0)) }) { mut v =>
                     match j.stage {
                         .Talk => {
-                            if !j.step.is_empty() { draw_way(j.step, d, mut v) }
+                            if !j.step.is_empty() { draw_way(j.step, if busy && j.form is .None { .Some(j.beat) } else { .None }, d, mut v) }
                             draw_talk(j, busy, d, mut v)
                         }
                         _ => draw_folders(j, d, mut v)
@@ -189,20 +230,84 @@ fn typing(mut v: ui.View<Msg>, d: Desk, j: Join, box: u8, label: str, move enter
     v.describe(0u8, label)
 }
 
+/// How much an answer stands out: the one to take is a slab of the colour that all such buttons have, the likely ones are raised, the rest are lines.
+@derive(Eq, Copy)
+enum Weight { Lead, Likely, Plain }
+
 /// A line that can be pressed, with more about it below.
-fn choice(mut v: ui.View<Msg>, d: Desk, k: u64, o: bloodline.Pickable, mark: str, usual: bool, move msg: Msg) {
-    let style = v.style(ui.Style { border: .Some(if usual { hex(MUTED) } else { ui.Color.clear() }), pressed_border: .Some(hex(INK)), border_w: 2.0, bg: .Some(hex(if usual { RULE } else { RAISED })), hover_bg: .Some(pressed(RAISED)), pressed_bg: .Some(hex(RULE)), pad: ui.Insets.xy(14.0, 10.0) })
-    v.row_ix(k, ui.Box { gap: 12.0, style }) { mut v =>
-        if !mark.is_empty() { v.text("mark", mark, d.code) }
-        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
-            v.text_box("name", o.name, .Fill, .Hug, if o.alert { d.amber } else { d.strong })
-            let lines = o.note.split("\n")
-            for i in 0..lines.len() { if !lines[i].is_empty() { v.text_box("note $i", lines[i], .Fill, .Hug, if o.alert { d.amber } else { d.quiet }) } }
-            if !o.place.is_empty() { v.text_box("place", o.place, .Fill, .Hug, d.meta) }
-        }
+fn choice(mut v: ui.View<Msg>, d: Desk, k: u64, o: bloodline.Pickable, weight: Weight, move msg: Msg) {
+    let lead = weight == .Lead
+    let still = ui.Style { border: .Some(ui.Color.clear()), pressed_border: .Some(hex(INK)), border_w: 2.0, pressed_bg: .Some(hex(RULE)), pad: ui.Insets.xy(12.0, 9.0) }
+    let style = v.style(match weight {
+        .Lead => ui.Style { bg: .Some(hex(WORKS)), hover_bg: .Some(hex(BRIGHT)), pressed_bg: .Some(hex(BRIGHT)), pressed_border: .Some(hex(INK)), border: .Some(ui.Color.clear()), border_w: 2.0, pad: ui.Insets.xy(16.0, 14.0) }
+        .Likely => ui.Style { bg: .Some(hex(RAISED)), hover_bg: .Some(pressed(RAISED)), ..still }
+        .Plain => ui.Style { hover_bg: .Some(hex(RAISED)), ..still }
+    })
+    let name = if lead { letters(mut v, 18.0, SIGN_BOLD, GROUND) } else if o.alert { d.amber } else { d.strong }
+    let note = if lead { letters(mut v, 14.0, SIGN, GROUND) } else if o.alert { d.amber } else { d.quiet }
+    let place = if lead { letters(mut v, 13.0, MONO, GROUND) } else { d.meta }
+    v.col_ix(k, ui.Box { gap: 3.0, style }) { mut v =>
+        v.text_box("name", o.name, .Fill, .Hug, name)
+        let lines = o.note.split("\n")
+        for i in 0..lines.len() { if !lines[i].is_empty() { v.text_box("note $i", lines[i], .Fill, .Hug, note) } }
+        if !o.place.is_empty() { v.text_box("place", o.place, .Fill, .Hug, place) }
     }
     v.on_click(move msg)
     v.describe_click_label(o.name)
+    v.on_input({ move e => d.follow(e) })
+}
+
+/// A square that is filled in when it's ticked.
+fn tick(mut v: ui.View<Msg>, on: bool) {
+    v.canvas_static(if on { "on" } else { "off" }, ui.Size { w: 18.0, h: 20.0 }) { mut c =>
+        let edge = ui.canvas.StrokeStyle { width: 1.5, ink: hex(if on { INK } else { MUTED }) }
+        if on { c.line(ui.canvas.Pt.new(1.0, 11.0), ui.canvas.Pt.new(17.0, 11.0), ui.canvas.StrokeStyle { width: 16.0, ink: hex(INK) }) }
+        c.line(ui.canvas.Pt.new(1.0, 3.0), ui.canvas.Pt.new(17.0, 3.0), edge)
+        c.line(ui.canvas.Pt.new(17.0, 3.0), ui.canvas.Pt.new(17.0, 19.0), edge)
+        c.line(ui.canvas.Pt.new(17.0, 19.0), ui.canvas.Pt.new(1.0, 19.0), edge)
+        c.line(ui.canvas.Pt.new(1.0, 19.0), ui.canvas.Pt.new(1.0, 3.0), edge)
+        if on {
+            let s = ui.canvas.StrokeStyle { width: 2.5, ink: hex(GROUND), caps: 1 }
+            c.line(ui.canvas.Pt.new(4.5, 11.5), ui.canvas.Pt.new(7.8, 15.0), s)
+            c.line(ui.canvas.Pt.new(7.8, 15.0), ui.canvas.Pt.new(13.5, 7.5), s)
+        }
+    }
+    v.decorative()
+}
+
+/// An option to tick: its name with where it is beside it, and what it is.
+fn tick_row(mut v: ui.View<Msg>, d: Desk, k: u64, o: bloodline.Pickable, on: bool) {
+    let style = v.style(ui.Style { border: .Some(ui.Color.clear()), pressed_border: .Some(hex(INK)), border_w: 2.0, hover_bg: .Some(hex(RAISED)), pressed_bg: .Some(hex(RULE)), pad: ui.Insets.xy(8.0, 8.0) })
+    v.row_ix(k, ui.Box { gap: 14.0, style }) { mut v =>
+        tick(mut v, on)
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            v.row("top", ui.Box { gap: 12.0, align: .Baseline }) { mut v =>
+                v.text_box("name", o.name, .Hug, .Hug, if on { d.strong } else { d.quiet })
+                if !o.place.is_empty() { v.text_box("place", clip(o.place, 34), .Fill, .Hug, d.meta) }
+            }
+            let lines = o.note.split("\n")
+            for i in 0..lines.len() { if !lines[i].is_empty() { v.text_box("note $i", clip(lines[i], 120), .Fill, .Hug, d.quiet) } }
+        }
+    }
+    v.on_click(.Tick { say: o.say.clone() })
+    v.describe(if on { ui.CHECKED } else { 0u8 }, o.name)
+    v.on_input({ move e => d.follow(e) })
+}
+
+/// A folder to take: its name, and the end of where it is.
+fn folder_row(mut v: ui.View<Msg>, d: Desk, k: u64, path: str, move msg: Msg) {
+    let style = v.style(ui.Style { border: .Some(ui.Color.clear()), pressed_border: .Some(hex(INK)), border_w: 2.0, hover_bg: .Some(hex(RAISED)), pressed_bg: .Some(hex(RULE)), pad: ui.Insets.xy(8.0, 6.0) })
+    v.rect("rule $k", ui.Box { h: .Fixed(1.0), style: d.line })
+    v.row_ix(k, ui.Box { gap: 16.0, align: .Baseline, style }) { mut v =>
+        let name = last_part(path)
+        let above = path[0..path.len() - std.num.min(name.len(), path.len())].clone()
+        let steps = above.split("/")
+        let near = [s.clone() for s in steps.slice(if steps.len() > 4 { steps.len() - 4 } else { 0 }, steps.len())]
+        v.text_box("name", bloodline.shown(name), .Fixed(NAME_W), .Hug, d.strong)
+        v.text_box("place", bloodline.shown("${if steps.len() > 4 { ".../" } else { "" }}${std.text.join(near, "/")}"), .Fill, .Hug, d.meta)
+    }
+    v.on_click(move msg)
+    v.describe_click_label(path)
     v.on_input({ move e => d.follow(e) })
 }
 
@@ -212,7 +317,7 @@ fn draw_folders(j: Join, d: Desk, mut v: ui.View<Msg>) {
         heading(mut v, "title", j.title, d.title)
         space(mut v, "gap", 6.0)
         let what = match j.stage {
-            .Folders => "Choose the folders that hold the code of the two apps. Nothing in them changes before you have seen every line and said yes."
+            .Folders => "Choose the folders that hold their code. Nothing in them changes before you have seen every line and said yes."
             .Open => "Choose the folder of an integration that was made with bloodline connect or bloodline make: the one that holds contract.json."
             _ => "Choose a JSON file with one record as the source app has it. You see what the destination would get, and nothing is sent."
         }
@@ -232,8 +337,8 @@ fn draw_folders(j: Join, d: Desk, mut v: ui.View<Msg>) {
                 let some = j.like[box.to_u64()]
                 if !some.is_empty() {
                     space(mut v, "like gap $box", 10.0)
-                    v.col("like $box", ui.Box { gap: 2.0 }) { mut v =>
-                        for k in 0..std.num.min(some.len(), 8) { choice(mut v, d, k, bloodline.Pickable { say: "", name: bloodline.shown(some[k]) }, "", false, .Fill { box, path: some[k].clone() }) }
+                    v.col("like $box", ui.Box {}) { mut v =>
+                        for k in 0..std.num.min(some.len(), 8) { folder_row(mut v, d, k, some[k], .Fill { box, path: some[k].clone() }) }
                     }
                     if some.len() > 8 { v.text_box("rest $box", "and ${some.len() - 8} more: type the next letters", .Fill, .Hug, d.quiet) }
                 }
@@ -262,33 +367,40 @@ fn draw_notes(said: Vec<str>, d: Desk, mut v: ui.View<Msg>) {
     fold(mut v, d, "how ai", Fold { what: "how ai", show: "What the AI did", hide: "Hide what the AI did", about: "" })
     if d.open.contains("how ai") {
         space(mut v, "gap 9", 8.0)
-        v.col("notes", ui.Box {}) { mut v => draw_said(notes, d, mut v) }
+        v.col("notes", ui.Box {}) { mut v => draw_said(notes, d.body, d, mut v) }
     }
 }
 
-fn draw_said(said: Vec<str>, d: Desk, mut v: ui.View<Msg>) {
+fn draw_said(said: Vec<str>, plain: ui.StyleId, d: Desk, mut v: ui.View<Msg>) {
     let slab = v.style(ui.Style { bg: .Some(hex(GROUND)), pad: ui.Insets.xy(12.0, 10.0) })
     let i: u64 = 0
     while i < said.len() {
         let end = i
         while end < said.len() && (said[end].starts_with("  ") || said[end].contains("  ←  ")) { end += 1 }
         if end > i {
-            v.col("code $i", ui.Box { gap: 2.0, style: slab }) { mut v => for k in i..end { v.text_box("l $k", if said[k].starts_with("  ") { said[k][2..said[k].len()] } else { said[k] }, .Fill, .Hug, if said[k].starts_with("    ") { d.code } else { d.strong }) } }
+            v.col("code $i", ui.Box { gap: 2.0, style: slab }) { mut v => for k in i..end { v.text_box("l $k", if said[k].starts_with("  ") { said[k][2..said[k].len()] } else { said[k] }, .Fill, .Hug, if goes_out(said[k]) { d.meta } else if said[k].starts_with("    ") { d.code } else { d.strong }) } }
             i = end
         } else {
             let odd = said[i].starts_with("? ") || said[i].starts_with("! ")
             let work = said[i].starts_with(OF_AI)
-            v.text_box("said $i", if odd { said[i][2..said[i].len()] } else if work { "The AI: ${said[i][OF_AI.len()..said[i].len()]}" } else { said[i] }, .Fill, .Hug, if odd { d.amber } else if work { d.meta } else { d.body })
+            v.text_box("said $i", if odd { said[i][2..said[i].len()] } else if work { "The AI: ${said[i][OF_AI.len()..said[i].len()]}" } else { said[i] }, .Fill, .Hug, if odd { d.amber } else if work { d.meta } else { plain })
             i += 1
         }
         space(mut v, "after said $i", 8.0)
     }
 }
 
+/// Whether it's a line of code that is taken out: `13 - const ..`.
+fn goes_out(line: str) -> bool {
+    let words = line.trim().split(" ")
+    words.len() > 1 && words[1] == "-" && (std.num.parse_u64(words[0]) ?? 0) > 0
+}
+
 /// The parts of the way from two apps to an integration that runs, as `Form` calls them and as the page does.
 const WAY: [(str, str); 6] = [("apps", "Your apps"), ("ideas", "Ideas"), ("values", "Values"), ("address", "Address"), ("code", "Code"), ("start", "Start")]
 
-fn draw_way(step: str, d: Desk, mut v: ui.View<Msg>) {
+/// While something works, `beat` moves a light along the part that it's at.
+fn draw_way(step: str, beat: Option<u64>, d: Desk, mut v: ui.View<Msg>) {
     let at: u64 = 0
     for i in 0..WAY.len() { if WAY[i].0 == step { at = i } }
     let past = filled(mut v, INK)
@@ -300,7 +412,8 @@ fn draw_way(step: str, d: Desk, mut v: ui.View<Msg>) {
     v.row("way", ui.Box { gap: 6.0, pad: ui.Insets { left: SIDE, top: 20.0, right: SIDE, bottom: 0.0 } }) { mut v =>
         for i in 0..WAY.len() {
             v.col("part $i", ui.Box { gap: 6.0 }) { mut v =>
-                v.rect("line", ui.Box { h: .Fixed(3.0), style: if i < at { past } else if i == at { here } else { ahead } })
+                if i == at && beat is .Some(b) { v.row("line", ui.Box { gap: 2.0 }) { mut v => for k in 0..CELLS { v.rect("cell $k", ui.Box { h: .Fixed(4.0), style: if (b + CELLS - k) % CELLS < 4 { here } else { ahead } }) } } }
+                else { v.rect("line", ui.Box { h: .Fixed(4.0), style: if i < at { past } else if i == at { here } else { ahead } }) }
                 v.text("name", WAY[i].1, if i < at { plain } else if i == at { strong } else { faint })
             }
         }
@@ -311,7 +424,8 @@ fn draw_way(step: str, d: Desk, mut v: ui.View<Msg>) {
 /// `1 min 5 s`.
 fn time_said(secs: u64) -> str { if secs < 60 { "$secs s" } else { "${secs / 60} min ${secs % 60} s" } }
 
-const CELLS: u64 = 40
+/// How many cells the light moves along.
+const CELLS: u64 = 12
 
 /// While something works: what it does, for how long already, and what it has found.
 fn draw_busy(j: Join, d: Desk, mut v: ui.View<Msg>) {
@@ -319,11 +433,6 @@ fn draw_busy(j: Join, d: Desk, mut v: ui.View<Msg>) {
     part(mut v, "ask", false) { mut v =>
         heading(mut v, "title", match j.step { "apps" => "Looking for your apps", "ideas" => if asks_ai { "Finding what goes together" } else { "Reading your apps" }, "values" => "Working out every value", "" => if j.steps == 0 { "Reading both apps" } else { "Working" }, _ => "Working" }, d.title)
         space(mut v, "gap", 14.0)
-        let lit = filled(mut v, WORKS)
-        let dark = filled(mut v, RULE)
-        v.row("bar", ui.Box { gap: 3.0 }) { mut v => for k in 0..CELLS { v.rect("cell $k", ui.Box { h: .Fixed(4.0), style: if (j.beat + CELLS - k) % CELLS < 6 { lit } else { dark } }) } }
-        v.decorative()
-        space(mut v, "gap 2", 10.0)
         let how = if asks_ai { "The AI is reading the code. Usually one to four minutes; you can leave this open." } else if j.step == "apps" { "Only on this computer: nothing leaves it." } else { "" }
         v.row("time", ui.Box { gap: 12.0 }) { mut v =>
             v.text("secs", time_said(j.secs), d.code)
@@ -331,11 +440,11 @@ fn draw_busy(j: Join, d: Desk, mut v: ui.View<Msg>) {
         }
         if j.step == "apps" {
             if !j.found.is_empty() {
-                space(mut v, "gap 3", 20.0)
-                v.text_box("count", many(j.found.len().to_i64(), "app so far", "apps so far"), .Fill, .Hug, d.strong)
+                space(mut v, "gap 3", 24.0)
+                v.text_box("count", many(j.found.len().to_i64(), "app so far", "apps so far"), .Fill, .Hug, d.name)
                 space(mut v, "gap 4", 8.0)
                 // The latest on top, where the eye is.
-                v.col("list", ui.Box { gap: 4.0 }) { mut v => for k in 0..std.num.min(j.found.len(), 12) { card(mut v, d, k, j.found[j.found.len() - 1 - k]) } }
+                v.col("list", ui.Box { gap: 10.0 }) { mut v => for k in 0..std.num.min(j.found.len(), 12) { found_row(mut v, d, k, j.found[j.found.len() - 1 - k]) } }
             }
             space(mut v, "gap 5", 16.0)
             link(mut v, d, "hand", "Choose two folders myself", "", 0u8, .Connect)
@@ -343,35 +452,34 @@ fn draw_busy(j: Join, d: Desk, mut v: ui.View<Msg>) {
     }
 }
 
-/// An app or an idea, only to look at.
-fn card(mut v: ui.View<Msg>, d: Desk, k: u64, o: bloodline.Pickable) {
-    let style = v.style(ui.Style { bg: .Some(hex(RAISED)) })
-    v.col_ix(k, ui.Box { gap: 3.0, pad: ui.Insets.xy(14.0, 10.0), style }) { mut v => card_words(o, d, d.strong, mut v) }
+/// An app that has just been found: its name and where it is. The city shows the rest.
+fn found_row(mut v: ui.View<Msg>, d: Desk, k: u64, o: bloodline.Pickable) {
+    v.row_ix(k, ui.Box { gap: 12.0, align: .Baseline }) { mut v =>
+        v.text_box("name", o.name, .Hug, .Hug, d.strong)
+        v.text_box("place", clip(o.place, 40), .Fill, .Hug, d.meta)
+    }
 }
 
-fn card_words(o: bloodline.Pickable, d: Desk, name: ui.StyleId, mut v: ui.View<Msg>) {
-    v.text_box("name", o.name, .Fill, .Hug, name)
-    let lines = o.note.split("\n")
-    for i in 0..lines.len() { if !lines[i].is_empty() { v.text_box("note $i", lines[i], .Fill, .Hug, if i == 0 { d.body } else { d.quiet }) } }
-    if !o.place.is_empty() { v.text_box("place", o.place, .Fill, .Hug, d.meta) }
+fn ticks(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
+    v.col("list", ui.Box {}) { mut v =>
+        for k in 0..f.options.len() {
+            if k > 0 { v.rect("rule $k", ui.Box { h: .Fixed(1.0), style: d.line }) }
+            tick_row(mut v, d, k, f.options[k], j.ticked.contains(f.options[k].say))
+        }
+    }
 }
 
 fn draw_apps(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     let n = j.ticked.len()
     let most = std.num.parse_u64(f.usual) ?? 8
     let fine = n >= 2 && n <= most
-    press(mut v, d, "go", if n < 2 { "Go on" } else { "Go on with ${if n == f.options.len() { "all $n" } else { "these $n" }}" }, "", if fine { d.works } else { d.done }, .Do(.Say { text: std.text.join([o.say.clone() for o in f.options if j.ticked.contains(o.say)], " ") }), !fine)
+    press(mut v, d, "go", if n < 2 { "Find ideas" } else { "Find ideas for ${if n == f.options.len() { "all $n" } else { "these $n" }}" }, "", if fine { d.works } else { d.done }, .Do(.Say { text: std.text.join([o.say.clone() for o in f.options if j.ticked.contains(o.say)], " ") }), !fine)
     if !fine {
         space(mut v, "gap 3", 8.0)
         v.text_box("why", if n > most { "At most $most at a time: take out ${n - most}." } else if f.options.len() < 2 { "It takes two apps to connect something: add the folder of another one." } else { "It takes two apps to connect something." }, .Fill, .Hug, d.amber)
     }
     space(mut v, "gap 4", 14.0)
-    v.col("list", ui.Box { gap: 4.0 }) { mut v =>
-        for k in 0..f.options.len() {
-            let on = j.ticked.contains(f.options[k].say)
-            choice(mut v, d, k, f.options[k], if on { "[x]" } else { "[ ]" }, on, .Tick { say: f.options[k].say.clone() })
-        }
-    }
+    ticks(j, f, d, mut v)
     space(mut v, "gap 5", 18.0)
     typing(mut v, d, j, BOX_ANSWER, f.free, .Send)
     space(mut v, "gap 6", 8.0)
@@ -383,23 +491,39 @@ fn draw_apps(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     if !j.hint.is_empty() { v.text_box("hint", j.hint, .Fill, .Hug, d.amber) }
 }
 
+/// One proposal at a time, with the rest below it: to press one is to look at it, here and in the city.
 fn draw_ideas(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
-    let style = v.style(ui.Style { border: .Some(hex(RULE)), hover_border: .Some(hex(WORKS)), pressed_border: .Some(hex(INK)), border_w: 2.0, bg: .Some(hex(RAISED)), hover_bg: .Some(pressed(RAISED)), pressed_bg: .Some(hex(RULE)), pad: ui.Insets.xy(16.0, 14.0) })
-    let ways = letters(mut v, 14.0, MONO, BRIGHT)
-    v.col("list", ui.Box { gap: 10.0 }) { mut v => for k in 0..f.options.len() {
-        let o = f.options[k]
+    if j.aim < f.options.len() {
+        let o = f.options[j.aim]
         let lines = o.note.split("\n")
-        v.col_ix(k, ui.Box { gap: 6.0, style }) { mut v =>
-            v.text_box("ways", o.name, .Fill, .Hug, ways)
-            v.text_box("title", lines[0], .Fill, .Hug, d.name)
-            if lines.len() > 1 { v.text_box("why", lines[1], .Fill, .Hug, d.body) }
-            if !o.place.is_empty() { v.text_box("place", o.place, .Fill, .Hug, d.meta) }
+        heading(mut v, "title", lines[0], d.title)
+        space(mut v, "gap 6", 12.0)
+        if o.parts.len() == 4 { ends(o.parts[0], o.parts[1], d, mut v) } else { v.text_box("ways", o.name, .Fill, .Hug, d.name) }
+        if lines.len() > 1 {
+            space(mut v, "gap 7", 12.0)
+            v.text_box("why", lines[1], .Fill, .Hug, d.body)
         }
-        v.on_click(.Do(.Say { text: o.say.clone() }))
-        v.describe_click_label("Connect: ${lines[0]}")
-        v.on_input({ move e => d.follow(e) })
-    } }
-    space(mut v, "gap 3", 22.0)
+        if !o.place.is_empty() {
+            space(mut v, "gap 8", 8.0)
+            v.text_box("place", o.place, .Fill, .Hug, d.meta)
+        }
+        space(mut v, "gap 9", 18.0)
+        press(mut v, d, "take", "Connect them", lines[0], ui.Style { pad: ui.Insets.xy(22.0, 12.0), font: ui.Font.sized(16.0, SIGN_BOLD), ..d.works }, .Do(.Say { text: o.say.clone() }))
+        space(mut v, "gap 10", 10.0)
+        v.text_box("calm", f.note, .Fill, .Hug, d.quiet)
+    }
+    if f.options.len() > 1 {
+        space(mut v, "gap 11", 28.0)
+        v.text_box("others", if j.aim == 0 { "After that" } else { "The others" }, .Fill, .Hug, d.name)
+        space(mut v, "gap 12", 6.0)
+        v.col("list", ui.Box {}) { mut v => for k in 0..f.options.len() {
+            if k == j.aim { continue }
+            let o = f.options[k]
+            v.rect("rule $k", ui.Box { h: .Fixed(1.0), style: d.line })
+            choice(mut v, d, k, bloodline.Pickable { say: "", name: o.note.split("\n")[0].clone(), note: o.name.clone() }, .Plain, .Aim { idea: k })
+        } }
+    }
+    space(mut v, "gap 3", 28.0)
     typing(mut v, d, j, BOX_ANSWER, f.free, .Send)
     space(mut v, "gap 4", 8.0)
     let empty = j.typed(BOX_ANSWER).is_empty()
@@ -411,12 +535,24 @@ fn draw_ideas(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     }
 }
 
+/// The two apps of a connection, with a piece of the artery between them, as dull as it is in the city until it runs.
+fn ends(from: str, to: str, d: Desk, mut v: ui.View<Msg>) {
+    let edge = filled(mut v, MUTED)
+    let core = filled(mut v, IDLE)
+    v.row("ends", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.text_box("from", from, .Hug, .Hug, d.name)
+        v.col("artery", ui.Box { w: .Fixed(44.0), h: .Fixed(7.0), justify: .Center, style: edge }) { mut v => v.rect("core", ui.Box { h: .Fixed(3.0), style: core }) }
+        v.text_box("to", to, .Hug, .Hug, d.name)
+    }
+    v.describe(0u8, "From $from to $to")
+}
+
 fn draw_talk(j: Join, busy: bool, d: Desk, mut v: ui.View<Msg>) {
     if busy && j.form is .None { draw_busy(j, d, mut v) }
     // Beside a question, what the AI did waits below it.
     let said = if j.form is .Some(_) { [l.clone() for l in j.said if !l.starts_with(OF_AI)] } else { j.said.clone() }
     if !said.is_empty() {
-        part(mut v, "said", false) { mut v => draw_said(said, d, mut v) }
+        part(mut v, "said", false) { mut v => draw_said(said, if j.form is .Some(_) { d.quiet } else { d.body }, d, mut v) }
         v.describe_live_polite()
     }
     let .Some(f) = j.form else {
@@ -433,10 +569,16 @@ fn draw_talk(j: Join, busy: bool, d: Desk, mut v: ui.View<Msg>) {
         return
     }
     part(mut v, "ask", false) { mut v =>
+        if f.kind == "ideas" {
+            draw_ideas(j, f, d, mut v)
+            draw_notes(j.said, d, mut v)
+            return
+        }
         heading(mut v, "title", if f.kind == "done" { if f.usual == "start" { "Ready to start" } else { "That's all for now" } } else { f.title }, d.title)
-        if !f.note.is_empty() {
-            space(mut v, "gap", 6.0)
-            v.text_box("note", f.note, .Fill, .Hug, d.body)
+        let note = if f.kind == "done" && f.usual == "start" { "Nothing goes through before that. From then on every new record does, by itself." } else { f.note.clone() }
+        if !note.is_empty() {
+            space(mut v, "gap", 8.0)
+            v.text_box("note", note, .Fill, .Hug, d.body)
         }
         space(mut v, "gap 2", 16.0)
         match f.kind {
@@ -451,7 +593,6 @@ fn draw_talk(j: Join, busy: bool, d: Desk, mut v: ui.View<Msg>) {
             }
             "many" => draw_many(j, f, d, mut v)
             "apps" => draw_apps(j, f, d, mut v)
-            "ideas" => draw_ideas(j, f, d, mut v)
             "value" => draw_value(j, f, d, mut v)
             "rules" => draw_rules(j, f, d, mut v)
             _ => draw_one(j, f, d, mut v)
@@ -466,7 +607,19 @@ fn draw_one(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
         v.row("list", ui.Box { gap: 12.0 }) { mut v => for o in f.options { press(mut v, d, o.say, o.name, f.title, if o.say == f.usual { d.works } else { d.act }, .Do(.Say { text: o.say.clone() })) } }
         return
     }
-    v.col("list", ui.Box { gap: 4.0 }) { mut v => for k in 0..f.options.len() { choice(mut v, d, k, f.options[k], "", f.options[k].say == f.usual, .Do(.Say { text: f.options[k].say.clone() })) } }
+    // The one to take stands first, whatever its number.
+    let lead = f.options.find_index({ o => o.say == f.usual })
+    v.col("list", ui.Box {}) { mut v =>
+        if lead is .Some(k) {
+            choice(mut v, d, k, f.options[k], .Lead, .Do(.Say { text: f.options[k].say.clone() }))
+            if f.options.len() > 1 { space(mut v, "after lead", 10.0) }
+        }
+        for k in 0..f.options.len() {
+            if lead == .Some(k) { continue }
+            v.rect("rule $k", ui.Box { h: .Fixed(1.0), style: d.line })
+            choice(mut v, d, k, f.options[k], .Plain, .Do(.Say { text: f.options[k].say.clone() }))
+        }
+    }
     if f.free.is_empty() { return }
     if !f.options.is_empty() { space(mut v, "gap 3", 16.0) }
     typing(mut v, d, j, BOX_ANSWER, f.free, .Send)
@@ -476,12 +629,7 @@ fn draw_one(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
 }
 
 fn draw_many(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
-    v.col("list", ui.Box { gap: 4.0 }) { mut v =>
-        for k in 0..f.options.len() {
-            let on = j.ticked.contains(f.options[k].say)
-            choice(mut v, d, k, f.options[k], if on { "[x]" } else { "[ ]" }, on, .Tick { say: f.options[k].say.clone() })
-        }
-    }
+    ticks(j, f, d, mut v)
     space(mut v, "gap 3", 14.0)
     v.row("do", ui.Box { gap: 12.0 }) { mut v =>
         let none = j.ticked.is_empty()
@@ -502,21 +650,37 @@ fn draw_value(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     }
     typing(mut v, d, j, BOX_ANSWER, "Look for a value, or write what goes there", .Send)
     space(mut v, "gap 4", 10.0)
+    // What can be done with a text shows once there is one.
     v.row("do", ui.Box { gap: 12.0 }) { mut v =>
-        let empty = typed.is_empty()
-        press(mut v, d, "same", if empty { "Always this text" } else { "Always \"${clip(typed, 24)}\"" }, "the same for every record", if empty { d.done } else { d.act }, .Do(.Say { text: "=$typed" }), empty)
-        press(mut v, d, "rule", "Use as a rule", "what is typed, such as a + b", if empty { d.done } else { d.act }, .Send, empty)
+        if !typed.is_empty() {
+            press(mut v, d, "same", "Always \"${clip(typed, 24)}\"", "the same for every record", d.act, .Do(.Say { text: "=$typed" }))
+            press(mut v, d, "rule", "Use as a rule", "what is typed, such as a + b", d.act, .Send)
+        }
         press(mut v, d, "nothing", if f.usual.is_empty() && f.note.starts_with("Required") { "Decide later" } else { "Leave it out" }, "", d.act, .Do(.Say { text: if f.usual.is_empty() { "" } else { "-" } }))
     }
-    space(mut v, "gap 5", 8.0)
-    fold(mut v, d, "how", Fold { what: "how rules", show: "What a rule can be", hide: "Less about rules", about: "" })
-    if d.open.contains("how rules") { v.text_box("rules", "a + b, a - b and a * b work on two values. sum list[].x adds up a list, count and first work on one too. upper a and lower a change the letters. a or =text sends the text when a is empty.", .Fill, .Hug, d.body) }
-    space(mut v, "gap 6", 14.0)
+    space(mut v, "gap 6", 16.0)
     let some = matching(f, typed)
     let n = d.batch("values", some.len())
-    v.col("list", ui.Box { gap: 4.0 }) { mut v => for k in 0..n { choice(mut v, d, k, some[k], "", some[k].near, .Do(.Say { text: some[k].say.clone() })) } }
+    v.col("list", ui.Box {}) { mut v => for k in 0..n { value_row(mut v, d, k, some[k]) } }
     if some.is_empty() { v.text_box("no", "No value has that in its name.", .Fill, .Hug, d.quiet) }
     more(mut v, d, "values", n, some.len())
+    space(mut v, "gap 5", 16.0)
+    fold(mut v, d, "how", Fold { what: "how rules", show: "What a rule can be", hide: "Less about rules", about: "" })
+    if d.open.contains("how rules") { v.text_box("rules", "a + b, a - b and a * b work on two values. sum list[].x adds up a list, count and first work on one too. upper a and lower a change the letters. a or =text sends the text when a is empty.", .Fill, .Hug, d.body) }
+}
+
+/// A value to choose, with what it is beside it. The likely ones, and those that the destination names itself, are raised.
+fn value_row(mut v: ui.View<Msg>, d: Desk, k: u64, o: bloodline.Pickable) {
+    let raised = o.near || o.say.starts_with("=")
+    let style = v.style(ui.Style { border: .Some(ui.Color.clear()), pressed_border: .Some(hex(INK)), border_w: 2.0, bg: if raised { .Some(hex(RAISED)) } else { .None }, hover_bg: .Some(if raised { pressed(RAISED) } else { hex(RAISED) }), pressed_bg: .Some(hex(RULE)), pad: ui.Insets.xy(8.0, 8.0) })
+    v.rect("rule $k", ui.Box { h: .Fixed(1.0), style: d.line })
+    v.row_ix(k, ui.Box { gap: 16.0, align: .Baseline, style }) { mut v =>
+        v.text_box("name", o.name, .Fixed(NAME_W), .Hug, d.strong)
+        v.text_box("note", o.note, .Fill, .Hug, d.quiet)
+    }
+    v.on_click(.Do(.Say { text: o.say.clone() }))
+    v.describe_click_label("${o.name}: ${o.note}")
+    v.on_input({ move e => d.follow(e) })
 }
 
 /// What is missing comes first, then what goes out; what is left out is folded away.
@@ -536,12 +700,12 @@ fn draw_rules(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     let idle = [o.clone() for o in all if !o.near && !o.alert]
     let n = d.batch("rules", some.len())
     if !f.usual.is_empty() {
-        v.row("heads", ui.Box { gap: 16.0, pad: ui.Insets.xy(16.0, 4.0) }) { mut v =>
-            v.text_box("left", "VALUE", .Fixed(230.0), .Hug, d.meta)
-            v.text_box("where", "FROM ${std.text.upper(f.usual)}", .Fill, .Hug, d.meta)
+        v.row("heads", ui.Box { gap: 16.0, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+            v.text_box("left", "Value", .Fixed(NAME_W), .Hug, d.meta)
+            v.text_box("where", "From ${f.usual}", .Fill, .Hug, d.meta)
         }
     }
-    v.col("list", ui.Box { gap: 2.0 }) { mut v => for k in 0..n { rule_row(mut v, d, k, some[k]) } }
+    v.col("list", ui.Box {}) { mut v => for k in 0..n { rule_row(mut v, d, k, some[k]) } }
     more(mut v, d, "rules", n, some.len())
     if !f.free.is_empty() && typed.is_empty() {
         space(mut v, "gap 8", 16.0)
@@ -554,15 +718,18 @@ fn draw_rules(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     if !d.open.contains("idle rules") && typed.is_empty() { return }
     space(mut v, "gap 7", 10.0)
     let m = d.batch("idle", idle.len())
-    v.col("others", ui.Box { gap: 2.0 }) { mut v => for k in 0..m { rule_row(mut v, d, k, idle[k]) } }
+    v.col("others", ui.Box {}) { mut v => for k in 0..m { rule_row(mut v, d, k, idle[k]) } }
     more(mut v, d, "idle", m, idle.len())
 }
 
+const NAME_W: f32 = 178.0
+
 /// What the destination gets on the left, where it comes from on the right, and why below that.
 fn rule_row(mut v: ui.View<Msg>, d: Desk, k: u64, o: bloodline.Pickable) {
-    let style = v.style(ui.Style { border: .Some(ui.Color.clear()), pressed_border: .Some(hex(INK)), border_w: 2.0, bg: .Some(hex(RAISED)), hover_bg: .Some(pressed(RAISED)), pressed_bg: .Some(hex(RULE)), pad: ui.Insets.xy(14.0, 9.0) })
+    let style = v.style(ui.Style { border: .Some(ui.Color.clear()), pressed_border: .Some(hex(INK)), border_w: 2.0, hover_bg: .Some(hex(RAISED)), pressed_bg: .Some(hex(RULE)), pad: ui.Insets.xy(8.0, 8.0) })
+    v.rect("rule $k", ui.Box { h: .Fixed(1.0), style: d.line })
     v.row_ix(k, ui.Box { gap: 16.0, style }) { mut v =>
-        v.text_box("name", o.name, .Fixed(230.0), .Hug, if o.alert { d.amber } else { d.code })
+        v.text_box("name", o.name, .Fixed(NAME_W), .Hug, if o.alert { d.amber } else { d.code })
         v.col("words", ui.Box { gap: 3.0 }) { mut v =>
             v.text_box("note", o.note, .Fill, .Hug, if o.alert { d.amber } else { d.strong })
             if !o.place.is_empty() { v.text_box("place", o.place, .Fill, .Hug, d.quiet) }

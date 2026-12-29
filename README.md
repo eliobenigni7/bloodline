@@ -92,15 +92,15 @@ Add `--reduced-motion` to either launch command to open floors instantly and tur
 
 Open `./bloodline-city` without a folder. The first time, it looks around by itself:
 
-1. **Your apps.** It finds the apps in your home folder and says what each one is, what it holds and how many endpoints it has. This happens on your computer, and nothing leaves it. You untick those that don't matter, and can add a folder.
-2. **Ideas.** The AI that you choose reads those apps together and proposes up to six connections, the most useful first: what happens, what it saves you, what to look out for. One whose record or endpoint isn't in the code is left out. Say what you want in your own words and it looks for that instead.
-3. **Values, address, code, start.** Press an idea, and only what the AI couldn't settle is asked. Nothing in your apps changes before you have seen the lines and said yes.
+1. **Your apps.** It finds the apps in your home folder and says what each one is, what it holds and how many endpoints it has. This happens on your computer, and nothing leaves it. Each app rises as a district in the city beside the page, with a building for each record it holds. You untick those that don't matter, and can add a folder.
+2. **Ideas.** The AI that you choose reads those apps together and proposes up to six connections. The most useful one is on show, and its artery is lit in the city: what happens, what it saves you, what to look out for. One whose record or endpoint isn't in the code is left out. Press another one, in the list or in the city, to look at it. Say what you want in your own words and it looks for that instead.
+3. **Values, address, code, start.** Press **Connect them**: the city keeps those two apps, and only what the AI couldn't settle is asked. One answer stands out wherever there is a usual one. A required value without a rule shuts the gate on the artery, and the artery lights up when the integration starts. Nothing in your apps changes before you have seen the lines and said yes.
 
-[![Two proposals for the apps that were found: every paid order becomes a shipment, every order gets an invoice draft.](docs/discover.png)](docs/discover.png)
+[![The city of the four apps that were found. The artery from the shop to the warehouse is lit, and beside it the page proposes that every paid order becomes a shipment.](docs/discover.png)](docs/discover.png)
 
 The ideas that you didn't take wait under **See ideas**, at no further cost. Without an AI you pick two of the apps that it found and answer more questions. `./bloodline discover` does the same at a terminal, and `./bloodline discover FOLDER` looks only there. To choose two folders yourself, press **Connect two apps**.
 
-[![What the warehouse will get, one line per value: its name, where it comes from in the shop, and why.](docs/connect.png)](docs/connect.png)
+[![The shop and the warehouse with the artery between them. Its gate is shut, with a 1 on it: of what the warehouse will get, listed beside the city, one required value is still missing.](docs/connect.png)](docs/connect.png)
 
 The window asks the same questions as the command below and writes the same files, into `~/Bloodline`. An integration then has its own buttons: **Start** and **Stop**, **Change rules**, **Check the apps**, **Try a record** to see what the destination would get without sending it, and **Bring the sender up to date**. Close the window halfway and **Go on connecting** picks up from there. **Open an integration from a folder** adds one made elsewhere.
 
@@ -424,6 +424,7 @@ The root package stays graphics-free and can run on a server. [The window](city/
 - [Layout](city/plan.blood) places districts and routes. [Construction](city/build.blood) builds two levels of geometry including [facades, rooftop equipment and shadows](city/architecture.blood). Camera moves reuse that geometry.
 - [Inspection](city/inspection.blood) uses the field order from each type and the source and target paths from the contract. The [exploded view](city/plates.blood) draws the same plate geometry used for hit testing. Its conduit shows a field mapping even when the integration is offline.
 - [Painting](city/paint.blood) budgets for the Windows backend's 4,096 triangles per window frame. It culls objects outside the view and spends spare triangles on selected buildings first. Dense views switch to stroke paths and endpoint markers. Very large maps simplify bends and omit secondary labels.
+- [The scene](city/scene.blood) lays out the same kind of city for the pages that connect, from what `connect --forms` and `discover --forms` tell: apps found, connections proposed, required values still missing. In a window narrower than 880 points the page has it to itself.
 - [The feed](city/feed.blood) reads changes from the integration folders. [Motion](city/motion.blood) tracks arrivals and outcomes by event key. An idle city polls for changes without rendering a decorative loop. [Showcase](city/showcase.blood) supplies scripted events to the same renderer.
 
 Run `blood test -k "stress worlds"` to check the encoded city at 1, 2, 10, 50 and 100 routes, including a type with 1,000 fields.

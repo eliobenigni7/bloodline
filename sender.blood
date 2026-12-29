@@ -260,7 +260,7 @@ fn renew_senders(dir: str, from: str, forms: bool = false) -> u8 needs { std.sys
     say("These lines change in $root, and the rest of each file is made anew:")?
     for x in there { x.show()? }
     let t = Talk { forms }
-    let yes = try { t.yes("Write them?", true)? } catch {
+    let yes = try { t.yes("Write them?", true, "", "Write them", "Leave the apps as they are")? } catch {
         Gone { } => false
         _ => ?
     }

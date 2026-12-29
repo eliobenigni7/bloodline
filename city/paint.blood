@@ -108,7 +108,7 @@ fn paint(w: World, c: City, cam: Camera, pick: Pick, hover: Pick, size: ui.Size,
     Painted { ground: move ground.out, things: move b.out, dense }
 }
 
-fn draw_city(w: World, c: City, cam: Camera, pick: Pick, hover: Pick, section: Option<Section>, size: ui.Size, mut v: ui.View<Msg>) {
+fn draw_city(w: World, c: City, cam: Camera, pick: Pick, hover: Pick, section: Option<Section>, size: ui.Size, mut v: ui.View<Msg>, empty: str = "No integration here yet. Connect two apps and it shows here.") {
     let clip = v.style(ui.Style { clip_children: true })
     v.stack("city", ui.Box { style: clip, ..ui.Box.fill() }) { mut v =>
         let u = if section is .Some(a) { a.progress(v.now_ns) } else { 0.0f32 }
@@ -128,7 +128,7 @@ fn draw_city(w: World, c: City, cam: Camera, pick: Pick, hover: Pick, section: O
                 for x in all { if section.is_some() && x.board == .Name { continue }; paint_pole(x, mut v) }
                 for x in all { if section.is_some() && x.board == .Name { continue }; paint_sign(x, x.pick != .Nothing && (x.pick == pick || x.pick == hover), mut v) }
             }
-            if c.plots.is_empty() { say_empty(mut v) }
+            if c.plots.is_empty() { say_empty(empty, mut v) }
         }
         if section is .Some(a) { a.draw_section(c,w,cam,size,v.now_ns,mut v) }
     }
@@ -265,10 +265,10 @@ priv fn backdrop(size: ui.Size, mut v: ui.View<Msg>) {
     v.tris(sky.view_of())
 }
 
-priv fn say_empty(mut v: ui.View<Msg>) {
+priv fn say_empty(empty: str, mut v: ui.View<Msg>) {
     let words = v.style(ui.Style { color: .Some(hex(INK)), font: ui.Font.aligned(17.0, SIGN, .Center) })
     v.col("empty", ui.Box { justify: .Center, align: .Center, ..ui.Box.fill() }) { mut v =>
-        v.text("say", "No integration here yet. Connect two apps and it shows here.", words)
+        v.text("say", empty, words)
     }
 }
 

@@ -57,7 +57,7 @@ const cards = (f) => f.options.map((o) => o.note.split('\n')[0]);
 try {
   open('home', join(work, 'bin'));
   await press('begin');
-  const apps = await asked(/apps I found/);
+  const apps = await asked(/I found \d+ app/);
   assert.deepEqual(apps.options.map((o) => o.name).sort(), ['caldaservice', 'fatturaufficio', 'storefront', 'warehouse']);
   assert(now.step === 'apps' && now.found.length === 4 && /1 other project has no records/.test(apps.note));
   const shop = apps.options.find((o) => o.name === 'storefront');
@@ -100,7 +100,7 @@ try {
   // Another person, without an AI.
   open('other', '');
   await press('begin');
-  await press('say ' + (await asked(/apps I found/)).options.map((o) => o.say).join(' '));
+  await press('say ' + (await asked(/I found \d+ app/)).options.map((o) => o.say).join(' '));
   assert.equal((await asked(/Which AI/)).usual, 'none');
   await press('say none');
   const from = await asked(/Where do the records come from/);

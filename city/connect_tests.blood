@@ -93,8 +93,11 @@ test "each kind of question can be answered with the keyboard alone" {
         assert press_on(mut apps, ask_id().child("list").index(0)).is_empty()
         assert press_on(mut apps, ask_id().child("go")) == [.Say { text: "2 3" }]
 
-        let ideas = asks(bloodline.Form { kind: "ideas", title: "What I would connect", options: [bloodline.Pickable { say: "1", name: "a to b", note: "An order becomes a parcel\nNobody types it twice." }], free: "Or say" })
+        let ideas = asks(bloodline.Form { kind: "ideas", title: "What I would connect", options: [bloodline.Pickable { say: "1", name: "a to b", note: "An order becomes a parcel\nNobody types it twice.", parts: ["a", "b", "order", "parcel"] }, bloodline.Pickable { say: "2", name: "a to c", note: "An order becomes an invoice", parts: ["a", "c", "order", "invoice"] }], free: "Or say" })
         assert press_on(mut ideas, ideas.s.join.first_stop()) == [.Say { text: "1" }]
+        // To press another is to look at it, and then the same button takes it.
+        assert press_on(mut ideas, ask_id().child("list").index(1)).is_empty() && ideas.s.join.aim == 1
+        assert press_on(mut ideas, ask_id().child("take")) == [.Say { text: "2" }]
         assert press_on(mut ideas, ask_id().child("do").child("two link").child("two")) == [.Say { text: "two" }]
 
         // What is typed names an option, or goes out as it is; what didn't do comes back.
@@ -152,5 +155,59 @@ test "what is only told moves the page on and asks nothing" {
     let j = Join { stage: .Talk }
     assert !j.hear([says(bloodline.Form { kind: "step", title: "apps" }), says(bloodline.Form { kind: "found", title: "", options: [bloodline.Pickable { say: "", name: "shop" }] }), says(bloodline.Form { kind: "into", title: "/home/x" })])
     assert j.step == "apps" && j.found.len() == 1 && j.dir == "/home/x" && j.form is .None && j.said.is_empty()
+    assert goes_out("    13 - const a = 1;") && !goes_out("    13 + const a = 1;") && !goes_out("  a - b")
     assert time_said(59) == "59 s" && time_said(125) == "2 min 5 s"
+}
+
+priv fn app(name: str, records: Vec<str>, sizes: Vec<u64>) -> bloodline.Pickable { bloodline.Pickable { say: name.clone(), name: name.clone(), near: true, parts: records.clone(), sizes: sizes.clone() } }
+
+test "the city beside the page has the apps that count, and then only the two that are connected" {
+    let s = State { world: World {}, city: City.new(World {}) }
+    s.join = Join { stage: .Talk }
+    s.join.hear([says(bloodline.Form { kind: "found", title: "", options: [app("shop", ["order", "customer"], [9, 4])] })])
+    assert s.redraw() && !s.redraw() && s.scene.world.towns.len() == 1 && s.lit() == .Nothing
+    assert [h.floors.len() for h in s.scene.world.towns[0].houses] == [9, 4]
+
+    s.join.hear([says(bloodline.Form { kind: "apps", title: "", options: [app("shop", ["order", "customer"], [9, 4]), app("depot", ["parcel"], [6]), app("old", [], [])] })])
+    assert s.redraw() && s.scene.world.towns.len() == 3 && s.scene.world.towns[2].houses.len() == 1
+    s.join.ticked = ["shop", "depot"]
+    assert s.redraw() && [t.name.clone() for t in s.scene.world.towns] == ["shop", "depot"]
+    s.join.keep_to("shop depot")
+    s.join.answered()
+    assert !s.redraw()
+
+    let ideas: Vec<bloodline.Pickable> = [bloodline.Pickable { say: "1", name: "", parts: ["shop", "depot", "order", "parcel"], sizes: [9, 6] }, bloodline.Pickable { say: "2", name: "", parts: ["depot", "shop", "stock", "customer"], sizes: [0, 4] }]
+    s.join.hear([says(bloodline.Form { kind: "ideas", title: "", options: ideas })])
+    assert s.redraw() && s.scene.world.lines.len() == 2 && s.lit() == .Line(0)
+    // A record that wasn't found with its app gets a building too.
+    assert s.scene.world.towns[1].houses.len() == 2
+    s.join.aim = 1
+    assert !s.redraw() && s.lit() == .Line(1)
+    s.join.keep_to("2")
+    s.join.answered()
+    assert s.redraw() && s.scene.world.lines.len() == 1 && s.lit() == .Line(0)
+
+    // What the wizard finds out later fills in what wasn't known, and a value that is missing shuts the gate.
+    s.join.hear([says(bloodline.Form { kind: "route", title: "", options: [bloodline.Pickable { say: "", name: "", parts: ["depot-api", "shop", "Stock", "Customer"], sizes: [7, 5] }] }), says(bloodline.Form { kind: "rules", title: "", options: [bloodline.Pickable { say: "1", name: "a", alert: true }] })])
+    assert s.redraw() && gate_count(s.scene.world.lines[0]) == 1 && s.scene.world.towns.len() == 2
+    assert s.scene.world.towns[0].name != "depot-api" && s.join.routes[0].sizes == [7, 5]
+
+    // An integration that is there stands in the real city.
+    s.world = fixture()
+    s.join = Join { stage: .Talk, dir: s.world.lines[0].dir.clone() }
+    assert s.redraw() && s.as_built() && s.lit() == .Line(0) && s.scene.world.towns.is_empty()
+    s.join = shut()
+    assert !s.redraw()
+}
+
+test "two folders stand in the city as soon as they are found, and a small window has no city" {
+    let s = State { world: World {}, city: City.new(World {}), join: Join {} }
+    s.join.write(BOX_FROM, "/apps/shop/")
+    s.join.fine_from = true
+    s.join.write(BOX_TO, "/apps/dep")
+    assert s.redraw() && [t.name.clone() for t in s.scene.world.towns] == ["shop"]
+    s.join.write(BOX_TO, "/apps/depot")
+    s.join.fine_to = true
+    assert s.redraw() && s.scene.world.towns.len() == 2 && s.lit() == .Line(0)
+    assert desk_width(1360.0) == 544.0 && desk_width(700.0) == 700.0
 }

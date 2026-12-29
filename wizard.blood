@@ -32,9 +32,9 @@ fn Talk.answer(mut t: Talk) -> str needs { std.sys.Stdio } fails { std.sys.IoErr
     }
 }
 
-fn Talk.yes(mut t: Talk, question: str, usual: bool, title: str = "") -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+fn Talk.yes(mut t: Talk, question: str, usual: bool, title: str = "", yes: str = "Yes", no: str = "No") -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     loop {
-        match std.text.lower(t.put("$question ${if usual { "[Y/n]" } else { "[y/N]" }}", yes_form(if title.is_empty() { question } else { title }, usual))?) {
+        match std.text.lower(t.put("$question ${if usual { "[Y/n]" } else { "[y/N]" }}", yes_form(if title.is_empty() { question } else { title }, usual, yes, no))?) {
             "" => return usual
             "y" | "yes" => return true
             "n" | "no" => return false
@@ -80,7 +80,7 @@ fn Talk.pick(mut t: Talk, question: str, app: App, first: Vec<Choice>, look: str
         for i in 0..n { t.list("  ${i + 1}  ${all[i].name}  ${clean(all[i].spec[0..all[i].spec.len() - all[i].name.len() - 1], 80)}")? }
         if n == 0 { say("  nothing found")? }
         let options = if t.forms { [Pickable { say: "${i + 1}", name: all[i].name.clone(), note: glimpse(app, all[i].spec), place: all[i].spec[0..all[i].spec.len() - all[i].name.len() - 1].clone() } for i in 0..n] } else { [] }
-        let said = t.put(if n == 0 { "A word to look for, such as order >" } else { "Enter for 1, a number, or a word to look for >" }, Form { kind: "one", title: question.clone(), options, free: "Look for another, such as order" })?
+        let said = t.put(if n == 0 { "A word to look for, such as order >" } else { "Enter for 1, a number, or a word to look for >" }, Form { kind: "one", title: question.clone(), options, usual: if n > 0 { "1" } else { "" }, free: "Look for another, such as order" })?
         if said.is_empty() && n > 0 { return all[0].spec.clone() }
         let k = std.num.parse_u64(said) ?? 0
         if k > 0 && k <= n { return all[k - 1].spec.clone() }
@@ -395,6 +395,7 @@ fn rule_reason(r: Rule, by_agent: bool) -> str { if r.why.contains("related: ") 
 /// The rules after the questions: first what is required and open, then everything on one page to say yes to. Without a `dir` nothing is
 /// written down on the way.
 fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, when: str = "") needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    t.mark(route_form(c.from, c.to, [p.from.leaves.len(), p.to.leaves.len()]))?
     let told: u64 = 0
     let astray = strays(c.fields)
     let open: u64 = 0
@@ -518,7 +519,7 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
     let doors = doors_of(app, c, at)
     if !doors.is_empty() { say("  $name lets people in at ${doors[0].said()}")? }
     loop {
-        let said = t.put("Does it want a key? Enter for no, the header it goes in, such as Authorization: Bearer, or login to sign in with a name and a password >", Form { kind: "one", title: "Does $name want a key?", options: [Pickable { say: "", name: "No" }, Pickable { say: "Authorization: Bearer", name: "A key or token", note: "Authorization: Bearer ..." }, Pickable { say: "X-Api-Key", name: "A key in X-Api-Key" }, Pickable { say: "login", name: "A name and a password", note: if doors.is_empty() { "Bloodline signs in by itself" } else { "Bloodline signs in at ${doors[0].said()}" } }], free: "Another header, such as Authorization: Token" })?
+        let said = t.put("Does it want a key? Enter for no, the header it goes in, such as Authorization: Bearer, or login to sign in with a name and a password >", Form { kind: "one", title: "Does $name want a key?", options: [Pickable { say: "", name: "No" }, Pickable { say: "Authorization: Bearer", name: "A key or token", note: "Authorization: Bearer ..." }, Pickable { say: "X-Api-Key", name: "A key in X-Api-Key" }, Pickable { say: "login", name: "A name and a password", note: if doors.is_empty() { "Bloodline signs in by itself" } else { "Bloodline signs in at ${doors[0].said()}" } }], usual: if doors.is_empty() { "" } else { "login" }, free: "Another header, such as Authorization: Token" })?
         if said.is_empty() { break }
         if std.text.lower(said) == "login" {
             t.login(dir, mut c, doors, at)?
@@ -745,7 +746,7 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         say("To connect them, these lines go into your apps, and nothing else:")?
         for x in all { x.show()? }
         if django && all.any({ x => x.name.ends_with("once_per_key.py") }) { say("The guard against repeats makes a table bloodline_done in the database of $target, at the first request from Bloodline.")? }
-        if !t.yes("Write them?", true)? {
+        if !t.yes("Write them?", true, "", "Write them", "Leave the apps as they are")? {
             say("Left as they are. The README.md of the integration says what goes where.")?
             return false
         }

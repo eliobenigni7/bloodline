@@ -115,6 +115,8 @@ pub enum Msg {
     Type { box: u8, change: ui.FieldChange }
     Fill { box: u8, path: str }
     Tick { say: str }
+    /// Another proposal is looked at.
+    Aim { idea: u64 }
     /// What is typed is the answer.
     Send
     /// A new question came: the keyboard goes there.

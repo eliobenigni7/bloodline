@@ -17,9 +17,9 @@ const LISTED_RECORDS: u64 = 30
 const LISTED_BODIES: u64 = 30
 const LISTED_ROUTES: u64 = 80
 
-/// An app on this computer. `name` tells it from the others, `records` are the types it seems to be about, and `takes` says that it has endpoints to send to.
+/// An app on this computer. `name` tells it from the others, `records` are the types it seems to be about, with as many values each as `sizes` says, and `takes` says that it has endpoints to send to.
 @derive(std.Json, Eq)
-pub struct Known { root: str, name: str, about: str = "", made_of: str = "", records: Vec<str> = [], endpoints: u64 = 0, takes: bool = false }
+pub struct Known { root: str, name: str, about: str = "", made_of: str = "", records: Vec<str> = [], sizes: Vec<u64> = [], endpoints: u64 = 0, takes: bool = false }
 
 /// A connection that an AI thinks worth making. The types are as the apps' readers know them, or empty when only its code shows them:
 /// then it's looked at once more, by `title`, when the person takes it.
@@ -144,12 +144,16 @@ fn look_at(root: str, name: str) -> (Known, App) needs { std.sys.Fs } fails { st
     let (app, _more) = read_part(root, MOST_OF_APP)?
     let writes = app.routes.any({ r => is_write(r.verb) }) || app.decls.any({ d => d.mutation })
     let best: Vec<str> = []
+    let sizes: Vec<u64> = []
     for c in main_types(app, true) {
         let n = record_name(c.name)
-        if !n.is_empty() && !best.contains(n) { best.push(n) }
+        if !n.is_empty() && !best.contains(n) {
+            best.push(n)
+            sizes.push(leaves(app, c.spec).len())
+        }
         if best.len() == 5 { break }
     }
-    (Known { root: root.clone(), name: name.clone(), about: about_app(root), made_of: stack_of(root, app), records: best, endpoints: app.routes.len(), takes: writes }, move app)
+    (Known { root: root.clone(), name: name.clone(), about: about_app(root), made_of: stack_of(root, app), records: best, sizes, endpoints: app.routes.len(), takes: writes }, move app)
 }
 
 fn is_write(verb: str) -> bool { !(std.text.upper(verb) is "GET" | "DELETE" | "HEAD" | "OPTIONS") }
@@ -269,7 +273,7 @@ fn Known.card(k: Known, say: str, near: bool) -> Pickable needs { std.sys.Env, s
     if !k.made_of.is_empty() { facts.push(k.made_of.clone()) }
     if k.endpoints > 0 { facts.push("${k.endpoints} endpoint${if k.endpoints == 1 { "" } else { "s" }}") }
     if !k.records.is_empty() { facts.push("holds ${std.text.join(k.records, ", ")}") }
-    Pickable { say: say.clone(), name: k.name.clone(), note: "${k.about}${if k.about.is_empty() || facts.is_empty() { "" } else { "\n" }}${std.text.join(facts, "  ·  ")}", place: from_home(k.root), near }
+    Pickable { say: say.clone(), name: k.name.clone(), note: "${k.about}${if k.about.is_empty() || facts.is_empty() { "" } else { "\n" }}${std.text.join(facts, "  ·  ")}", place: from_home(k.root), near, parts: k.records.clone(), sizes: k.sizes.clone() }
 }
 
 /// Looks for apps and says each one as it turns up.
@@ -431,7 +435,16 @@ fn Discovery.name_of(d: Discovery, root: str) -> str { if d.apps.find_index({ k 
 fn Idea.card(i: Idea, d: Discovery, say: str) -> Pickable {
     let what = if i.record.is_empty() { "" } else { "${type_name(i.record)} becomes ${type_name(i.body)}" }
     let way = if i.path.is_empty() { "" } else { "${i.method} ${i.path}" }
-    Pickable { say: say.clone(), name: "${d.name_of(i.from)}  \u{2192}  ${d.name_of(i.to)}", note: "${i.title}\n${i.why}", place: "$what${if what.is_empty() || way.is_empty() { "" } else { "  ·  " }}$way" }
+    let from = d.record_of(i.from, i.record)
+    let to = d.record_of(i.to, i.body)
+    Pickable { say: say.clone(), name: "${d.name_of(i.from)}  \u{2192}  ${d.name_of(i.to)}", note: "${i.title}\n${i.why}", place: "$what${if what.is_empty() || way.is_empty() { "" } else { "  ·  " }}$way", parts: [d.name_of(i.from), d.name_of(i.to), from.0.clone(), to.0.clone()], sizes: [from.1, to.1] }
+}
+
+/// A record as its app was found with it, and how many values it has: 0 when that wasn't seen.
+fn Discovery.record_of(d: Discovery, root: str, spec: str) -> (str, u64) {
+    let name = record_name(type_name(spec))
+    for k in d.apps { if k.root == root { for i in 0..std.num.min(k.records.len(), k.sizes.len()) { if k.records[i] == name { return (name, k.sizes[i]) } } } }
+    (type_name(spec), 0)
 }
 
 // Talking it over.
@@ -454,8 +467,8 @@ fn Talk.which_apps(mut t: Talk, mut d: Discovery, home: str) -> Vec<Known> needs
             for l in c.note.split("\n") { if !l.is_empty() { t.list("     $l")? } }
         }
         let left = if d.left_out.is_empty() { "" } else { " ${d.left_out.len()} other project${if d.left_out.len() == 1 { " has" } else { "s have" }} no records or endpoints that I can read." }
-        let note = "Found on this computer, and nothing has left it. Take out those that don't matter${if d.apps.len() > MOST_APPS { ": at most $MOST_APPS at a time" } else { "" }}.$left"
-        let said = t.put("Enter for ${if on.len() == d.apps.len() { "all of them" } else { "the first ${on.len()}" }}, numbers such as 1 3, or the folder of another >", Form { kind: "apps", title: "${if d.apps.len() == 1 { "This is the app" } else { "These are the apps" }} I found", note, options: [d.apps[i].card("${i + 1}", on.contains(d.apps[i].root)) for i in 0..d.apps.len()], usual: "$MOST_APPS", free: "Add another folder" })?
+        let note = "Nothing has left this computer. Take out those that don't matter${if d.apps.len() > MOST_APPS { ": at most $MOST_APPS at a time" } else { "" }}.$left"
+        let said = t.put("Enter for ${if on.len() == d.apps.len() { "all of them" } else { "the first ${on.len()}" }}, numbers such as 1 3, or the folder of another >", Form { kind: "apps", title: "I found ${d.apps.len()} app${if d.apps.len() == 1 { "" } else { "s" }}", note, options: [d.apps[i].card("${i + 1}", on.contains(d.apps[i].root)) for i in 0..d.apps.len()], usual: "$MOST_APPS", free: "Add another folder" })?
         if said.is_empty() { return [k.clone() for k in d.apps if on.contains(k.root)] }
         if said.contains("/") || said.contains("\\") || said.starts_with("~") {
             t.add_place(mut d, said, mut on, home)?
@@ -522,7 +535,7 @@ fn Talk.choose_idea(mut t: Talk, d: Discovery, ideas: Vec<Idea>) -> Taken needs 
             for l in c.note.split("\n") { t.list("     $l")? }
             if !c.place.is_empty() { t.list("     ${c.place}")? }
         }
-        let said = t.put("A number to connect it, what you want instead in your own words, two to choose two apps, or again to look again >", Form { kind: "ideas", title: "What I would connect", note: "Press one to connect it. You see every value and every line of code before anything changes.", options: cards.clone(), free: "Or say what should happen, in your own words" })?
+        let said = t.put("A number to connect it, what you want instead in your own words, two to choose two apps, or again to look again >", Form { kind: "ideas", title: "What I would connect", note: "You see every value and every line of code before anything changes.", options: cards.clone(), free: "Or say what should happen, in your own words" })?
         let k = std.num.parse_u64(said) ?? 0
         if k > 0 && k <= ideas.len() { return .One { idea: ideas[k - 1].clone() } }
         if said == "again" { return .Again }
@@ -600,6 +613,7 @@ fn discover(given: Vec<str>, again: bool, o: Options) -> str needs { std.sys.Env
                         let (a, b) = t.two_apps(if some.is_empty() { d.apps } else { some })?
                         let dir = free_folder(home, a.root, b.root)
                         t.mark(Form { kind: "into", title: dir.clone() })?
+                        t.mark(route_form(End { app: a.root.clone(), type: "" }, End { app: b.root.clone(), type: "" }, []))?
                         return guided_from(move t, (a.root.clone(), b.root.clone()), dir, Options { model: by.clone(), ..o.clone() }, .None, "")?
                     }
                     .One { idea } => {
