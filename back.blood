@@ -67,6 +67,7 @@ fn back_problems(c: Contract) -> Vec<str> {
     let out: Vec<str> = []
     let .Some(b) = c.back else { return out }
     if !c.to.mutation.is_empty() { return ["back doesn't work with a GraphQL mutation, whose answer has no id"] }
+    if is_data(c.to.app) { return ["back needs an app that says when a record changes there, and ${c.to.app} is ${data_plain_kind(c.to.app)}. Take back out of the contract, and connect the other way round if it can be read"] }
     if is_service(c.to.app) { return ["back needs lines in the code of ${c.to.app}, which say when a record changes there, and of a service there's only a description. Take back out of the contract"] }
     if !c.each.is_empty() { return ["back doesn't work with each: one record became several there, and none of them tells how the whole of it is. Take back or each out of the contract"] }
     if !b.only.is_empty() { out.push("back can't have conditions: take only out of back, and let ${c.to.app} send only what should come back") }

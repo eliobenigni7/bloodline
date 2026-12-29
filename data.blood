@@ -287,3 +287,9 @@ fn data_wrong(body: str) -> Option<str> {
     let v = std.json.Value.parse(body) ?? return .None
     if v.get_view("@wrong") is .Some(w) { .Some((w.as_str() ?? "").clone()) } else { .None }
 }
+
+/// What an end is, for a person.
+fn data_plain_kind(app: str) -> str { match data_kind(app) { "mail" => "a mail server", "csv" | "lines" => "a file", _ => "a database" } }
+
+/// Why no later destination can read what this one answers.
+fn data_no_answer(app: str) -> str { "${short_name(app)} is ${data_plain_kind(app)}, which only says that it has it" }

@@ -232,3 +232,15 @@ test "only the layer that opens a database gets its address" {
     }
     assert data_wrong(data_wrong_body("a \"b\"")) is .Some(w) && w == "a \"b\"" && data_wrong("{\"a\":1}") is .None
 }
+
+test "what comes after a table, a file or a message can't read an answer of it, and nothing comes back from one" {
+    let c = Contract { name: "x", from: End { app: "shop", type: "Order" }, to: End { app: "postgres:shop", type: "orders", method: "PUT", url: "postgres:shop/orders?code={code}" }
+        fields: [Rule { to: "code", status: "ok", required: true, kind: "text", from: ["code"] }]
+        then: [Then { name: "desk", to: End { app: "desk", type: "In", method: "POST", url: "http://127.0.0.1/in" }, fields: [Rule { to: "number", status: "ok", required: true, kind: "text", from: ["@to.id"] }] }] }
+    let wrong = problems(c)
+    assert wrong.len() == 1 && wrong[0].contains("reads @to.id, but shop is a database, which only says that it has it")
+    c.then[0].fields[0].from = ["code"]
+    assert problems(c).is_empty()
+    c.back = .Some(Back { method: "PATCH", url: "http://127.0.0.1/orders/{@key}", fields: [] })
+    assert problems(c).any({ w => w.contains("postgres:shop is a database") })
+}
