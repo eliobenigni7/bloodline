@@ -3,7 +3,7 @@ Prints at which place each record was shown (0: not at all), the endpoint propos
 usage: records.py BLOODLINE_EXE APPS_FOLDER KEY_JSON... [-v]"""
 import json, pathlib, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]/"demo"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]/"tests"))
 from talk import talk
 exe, apps = map(lambda p: pathlib.Path(p).resolve(), sys.argv[1:3])
 def lists(a, b, *said):
