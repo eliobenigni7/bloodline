@@ -98,7 +98,8 @@ const told = [], bell = createServer(async (q, r) => { let t = ''; for await (co
 let now, eye, lines;
 const open = () => { eye = run(exe, ['--window'], '.', { HOME: work, BLOODLINE_HOME: at('home'), PATH: dirname(process.execPath) }, ['pipe', 'pipe', 'inherit']); lines = createInterface({ input: eye.stdout })[Symbol.asyncIterator](); };
 const tell = async (what = 'look') => { eye.stdin.write(what + '\n'); now = JSON.parse((await lines.next()).value); assert.doesNotMatch(now.notice, /^nothing to press/, what); return now; };
-const until = async (what, test, ms = 20000) => { for (const end = Date.now() + ms; ; ) { const v = await test(); if (v) return v; if (Date.now() > end) assert.fail(`never happened: ${what}\n${JSON.stringify({ ...now, page_text: 0 }, null, 1)}\n${(await tell('read')).page_text.join('\n')}`); await wait(50); } };
+/** Waits for something, while the window goes on by itself as a real one does: what found the queue in use is tried again only then. */
+const until = async (what, test, ms = 20000) => { for (const end = Date.now() + ms; ; ) { const v = await test(); if (v) return v; if (eye) await tell(); if (Date.now() > end) assert.fail(`never happened: ${what}\n${JSON.stringify({ ...now, page_text: 0 }, null, 1)}\n${(await tell('read')).page_text.join('\n')}`); await wait(50); } };
 /** Presses what begins with these words, as the page has them now. */
 const press = (text) => tell('press ' + text);
 /** All the words of the page. */
