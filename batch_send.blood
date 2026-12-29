@@ -1,0 +1,260 @@
+/// Sends new records in lists. Which ones go together is on the disk before the request leaves, with the body as it goes: without a clear
+/// answer the very same list goes again under the same key, so that whoever knows the key makes nothing twice.
+namespace bloodline
+
+/// A list that went out before: which row it is, its key, how it was sent and with what.
+struct BatchSent { id: i64, key: str, how: Batch, body: str }
+
+/// After a start: what went out alone and was never settled mustn't go in a list, which has another key.
+fn batch_wake(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("update events set alone = 1 where state = 'pending' and past = 0 and alone = 0")?
+}
+
+/// Whether an event is in a list that has no clear answer yet.
+fn batch_has(mut db: bsqlite.Database, key: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } { !db.query_params("select 1 from listed where event = ?", [bsqlite.OwnedVal.text(key)])?.is_empty() }
+
+/// The events of a lane that may go in a list, once the lane is said: new records that never went out.
+const BATCH_FREE: str = "tries = 0 and alone = 0 and key = record"
+
+/// Whether those of this lane should wait for more to go with.
+fn batch_waits(path: str, c: Contract, lane: i64, now: i64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(b) = c.to.batch else { return false }
+    if lane == 0 && b.wait.is_empty() { return false }
+    let wait_ms = if lane == 0 { span_ms(b.wait) ?? 0 } else { BATCH_GATHER_MS }
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    // They're due since they came: the first one is the oldest.
+    let first = db.query("select due from events where state = 'pending' and past = $lane and $BATCH_FREE order by due limit 1")?
+    if first.is_empty() || number_at(first, 0, 0) <= now - wait_ms || number_at(first, 0, 0) > now + wait_ms { return false }
+    db.query("select 1 from events where state = 'pending' and past = $lane and $BATCH_FREE order by due limit 1 offset ${b.most - 1}")?.is_empty()
+}
+
+/// `j` with the others that go in the same list, if it's one that may.
+fn batch_with(path: str, c: Contract, busy: Vec<str>, j: Errand) -> Errand needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(b) = c.to.batch else { return j.clone() }
+    if j.alone { return j.clone() }
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let lane = number_at(db.query_params("select past from events where key = ?", [bsqlite.OwnedVal.text(j.key)])?, 0, 0)
+    if lane == 0 && b.wait.is_empty() { return j.clone() }
+    let rows = db.query("select key, body, used from events where state = 'pending' and past = $lane and $BATCH_FREE order by due limit ${b.most + busy.len()}")?
+    let list: Vec<Errand> = []
+    for i in 0..rows.len() {
+        let key = text_at(rows, i, 0)
+        if list.len() + 1 >= b.most { break }
+        if key == j.key || busy.contains(key) { continue }
+        list.push(Errand { key: key.clone(), record: key, body: text_at(rows, i, 1), used: text_at(rows, i, 2), ..j.clone() })
+    }
+    Errand { list, ..j.clone() }
+}
+
+/// A list without a clear answer whose time has come, as its first event with the others beside it.
+fn batch_open(path: str, c: Contract, busy: Vec<str>, version: i64, now: i64) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    // No wait is longer than LONGEST_WAIT_MS: a later time means that the computer's clock was put back.
+    let open_ones = db.query("select id, key, how, body from lists where due <= $now or due > ${now + LONGEST_WAIT_MS} order by due")?
+    for k in 0..open_ones.len() {
+        let id = number_at(open_ones, k, 0)
+        let rows = db.query("select listed.event, events.record, events.tries, events.state, events.past, events.body from listed left join events on events.key = listed.event where listed.list = $id order by listed.place")?
+        let all: Vec<Errand> = []
+        let waiting = false
+        let whole = !rows.is_empty()
+        let past = false
+        for i in 0..rows.len() {
+            let state = text_at(rows, i, 3)
+            if state == "pending" { waiting = true }
+            // One that a person dropped, or a later version replaced, mustn't go.
+            if !(state is "pending" | "failed") { whole = false }
+            if number_at(rows, i, 4) > 0 { past = true }
+            all.push(Errand { contract: c.clone(), key: text_at(rows, i, 0), record: text_at(rows, i, 1), body: text_at(rows, i, 5), used: "", tries: number_at(rows, i, 2), again: false, version, alone: true })
+        }
+        let how: Option<Batch> = (try std.json.decode<Batch>(text_at(open_ones, k, 2))).ok()
+        if !whole || how is .None {
+            let _ = db.exec("begin immediate")?
+            batch_over(mut db, id)?
+            let _ = db.exec("commit")?
+            continue
+        }
+        if !waiting || all.any({ e => busy.contains(e.record) }) || past && number_at(db.query("select held from history")?, 0, 0) == 1 { continue }
+        let .Some(b) = how else { continue }
+        // Those that a person put back count from the beginning, and so does the list.
+        let tries = std.i64.MAX
+        for e in all { tries = std.num.min(tries, e.tries) }
+        return .Some(Errand { tries, list: all.slice(1, all.len()), sent: .Some(BatchSent { id, key: text_at(open_ones, k, 1), how: b.clone(), body: text_at(open_ones, k, 3) }), ..all[0].clone() })
+    }
+    .None
+}
+
+/// Forgets a list. If one of its events goes again, it goes by itself.
+fn batch_over(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("delete from listed where list = $id")?
+    let _ = db.exec("delete from lists where id = $id")?
+}
+
+/// Writes down which events go together, and with what. The key is never used for another list, whatever becomes of this queue.
+fn batch_keep(path: str, scope: str, b: Batch, all: Vec<Errand>, body: str) -> BatchSent needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let now = now_ms()
+    let _ = db.exec("begin immediate")?
+    let key = "${if scope.is_empty() { "" } else { "$scope:" }}list-${digest("${std.sys.Clock.wall().ns} ${number_at(db.query("select id from origin limit 1")?, 0, 0)} ${std.text.join([e.key.clone() for e in all], " ")}")[0..32]}"
+    let _ = db.exec_params("insert into lists(key, how, body, due) values (?, ?, ?, ?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(std.json.encode(b)), bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.Int(now)])?
+    let id = number_at(db.query_params("select id from lists where key = ?", [bsqlite.OwnedVal.text(key)])?, 0, 0)
+    for i in 0..all.len() {
+        let _ = db.exec_params("insert into listed(event, list, place) values (?, ?, ?)", [bsqlite.OwnedVal.text(all[i].key), bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(i.to_i64())])?
+        // In no other list, whatever comes of this one.
+        let _ = db.exec_params("update events set alone = 1 where key = ?", [bsqlite.OwnedVal.text(all[i].key)])?
+    }
+    let _ = db.exec("commit")?
+    BatchSent { id, key, how: b.clone(), body: body.clone() }
+}
+
+/// What a record becomes, or nothing when it can't go in a list: then it goes by itself, which says why it can't, or that it needn't.
+fn batch_ready(j: Errand, door: std.sync.Mutex<Pass>, dir: str) -> Option<std.json.Value> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    if !j.stop.is_empty() { return .None }
+    try {
+        unsent(j.contract.for_new(), j.used, dir)?
+        let looks = Looks { }
+        let g = gathered(j.contract, std.json.Value.parse(j.body)?, [], 1, mut looks, door, dir)?
+        if g.next is .None { .Some(transform(j.contract, g.event)?) } else { .None }
+    } catch { Unfit { .. } | std.json.Bad { .. } => .None }
+}
+
+/// Does a job in the queue again and again until it's done, one task at a time. False when the process is ending.
+fn batch_noted(desk: std.sync.Mutex<Desk>, path: str, id: i64, all: Vec<Errand>, how: Vec<(Next, i64, Reached, RunlogTry)>, end: BatchEnd) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        let done = desk.with { mut _d => try batch_settle(path, id, all, how, end) }
+        let .Err(e) = done else { return true }
+        note("can't note what happened to a list of ${all.len()}, trying again: ${bsqlite.error_text(e)}")
+        std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return false }
+    }
+}
+
+/// What becomes of the list itself: it goes again after a while, or it's over.
+@derive(Copy)
+enum BatchEnd { Again { wait_ms: i64 }, Over }
+
+/// All of it or nothing: a list that's half noted would be sent again for the other half.
+fn batch_settle(path: str, id: i64, all: Vec<Errand>, how: Vec<(Next, i64, Reached, RunlogTry)>, end: BatchEnd) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let now = now_ms()
+    let _ = db.exec("begin immediate")?
+    for i in 0..how.len() { settle_in(mut db, all[i].key, how[i].0, how[i].1, how[i].2, how[i].3, now)? }
+    match end {
+        .Again { wait_ms } => { let _ = db.exec("update lists set due = ${now + wait_ms} where id = $id")? }
+        .Over => batch_over(mut db, id)?
+    }
+    let _ = db.exec("commit")?
+}
+
+/// Sends the list that `j` is the first of, and notes what came of each record.
+fn batch_deliver(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.Mutex<Pass>, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    batch_go(j, path, desk, door, stop)
+    desk.with { mut d => d.take_back(j) }
+}
+
+fn batch_go(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.Mutex<Pass>, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let dir = std.text.strip_suffix(path, "/events.db") ?? path
+    let c = j.contract
+    let whole: Vec<Errand> = [Errand { list: [], ..j.clone() }]
+    for e in j.list { whole.push(e.clone()) }
+    let went: Option<BatchSent> = j.sent.clone()
+    if went is .None {
+        let .Some(b) = c.to.batch else { return }
+        let good: Vec<Errand> = []
+        let bodies: Vec<std.json.Value> = []
+        let other: Vec<Errand> = []
+        let size: u64 = 0
+        for e in whole {
+            // Nothing has left yet: at the next start they go like any other.
+            if stop.load(.Acquire) { return }
+            // What doesn't fit goes later.
+            if size > BATCH_LARGEST { continue }
+            if batch_ready(e, door, dir) is .Some(v) {
+                size += v.encode().len()
+                good.push(e.clone())
+                bodies.push(v)
+            } else { other.push(e.clone()) }
+        }
+        if good.len() < 2 { for e in good { other.push(e.clone()) } }
+        if !other.is_empty() && !batch_apart(desk, path, other) { return }
+        if good.len() < 2 { return }
+        let text = b.body(bodies).encode()
+        loop {
+            let kept = desk.with { mut _d => try batch_keep(path, c.scope, b, good, text) }
+            if kept is .Ok(x) {
+                went = .Some(x.clone())
+                break
+            }
+            if kept is .Err(e) { note("can't note which records go together, trying again: ${bsqlite.error_text(e)}") }
+            std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return }
+        }
+        whole = good
+    }
+    let .Some(s) = went else { return }
+    let began = std.sys.Clock.now()
+    let body = std.json.Value.parse(s.body) ?? .Null
+    let sent = start_at(body, s.how.items) ?? .Null
+    let each: Vec<std.json.Value> = if sent is .List { items } { [x.clone() for x in items.view_of()] } else { [] }
+    let more = Aside { echo: if c.back is .Some(_) { slug("${c.name}$BACK") } else { "" }, whole: true }
+    let got = if c.to.login is .None { send(c.to, s.how.url, s.key, c.to.secret_in(dir), body, more) } else { send_as(door, c, dir, s.how.url, s.key, body, more) }
+    let took_ms = runlog_since(began)
+    let tries = j.tries + 1
+    let first = after(if got.counts == 0 { got.status } else { got.counts }, tries)
+    let (next, counts) = desk.with { mut d => d.rest.after(got, first, now_ms()) }
+    if !counts { tries -= 1 }
+    let told = batch_told(s.how, got, each, c.id_wanted())
+    if told is .Apart(why) && next is .Failed {
+        if batch_noted(desk, path, s.id, whole, [], .Over) { note("${c.name}: ${c.to.app} refused a list of ${whole.len()} as it is (${why.status}): they go one by one") }
+        return
+    }
+    let how: Vec<(Next, i64, Reached, RunlogTry)> = []
+    for i in 0..whole.len() {
+        let own = match told { .Each(all) => all[i].clone(), .Whole(r) => Reached { said: "", ..r.clone() }, .Apart(r) => Reached { said: "", ..r.clone() } }
+        let what = if told is .Each(_) { after(if own.counts == 0 { own.status } else { own.counts }, tries) } else if own.counts != got.counts { Next.Failed } else { next }
+        let log = if !counts { TOO_MANY.clone() } else if own.why.starts_with("can't sign in") { no_way_in(own.why) } else if own.status == 0 { "no answer" } else { "${own.status}${if own.counts == 0 { "" } else { " but refused" }}" }
+        how.push((what, tries, own.clone(), RunlogTry { why: runlog_why(c, log, own), took_ms, version: j.version, asked: true, busy: !counts }))
+    }
+    // Given up without a clear answer it's kept: whoever sends them again sends the same list.
+    let clear = got.status != 0 && !(after(if got.counts == 0 { got.status } else { got.counts }, 1) is .Again { .. })
+    let end: BatchEnd = if clear { .Over } else if next is .Again { wait_ms } { .Again { wait_ms } } else { .Again { wait_ms: 0 } }
+    if !batch_noted(desk, path, s.id, whole, how, end) { return }
+    let good: u64 = 0
+    for i in 0..how.len() {
+        if how[i].0 is .Sent {
+            good += 1
+            if c.back is .Some(_) && !how[i].2.made.is_empty() { batch_welcome(dir, whole[i].key, how[i].2.made) }
+        } else if clear { note("${c.name}: ${if how[i].0 is .Failed { "failed" } else { "retry" }} ${whole[i].key} (${how[i].3.why})") }
+    }
+    note("${c.name}: ${if clear { "sent a list of ${whole.len()}, $good of them delivered (${got.status}, try $tries)" } else if next is .Again { wait_ms } { "retry a list of ${whole.len()} in ${wait_ms / 1000} s (${how[0].3.why}, try $tries)" } else { "failed a list of ${whole.len()} (${how[0].3.why}, try $tries)" }}")
+}
+
+/// Has them go one by one.
+fn batch_apart(desk: std.sync.Mutex<Desk>, path: str, all: Vec<Errand>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        let done = desk.with { mut _d => try batch_mark(path, all) }
+        let .Err(e) = done else { return true }
+        note("the queue can't be used now, trying again: ${bsqlite.error_text(e)}")
+        std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return false }
+    }
+}
+
+fn batch_mark(path: str, all: Vec<Errand>) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("begin immediate")?
+    for e in all { let _ = db.exec_params("update events set alone = 1 where key = ?", [bsqlite.OwnedVal.text(e.key)])? }
+    let _ = db.exec("commit")?
+}
+
+/// News of the record may be here already, and waits for its id. What fails here is looked at again at the next start.
+fn batch_welcome(dir: str, key: str, made: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let _ = welcome(dir, escaped(made)) catch { e => {
+        note("can't look for early news of $key now: ${bsqlite.error_text(e)}")
+        false
+    } }
+}

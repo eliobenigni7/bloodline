@@ -33,6 +33,10 @@ test "the endpoint that takes the type in" {
     assert w.method == "POST" && w.path == "/crates"
     app.routes[1].path = "/crates/{id}"
     assert route_for(app, "Crate").path == ""
+    // Beside one for many and one that changes a record.
+    app.routes = [Route { verb: "post", path: "/crates", file: "b.py", line: 1 }, Route { verb: "post", path: "/crates/bulk", file: "b.py", line: 10 }, Route { verb: "patch", path: "/crates/{id}", file: "b.py", line: 20 }]
+    app.uses = [Use { out: false, ty: "Crate", file: "b.py", line: 2 }, Use { out: false, ty: "list [ Crate ]", file: "b.py", line: 11 }, Use { out: false, ty: "Crate", file: "b.py", line: 21 }]
+    assert route_for(app, "Crate").path == "/crates"
 }
 
 test "bases, routes and expressions that could be anything else are refused" {

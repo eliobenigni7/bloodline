@@ -1,0 +1,167 @@
+/// Many new records in one request, where the destination has an endpoint that takes a list. What the contract says of it, and what the
+/// answer says of each record: one that's refused stops alone, as if it had gone by itself.
+namespace bloodline
+
+/// The most records in one list, and the largest body.
+const BATCH_MOST: u64 = 1000
+const BATCH_LARGEST: u64 = 5000000
+
+/// How long old records wait for others to go with. The day's wait as long as `Batch.wait` says.
+const BATCH_GATHER_MS: i64 = 2000
+
+/// Where the answer itself is the list of results.
+const BATCH_ALL: str = "[]"
+
+fn batch_problems(c: Contract) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(b) = c.to.batch else { return out }
+    if !c.to.mutation.is_empty() { return ["to.batch doesn't work with a GraphQL mutation"] }
+    if !c.each.is_empty() { return ["to.batch doesn't work with each: one record of the source would be told of in several places of an answer. Take one of them out of the contract"] }
+    if c.to.method != "POST" { return ["to.batch needs POST as to.method: with ${c.to.method} every record has an address of its own"] }
+    if c.to.body is "form" | "brackets" { out.push("to.batch needs JSON, and to.body is ${c.to.body}") }
+    if !is_url(b.url) || !holes(b.url).is_empty() { out.push("to.batch.url must be the full address that takes a list, such as http://host/orders/bulk, without values of a record in it") } else if !same_server(b.url, c.to.url) { out.push("to.batch.url must be at the same server as to.url, since the same key goes there") }
+    if b.most < 2 || b.most > BATCH_MOST { out.push("to.batch.most must be between 2 and $BATCH_MOST") }
+    if !b.wait.is_empty() && !((span_ms(b.wait) ?? 0) > 0 && (span_ms(b.wait) ?? 0) <= 3600000) { out.push("to.batch.wait must be a time such as 5s or 1m, an hour at most, or empty for only the old records, not \"${b.wait}\"") }
+    for p in [("items", b.items.clone()), ("error", b.error.clone()), ("results", if b.results == BATCH_ALL { "" } else { b.results.clone() })] { if !p.1.is_empty() && (!is_sound(p.1) || p.1.contains("[]")) { out.push("to.batch.${p.0}: \"${p.1}\" is not a path") } }
+    if b.results.is_empty() {
+        for p in [("match", b.match_by.clone()), ("error", b.error.clone())] { if !p.1.is_empty() { out.push("to.batch.${p.0} is about the results in the answer: to.batch.results must say where they are") } }
+        let asks = if c.back is .Some(_) { "back" } else if c.to.change is .Some(l) && l.url.contains(ITS_ID) { "to.change" } else { "" }
+        if !asks.is_empty() { out.push("$asks needs the id that ${c.to.app} gives each record, so to.batch.results must say where the answer has them") }
+    }
+    if !b.match_by.is_empty() {
+        match start_since(b.match_by) {
+            .Some((ours, _)) => if !c.active().any({ r => r.to == ours && r.required }) { out.push("to.batch.match: $ours has to be a required value that a rule fills") }
+            .None => out.push("to.batch.match must be a value that is sent and the one in a result that is the same, such as client_reference=reference, not \"${b.match_by}\"")
+        }
+    }
+    out
+}
+
+/// The body with all of the records in it.
+fn Batch.body(b: Batch, all: Vec<std.json.Value>) -> std.json.Value {
+    let v = list_of([x.clone() for x in all])
+    let steps = if b.items.is_empty() { [] } else { b.items.split(".") }
+    for i in 0..steps.len() {
+        let keys: Vec<str> = [steps[steps.len() - 1 - i].clone()]
+        let values: Vec<std.json.Value> = [v.clone()]
+        v = .Object { keys: move keys.items, values: move values.items }
+    }
+    v
+}
+
+/// What an answer comes down to. `Whole` is about all of them alike, `Each` tells of every record in the order in which they were sent,
+/// and `Apart` is a list that was refused as it is, without a word on which record is to blame: then they go one by one.
+enum BatchTold { Whole(Reached), Each(Vec<Reached>), Apart(Reached) }
+
+/// The results in an answer, or `None` when they aren't where the contract says.
+fn Batch.results_in(b: Batch, v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if b.results.is_empty() { return .None }
+    let at = if b.results == BATCH_ALL { v.clone() } else { start_at(v, b.results)? }
+    if at is .List { items } { .Some([x.clone() for x in items.view_of()]) } else { .None }
+}
+
+/// `sent` are the records as they went out, and `id` where a result has the id that its record got.
+fn batch_told(b: Batch, got: Reached, sent: Vec<std.json.Value>, id: Option<str>) -> BatchTold {
+    let clear = after(if got.counts == 0 { got.status } else { got.counts }, 1)
+    if clear is .Again { .. } || got.status == 0 { return .Whole(got.clone()) }
+    let v: std.json.Value = std.json.Value.parse(got.said) ?? .Null
+    if b.results_in(v) is .Some(all) && (clear is .Sent || !all.is_empty()) { return .Each(batch_each(b, got, all, sent, id)) }
+    if clear is .Sent {
+        let no = refusal(v, false)
+        if v.get_view("errors") is .Some(e) && e.len() > 0 || v.get_view("ok") is .Some(k) && k.as_bool() == .Some(false) || !b.results.is_empty() {
+            return .Whole(Reached { counts: 422, why: if b.results.is_empty() { "the destination answered ${got.status}, but speaks of errors${if no.is_empty() { "" } else { ": ${clean(no, 600)}" }}. to.batch.results has to say where the answer tells of each record" } else { "the answer has no list at to.batch.results, ${b.results}, so nobody knows what became of the records: it has ${clean(names_of(v), 300)}" }, said: "", ..got.clone() })
+        }
+        return .Whole(got.clone())
+    }
+    // Who isn't let in with a list isn't let in without one. With 409 it may be the guard, which knows that this list stopped halfway.
+    if got.who || got.status == 409 { .Whole(got.clone()) } else { .Apart(got.clone()) }
+}
+
+fn batch_each(b: Batch, got: Reached, all: Vec<std.json.Value>, sent: Vec<std.json.Value>, id: Option<str>) -> Vec<Reached> {
+    let lost = Reached { status: got.status, counts: 422, why: "the answer doesn't tell what became of this record" }
+    if start_since(b.match_by) is .Some((ours, theirs)) {
+        let by: Map<str, u64> = Map.new()
+        let twice = Set.new<str>()
+        for i in 0..all.len() {
+            let k = start_text(start_at(all[i], theirs))
+            if by.contains(k) { let _ = twice.insert(k.clone()) }
+            by.insert(k, i)
+        }
+        let out: Vec<Reached> = []
+        let asked = Set.new<str>()
+        for s in sent {
+            let k = start_text(start_at(s, ours))
+            // Of two that are called the same nobody knows which is meant.
+            let plain = !k.is_empty() && !twice.contains(k) && asked.insert(k.clone())
+            out.push(if plain && by.lookup(k) is .Some(i) { batch_one(b, got, all[i], id) } else { lost.clone() })
+        }
+        return out
+    }
+    // By their place, which only means something when there are as many.
+    if all.len() != sent.len() { return [Reached { why: "the answer tells of ${all.len()} records, and ${sent.len()} were sent: to.batch.match has to say how to tell them apart", ..lost.clone() } for _ in sent] }
+    [batch_one(b, got, r, id) for r in all]
+}
+
+/// What one result says. Without `error` it's judged as people write such things: a status of its own, or something under a name for errors.
+fn batch_one(b: Batch, got: Reached, r: std.json.Value, id: Option<str>) -> Reached {
+    let status: i64 = 0
+    for name in ["status", "statusCode", "status_code", "code"] { if status == 0 && r.get_view(name) is .Some(x) && x.as_i64() is .Some(n) && n >= 200 && n < 600 { status = n } }
+    let named: Option<std.json.Value> = if b.error.is_empty() { .None } else { start_at(r, b.error) }
+    let no = if !b.error.is_empty() { if named is .Some(x) { batch_says(x) } else { false } } else {
+        let word = if r.get_view("status") is .Some(x) { (x.as_str() ?? "").lower() } else { "" }
+        r is .Null || status >= 300 || word is "error" | "failed" | "failure" | "rejected" | "refused" | "invalid" || ["ok", "success"].any({ n => if r.get_view(n) is .Some(x) { x.as_bool() == .Some(false) } else { false } }) || ["error", "errors"].any({ n => if r.get_view(n) is .Some(x) { batch_says(x) } else { false } })
+    }
+    if !no { return Reached { status: got.status, why: "", made: if id is .Some(place) { batch_id(r, place) } else { "" } } }
+    let why = if named is .Some(x) { if x.is_array() { faults(x) } else if x.is_object() { refusal(x, true) } else { start_text(named) } } else { refusal(r, true) }
+    if why.is_empty() { why = clean((if named is .Some(x) { x } else { r }).encode(), 297) }
+    // A server that was too busy for one record takes it later.
+    let counts: u16 = if status is 408 | 425 | 429 || status >= 500 { status.to_u16() } else { 422 }
+    Reached { status: got.status, counts, why: "the destination refused it: ${clean(why, 600)}" }
+}
+
+/// Whether there's anything in what stands under a name for errors.
+fn batch_says(x: std.json.Value) -> bool { !(x is .Null) && x.as_bool() != .Some(false) && !is_empty(x) }
+
+fn batch_id(r: std.json.Value, place: str) -> str { if place.is_empty() { id_under(r, 0) } else { id_text(start_at(r, place) ?? .Null) } }
+
+// Offering it.
+
+/// An endpoint of the destination that takes many records of a type at once and tells of each.
+struct BatchWay { path: str, items: str, results: str, place: str }
+
+/// Those that the code of an app shows, by what their functions take and give. One that doesn't say what became of each isn't offered.
+fn batch_ways(app: App, to: Side) -> Vec<BatchWay> {
+    let out: Vec<BatchWay> = []
+    if app.service is .Some(_) { return out }
+    let name = type_name(to.spec)
+    for r in app.routes {
+        if r.verb != "post" || r.path.contains("{") || r.path.contains(":") { continue }
+        let end = u64.MAX
+        for o in app.routes { if o.file == r.file && o.line > r.line && o.line < end { end = o.line } }
+        let near = [u.clone() for u in app.uses if u.file == r.file && u.line >= r.line && u.line < end]
+        let items: Option<str> = .None
+        for u in near { if !u.out && items is .None { items = if start_many(u.ty, name) { .Some("") } else { start_held(app, u.ty, r.file, to) } } }
+        let .Some(where_in) = items else { continue }
+        for u in near {
+            if !u.out { continue }
+            let told = batch_results(app, u.ty, r.file)
+            if told.is_empty() { continue }
+            out.push(BatchWay { path: r.path.clone(), items: where_in, results: told, place: "${r.file}:${r.line}" })
+            break
+        }
+    }
+    out
+}
+
+/// Where a type that is given back has its one list of objects, or nothing.
+fn batch_results(app: App, ty: str, near: str) -> str {
+    let words = [w.clone() for w in ty.split_whitespace() if is_word(w) && !named_in(app, w, near).is_empty()]
+    if words.len() != 1 { return "" }
+    if start_many(ty, words[0]) { return BATCH_ALL }
+    let found: Vec<str> = []
+    for l in leaves(app, named_in(app, words[0], near)) {
+        let cut = l.path.find("[].") ?? continue
+        if !found.contains(l.path[0..cut]) { found.push(l.path[0..cut].clone()) }
+    }
+    if found.len() == 1 { found[0].clone() } else { "" }
+}

@@ -10,12 +10,15 @@ pub service Abroad {
     fn enter(l: Login, k: OauthKeys) -> OauthGot;
     /// The tokens that a person gives by saying yes in the browser.
     fn consent(l: Login, k: OauthKeys) -> OauthGot;
+    /// Counts the records that are in the source already, and shows what three of them become. `None` when its list can't be read now.
+    fn past(_dir: str, _c: Contract) -> Option<u64> { .None }
 }
 
-pub layer Abroad.Live: Abroad needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub layer Abroad.Live: Abroad needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     fn text(url: str) -> Result<str, str> { fetched(url) }
     fn enter(l: Login, k: OauthKeys) -> OauthGot { oauth_ask(l, k, if l.kind == "refresh_token" { [("grant_type", "refresh_token"), ("refresh_token", k.refresh.clone())] } else { oauth_first(l) }) }
     fn consent(l: Login, k: OauthKeys) -> OauthGot { oauth_consent(l, k) }
+    fn past(dir: str, c: Contract) -> Option<u64> { if history_shown(dir, c, HistoryAsk { }) is .Some(n) { .Some(n.goes) } else { .None } }
 }
 
 /// Nothing can be reached.

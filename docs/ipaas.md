@@ -23,7 +23,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | works | operations |
 | Chains over more than two apps | being built | chains |
 | Files (CSV, JSON lines), SQL databases, mail | being built | data |
-| The records that were there before, and lists in bulk | being built | history |
+| The records that were there before, and lists in bulk | works | history |
 | People, roles, an audit trail, test and live environments | being built | governance |
 | All of the above seen and handled in the city | second wave | city |
 
@@ -67,12 +67,16 @@ Each part settles its fields and writes them here; these names are the start.
 ```
 Contract.then:   Vec<Then>           chains      Then { name, to: End, only, fields }     further destinations in order; rules read earlier answers as `@to.path` and `@name.path`
 End.kind:        str                 data        "" for an app or a service, or csv, lines, postgres, sqlite, mail
-End.batch:       Option<Batch>       history     Batch { items, most, wait, results }     many records in one request
+End.batch:       Option<Batch>       history     Batch { url, items, most, wait, results, match, error }     many records in one request; `match` is `match_by` in the code
 ```
 
 **Environments** (governance) aren't in the contract: a file beside it holds what differs, addresses, ports, keys and who is told, so that the rules are one and the same everywhere.
 
-**One key per delivery.** A link of a chain, a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
+**History** adds three columns to `events`: `past` is the lane (0 the day's, 1 an old record that never went out, 2 one that did), `wave` which history brought it, `alone` that it mustn't go in a list. `Desk.next` picks from the lanes, and `next_due` takes the lane as an argument: whoever writes another way to pick has to keep the day's first. `store` with a `wave` puts an event behind the day's, and a later version of one that never went out takes its place. What is asked for is a row in the table `history`, so that a command and the running process needn't talk. Every look at a list goes through `HistoryLook.page`, which says what a page is for: a first look notes it at once in `start_before`, and `history_when` tells news from old by the record's own time. A list that is read in another way than over HTTP has no `date` in its `StartAnswer`; then this computer's clock counts. `Abroad.past` counts and shows for `connect`.
+
+**Lists** are kept in `lists` and `listed` before they leave, with their key and body, until every record in them has a clear answer. `settle_in` settles an event inside a write that has begun. In a chain, `Contract.for_change` shows how to leave `batch` out of a contract for something that goes one by one.
+
+**One key per delivery.** For a list it's the key of the list, which is never used for another one. A link of a chain, a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
 
 ## Who touches what
 

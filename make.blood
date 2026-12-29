@@ -111,15 +111,23 @@ fn route_for(app: App, spec: str) -> Way {
     let name = type_name(spec)
     let found = Way { method: "", path: "" }
     let near: u64 = 0
+    let many = Way { method: "", path: "" }
     for u in app.uses {
         if u.out || !u.ty.split_whitespace().contains(name) { continue }
-        for r in app.routes {
-            if r.file != u.file || r.line > u.line || r.line < near || !(r.verb is "post" | "put" | "patch") || r.path.contains("{") || r.path.contains(":") { continue }
-            near = r.line
-            found = Way { method: std.text.upper(r.verb), path: r.path.clone(), file: r.file.clone() }
+        let own: Option<Route> = .None
+        for r in app.routes { if r.file == u.file && r.line <= u.line && r.verb is "post" | "put" | "patch" && (if own is .Some(o) { r.line >= o.line } else { true }) { own = .Some(r.clone()) } }
+        let .Some(r) = own else { continue }
+        if r.line < near || r.path.contains("{") || r.path.contains(":") { continue }
+        let way = Way { method: std.text.upper(r.verb), path: r.path.clone(), file: r.file.clone() }
+        // One that takes a list of them isn't where a single one goes, unless there's no other.
+        if start_many(u.ty, name) {
+            many = way
+            continue
         }
+        near = r.line
+        found = way
     }
-    found
+    if found.method.is_empty() { many } else { found }
 }
 
 fn Step.said(s: Step) -> str {

@@ -1,0 +1,129 @@
+namespace bloodline
+
+priv fn batch_contract(b: Batch) -> Contract {
+    let c = start_contract(Start { })
+    Contract { to: End { batch: .Some(b.clone()), ..c.to.clone() }, ..c.clone() }
+}
+
+priv const BATCH_AT: str = "http://127.0.0.1/in/bulk"
+
+test "a contract with lists is refused where they can't keep what is promised" {
+    let b = Batch { url: BATCH_AT, items: "parcels", results: "results" }
+    let c = batch_contract(b)
+    assert problems(c).is_empty() && problems(batch_contract(Batch { match_by: "code=ref", wait: "5s", error: "problem", ..b.clone() })).is_empty()
+    // It's written as people read it.
+    let text = std.json.encode(batch_contract(Batch { match_by: "code=ref", ..b.clone() }))
+    assert text.contains("\"match\":\"code=ref\"") && std.json.decode<Contract>(text)?.to.batch == .Some(Batch { match_by: "code=ref", ..b.clone() })
+    assert !std.json.encode(start_contract(Start { })).contains("batch")
+    for x in [(Batch { url: "/bulk", ..b.clone() }, "full address"), (Batch { url: "http://127.0.0.1/{code}", ..b.clone() }, "full address"), (Batch { url: "http://elsewhere/in", ..b.clone() }, "same server"), (Batch { most: 1, ..b.clone() }, "between 2"), (Batch { wait: "soon", ..b.clone() }, "wait must"), (Batch { items: "a[]", ..b.clone() }, "not a path"), (Batch { match_by: "code", ..b.clone() }, "match must"), (Batch { match_by: "other=ref", ..b.clone() }, "required value"), (Batch { results: "", error: "problem", ..b.clone() }, "is about the results")] {
+        let all = problems(batch_contract(x.0))
+        assert all.len() == 1 && all[0].contains(x.1)
+    }
+    assert problems(Contract { each: "lines[]", ..c.clone() }).any({ p => p.contains("doesn't work with each") })
+    assert problems(Contract { to: End { method: "PUT", ..c.to.clone() }, ..c.clone() }).any({ p => p.contains("needs POST") })
+    let blind = batch_contract(Batch { results: "", ..b })
+    let change = Later { method: "PATCH", url: "http://127.0.0.1/in/{@id}" }
+    // A change goes by itself, so it takes nothing from the list.
+    assert problems(Contract { to: End { change: .Some(change.clone()), ..c.to.clone() }, ..c.clone() }).is_empty()
+    assert problems(blind).is_empty() && problems(Contract { to: End { change: .Some(change), ..blind.to.clone() }, ..blind.clone() }).any({ p => p.contains("to.change needs the id") })
+}
+
+/// What became of the records `a` and `b`, as `made ; reason`.
+priv fn batch_said(b: Batch, status: u16, said: str) -> str {
+    let got = Reached { said: said.clone(), ..answered(status, std.bytes.of_str(said)) }
+    match batch_told(b, got, [start_json(r#"{"code":"a"}"#), start_json(r#"{"code":"b"}"#)], .Some("")) {
+        .Each(all) => std.text.join(["${r.made}${if r.counts > 0 { "${r.counts}" } else { "" }}${if r.why.is_empty() { "" } else { " ${r.why.replace("the destination refused it: ", "")}" }}" for r in all], "; ")
+        .Whole(r) => "whole ${if r.counts > 0 { r.counts } else { r.status }}"
+        .Apart(_) => "apart"
+    }
+}
+
+test "each record of a list keeps its own outcome" {
+    let b = Batch { url: BATCH_AT, items: "", results: "results" }
+    assert b.body([start_json("1"), start_json("2")]).encode() == "[1,2]" && Batch { items: "data.parcels", ..b.clone() }.body([start_json("1")]).encode() == r#"{"data":{"parcels":[1]}}"#
+    assert batch_said(b, 200, r#"{"results":[{"id":1},{"error":"no such place"}]}"#) == "1; 422 no such place"
+    assert batch_said(b, 207, r#"{"results":[{"status":201,"data":{"id":"x"}},{"status":503,"message":"busy"}]}"#) == "x; 503 busy"
+    assert batch_said(b, 200, r#"{"results":[{"id":1,"status":"new","error":null,"errors":[]},{"ok":false,"message":"full"}]}"#) == "1; 422 full"
+    // What refuses the list may say why for each, too.
+    assert batch_said(b, 422, r#"{"results":[{"status":"failed","message":"bad"},null]}"#) == "422 bad; 422 null"
+    assert batch_said(Batch { results: "[]", ..b.clone() }, 200, r#"[{"id":1},{"id":2}]"#) == "1; 2"
+    assert batch_said(Batch { error: "problem.text", ..b.clone() }, 200, r#"{"results":[{"id":1,"error":"only a word"},{"problem":{"text":"dear"}}]}"#) == "1; 422 dear"
+    let named = Batch { match_by: "code=ref", ..b.clone() }
+    assert batch_said(named, 200, r#"{"results":[{"ref":"b","id":2},{"ref":"a","id":1}]}"#) == "1; 2"
+    // What the answer doesn't tell of, or twice, nobody knows.
+    assert batch_said(named, 200, r#"{"results":[{"ref":"b","id":2},{"ref":"b","id":3}]}"#).split("doesn't tell").len() == 3
+    assert batch_said(b, 200, r#"{"results":[{"id":1}]}"#).split("tells of 1 records, and 2 were sent").len() == 3
+    assert batch_said(b, 200, r#"{"made":2}"#) == "whole 422"
+}
+
+test "an answer about the whole list is a yes, a no, or no answer" {
+    let b = Batch { url: BATCH_AT }
+    assert batch_said(b, 201, "") == "whole 201" && batch_said(b, 200, r#"{"errors":[{"index":1}]}"#) == "whole 422" && batch_said(b, 200, r#"{"ok":false}"#) == "whole 422"
+    assert batch_said(b, 400, "bad") == "apart" && batch_said(b, 404, "") == "apart"
+    // Nobody is let in, it stopped halfway, or it isn't clear: nothing is sent another way.
+    for s in [401u16, 403, 409, 429, 500, 503] { assert batch_said(b, s, "") == "whole $s" }
+}
+
+/// Which events the next request has.
+priv fn batch_next(mut d: Desk, path: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let j = d.next(path, d.force.contract.clone(), now_ms())? ?? return ""
+    d.hand_out(j)
+    let keys = [e.key.clone() for e in j.list]
+    "${j.key}${std.text.join([",$k" for k in keys], "")}${if j.sent is .Some(s) { " ${s.body}" } else { "" }}"
+}
+
+test "records go together once there are enough or they waited long enough, and a list stays the same until it's clear" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "d/events.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        set_up(path)?
+        let b = Batch { url: BATCH_AT, most: 3, wait: "5s" }
+        let c = batch_contract(b)
+        for k in ["a", "b"] { let _ = store(path, k, "{\"code\":\"$k\"}", 1)? }
+        let d = Desk { force: InForce { contract: c.clone() } }
+        assert batch_next(mut d, path)? == ""
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        // A later version of the same record never goes along.
+        let _ = store(path, "a", "{\"code\":\"x\"}", 2)?
+        assert batch_next(mut d, path)? == "a,b" && d.busy.len() == 2 && d.extra == 1 && batch_next(mut d, path)? == ""
+        let all: Vec<Errand> = [Errand { contract: c.clone(), key: "a", record: "a", body: "", used: "", tries: 0, again: false }, Errand { contract: c.clone(), key: "b", record: "b", body: "", used: "", tries: 0, again: false }]
+        let s = batch_keep(path, "", b, all, "[1,2]")?
+        d = Desk { force: InForce { contract: c.clone() } }
+        // After a crash: the same, also under another contract. No other list has its key.
+        batch_wake(path)?
+        assert batch_next(mut d, path)? == "a,b [1,2]"
+        d = Desk { force: InForce { contract: start_contract(Start { }) } }
+        assert batch_next(mut d, path)? == "a,b [1,2]"
+        let no = Reached { status: 0, why: "no answer" }
+        batch_settle(path, s.id, all, [(.Again { wait_ms: 1000 }, 1, no.clone(), RunlogTry { }), (.Again { wait_ms: 1000 }, 1, no.clone(), RunlogTry { })], .Again { wait_ms: 1000 })?
+        d = Desk { force: InForce { contract: c.clone() } }
+        assert batch_next(mut d, path)? == ""
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert batch_next(mut d, path)? == "a,b [1,2]"
+        // One is refused, the other arrives, and only then does its next version go, by itself.
+        batch_settle(path, s.id, all, [(.Sent, 2, Reached { status: 200, why: "", made: "7" }, RunlogTry { }), (.Failed, 2, Reached { status: 200, counts: 422, why: "no" }, RunlogTry { })], .Over)?
+        assert event_state(path, "a")? == "sent" && event_state(path, "b")? == "failed" && source_of("d", "7")? == "a"
+        d = Desk { force: InForce { contract: c.clone() } }
+        assert batch_next(mut d, path)? == "a#2" && batch_next(mut d, path)? == ""
+        settle(path, "a#2", .Sent, 1, Reached { status: 200, why: "" })?
+        // Three are enough. One that a person drops is taken out before the list goes again, so the others go one by one.
+        for k in ["e", "f", "g", "h"] { let _ = store(path, k, "{}", 1)? }
+        assert batch_next(mut d, path)? == "e,f,g"
+        let more = [Errand { key: k.clone(), record: k.clone(), ..all[0].clone() } for k in ["e", "f"]]
+        let t = batch_keep(path, "", b, more, "[3]")?
+        assert t.key != s.key
+        settle(path, "e", .Failed, MAX_TRIES, no)?
+        assert drop_event(path, "e", "not wanted")?
+        d = Desk { force: InForce { contract: c } }
+        assert batch_next(mut d, path)? == "f" && batch_next(mut d, path)? == ""
+    }
+}
+
+test "an endpoint that takes many and tells of each is found in the code" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/depot")?
+        std.sys.write_text("/depot/main.py", "from fastapi import FastAPI\nfrom pydantic import BaseModel\n\napp = FastAPI()\n\n\nclass ParcelIn(BaseModel):\n    code: str\n    email: str\n\n\nclass Many(BaseModel):\n    parcels: list[ParcelIn]\n\n\nclass Told(BaseModel):\n    id: int\n    error: str\n\n\nclass Results(BaseModel):\n    results: list[Told]\n\n\n@app.post(\"/parcels\")\ndef one(parcel: ParcelIn) -> Told:\n    return None\n\n\n@app.post(\"/parcels/bulk\")\ndef many(all: Many) -> Results:\n    return None\n\n\n@app.post(\"/parcels/quiet\")\ndef quiet(all: list[ParcelIn]) -> None:\n    return None\n\n\n@app.post(\"/parcels/list\")\ndef plain(all: list[ParcelIn]) -> list[Told]:\n    return None\n")?
+        let app = read_app("/depot")?
+        assert ["${w.path} ${w.items} ${w.results}" for w in batch_ways(app, goal_of(app, "/depot", "ParcelIn"))] == ["/parcels/bulk parcels results", "/parcels/list  []"]
+    }
+}

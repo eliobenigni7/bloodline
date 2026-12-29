@@ -1,0 +1,228 @@
+/// `bloodline history`: how many records are in the source already, what they would become, and a yes before any of them goes. Later it says
+/// how far they are, and lets a person pause them or call them off. `connect` asks the same once.
+namespace bloodline
+
+/// What a count found: `goes` of the `records` would go, `known` are in the queue or were sent, `out` don't meet the conditions, `elsewhen` lie
+/// outside the time that was asked for, and `lacks` of those that would go lack something that a rule needs. `some` are the first of them, and `by` the value that says when they were.
+struct HistorySum { by: str = "", records: u64 = 0, goes: u64 = 0, known: u64 = 0, out: u64 = 0, elsewhen: u64 = 0, lacks: u64 = 0, why: str = "", some: Vec<std.json.Value> = [], seen: Set<str> = Set.new() }
+
+/// How many examples a person sees.
+const HISTORY_SHOWN: u64 = 3
+
+fn HistoryLook.count(mut l: HistoryLook, path: str, c: Contract, s: Start, all: Vec<StartRecord>, used: std.json.Value) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if l.ask.ranged() && l.ask.by.is_empty() && !all.is_empty() { l.ask.by = history_by(s, all[0].whole) }
+    let form = used.encode()
+    let db = start_open(path)?
+    defer bsqlite.Database.close(move db)
+    for r in all {
+        // While pages are read, a record may move to the next one.
+        if !l.sum.seen.insert(r.key.clone()) { continue }
+        l.sum.records += 1
+        match history_judge(mut db, c, r, l.ask, form)? {
+            .Known | .Renew => { l.sum.known += 1 }
+            .Out => { l.sum.out += 1 }
+            .Elsewhen => { l.sum.elsewhen += 1 }
+            _ => {
+                l.sum.goes += 1
+                if l.sum.some.len() < HISTORY_SHOWN { l.sum.some.push(r.whole.clone()) }
+                // With lookups or a record per item only `try` can tell.
+                if !c.lookup.is_empty() || !c.each.is_empty() { continue }
+                try { let _ = transform(c, r.whole)? } catch { Unfit { to, why } => {
+                    l.sum.lacks += 1
+                    if l.sum.why.is_empty() { l.sum.why = "$to: $why" }
+                } }
+            }
+        }
+    }
+    0
+}
+
+/// The value that says when a record was made, or else when it changed.
+fn history_by(s: Start, v: std.json.Value) -> str {
+    let names = history_names(v)
+    let made = known_as(names, HISTORY_MADE)
+    if !made.is_empty() { made } else if start_since(s.since) is .Some(x) { x.1 } else { known_as(names, START_CHANGED) }
+}
+
+/// Why the old records can't be had, in one line, or nothing.
+fn history_missing(c: Contract) -> str {
+    let source = short_name(c.from.app)
+    match c.start_by() {
+        "poll" => ""
+        "webhook" => "What is in $source already stays there: messages only bring what happens from now on. For the rest Bloodline lacks a list to read, which start in contract.json would name"
+        _ => "What is in $source already stays there: its code only hands over what it saves from now on. For the rest Bloodline lacks a list to read, which start in contract.json would name"
+    }
+}
+
+/// A queue that isn't there yet, or was made by an older Bloodline, gets all that is needed here.
+fn history_ready(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let there = (try std.sys.Fs.lstat(path)) is .Ok
+    if there {
+        let db = open(path, LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        there = has_column(mut db, "wave")?
+    }
+    if !there { set_up(path)? }
+}
+
+/// Reads the whole list, says how many of its records would go, and shows what the first ones become. `None` when that can't be told, which it
+/// then says.
+fn history_shown(dir: str, c: Contract, ask: HistoryAsk) -> Option<HistorySum> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(s) = c.start else { return .None }
+    let path = "$dir/events.db"
+    let lost = start_lacks(dir, c)
+    if !lost.is_empty() {
+        note(lost)
+        return .None
+    }
+    let look = HistoryLook { how: .Count, ask: ask.clone() }
+    let pass = Pass { }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let got = try {
+        history_ready(path)?
+        start_round(path, dir, c, s, s.url, "", mut look, mut pass, stop)?
+    } catch { e => {
+        let _ = refused(path, e)
+        return .None
+    } }
+    if !got.why.is_empty() {
+        note("can't read ${start_shown(s.url)}: ${got.why}")
+        return .None
+    }
+    let n = HistorySum { by: look.ask.by.clone(), ..look.sum.clone() }
+    if ask.ranged() && n.by.is_empty() && n.records > 0 {
+        note("nothing in the records of ${start_shown(s.url)} says when they were made: name the value that does with --by")
+        return .None
+    }
+    let parts: Vec<str> = []
+    if n.known > 0 { parts.push("${n.known} came to Bloodline already") }
+    if n.out > 0 { parts.push("${n.out} don't meet the conditions") }
+    if n.elsewhen > 0 { parts.push(if ask.unsure { "${n.elsewhen} were surely there before, or aren't there any more" } else { "${n.elsewhen} aren't from that time, going by ${n.by}" }) }
+    let to = short_name(c.to.app)
+    let _ = report(shown("${n.records} records are at ${start_shown(s.url)}, and ${n.goes} of them would go to $to${if parts.is_empty() { "" } else { ": ${std.text.join(parts, ", ")}" }}."))
+    if n.goes == 0 { return .Some(n) }
+    if n.lacks > 0 { let _ = report(shown("! ${n.lacks} of those would stop, since something is missing in them that a rule needs. The first: ${n.why}")) }
+    let _ = report(if n.some.len() == 1 { "It becomes:" } else { "The first ${n.some.len()} become:" })
+    for v in n.some { let _ = (try try_event(dir, c, v)).ok() }
+    let _ = report(shown("? Bloodline only knows what it sent itself: what $to has of these from elsewhere, it would have twice."))
+    .Some(n)
+}
+
+/// `history DIR [--since WHEN] [--until WHEN] [--by VALUE] [--unsure] [--yes]`, or `--pause`, `--resume` or `--cancel` for what is under way.
+fn history_command(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let dir = a[1].clone()
+    let path = "$dir/events.db"
+    let ask = HistoryAsk { }
+    let sure = false
+    let i: u64 = 2
+    if a.len() == 3 && a[2] is "--pause" | "--resume" | "--cancel" { return history_change(dir, a[2]) catch { e => refused(path, e) } }
+    while i < a.len() {
+        match a[i] {
+            "--yes" => { sure = true }
+            "--unsure" => { ask.unsure = true }
+            "--since" | "--until" if i + 1 < a.len() => {
+                let at = runlog_moment(a[i + 1], now_ms()) ?? return usage()
+                if a[i] == "--since" { ask.since = at * 1000 } else { ask.until = at * 1000 }
+                i += 1
+            }
+            "--by" if i + 1 < a.len() && is_sound(a[i + 1]) => {
+                ask.by = a[i + 1].clone()
+                i += 1
+            }
+            _ => return usage()
+        }
+        i += 1
+    }
+    if !ask.by.is_empty() && !ask.ranged() { return usage() }
+    let c = usable(dir) catch { Unusable { why } => {
+        for w in why.split("\n") { note(w) }
+        return 1
+    } }
+    let missing = history_missing(c)
+    if !missing.is_empty() {
+        note(missing)
+        return 1
+    }
+    try {
+        if (try std.sys.Fs.lstat(path)) is .Ok && history_state(path)?.goes() {
+            if a.len() == 2 { return report(history_said(dir)?) }
+            note("the old records are on their way already. To begin anew, call them off first: bloodline history $dir --cancel")
+            return 1
+        }
+        let sum = history_shown(dir, c, ask) ?? return 1
+        let n = sum.goes
+        if n == 0 { return 0 }
+        if !agreed(sure, "Send ${if n == 1 { "it" } else { "these $n" }}, after whatever is new?")? { return 1 }
+        // What the count went by holds for the reading too.
+        ask.by = sum.by.clone()
+        history_begin(path, ask, n.to_i64())?
+        report("${if answers(dir) { "They go now, behind what is new" } else { "They go as soon as it runs, behind what is new: bloodline run $dir" }}. How far they are: bloodline history $dir. With --pause they wait, and with --cancel the rest stays out")
+    } catch {
+        std.sys.IoError { .. } => 1
+        e => refused(path, e)
+    }
+}
+
+fn history_change(dir: str, how: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let path = "$dir/events.db"
+    if !has_queue(path) { return 1 }
+    history_ready(path)?
+    let h = history_state(path)?
+    if how == "--cancel" {
+        let going = h.goes()
+        if !going && history_said(dir)?.split("--unsure").len() < 2 {
+            note("no old records are on their way")
+            return 1
+        }
+        let n = history_off(path)?
+        return report(if going { "called off: ${if n == 0 { "" } else { "$n that were in the queue stay out, and " }}what was delivered stays there" } else { "those that may be new stay out" })
+    }
+    if !h.goes() {
+        note("no old records are on their way")
+        return 1
+    }
+    history_hold(path, how == "--pause")?
+    report(if how == "--pause" { "paused: what is new goes on. bloodline history $dir --resume sends the rest" } else { "they go on" })
+}
+
+/// The question that `connect` asked before anyone could count, now with a number. And what becomes of the old records when they don't go.
+fn Talk.history(mut t: Talk, dir: str, mut c: Contract, to_app: App, to: Side) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let missing = history_missing(c)
+    if !missing.is_empty() { return say("$missing.")? }
+    let .Some(s) = c.start else { return }
+    if !s.all { return say("What is in ${short_name(c.from.app)} already stays there. To send that later: bloodline history $dir")? }
+    let n = Abroad.past(dir, c) ?? {
+        say("I can't count what is there now, so all of it goes once Bloodline runs. To see how many before: bloodline history $dir")?
+        return
+    }
+    if n == 0 { return }
+    if !t.yes("Send ${if n == 1 { "it" } else { "these $n" }}, after whatever is new?", true)? {
+        c.start = .Some(Start { all: false, ..s.clone() })
+        return write_contract(dir, c)?
+    }
+    t.batch(dir, mut c, to_app, to)?
+}
+
+/// Offers the endpoint that takes many at once for the old records, if the destination has one.
+fn Talk.batch(mut t: Talk, dir: str, mut c: Contract, app: App, to: Side) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    if c.to.batch is .Some(_) { return }
+    let whole = c.to.url.split("?")[0].clone()
+    // What stands before the paths in the code, such as a prefix.
+    let front = ""
+    let best: u64 = 0
+    for r in app.routes { if r.verb == "post" && r.path.len() > best && whole.ends_with(r.path) {
+        best = r.path.len()
+        front = whole[0..whole.len() - best].clone()
+    } }
+    if best == 0 { return }
+    for w in batch_ways(app, to) {
+        let next = Contract { to: End { batch: .Some(Batch { url: "$front${w.path}${c.to.url[whole.len()..c.to.url.len()]}", items: w.items.clone(), results: w.results.clone() }), ..c.to.clone() }, ..c.clone() }
+        if !problems(next).is_empty() { continue }
+        say("${short_name(c.to.app)} also takes many at once, at POST ${w.path}  (${w.place}), and tells what became of each.")?
+        if t.yes("Use that for those that are there already?", true)? {
+            c.to = next.to.clone()
+            write_contract(dir, c)?
+        }
+        return
+    }
+}
