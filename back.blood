@@ -520,7 +520,7 @@ fn goes_round(dir: str, j: Errand, back: bool) -> str needs { std.sys.Clock, std
             let what: Vec<str> = []
             if !a.is_empty() { what.push("${few(a)} of ${short_name(source)}") }
             if !b.is_empty() { what.push("${few(b)} of ${short_name(target)}") }
-            return "$ROUND${as_written(record)} of ${short_name(source)} and ${as_written(id)} of ${short_name(target)} changed each other $MOST_ROUND times within an hour, so it stops here.${if what.is_empty() { "" } else { " What keeps changing: ${std.text.join(what, ", ")}." }} Take the rules that use it out of contract.json, or let the apps keep Bloodline's mark where they save after answering, as the README says under What comes back. Then send this again"
+            return "$ROUND${as_written(record)} of ${short_name(source)} and ${as_written(id)} of ${short_name(target)} changed each other $MOST_ROUND times within an hour, so it stops here.${if what.is_empty() { "" } else { " What keeps changing: ${std.text.join(what, ", ")}." }} Take the rules that use it out of contract.json, or let the apps keep Bloodline's mark where they save after answering, as docs/records.md says under What comes back. Then send this again"
         }
     }
     let db = open("$dir/back.db", LOCK_TRIES)?
