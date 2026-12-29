@@ -1,0 +1,310 @@
+/// Tells somebody when an integration needs a person, and when it's well again: see `Tell` in the contract. A trouble makes one alert,
+/// however many events it stops, and none again before `ALERT_AGAIN_MS`. What was told is in the queue, so that a restart doesn't
+/// tell it twice. An alert has the name of the integration, numbers and what this process says of it by itself: nothing of a record,
+/// not even its key, and nothing that a destination wrote.
+/// Only addresses are told, not commands: a contract that could name a program to run would no longer be only data.
+namespace bloodline
+
+/// Since when there is a trouble, and whether it's `over`; and what each address was told. `down` is the destination out of reach and `source`
+/// the list that can't be read, both noted by whoever finds out; `came` is when the last event did.
+const ALARM_TABLES: str = """
+create table if not exists alarm(kind text primary key, since integer not null, over integer not null default 0) without rowid;
+create table if not exists alarm_told(kind text not null, file text not null, n integer not null, at integer not null, primary key(kind, file)) without rowid;
+"""
+
+const ALERT_EVERY_MS: i64 = 1000
+/// How long the first stopped event waits for others that stop with it.
+const ALERT_GATHER_MS: i64 = 3000
+/// While events go on stopping, how often that is said.
+const ALERT_AGAIN_MS: i64 = 3600000
+/// How long until an alert that didn't get through is tried again.
+const ALERT_RETRY_MS: i64 = 60000
+/// The source app may need a moment to send what waited while Bloodline was off.
+const ALERT_START_MS: i64 = 60000
+const ALERT_TIMEOUT_MS: u64 = 10000
+const ALERT_MOST: u64 = 10
+
+/// What there is to tell. `what` is `stopped`, `unreachable`, `unreadable` (the source that is polled) or `quiet`, or `test` for the first word to an address; with `over` it's well again. `n` counts the stopped events.
+@derive(Eq)
+struct Alert { what: str, over: bool, since: i64, n: i64 = 0, why: str = "" }
+
+/// What goes to an address of one's own. `text` is all of it in words, and `way` is `there` or, about what comes back to the source, `back`.
+@derive(std.Json)
+struct AlertPaper { integration: str, way: str, what: str, state: str, since: str, count: i64, text: str }
+
+fn tell_problems(c: Contract) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.tell.len() > ALERT_MOST { out.push("tell can't have more than $ALERT_MOST addresses") }
+    for i in 0..c.tell.len() {
+        let t = c.tell[i].clone()
+        if !(t.form is "json" | "slack" | "teams") { out.push("tell.form must be json, slack or teams, not \"${t.form}\"") }
+        // Not any file: a contract mustn't be able to send, say, the key somewhere, nor read outside its folder.
+        if t.file != "tell" && !(t.file.starts_with("tell-") && t.file == slug(t.file)) { out.push("tell.file must be tell, or tell- and small letters, digits and -, not \"${t.file}\"") }
+        for j in 0..i { if c.tell[j].file == t.file { out.push("tell has the file ${t.file} twice") } }
+        for s in [("down", t.down), ("quiet", t.quiet)] { if !s.1.is_empty() && (span_ms(s.1) ?? 0) == 0 { out.push("tell.${s.0} must be a time such as 10m, 24h or 7d, or empty for never, not \"${s.1}\"") } }
+    }
+    out
+}
+
+/// The address in a file beside the contract, or empty.
+fn alert_address(dir: str, file: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_regular_bounded("$dir/$file", MAX_KEY_FILE)?.to_str()? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    let url = text.trim()
+    if is_url(url) && holes(url).is_empty() { url } else { "" }
+}
+
+fn Alert.text(a: Alert, c: Contract, now: i64) -> str {
+    let long = span_text(now - a.since)
+    let to = type_name(c.to.type)
+    let from = type_name(c.from.type)
+    let me = if c.is_return() { "${c.own_name()}, on the way back" } else { c.name.clone() }
+    match a.what {
+        "stopped" => if a.over { "$me is well again: no event is stopped any more." } else { "$me: ${a.n} ${if a.n == 1 { "event has stopped and needs" } else { "events have stopped and need" }} you${if a.why.is_empty() { "" } else { ". The last one: ${a.why}" }}. To see them: bloodline log, with --state stopped." }
+        "test" => "$me: this is where Bloodline will tell you when something needs you."
+        "unreachable" => if a.over { "$me is well again: the destination of $to answers, and what waited is on its way." } else { "$me: the destination of $to hasn't taken anything for $long${if a.why.is_empty() { "" } else { " (${a.why})" }}. ${a.n} ${if a.n == 1 { "event waits" } else { "events wait" }}; Bloodline goes on trying by itself." }
+        // What the source said may have anything in it, so that stays in `status`.
+        "unreadable" => if a.over { "$me is well again: the list of $from can be read." } else { "$me: the list of $from can't be read for $long. Bloodline goes on trying by itself. To see why: bloodline status." }
+        _ => if a.over { "$me is well again: events come in." } else { "$me: ${match c.start_by() { "poll" => "nothing new or changed was in the list of $from", "webhook" => "no message with a $from has come", _ => "no $from has come from the source app" }} for $long, longer than expected." }
+    }
+}
+
+/// The body for one kind of address. Slack takes `text`, where `<`, `>` and `&` have a meaning of their own. Teams takes a card.
+fn alert_body(form: str, a: Alert, c: Contract, now: i64) -> str {
+    let text = clean(a.text(c, now), 1000)
+    match form {
+        "slack" => "{\"text\":${std.json.encode(text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))}}"
+        "teams" => "{\"type\":\"message\",\"attachments\":[{\"contentType\":\"application/vnd.microsoft.card.adaptive\",\"contentUrl\":null,\"content\":{\"\u{24}schema\":\"http://adaptivecards.io/schemas/adaptive-card.json\",\"type\":\"AdaptiveCard\",\"version\":\"1.2\",\"body\":[{\"type\":\"TextBlock\",\"text\":${std.json.encode(text)},\"wrap\":true}]}}]}"
+        _ => std.json.encode(AlertPaper { integration: c.own_name(), way: c.way(), what: a.what.clone(), state: if a.over { "well" } else { "trouble" }, since: moment_text(a.since), count: a.n, text })
+    }
+}
+
+/// Sends one alert. Gives back what went wrong, or nothing: never the address, whose path is a password.
+fn alert_send(url: str, body: str) -> str needs { http.Client } {
+    let limit = http.ClientTimeout { connect_ms: ALERT_TIMEOUT_MS, headers_ms: ALERT_TIMEOUT_MS, total_ms: ALERT_TIMEOUT_MS, idle_ms: ALERT_TIMEOUT_MS }
+    try {
+        let r = http.Client.execute(http.ClientRequest.new(http.Method.Post, url).with_json_body(body).with_timeout(limit))?
+        if r.status >= 200 && r.status < 300 { "" } else { "it answered ${r.status}" }
+    } catch {
+        http.ClientError.Response { status, .. } => if status >= 200 && status < 300 { "" } else { "it answered $status" }
+        http.ClientError.Request { .. } => "no answer"
+    }
+}
+
+/// Notes whether the list that is polled could be read, in the write that keeps how far the looks have come.
+fn alarm_source(mut db: bsqlite.Database, bad: bool, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(ALARM_TABLES)?
+    if bad { let _ = db.exec("insert into alarm(kind, since) values ('source', $now) on conflict(kind) do update set since = case when over = 1 then excluded.since else since end, over = 0")? } else { let _ = db.exec("update alarm set over = 1 where kind = 'source' and over = 0")? }
+}
+
+/// When the source last gave a sign of life: a record that was new, or a message, also one that held nothing new.
+fn alert_heard(mut db: bsqlite.Database, by: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let last = number_at(db.query("select since from alarm where kind = 'came'")?, 0, 0)
+    // A queue where nothing ever came counts from when it was made.
+    if last == 0 { last = number_at(db.query("select id from origin limit 1")?, 0, 0) / 1000000 }
+    if by != "webhook" { return last }
+    let r = db.query("select begun from start where seen = 1") catch { bsqlite.Error.NotFound => return last, e => fail e }
+    std.num.max(last, number_at(r, 0, 0))
+}
+
+/// What is wrong now, or was told and is over, for one address. `by` says how records come in, and `started` when this process began.
+fn alerts_due(mut db: bsqlite.Database, t: Tell, by: str, now: i64, started: i64) -> Vec<Alert> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Alert> = []
+    let told = db.query_params("select kind, n, at from alarm_told where file = ?", [bsqlite.OwnedVal.text(t.file)])?
+    let tally = counts_in(db.query("select state, n from tally")?)
+
+    if tally.failed > 0 {
+        let last = db.query("select at, why from runlog where what = 'stopped' order by id desc limit 1")?
+        let due = match alert_told(told, "stopped") {
+            .None => now - alert_since(mut db, "stopped", now)? >= ALERT_GATHER_MS
+            .Some(i) => tally.failed > number_at(told, i, 1) && now - number_at(told, i, 2) >= ALERT_AGAIN_MS
+        }
+        if due { out.push(Alert { what: "stopped", over: false, since: alert_since(mut db, "stopped", now)?, n: tally.failed, why: text_at(last, 0, 1) }) }
+    } else {
+        // Only if it's there: this is looked at every second, and a write makes others wait.
+        if !db.query("select 1 from alarm where kind = 'stopped'")?.is_empty() { let _ = db.exec("delete from alarm where kind = 'stopped'")? }
+        if alert_told(told, "stopped") is .Some(i) { out.push(Alert { what: "stopped", over: true, since: number_at(told, i, 2) }) }
+    }
+
+    let down = db.query("select since from alarm where kind = 'down' and over = 0")?
+    if down.is_empty() {
+        if alert_told(told, "unreachable") is .Some(i) { out.push(Alert { what: "unreachable", over: true, since: number_at(told, i, 2) }) }
+    } else if alert_told(told, "unreachable") is .None && tally.pending > 0 && !t.down.is_empty() && now - number_at(down, 0, 0) >= (span_ms(t.down) ?? std.i64.MAX) {
+        let last = db.query("select why from runlog where what = 'waits' order by id desc limit 1")?
+        out.push(Alert { what: "unreachable", over: false, since: number_at(down, 0, 0), n: tally.pending, why: text_at(last, 0, 0) })
+    }
+
+    // One that isn't polled any more has nothing to be read.
+    let blind = db.query("select since from alarm where kind = 'source' and over = 0")?
+    let dark = by == "poll" && !blind.is_empty()
+    if !dark {
+        if alert_told(told, "unreadable") is .Some(i) { out.push(Alert { what: "unreadable", over: true, since: number_at(told, i, 2) }) }
+    } else if alert_told(told, "unreadable") is .None && !t.down.is_empty() && now - number_at(blind, 0, 0) >= (span_ms(t.down) ?? std.i64.MAX) { out.push(Alert { what: "unreadable", over: false, since: number_at(blind, 0, 0) }) }
+
+    let last = alert_heard(mut db, by)?
+    let silent = !t.quiet.is_empty() && now - last >= (span_ms(t.quiet) ?? std.i64.MAX)
+    if alert_told(told, "quiet") is .Some(i) {
+        if !silent { out.push(Alert { what: "quiet", over: true, since: number_at(told, i, 2) }) }
+    // A list that can't be read is the trouble then, and it has an alert of its own.
+    } else if silent && !dark && now - started >= std.num.min(ALERT_START_MS, span_ms(t.quiet) ?? 0) { out.push(Alert { what: "quiet", over: false, since: last }) }
+    out
+}
+
+fn alert_told(told: bsqlite.RowSet, kind: str) -> Option<u64> {
+    for i in 0..told.len() { if text_at(told, i, 0) == kind { return .Some(i) } }
+    .None
+}
+
+/// Since when there is this trouble, which begins now if it wasn't there.
+fn alert_since(mut db: bsqlite.Database, kind: str, now: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("select since from alarm where kind = ?", [bsqlite.OwnedVal.text(kind)])?
+    if !rows.is_empty() { return number_at(rows, 0, 0) }
+    let _ = db.exec_params("insert or ignore into alarm(kind, since) values (?, ?)", [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.Int(now)])?
+    now
+}
+
+fn alert_noted(path: str, file: str, a: Alert, now: i64) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let who = [bsqlite.OwnedVal.text(a.what), bsqlite.OwnedVal.text(file)]
+    if a.over { let _ = db.exec_params("delete from alarm_told where kind = ? and file = ?", who)? } else {
+        let _ = db.exec_params("insert or replace into alarm_told(kind, file, n, at) values (?, ?, ${a.n}, $now)", who)?
+    }
+}
+
+/// Looks every second whether there is something to tell, until it's cancelled or told to stop. An address that doesn't answer holds up
+/// the other addresses for a moment, and deliveries never.
+fn keep_telling(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let c = first.clone()
+    let seen = stamp("$dir/contract.json")
+    let started = now_ms()
+    // Until when an address that failed is left in peace.
+    let hold: Map<str, i64> = Map.new()
+    while !stop.load(.Acquire) {
+        let now = now_ms()
+        let paper = stamp("$dir/contract.json")
+        if paper != seen {
+            // One that can't be used changes nothing here either.
+            if (try usable(dir)) is .Ok(next) { c = next.clone() }
+            seen = settled(paper)
+        }
+        for t in c.tell {
+            if (hold.lookup(t.file) ?? 0) > now { continue }
+            let wrong = try { tell_both(c, dir, t, now, started)? } catch { e => "the queue can't be read: ${bsqlite.error_text(e)}" }
+            if wrong.is_empty() { let _ = hold.remove(t.file) } else {
+                if hold.lookup(t.file) is .None { note("${c.name}: can't tell the address in ${t.file}, trying again: $wrong") }
+                hold.insert(t.file.clone(), now + ALERT_RETRY_MS)
+            }
+        }
+        std.tasks.sleep(std.time.millis(ALERT_EVERY_MS)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+/// Tells one address about both ways. Of the way back only what is stopped or out of reach: nobody expects changes there.
+fn tell_both(c: Contract, dir: str, t: Tell, now: i64, started: i64) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let wrong = tell_one(c, dir, "$dir/events.db", t, now, started)?
+    if !wrong.is_empty() || !has_back(dir) { return wrong }
+    // What stopped on a way back that was taken out of the contract is still there.
+    let r = c.returning() ?? Contract { name: "${c.name}$BACK", from: c.to.clone(), to: End { url: ITS_KEY, ..c.from.clone() }, back: .None, start: .None, ..c.clone() }
+    tell_one(r, dir, "$dir/back.db", Tell { quiet: "", ..t.clone() }, now, started)?
+}
+
+/// Tells one address what it has to know. Told is only what it took: if this process dies in between, it hears it twice.
+fn tell_one(c: Contract, dir: str, path: str, t: Tell, now: i64, started: i64) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let due = alerts_now(path, t, c.start_by(), now, started)?
+    if due.is_empty() { return "" }
+    let url = alert_address(dir, t.file)
+    if url.is_empty() { return "there's no address in $dir/${t.file}" }
+    for a in due {
+        let wrong = alert_send(url, alert_body(t.form, a, c, now))
+        if !wrong.is_empty() { return wrong }
+        alert_noted(path, t.file, a, now)?
+        note("${c.name}: told the address in ${t.file}: ${a.what}${if a.over { ", well again" } else { "" }}")
+    }
+    ""
+}
+
+fn alerts_now(path: str, t: Tell, by: str, now: i64, started: i64) -> Vec<Alert> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    alerts_due(mut db, t, by, now, started)?
+}
+
+// Setting it up.
+
+/// What kind of address it is, by who answers there.
+fn alert_form(url: str) -> str {
+    let host = std.text.lower(url.split("/").get(2) ?? "")
+    if host == "hooks.slack.com" { "slack" } else if host.ends_with(".webhook.office.com") || host.ends_with(".logic.azure.com") || host.ends_with(".logic.azure.com:443") || host.ends_with(".powerplatform.com") || host.ends_with(".powerplatform.com:443") { "teams" } else { "json" }
+}
+
+/// Asks who should hear of a stopped event. Nobody is the usual answer, since only a person knows such an address.
+fn Talk.alerts(mut t: Talk, dir: str, mut c: Contract) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    loop {
+        let said = t.put("Who should hear of it when an event stops, or the destination stays away? The address of a webhook, as Slack and Teams give one, or Enter for nobody >", text_form("Who should hear of it when something needs you?", "", "The address of a webhook, as Slack and Teams give one. Leave it empty for nobody."))?
+        if said.is_empty() || std.text.lower(said) is "n" | "no" { return false }
+        if !is_url(said) || !holes(said).is_empty() {
+            say("  a full address, such as https://hooks.slack.com/services/...")?
+            continue
+        }
+        keep_secret(dir, "$said\n", "tell")?
+        leave_out(dir, ["tell", "tell-*"])?
+        c.tell = [Tell { form: alert_form(said) }]
+        write_contract(dir, c)?
+        say("  kept in $dir/tell, which git leaves out")?
+        return true
+    }
+}
+
+/// Adds to the folder's `.gitignore` what it doesn't have yet: those made by an earlier version know less.
+fn leave_out(dir: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = (try std.sys.Fs.read_text("$dir/.gitignore")).ok() ?? ""
+    let lines = text.lines()
+    let more = [n.clone() for n in names if !lines.contains(n)]
+    if more.is_empty() { return }
+    std.sys.write_text("$dir/.gitignore", "$text${if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }}${std.text.join(more, "\n")}\n")?
+}
+
+/// `tell DIR [--forms]`: asks for the address and when to use it, and sends a first word there to see that it arrives.
+fn tell_command(dir: str, forms: bool) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let c = load(dir)?
+    let t = Talk { forms }
+    try {
+        let had = c.tell.clone()
+        if !t.alerts(dir, mut c)? {
+            if had.is_empty() || !t.yes("Go on telling the address that is there?", true)? {
+                c.tell = []
+                if !had.is_empty() { write_contract(dir, c)? }
+                say("Nobody is told.")?
+                return 0
+            }
+        }
+        for x in mut c.tell {
+            x.down = t.span("How long may the destination stay away first?", x.down)?
+            x.quiet = t.span("And after how long without any event? Such as 24h", x.quiet)?
+        }
+        write_contract(dir, c)?
+        let good = true
+        for x in c.tell {
+            let url = alert_address(dir, x.file)
+            let wrong = if url.is_empty() { "there's no address in $dir/${x.file}" } else { alert_send(url, alert_body(x.form, Alert { what: "test", over: true, since: now_ms() }, c, now_ms())) }
+            if wrong.is_empty() { say("A first message has arrived at the address in ${x.file}.")? } else {
+                say("! The first message to the address in ${x.file} didn't arrive: $wrong")?
+                good = false
+            }
+        }
+        if good { 0 } else { 1 }
+    } catch {
+        Gone { } => 1
+        _ => ?
+    }
+}
+
+fn Talk.span(mut t: Talk, question: str, usual: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    loop {
+        let said = std.text.lower(t.put("$question Enter for ${if usual.is_empty() { "never" } else { usual }}, or never >", text_form(question, if usual.is_empty() { "never" } else { usual }))?)
+        if said.is_empty() { return usual.clone() }
+        if said == "never" { return "" }
+        if (span_ms(said) ?? 0) > 0 { return said }
+        say("  a number and m, h or d, such as 30m")?
+    }
+}

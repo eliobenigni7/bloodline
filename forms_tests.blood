@@ -22,7 +22,9 @@ test "the window gets each question as a form, and answers it as one would type 
         assert secret.len() == 1 && std.sys.Fs.read("/link/key")?.to_str()?.trim() == "s3cr3t"
         assert !lines.any({ l => l.contains("s3cr3t") })
         let rules = [f.clone() for f in forms if f.kind == "rules"]
-        assert rules.len() == 2 && rules[0].options.len() == 5 && !rules[0].options.any({ o => o.alert })
+        // Which records go stands above the five values.
+        assert rules[0].options[0].say == "only" && rules[0].options[1].say == "lookup"
+        assert rules.len() == 2 && rules[0].options.len() == 2 + 5 && !rules[0].options.any({ o => o.alert })
         assert forms[forms.len() - 1].kind == "done" && forms[forms.len() - 1].usual == "start"
         assert can_run(load("/link")?)
     }

@@ -1,0 +1,114 @@
+namespace bloodline
+
+priv fn ruled(to: str, from: str, steps: Vec<Step>) -> Rule { Rule { to: to.clone(), status: "ok", required: true, kind: "unknown", from: from.split_whitespace(), steps: steps.clone() } }
+
+priv fn does(op: str, arg: str) -> Step { Step { op: op.clone(), arg: arg.clone() } }
+
+priv fn holding(rules: Vec<Rule>) -> Contract { Contract { name: "t", from: End { app: "a", type: "A" }, to: End { app: "b", type: "B", method: "POST", url: "http://127.0.0.1/b" }, fields: rules.clone() } }
+
+/// What the rules, which have to be sound, make of `event`, or why they don't.
+priv fn gives(rules: Vec<Rule>, event: str) -> str fails { std.json.Bad } {
+    let wrong = problems(holding(rules))
+    if !wrong.is_empty() { return "unsound: ${std.text.join(wrong, "; ")}" }
+    try { transform(holding(rules), std.json.Value.parse(event)?)?.encode() } catch { Unfit { to, why } => "$to: $why", _ => ? }
+}
+
+/// One value through one step, without the braces.
+priv fn through(op: str, arg: str, v: str) -> str fails { std.json.Bad } {
+    let out = gives([ruled("v", "v", [does(op, arg)])], "{\"v\":$v}")?
+    if out.starts_with("{\"v\":") { out[5..out.len() - 1].clone() } else { out }
+}
+
+priv fn swap(a: str, b: str) -> Step { Step { op: "replace", cases: [Case { is: a.clone(), then: b.clone() }, Case { is: "-", then: "" }] } }
+
+test "texts are cut, filled and changed by characters" {
+    for c in [("substring", "2-3", "\"èabc\"", "\"ab\""), ("substring", "3-", "\"abcd\"", "\"cd\""), ("substring", "1-9", "\"ab\"", "\"ab\""), ("substring", "5-6", "\"ab\"", "\"\""), ("substring", "last 2", "\"abcè\"", "\"cè\""), ("substring", "last 9", "\"ab\"", "\"ab\""),
+        ("pad", "5 0", "\"42\"", "\"00042\""), ("pad", "4", "\"è\"", "\"   è\""), ("pad", "4 right", "\"ab\"", "\"ab  \""), ("pad", "4 . right", "\"ab\"", "\"ab..\""), ("pad", "2 0", "\"123\"", "\"123\""),
+        ("length", "", "\"caffè\"", "5"), ("length", "", "\"\"", "0")] {
+        assert through(c.0, c.1, c.2)? == c.3
+    }
+    assert gives([ruled("v", "v", [swap(".", ",")])], r#"{"v":"1.2-3.4"}"#)? == r#"{"v":"1,23,4"}"#
+    // One case after the other, not all at once.
+    assert gives([ruled("v", "v", [swap("a", "-b")])], r#"{"v":"ca"}"#)? == r#"{"v":"cb"}"#
+    assert through("pad", "5 0", "42")? == "v: step pad can't work on a number"
+}
+
+test "divisions are exact to the last digit that is asked for" {
+    for c in [("1.22 2", "122", "100"), ("3 2", "10", "3.33"), ("3 2", "20", "6.67"), ("3 0", "-5", "-2"), ("2 0", "5", "3"), ("2 0", "-5", "-3"), ("-2 0", "5", "-3"), ("8 2", "1", "0.13"), ("8 3", "1", "0.125"), ("1 2", "2.345", "2.35"), ("1 2", "2.3449", "2.34"),
+        ("3 18", "1", "0.333333333333333333"), ("7 17", "9", "1.28571428571428571"), ("0.01 0", "19.99", "1999"), ("9223372036854775807 0", "9223372036854775807", "1"), ("9223372036854775807 0", "4611686018427387903", "0"), ("9223372036854775807 0", "4611686018427387904", "1"), ("3 2", "0", "0"), ("1000000000 9", "1", "0.000000001")] {
+        assert through("divide_by", c.0, c.1)? == c.2
+    }
+    assert through("divide_by", "0.001 0", "9223372036854775807")?.contains("too many digits")
+    let by: Vec<Rule> = [ruled("v", "a b c", [does("divide", "2")])]
+    assert gives(by, r#"{"a":100,"b":3,"c":2}"#)? == r#"{"v":16.67}"# && gives(by, r#"{"a":1,"b":0,"c":2}"#)? == "v: it can't be divided by 0" && gives(by, r#"{"a":1,"b":2}"#)?.contains("is missing")
+    assert through("absolute", "", "-19.90")? == "19.9" && through("absolute", "", "3")? == "3" && through("absolute", "", "\"-3\"")?.contains("isn't a number")
+}
+
+test "days are counted on the calendar" {
+    for c in [("30", "\"2026-12-31\"", "\"2027-01-30\""), ("1", "\"2028-02-28\"", "\"2028-02-29\""), ("1", "\"2100-02-28\"", "\"2100-03-01\""), ("-1", "\"2026-03-01T10:00:00+01:00\"", "\"2026-02-28T10:00:00+01:00\""), ("0", "\"0001-01-01\"", "\"0001-01-01\""), ("-366", "\"0001-01-01\"", "\"0000-01-01\"")] {
+        assert through("add_days", c.0, c.1)? == c.2
+    }
+    assert through("add_days", "1", "\"9999-12-31\"")? == "v: that day can't be written" && through("add_days", "1", "\"31/12/2026\"")?.contains("doesn't start with a day") && through("add_days", "1", "\"2026-02-30\"")?.contains("doesn't start with a day")
+    // The same calendar as the standard library's, both ways and over a leap century.
+    for n in 0..1500i64 {
+        let day = n * 97 - 60000
+        assert std.time.days_from_civil(std.time.parse_date(day_text(day))?) == day
+    }
+}
+
+test "a moment is written as the form says, where it's lived" {
+    for c in [("dd/mm/yyyy hh:mi", "\"2026-07-14T23:30:05Z\"", "\"14/07/2026 23:30\""), ("dd/mm/yyyy hh:mi Europe/Rome", "\"2026-07-14T23:30:05Z\"", "\"15/07/2026 01:30\""), ("yyyy-mm-ddThh:mi:sszz Europe/Rome", "\"2026-01-01T00:00:00.123Z\"", "\"2026-01-01T01:00:00+01:00\""),
+        ("yyyymmddhhmiss", "\"2026-07-14 10:20:30\"", "\"20260714102030\""), ("hh.mi", "\"2026-07-14T10:20\"", "\"10.20\""), ("yyyy-mm-ddThh:mi:sszz", "\"2026-07-14T10:20:30-03:30\"", "\"2026-07-14T10:20:30-03:30\""), ("hh:mi:ss -05:30", "\"1969-12-31T23:59:59.5Z\"", "\"18:29:59\"")] {
+        assert through("moment", c.0, c.1)? == c.2
+    }
+    for bad in ["\"2026-07-14\"", "\"2026-07-14T25:00:00\"", "\"now\""] { assert through("moment", "hh:mi", bad)?.starts_with("v: it isn't an ISO moment") }
+    assert through("moment", "hh:mi Europe/Rome", "\"2026-07-14T10:20:30\"")?.contains("time zone") && through("moment", "hh:mizz", "\"2026-07-14T10:20:30\"")?.contains("time zone")
+}
+
+priv fn one(event: str, from: str, steps: Vec<Step>) -> str fails { std.json.Bad } { gives([ruled("v", from, steps)], event)? }
+
+priv fn many(event: str, from: str, steps: Vec<Step>) -> str fails { std.json.Bad } { gives([Rule { kind: "text", ..ruled("v[]", from, steps) }], event)? }
+
+test "lists are made of texts, filtered, sorted and brought down to one" {
+    let event = r#"{"tags":"a, b,,c","path":"IT-RM-00185","n":[3,null,1.50,-2],"who":[{"name":"Ada","kind":"home","at":"2026-02-01"},{"name":"Bo","kind":"billing","at":"2026-03-01"},{"kind":"billing","name":"Cy","at":"2026-01-01"}],"rows":[{"t":"x y"},{"t":"z"}]}"#
+    assert one(event, "path", [does("split", "-"), does("item", "2")])? == r#"{"v":"RM"}"# && one(event, "path", [does("split", "-"), does("item", "-1")])? == r#"{"v":"00185"}"# && one(event, "path", [does("split", "-"), does("item", "9")])?.contains("is missing")
+    assert many(event, "tags", [does("split", ","), does("trim", ""), does("filter", "it has_value")])? == r#"{"v":["a","b","c"]}"#
+    assert one(event, "tags", [does("split", ","), does("count", "")])? == r#"{"v":4}"#
+    assert gives([ruled("v[]", "n[]", [does("sort", "")]), ruled("w[]", "n[]", [does("filter", "it greater 0"), does("sort", "down")]), ruled("s", "n[]", [does("filter", "it greater 0"), does("sum", "")])], event)? == "v[]: n[] is missing in the event"
+    assert gives([ruled("w[]", "n[]", [does("filter", "it greater 0"), does("sort", "down")]), ruled("s", "n[]", [does("filter", "it greater 0"), does("sum", "")])], event)? == r#"{"w":[3,1.50],"s":4.5}"#
+    // By another value of the same item, the first again after a filter.
+    assert one(event, "who[].name", [does("filter", "kind is billing"), does("sort", "at"), does("first", "")])? == r#"{"v":"Cy"}"#
+    assert many(event, "who[].name", [does("sort", "at down")])? == r#"{"v":["Bo","Ada","Cy"]}"# && one(event, "who[].name", [does("filter", "kind is work"), does("first", "")])?.contains("is missing")
+    // In every item of another list.
+    assert gives([ruled("r[].w[]", "rows[].t", [does("split", " ")]), ruled("r[].first", "rows[].t", [does("split", " "), does("item", "1")])], event)? == r#"{"r":[{"w":["x","y"],"first":"x"},{"w":["z"],"first":"z"}]}"#
+    assert gives([ruled("v[]", "x", [does("sort", "")])], r#"{"x":[1,"a"]}"#)?.contains("all numbers or all texts")
+}
+
+test "a value for when there's none can depend on another one" {
+    let when = Step { op: "default_when", cases: [Case { is: "country is US", then: "\"NA\"" }, Case { is: "total greater 100", then: "\"BIG\"" }] }
+    let rule = Rule { required: false, ..ruled("v", "state", [when.clone()]) }
+    for c in [(r#"{"state":"CA","country":"US"}"#, r#"{"v":"CA"}"#), (r#"{"country":"US"}"#, r#"{"v":"NA"}"#), (r#"{"state":"","country":"IT","total":100.5}"#, r#"{"v":"BIG"}"#), (r#"{"country":"IT"}"#, "{}")] { assert gives([rule.clone()], c.0)? == c.1 }
+    // Without a source it's a choice between constants.
+    assert gives([ruled("v", "", [when, does("default", "\"-\"")])], r#"{"country":"FR"}"#)? == r#"{"v":"-"}"#
+}
+
+test "problems refuses the new steps where they can't work" {
+    for c in [("split", ""), ("item", "0"), ("item", "x"), ("replace", ""), ("substring", "0-2"), ("substring", "5-2"), ("substring", "last 0"), ("pad", "0"), ("pad", "5 ab"), ("pad", "5000"), ("divide_by", "0 2"), ("divide_by", "2"), ("divide_by", "2 19"), ("add_days", "x"), ("add_days", "-9223372036854775808"),
+        ("moment", "dd/mm/yyyy"), ("moment", "hh:hh"), ("moment", "hh:mi America/New_York"), ("filter", "it"), ("filter", "a[].b is x"), ("sort", "a b"), ("default_when", "")] {
+        assert gives([ruled("v", "v", [does(c.0, c.1)])], "{}")?.contains("v: step ${c.0} ")
+    }
+    assert gives([ruled("v", "v", [does("split", ",")])], "{}")?.contains("its steps make a list") && gives([ruled("v", "v[]", [does("sort", "")])], "{}")?.contains("its steps make a list")
+    assert gives([ruled("v", "a", [does("divide", "2")])], "{}")?.contains("needs two sources")
+    assert gives([ruled("v[]", "l[].a", [does("sort", ""), does("trim", ""), does("filter", "b is x")])], "{}")?.contains("comes first")
+    assert gives([ruled("v", "a", [Step { op: "default_when", cases: [Case { is: "l[].x is 1", then: "1" }] }])], "{}")?.contains("is a list")
+}
+
+test "every step can be written after a value" {
+    for c in [("pad 8 0", "pad", "8 0"), ("split , ", "split", ", "), ("divide_by 1.22 2", "divide_by", "1.22 2"), ("default none", "default", "\"none\""), ("default 0", "default", "0"), ("scale 0.01", "scale", "0.01"), ("sort at down", "sort", "at down")] {
+        assert said_step(c.0)? == does(c.1, c.2)
+    }
+    assert said_step("replace -=, \" \"=_")?.cases == [Case { is: "-", then: "" }, Case { is: " ", then: "_" }]
+    assert said_step("default_when country is US = NA")?.cases == [Case { is: "country is US", then: "\"NA\"" }]
+    for bad in ["eval x", "pad", "replace x", "item", ""] { assert (try said_step(bad)) is .Err }
+    for op in NEW_STEPS.split(" ") { assert !step_words(does(op, "")).is_empty() || op == "replace" || op == "default_when" }
+}

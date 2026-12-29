@@ -365,5 +365,5 @@ fn start_try(dir: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std
         std.sys.Stdio.eprintln(shown("there's no record at ${start_shown(s.url)} now"))
         return 1
     }
-    try_event(c, list[0])
+    try_event(dir, c, list[0])?
 }

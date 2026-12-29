@@ -16,7 +16,7 @@ const BACK_WORKERS: u64 = 4
 /// How often one record may turn round within how long: a turn is a delivery one way after one the other way. Changes on one side only
 /// never turn, and what Bloodline is told not to take for news isn't delivered, so it never counts. Two people would have to change the
 /// same record ten times each, in turn, within the hour. Apps that answer each other are stopped after 20 requests, if each takes less
-/// than three minutes on average.
+/// than three minutes on average; a request that a crash made Bloodline repeat may start a second round, which stops at the same count.
 const MOST_ROUND: u64 = 20
 const TURNS_MS: i64 = 3600000
 
@@ -27,12 +27,15 @@ const ROUND: str = "going round: "
 fn Contract.returning(c: Contract) -> Option<Contract> {
     let .Some(b) = c.back else { return .None }
     .Some(Contract {
-        name: "${c.name}$BACK", scope: slug("${c.name}$BACK"), start: .None, back: .None, fields: [r.clone() for r in b.fields], from: End { app: c.to.app.clone(), type: b.from.clone() }
+        name: "${c.name}$BACK", scope: slug("${c.name}$BACK"), start: .None, back: .None, only: [], lookup: [], each: "", each_key: "", tell: [], fields: [r.clone() for r in b.fields], from: End { app: c.to.app.clone(), type: b.from.clone() }
         to: End { app: c.from.app.clone(), type: b.type.clone(), method: b.method.clone(), url: b.url.clone(), auth: b.auth.clone(), login: b.login.clone() }, ..c.clone()
     })
 }
 
 const BACK: str = " back"
+
+/// What the log and the alerts say of a record that `goes_round` stopped: `status` has the rest.
+const GOING_ROUND: str = "the two apps keep changing it for each other"
 
 /// Whether it is the way back of another one: only that calls a record by the key of the source.
 fn Contract.is_return(c: Contract) -> bool { c.to.url.contains(ITS_KEY) }
@@ -52,13 +55,16 @@ fn back_problems(c: Contract) -> Vec<str> {
     let out: Vec<str> = []
     let .Some(b) = c.back else { return out }
     if !c.to.mutation.is_empty() { return ["back doesn't work with a GraphQL mutation, whose answer has no id"] }
+    if !c.each.is_empty() { return ["back doesn't work with each: one record became several there, and none of them tells how the whole of it is. Take back or each out of the contract"] }
+    if !b.only.is_empty() { out.push("back can't have conditions: take only out of back, and let ${c.to.app} send only what should come back") }
+    if !b.lookup.is_empty() || b.fields.any({ r => r.status == "ok" && r.from.any({ p => looked_up(p) is .Some(_) }) }) { out.push("back can't look values up: use only what ${c.to.app} hands over, and take lookup and the rules with @ out of back") }
     if b.from.is_empty() { out.push("back.from must be the type that ${c.to.app} hands over when it changes") }
     if !b.url.contains(ITS_KEY) { out.push("back.url must name the record, as in http://host/orders/$ITS_KEY") }
     if !b.id.is_empty() && !is_sound(b.id) { out.push("back.id: \"${b.id}\" is not a path") }
     if c.to.change is .Some(l) && l.id != b.id { out.push("back.id must be the same as to.change.id: both are the id that ${c.to.app} gave the record") }
     let own = c.returning() ?? return out
     own.to.url = own.to.url.replace(ITS_KEY, "x")
-    for p in problems(own) { out.push(if p.starts_with("to.") { "back.${p[3..p.len()]}" } else { "back: $p" }) }
+    for p in problems(own) { if !p.contains("there is no lookup called") { out.push(if p.starts_with("to.") { "back.${p[3..p.len()]}" } else { "back: $p" }) } }
     out
 }
 
@@ -80,7 +86,7 @@ fn is_no_news(path: str, key: str, body: str, version: i64, change: bool, used: 
     if version > number_at(last, 0, 1) {
         let _ = db.exec_params("update events set digest = ? where key = ?", [bsqlite.OwnedVal.text(digest(body)), bsqlite.OwnedVal.text(text_at(last, 0, 0))])?
         // What still has to go out goes as it was.
-        let _ = db.exec_params("update events set body = ?, used = ? where key = ? and state = 'sent'", [bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.text(used), bsqlite.OwnedVal.text(text_at(last, 0, 0))])?
+        let _ = db.exec_params("update events set body = ?, used = ? where key = ? and (state = 'sent' or state = 'left' and body <> '')", [bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.text(used), bsqlite.OwnedVal.text(text_at(last, 0, 0))])?
         let _ = db.exec("commit")?
     }
     true
@@ -252,7 +258,7 @@ fn is_good(r: Rule) -> bool { r.status != "empty" && works(r) && !is_weak(r) }
 
 /// Offers that a change in the destination changes the source's record, if the source has an endpoint for it.
 fn Talk.back(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
-    if c.back is .Some(_) || !c.to.mutation.is_empty() || !is_url(c.to.url) { return }
+    if c.back is .Some(_) || !c.to.mutation.is_empty() || !c.each.is_empty() || !is_url(c.to.url) { return }
     let source = short_name(c.from.app)
     let target = short_name(c.to.app)
     let what = type_name(c.from.type)
@@ -284,6 +290,10 @@ fn Talk.back(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App)
     if !t.yes("When a $news of $target changes, should its $what in $source change too?", !brings.is_empty())? { return }
     let own = Contract { name: "${c.name}$BACK", from: End { app: c.to.app.clone(), type: from.spec.clone() }, to: End { app: c.from.app.clone(), type: w.type.clone(), method: w.method.clone() }, fields: rules, back: .None, ..c.clone() }
     t.rules("", mut own, p, false, " when a $news changes")?
+    if !own.only.is_empty() || !own.lookup.is_empty() || !own.each.is_empty() {
+        say("? Conditions, looked up values and a record per item don't work on the way back, so those are left out.")?
+        for i in 0..own.fields.len() { if own.fields[i].from.any({ f => looked_up(f) is .Some(_) }) { own.fields[i].status = "empty" } }
+    }
     for r in mut own.fields { if r.status != "ok" { r = Rule { status: "empty", from: [], steps: [], ..r.clone() } } }
     if own.active().is_empty() {
         say("  Nothing is left that would come back, so $source stays as it is.")?
@@ -297,8 +307,7 @@ fn Talk.back(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App)
     }
     std.sys.Fs.make_dir_all(back_dir(dir))?
     // Before a key is written there.
-    let hidden = std.bytes.to_str(std.sys.Fs.read("$dir/.gitignore") ?? []) ?? ""
-    if !hidden.contains("back.db") { std.sys.write_text("$dir/.gitignore", if hidden.is_empty() { UNTRACKED } else { "${std.text.trim_end(hidden)}\nback.db*\n" })? }
+    leave_out(dir, ["key", "back.db*"])?
     t.entry(back_dir(dir), mut own, from_app, std.text.join(own.to.url.split("/").slice(0, 3), "/"))?
     let key = key_name(from.leaves)
     let id = if c.to.change is .Some(l) { l.id.clone() } else if key.is_empty() || is_one(key, IDS) || !is_py(from.place) && !std.text.lower(key).ends_with("id") { "" } else { key }
@@ -403,7 +412,7 @@ fn id_given(dir: str, record: str) -> str needs { std.sys.Clock, std.sys.Fs } fa
 fn sent_times(path: str, record: str, since: i64, now: i64) -> Vec<i64> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
-    let rows = db.query_params("select sent from events where record = ? and state = 'sent' and sent > $since and sent <= $now order by sent", [bsqlite.OwnedVal.text(record)])?
+    let rows = db.query_params("select sent from events where record = ? and sent > $since and sent <= $now order by sent", [bsqlite.OwnedVal.text(record)])?
     [number_at(rows, i, 0) for i in 0..rows.len()]
 }
 
@@ -470,7 +479,7 @@ fn is_own_write(dir: str, record: str, text: str) -> bool needs { std.sys.Clock,
     let db = open("$dir/back.db", LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     // One on its way may be there already.
-    let written = db.query_params("select body from events where record = ? and body <> '' and (state = 'pending' or state = 'sent' and sent >= $since) order by id desc limit 5", [bsqlite.OwnedVal.text(id)])?
+    let written = db.query_params("select body from events where record = ? and body <> '' and (state = 'pending' or sent >= $since) order by id desc limit 5", [bsqlite.OwnedVal.text(id)])?
     for i in 0..written.len() {
         let event = std.json.Value.parse(text_at(written, i, 0)) ?? continue
         let body: Option<std.json.Value> = try transform(way, event)
@@ -484,4 +493,29 @@ fn says(v: std.json.Value, name: str, text: str) -> bool {
     let .Object { keys, values } = v else { return false }
     for i in 0..keys.len() { if plain_name(keys[i]) == plain_name(name) && values[i].encode() == text || says(values[i], name, text) { return true } }
     false
+}
+
+/// The values that the destination's sender lets out, for whoever compares two contracts.
+fn used_back(c: Contract) -> str { if c.returning() is .Some(r) { r.used().encode() } else { "" } }
+
+// The way back in the log, the alerts and the commands.
+
+fn has_back(dir: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat("$dir/back.db")) is .Ok }
+
+fn way_of(path: str) -> str { if is_back_queue(path) { "back" } else { "there" } }
+
+fn Contract.way(c: Contract) -> str { if c.is_return() { "back" } else { "there" } }
+
+/// The name of the integration, whichever way this one is.
+fn Contract.own_name(c: Contract) -> str { if c.is_return() { (std.text.strip_suffix(c.name, BACK) ?? c.name).clone() } else { c.name.clone() } }
+
+/// The key of an event of the way back as a person may write it: `P/1` for `P%2F1`, and `P/1#2` for its second version.
+fn one_key(said: str) -> str {
+    let parts = said.split("#")
+    if parts.len() == 2 && all_digits(parts[1]) && !parts[1].is_empty() { "${one_spelling(parts[0])}#${parts[1]}" } else { one_spelling(said) }
+}
+
+/// What to say when a key isn't in one queue but in the other.
+fn back_hint(dir: str, key: str, back: bool) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if back || !has_back(dir) || event_state("$dir/back.db", one_key(key))?.is_empty() { "" } else { ". There is one on the way back: add --back" }
 }

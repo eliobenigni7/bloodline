@@ -1,0 +1,30 @@
+namespace bloodline
+
+test "health tells alive from able to deliver" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        std.sys.Fs.make_dir_all("d")?
+        let path = "d/events.db"
+        set_up(path)?
+        let c = pair([step("join", " ")])
+        write_contract("d", c)?
+        assert health_of("d", c.port).able && health_of("d", c.port).why.is_empty()
+        let _ = store(path, "a", "1", 0)?
+        settle(path, "a", .Again { wait_ms: 1 }, 1, Reached { status: 0, why: "no answer" })?
+        let h = health_of("d", c.port)
+        assert h.alive && !h.able && h.pending == 1 && h.why == ["the destination hasn't taken anything since 1970-01-01T00:16:40Z"]
+        assert running_answer(ROUTE_HEALTH, "x", "d", c.port)?.status == 200 && running_answer(ROUTE_READY, "x", "d", c.port)?.status == 503
+        settle(path, "a", .Sent, 2, Reached { status: 200, why: "" })?
+        assert health_of("d", c.port).able && running_answer(ROUTE_READY, "x", "d", c.port)?.status == 200
+        // A contract that breaks doesn't stop the one before it.
+        std.sys.write_text("d/contract.json", "{")?
+        assert health_of("d", c.port).able && health_of("d", c.port).why.len() == 1
+    }
+}
+
+test "a unit of systemd keeps odd names whole" {
+    let dirs: Vec<str> = ["/home/a b/50% \"off\"", "/srv/shop-to-crm"]
+    let u = service_unit("/opt/bloodline", dirs, false, "")
+    assert u.contains("ExecStart=\"/opt/bloodline\" run \"/home/a b/50%% \\\"off\\\"\" \"/srv/shop-to-crm\"\n") && u.contains("WantedBy=default.target") && !u.contains("User=")
+    assert service_unit("/opt/bloodline", dirs, true, "anna").contains("User=anna\n") && service_name(dirs) == "bloodline-50-off-shop-to-crm"
+}

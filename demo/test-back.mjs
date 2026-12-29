@@ -1,9 +1,10 @@
 // node demo/test-back.mjs : what changes in the destination comes back to the source, tested with real processes that are killed in between.
 // First a shop and a depot that `connect` joins by itself, each writing a value that the other one's rules read, so that a change would go
 // round for ever if Bloodline didn't know its own. Then the demo shop and warehouse: a shipment leaves, and its order says shipped.
-// It needs FastAPI as the other demos do, uses ports 3001, 8001, 8005, 8006 and two from 8787 on, and deletes what it makes.
+// It needs FastAPI as the other demos do, uses ports 3001, 8001, 8005 to 8007 and two from 8787 on, and deletes what it makes.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -266,6 +267,9 @@ try {
   const later = await call(DEPOT + '/parcels/' + encodeURIComponent((await parcel('3')).id) + '/leave', 'POST', {});
   b = await bloodline();
   await until('waits for the shop', async () => (await status()).back.counts.pending === 1);
+  const ready = await until('not ready', async () => { const r = await fetch(`http://127.0.0.1:${contract().port}/ready`); return r.status === 503 && r.json(); });
+  assert.deepEqual(ready.back, { pending: 1, stopped: 0 });
+  assert.match(ready.why.join(), /^the source hasn't taken anything that comes back since/);
   await stop(b);
   s = await start('shop');
   b = await bloodline();
@@ -292,7 +296,9 @@ try {
 
   // Refused, then sent again by hand; and a contract that changes while it runs.
   const now = contract();
-  const edit = (change) => { const c = structuredClone(now); change(c.back); writeFileSync(join(work, 'link/contract.json'), JSON.stringify(c)); };
+  const heard = [], ear = createServer(async (q, r) => { let t = ''; for await (const x of q) t += x; heard.push(JSON.parse(t)); r.end(); }).listen(8007, '127.0.0.1');
+  writeFileSync(join(work, 'link/tell'), 'http://127.0.0.1:8007/T0P');
+  const edit = (change) => { const c = { ...structuredClone(now), tell: [{ form: 'json', file: 'tell' }] }; change(c.back); writeFileSync(join(work, 'link/contract.json'), JSON.stringify(c)); };
   edit((k) => { k.url = SHOP + '/nowhere/{@key}'; });
   await until('taken up', () => log.includes('contract.json changed'));
   await wait(500);
@@ -300,13 +306,43 @@ try {
   await leaves('4');
   await until('refused', async () => (await status()).back.counts.failed === 1);
   assert.match(says('status', 'link'), /^back: 0 pending, \d+ sent, 1 failed$/m);
+  const its = encodeURIComponent((await parcel('4')).id), port = contract().port;
+  const told = await until('somebody hears of it', () => heard.find((h) => h.what === 'stopped' && h.state === 'trouble'));
+  assert.deepEqual([told.integration, told.way, told.count], ['link', 'back', 1]);
+  assert.match(told.text, /^link, on the way back: 1 event has stopped and needs you\. The last one: the destination answered 404/);
+  assert.match(says('log', 'link', '--state', 'stopped'), new RegExp(`  back  ${its}  stopped, 1 try, .*, version \\d+: the destination answered 404`));
+  assert.match(says('log', 'link', '4'), /delivered[^]*  back  [^]*stopped/);
+  assert.deepEqual((await call(`http://127.0.0.1:${port}/health`)).back, { pending: 0, stopped: 1 });
+  const numbers = await (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
+  assert(numbers.includes('bloodline_events{integration="link",way="back",state="stopped"} 1\n') && numbers.includes('bloodline_events{integration="link",state="stopped"} 0\n'), numbers);
+  assert.equal(numbers.match(/# TYPE bloodline_events gauge/g).length, 1);
+  assert.match(says('versions', 'link'), /back\.url: "http:\/\/127\.0\.0\.1:8005\/nowhere/);
   edit(() => {});
   await wait(500);
-  assert.match(says('retry', 'link'), /^1 failed events/m);
+  assert.match(says('retry', 'link', (await parcel('4')).id), /There is one on the way back: add --back/);
+  assert.match(says('retry', 'link', (await parcel('4')).id, '--back'), /^1 event is in the queue again/m);
   await shipped('4');
+  assert.equal((await until('well again', () => heard.find((h) => h.state === 'well'))).way, 'back');
+  ear.close();
+  ear.closeAllConnections();
   writeFileSync(join(work, 'parcel.json'), JSON.stringify({ status: 'gone', trackingCode: 'x', revision: 7 }));
   assert.deepEqual(JSON.parse(says('try', 'link', 'parcel.json', '--back')), { status: 'shipped', trackingCode: 'x', parcelRevision: 7 });
-  said('a change that is refused stops, and goes again after `retry`; the running process takes up a changed way back');
+  said('a change that is refused stops, somebody hears of it, log, health and metrics have it, and it goes again; the running process takes up a changed way back');
+
+  // Told to stop while the shop takes its time over a change: that one is finished, and neither lost nor sent twice.
+  await calm();
+  await state(SHOP, { hold: 1500 });
+  const asks = await asked();
+  const third = await leaves('3');
+  await until('on its way', async () => (await asked()) === asks + 1);
+  const ended = new Promise((r) => b.once('exit', r));
+  b.kill('SIGTERM');
+  assert.equal(await ended, 0);
+  await state(SHOP, { hold: 0 });
+  b = await bloodline();
+  assert.equal(await calm(), asks + 1);
+  assert.equal((await order('3')).parcelRevision, third.revision);
+  said('told to stop, it finishes the change that is on its way back');
 
   // The proof that this is what stops it: the same apps, with senders that don't mark what Bloodline changed.
   const senders = ['shop', 'depot'].map((a) => join(work, a, 'send-to-bloodline.ts')), good = senders.map((f) => readFileSync(f, 'utf8'));
@@ -358,14 +394,16 @@ try {
   await until('on its way round', async () => (await asked()) > from + 6);
   await stop(b);
   b = await bloodline();
-  await until('stopped', async () => (await failed()) === 1);
+  await until('stopped', async () => (await failed()) > 0);
   const spent = (await calm()) - from;
-  assert(spent >= 18 && spent <= 22, `${spent} requests`);
+  // The request that the kill cut short is sent again, and may start a second round beside the first: that stops at the same count.
+  assert(spent >= 18 && spent <= 30, `${spent} requests`);
+  const halted = await failed();
   const why = says('status', 'link');
   assert.match(why, /going round: 6 of shop and P\/\d+ of depot changed each other 20 times within an hour, so it stops here\. What keeps changing: revision of shop, revision of depot\./, why);
   await buy('9');
   await until('parcel 9', () => parcel('9'));
-  assert.equal(await failed(), 1);
+  assert.equal(await failed(), halted);
   said(`two apps that save after they have answered go round for ${spent} requests, a restart included, and stop with the reason; other orders go on`);
 
   // The job takes along what it was asked in.
@@ -373,7 +411,7 @@ try {
   await Promise.all([s, d].map(stop));
   inJobs((job) => `AsyncResource.bind(${job})`);
   [s, d] = [await start('shop'), await start('depot')];
-  assert.match(says('retry', 'link'), /^1 failed events/m);
+  assert.match(says('retry', 'link'), new RegExp(`^${halted} failed events`, 'm'));
   const kept = await calm();
   await leaves('6');
   await until('back once', async () => (await asked()) > kept && (await order('6')).parcelRevision > 1);
@@ -412,6 +450,18 @@ try {
   await wait(2500);
   assert.equal(await asked(), quiet + 3);
   assert.equal((await parcel('11')).orderStatus, 'open');
+  // Killed after the shop saved what came back, and before the next look.
+  await state(SHOP, { hold: 60000 });
+  await buy('12');
+  await leaves('12');
+  await shipped('12');
+  await stop(b);
+  await state(SHOP, { hold: 0 });
+  b = await bloodline('read');
+  await until('sent again', async () => (await asked()) === quiet + 6);
+  await wait(3000);
+  assert.equal(await asked(), quiet + 6);
+  assert.equal((await parcel('12')).orderStatus, 'open');
   said('with a shop whose list is read, what came back is known by its values, or goes to the depot once more and ends there');
   await Promise.all([s, d, b].map(stop));
   assert(!(log + readFileSync(join(work, 'link/contract.json')) + says('status', 'link')).includes(KEY));

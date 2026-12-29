@@ -98,11 +98,11 @@ test "news that a killed process left waiting is found at the next start, and fo
         open_back("d")?
         assert left_alone("d/back.db")? == 1 && queue("d/back.db", "'pending'")?.counts.pending == 1
         std.sys.Clock.Test.advance(std.time.seconds(25 * 3600))
-        let _ = sweep("d/back.db", 30, now_ms(), LATE_MS)?
+        let _ = sweep("d/back.db", 30, now_ms(), 0, LATE_MS)?
         delivered("b", "2")?
         assert welcome("d", "2")? && news_of("3", 1)? is .Alone
         std.sys.Clock.Test.advance(std.time.seconds(49 * 3600))
-        let _ = sweep("d/back.db", 30, now_ms(), LATE_MS)?
+        let _ = sweep("d/back.db", 30, now_ms(), 0, LATE_MS)?
         delivered("c", "3")?
         assert !welcome("d", "3")? && left_alone("d/back.db")? == 1
         // It changes again: that is news once more.
@@ -254,5 +254,45 @@ test "what Bloodline wrote in a source without a sender is known by its values" 
         assert start_store(path, [looked(r#"{"town":"Rome","status":"open"}"#, form)], form)? == 1
         std.sys.Clock.Test.advance(std.time.seconds(1))
         assert start_store(path, [looked(own, form)], form)? == 1 && queue(path, "'pending'")?.counts.pending == 2
+    }
+}
+
+test "what the way back refuses, with what to do" {
+    let c = both_ways()
+    let each = Contract { each: "lines[]", ..c.clone() }
+    assert problems(each).any({ p => p.starts_with("back doesn't work with each") && p.contains("Take back or each out") })
+    assert its_back(c, { b => Back { only: [Test { value: "state", is: "is", arg: "gone" }], ..b.clone() } }).any({ p => p.starts_with("back can't have conditions: take only out") })
+    let looked = its_back(c, { b => Back { fields: [rule_of("status", "@x.state")], ..b.clone() } })
+    assert looked.len() == 1 && looked[0].starts_with("back can't look values up")
+    // What is there for the way there only doesn't come along.
+    let more = Contract { only: [Test { value: "town", is: "has_value" }], lookup: [Lookup { name: "x", url: "http://h:3/{town}" }], tell: [Tell { }], start: .Some(Start { by: "poll", every: "5m", url: "http://h:1/orders", key: "id" }), ..c.clone() }
+    let r = more.returning() ?? c
+    assert problems(more).is_empty() && r.only.is_empty() && r.lookup.is_empty() && r.tell.is_empty() && r.each.is_empty() && r.start is .None
+}
+
+test "versions tell what changed on the way back" {
+    let c = both_ways()
+    let b = c.back ?? Back { method: "", url: "", fields: [] }
+    let other = Contract { back: .Some(Back { url: "http://h:9/orders/{@key}", fields: [rule_of("status", "stage")], ..b.clone() }), ..c.clone() }
+    assert version_changes(c, other) == ["back.url: \"http://h:9/orders/{@key}\", it was \"http://h:1/orders/{@key}\"", "status on the way back: stage, it was state"]
+    assert used_back(c) != used_back(other) && used_back(Contract { back: .None, ..c.clone() }) == ""
+}
+
+test "the numbers of both ways, each heading once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        set_up("d/events.db")?
+        assert !metrics_all("d", "x", now_ms())?.contains("way=")
+        open_back("d")?
+        delivered("a", "1")?
+        assert news_of("1", 1)? is .Alone && welcome("d", "1")?
+        let m = metrics_all("d", "x", now_ms())?
+        assert m.contains("bloodline_events{integration=\"x\",state=\"delivered\"} 1\n") && m.contains("bloodline_events{integration=\"x\",way=\"back\",state=\"waiting\"} 1\n")
+        assert m.split("# HELP ").len() == metrics("d/events.db", "x", now_ms())?.split("# HELP ").len() && !m.contains("source_readable{integration=\"x\",way")
+        assert back_hint("d", "1", false)?.contains("--back") && back_hint("d", "2", false)? == "" && one_key("P/1#2") == "P%2F1#2"
+        // An order that never went has nothing to come back to.
+        let _ = store("d/events.db", "out", "{}", 1)?
+        settle("d/events.db", "out", .Left, 1, Reached { status: 0, why: "", made: "7" })?
+        assert news_of("7", 1)? is .Alone && !welcome("d", "7")?
     }
 }

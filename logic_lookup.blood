@@ -1,0 +1,108 @@
+/// Looking a value up before the rules run: one GET, with the destination's sign-in when it's the destination that is asked.
+namespace bloodline
+
+/// The longest answer to a lookup that is read.
+const MAX_LOOKED: u64 = 1000000
+
+/// What was found for one event. The same address isn't asked twice for it, whatever the number of its records; another try asks again.
+struct Looks { found: Map<str, std.json.Value> = Map.new() }
+
+/// A value, null where the contract lets it be missing, or why there's none yet.
+enum Looked { Got(std.json.Value), No(Reached) }
+
+fn Looks.find(mut a: Looks, c: Contract, l: Lookup, event: std.json.Value, spots: Vec<Spot>, door: std.sync.Mutex<Pass>, dir: str) -> Looked needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Unfit } {
+    let url = look_address(l, event, spots)?
+    if !url.is_empty() {
+        if !a.found.contains(url) {
+            let v: std.json.Value = .Null
+            let r = ask_signed(door, c, dir, l, url, mut v)
+            if !(r.status is 404 | 410) && (r.counts != 0 || r.status < 200 || r.status >= 300) { return .No(if r.why.starts_with("can't sign in") { r } else { Reached { why: "can't look up ${l.name}: ${r.why}", ..r } }) }
+            a.found.insert(url.clone(), v)
+        }
+        let v = taken_from(a.found.lookup(url) ?? .Null, l)?
+        if !is_empty(v) { return .Got(v) }
+    }
+    // The address as the contract has it: what the record puts in it may be about a person.
+    if l.missing != "empty" { fail Unfit { to: "@${l.name}", why: if url.is_empty() { "the record has no value for the address ${l.url}" } else { "nothing was found at ${l.url}${if l.take.is_empty() { "" } else { ", in ${l.take}" }}" } } }
+    .Got(.Null)
+}
+
+/// The address for this record, or nothing when it lacks a value that belongs in it.
+fn look_address(l: Lookup, event: std.json.Value, spots: Vec<Spot>) -> str fails { Unfit } {
+    // Cut apart first: what one value holds is never read as the place of another.
+    let parts = l.url.split("{")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let end = parts[i].find("}") ?? 0
+        let v = look(event, stops(parts[i][0..end]), 0, spots, "@${l.name}")?
+        if is_empty(v) { return "" }
+        let said = text_of(v, "@${l.name}")?
+        // A dot or two would lead to another address.
+        if said == "." || said == ".." { fail Unfit { to: "@${l.name}", why: "\"$said\" can't stand in its address" } }
+        out.push(escaped(said))
+        out.push(parts[i][end + 1..parts[i].len()])
+    }
+    out
+}
+
+/// The value that the lookup is about in an answer. Of several nobody knows which is meant.
+fn taken_from(answer: std.json.Value, l: Lookup) -> std.json.Value fails { Unfit } {
+    let at = answer.clone()
+    if l.take.is_empty() { return at }
+    for stop in stops(l.take) {
+        let next: std.json.Value = .Null
+        if !is_list(stop) { if at.get_view(last_name(stop)) is .Some(x) { next = x.to_owned() } } else if at is .List { items } {
+            if items.len() > 1 { fail Unfit { to: "@${l.name}", why: "${items.len()} were found at ${l.url}, and only one can be meant" } }
+            if items.len() == 1 { next = items[0].clone() }
+        }
+        at = move next
+    }
+    at
+}
+
+/// Whether both are answered by the same server: only that one gets the destination's key.
+fn same_server(a: str, b: str) -> bool { std.text.lower(std.text.join(a.split("/").slice(0, 3), "/")) == std.text.lower(std.text.join(b.split("/").slice(0, 3), "/")) }
+
+/// Asks as whoever Bloodline is at the destination, as `send_as` does.
+fn ask_signed(door: std.sync.Mutex<Pass>, c: Contract, dir: str, l: Lookup, url: str, mut v: std.json.Value) -> Reached needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    if c.to.auth.is_empty() || !same_server(l.url, c.to.url) { return ask_for(url, "", "", mut v) }
+    if c.to.login is .None { return ask_for(url, c.to.auth, key_in(dir), mut v) }
+    let first = door.with { mut p => p.enter(c, dir) }
+    if first.token.is_empty() { return first.no }
+    let got = ask_for(url, c.to.auth, first.token, mut v)
+    if got.who {
+        let next = door.with { mut p => p.renew(c, dir, first.token) }
+        if next.token.is_empty() { return next.no }
+        if next.token == first.token { return got }
+        first = next
+        got = ask_for(url, c.to.auth, first.token, mut v)
+    }
+    if got.status != 0 && !got.who { door.with { mut p => if p.token == first.token { p.worked = true } } }
+    got
+}
+
+/// One GET; redirects aren't followed. What it found goes into `v`.
+fn ask_for(url: str, auth: str, secret: str, mut v: std.json.Value) -> Reached needs { http.Client } {
+    let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
+    let request = http.ClientRequest.get(url).with_header("Accept", "application/json") catch { e => return Reached { status: 0, why: "the request can't be made: $e" } }
+    if !auth.is_empty() {
+        let .Some(h) = header_of(auth, secret) else { return Reached { status: 0, why: "to.auth can't be used" } }
+        if secret.is_empty() { return Reached { status: 0, why: "the destination wants a key, and there's none in the file `key` beside contract.json" } }
+        request = request.with_header(h.0, h.1) catch { e => return Reached { status: 0, why: "the key for the destination can't be sent: $e" } }
+    }
+    try {
+        let r = http.Client.execute(request.with_timeout(limit).with_max_response_bytes(MAX_LOOKED))?
+        if r.status < 200 || r.status >= 300 { return looked_no(r.status, r.body) }
+        v = std.json.Value.parse(std.text.from_utf8_lossy(r.body.view_of())) catch { std.json.Bad { .. } => return Reached { status: r.status, counts: 422, why: "the answer isn't JSON" } }
+        Reached { status: r.status, why: "" }
+    } catch {
+        http.ClientError.Response { status, body: said, .. } => if status >= 200 && status < 300 { Reached { status, counts: 422, why: "the answer can't be read, or has more than $MAX_LOOKED bytes" } } else { looked_no(status, said) }
+        http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
+    }
+}
+
+/// An answer that isn't a value, in the words that it brings: the server may be another one than the destination.
+fn looked_no(status: u16, body: Vec<u8>) -> Reached {
+    let r = answered(status, body)
+    Reached { why: r.why.replace("the destination answered", "the answer was"), ..r }
+}

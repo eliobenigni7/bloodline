@@ -1,0 +1,237 @@
+/// The conditions, the lookups and the records per item in the talk of `connect`: they stand on the page of the rules, and are added,
+/// changed and taken away there, at a terminal and in the window. What an AI reads in the person's words waits there for a yes.
+namespace bloodline
+
+/// The part of an answer of an AI that says which records go, and what it's told about it.
+const ONLY_SCHEMA: str = r#"{"type":"array","items":{"type":"object","additionalProperties":false,"required":["value","is","arg"],"properties":{"value":{"type":"string"},"is":{"type":"string","enum":["is","is_not","one_of","has_value","is_empty","greater","less","contains","starts_with"]},"arg":{"type":"string"}}}}"#
+const ONLY_TASK: str = "[] when every new record should go. Otherwise the conditions, all of which a record has to meet, as when the person wants only paid orders. `value`: the path of a value of the `from` type. `is`: how it's held against `arg`: `one_of` takes several with commas between, `has_value` and `is_empty` take \"\", `greater` and `less` a number, and `true` or `false` stand for a flag. `arg`: exactly as the code spells that value. Only what the person asked for, or what the connection makes no sense without."
+
+/// Marks a value that isn't in the source app but was looked up.
+const LOOKED: str = "a lookup"
+
+/// How many values are offered to go by.
+const MOST_OFFERED: u64 = 40
+
+/// The conditions of an AI that hold against the values of the record, waiting for a yes, and the others in words.
+fn held_against(said: Vec<Test>, from: Vec<Leaf>) -> (Vec<Test>, Vec<str>) {
+    let good: Vec<Test> = []
+    let bad: Vec<str> = []
+    for t in said {
+        match try checked_test(t, from, []) {
+            .Ok(x) => good.push(Test { status: "confirm", ..x.clone() })
+            .Err(_) => bad.push(clean("${t.value} ${t.is.replace("_", " ")} ${t.arg}", 120))
+        }
+    }
+    (good, bad)
+}
+
+/// ` where status is paid and total is more than 100`, or nothing when every record goes.
+fn Contract.which(c: Contract) -> str { which_go(c.only) }
+
+fn which_go(only: Vec<Test>) -> str { if only.is_empty() { "" } else { " where ${std.text.join([t.plainly() for t in only], " and ")}" } }
+
+/// The condition with the value's whole path and the choice as the code spells it.
+fn checked_test(t: Test, from: Vec<Leaf>, known: Vec<Lookup>) -> Test fails { NotNow } {
+    let l = value_named(t.value, from, [], known)?
+    let out = Test { value: l.path.clone(), status: "ok", ..t.clone() }
+    if out.problem() is .Some(why) { fail NotNow { why } }
+    if !(t.is is "is" | "is_not" | "one_of") { return out }
+    let wanted: Vec<str> = if t.is == "one_of" { t.options() } else { [t.arg.clone()] }
+    let found: Vec<str> = []
+    for w in wanted {
+        if !l.choices.is_empty() {
+            let i = l.choices.find_index({ c => c == w }) ?? l.choices.find_index({ c => std.text.lower(c) == std.text.lower(w) }) ?? fail NotNow { why: "${l.path} is never ${clean(w, 60)}: it's one of ${clean(std.text.join(l.choices, ", "), 200)}" }
+            found.push(l.choices[i].clone())
+            continue
+        }
+        if l.sort == .Number && Decimal.parse(w) is .None { fail NotNow { why: "${l.path} is a number, and ${clean(w, 60)} isn't one" } }
+        if l.sort == .Flag && !(w is "true" | "false") { fail NotNow { why: "${l.path} is true or false" } }
+        found.push(w.clone())
+    }
+    if t.is == "one_of" { out.arg = if found.any({ x => x.contains(",") }) { std.json.encode(found) } else { std.text.join(found, ", ") } } else { out.arg = found[0].clone() }
+    out
+}
+
+/// The value that `said` names: one of the record, or `@name.path` of a lookup.
+fn value_named(said: str, from: Vec<Leaf>, likely: Vec<str>, known: Vec<Lookup>) -> Leaf fails { NotNow } {
+    let .Some(name) = looked_up(said) else { return named_leaf(said, from, likely)? }
+    if !known.any({ l => l.name == name }) || !is_sound(said) { fail NotNow { why: if known.is_empty() { "nothing is looked up yet: write lookup on the page of the rules" } else { "there's no lookup called $name: ${std.text.join(["@${l.name}" for l in known], ", ")}" } } }
+    Leaf { path: said.clone(), sort: .Unknown, file: LOOKED, line: 0 }
+}
+
+/// The pair with what a rule may read besides the record.
+fn Pair.within(p: Pair, c: Contract) -> Pair { Pair { each: c.each.clone(), lookup: c.lookup.clone(), ..p.clone() } }
+
+/// What is asked for after ` | `: the steps as they are written, in place of those that the units would bring.
+fn written_steps(said: str) -> (str, Vec<Step>) fails { NotNow } {
+    if said.starts_with("=") { return (said.clone(), []) }
+    let parts = said.split(" | ")
+    let steps = [said_step(p)? for p in parts.slice(1, parts.len())]
+    (parts[0].trim(), steps)
+}
+
+/// The last step that a destination's kind asks for, when what the others give is of another one.
+fn last_step(steps: Vec<Step>, was: Sort, to: Leaf) -> Vec<Step> {
+    let .Some(now) = sort_after(was, steps) else { return [] }
+    if now == .Number && to.sort == .Text { return [Step { op: "text" }] }
+    if to.sort == .Number && now is .Text | .Choice { return [Step { op: "number" }] }
+    []
+}
+
+/// Which records go, on the page of the rules.
+fn Talk.show_logic(t: Talk, c: Contract, p: Pair) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for r in logic_rows(c, p) { t.list("  ${r.say}  ${r.note}")? }
+}
+
+/// The same as lines to press or to write, each beginning with the word that changes it.
+fn logic_rows(c: Contract, p: Pair) -> Vec<Pickable> {
+    let what = type_name(c.from.type)
+    let out: Vec<Pickable> = []
+    for i in 0..c.only.len() { out.push(Pickable { say: "only ${i + 1}", name: "Only when", note: c.only[i].plainly(), near: true }) }
+    out.push(Pickable { say: "only", name: if c.only.is_empty() { "Which ones" } else { "And only" }, note: if c.only.is_empty() { "every $what goes, unless you say which" } else { "one more condition" }, near: true })
+    for l in c.lookup { out.push(Pickable { say: "lookup ${l.name}", name: "@${l.name}", note: "looked up at ${l.url}${if l.take.is_empty() { "" } else { ", in ${l.take}" }}${if l.missing == "empty" { ", or nothing" } else { "" }}", near: true }) }
+    if !c.each.is_empty() || p.from.leaves.any({ l => depth(l.path) > 0 }) { out.push(Pickable { say: "each", name: "Records", note: if c.each.is_empty() { "one for each $what" } else { "one for each item of ${c.each}, told apart by ${if c.each_key.is_empty() { "their place in it" } else { c.each_key }}" }, near: true }) }
+    out.push(Pickable { say: "lookup", name: "Look up", note: "get ${if c.lookup.is_empty() { "a" } else { "another" }} value from an endpoint first", near: true })
+    out
+}
+
+/// Changes a condition, a lookup or `each`, when that is what was written. False when it wasn't.
+fn Talk.logic(mut t: Talk, mut c: Contract, p: Pair, said: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let cut = said.find(" ") ?? said.len()
+    let word = std.text.lower(said[0..cut])
+    let rest = said[cut..said.len()].trim()
+    try {
+        match word {
+            "only" => t.change_only(mut c, p, rest)?
+            "each" => t.change_each(mut c, p, rest)?
+            "lookup" => t.change_lookup(mut c, p, rest)?
+            _ => return false
+        }
+    } catch {
+        NotNow { why } => say("${if t.forms { "?" } else { " " }} $why")?
+        _ => ?
+    }
+    t.show_logic(c, p)?
+    true
+}
+
+fn Talk.change_only(mut t: Talk, mut c: Contract, p: Pair, rest: str) needs { std.sys.Stdio } fails { std.sys.IoError, Gone, NotNow } {
+    let cut = rest.find(" ") ?? rest.len()
+    let k = std.num.parse_u64(rest[0..cut]) ?? 0
+    let which = if k > 0 && k <= c.only.len() { k - 1 } else { c.only.len() }
+    let words = if which < c.only.len() { rest[cut..rest.len()].trim() } else { rest.clone() }
+    if words.is_empty() { words = t.ask_condition(c, p, which < c.only.len())? }
+    if words.is_empty() { return }
+    if words == "-" {
+        if which < c.only.len() { let _ = c.only.remove(which) catch { NotFound { .. } => return } }
+        return
+    }
+    let asked = said_test(words) ?? fail NotNow { why: "write a condition such as status is paid. It can say is, is not, is one of, has a value, is empty, is more than, is less than, contains or starts with" }
+    let good = checked_test(asked, p.from.leaves, c.lookup)?
+    let next = c.clone()
+    if which < next.only.len() { next.only[which] = good } else { next.only.push(good) }
+    unless_wrong(c, next)?
+    c = next
+}
+
+/// Fails with what the change would make wrong.
+fn unless_wrong(was: Contract, now: Contract) fails { NotNow } {
+    let old = logic_problems(was)
+    for w in logic_problems(now) { if !old.contains(w) { fail NotNow { why: w.clone() } } }
+}
+
+/// Asks for a condition, whole or in three questions. Gives it back in words, `-` to take one away, or nothing.
+fn Talk.ask_condition(mut t: Talk, c: Contract, p: Pair, old: bool) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone, NotNow } {
+    let what = type_name(c.from.type)
+    // Those that say how a record stands come first.
+    let some = [l.clone() for l in p.from.leaves if !l.choices.is_empty() || l.sort == .Flag]
+    for l in p.from.leaves { if l.choices.is_empty() && l.sort != .Flag { some.push(l.clone()) } }
+    some.truncate(MOST_OFFERED)
+    let options: Vec<Pickable> = if old { [Pickable { say: "-", name: "Take this condition away" }] } else { [] }
+    for l in some { options.push(Pickable { say: l.path.clone(), name: l.path.clone(), note: about_leaf(l) }) }
+    for l in some.slice(0, std.num.min(some.len(), SCREEN)) { t.list("    ${l.path}  ${clean(kind_of(l), 80)}")? }
+    let said = t.put("  Only when? Such as status is paid${if old { ", or - for no condition" } else { "" }} >", Form { kind: "one", title: "Which value says whether a $what goes?", options, free: "Another value, or all of it, such as status is paid" })?
+    if said.is_empty() || said == "-" || said_test(said) is .Some(_) { return said }
+    let l = value_named(said, p.from.leaves, [], c.lookup)?
+    let ways: Vec<str> = if depth(l.path) > 0 && c.depth_of(l.path) > 0 { ["contains", "has a value", "is empty"] } else if l.sort == .Flag { ["is"] } else if !l.choices.is_empty() { ["is", "is not", "is one of"] } else if l.sort == .Number { ["is", "is not", "is more than", "is less than"] } else { ["is", "is not", "contains", "starts with", "has a value", "is empty"] }
+    let how = t.put("  ${l.path} ..? ${std.text.join(ways, ", ")} >", Form { kind: "one", title: "${l.path} ..", options: [Pickable { say: w.clone(), name: w.clone() } for w in ways], usual: ways[0].clone() })?
+    if how.is_empty() { how = ways[0].clone() }
+    if how is "has a value" | "is empty" { return "${l.path} $how" }
+    let can: Vec<str> = if l.sort == .Flag { ["true", "false"] } else { l.choices.clone() }
+    let title = "${l.path} $how .."
+    if can.is_empty() { return "${l.path} $how ${t.put("  $title >", text_form(title))?}" }
+    if how != "is one of" { return "${l.path} $how ${t.put("  $title ${std.text.join(can, ", ")} >", Form { kind: "one", title, options: [Pickable { say: x.clone(), name: x.clone() } for x in can] })?}" }
+    let many = t.put("  $title ${std.text.join(can, ", ")}, with commas between >", Form { kind: "many", title, options: [Pickable { say: "${i + 1}", name: can[i].clone() } for i in 0..can.len()], usual: "1" })?
+    if !t.forms { return "${l.path} $how $many" }
+    let picked: Vec<str> = []
+    for w in many.split_whitespace() { if can.get_cloned((std.num.parse_u64(w) ?? 0) - std.num.min(std.num.parse_u64(w) ?? 0, 1)) is .Some(x) { picked.push(x) } }
+    if picked.is_empty() { "" } else { "${l.path} $how ${std.json.encode(picked)}" }
+}
+
+fn Talk.change_each(mut t: Talk, mut c: Contract, p: Pair, rest: str) needs { std.sys.Stdio } fails { std.sys.IoError, Gone, NotNow } {
+    if c.back is .Some(_) { fail NotNow { why: "changes come back to each ${type_name(c.from.type)}, which one of its items can't stand for: take back out of contract.json first" } }
+    let all: Vec<str> = []
+    for l in p.from.leaves { for x in lists(l.path) { if !all.contains(x) { all.push(x.clone()) } } }
+    if all.is_empty() { fail NotNow { why: "${type_name(c.from.type)} has no list" } }
+    let what = type_name(c.from.type)
+    let said = if rest.is_empty() { t.put("  One record for each item of which list? ${std.text.join(all, ", ")}, or - for one for each $what >", Form { kind: "one", title: "One record for each ..", options: [Pickable { say: if i == 0 { "-" } else { all[i - 1].clone() }, name: if i == 0 { what.clone() } else { "item of ${all[i - 1]}" } } for i in 0..all.len() + 1], usual: if c.each.is_empty() { "-" } else { c.each.clone() } })? } else { rest.clone() }
+    if said.is_empty() { return }
+    let next = Contract { each: "", each_key: "", ..c.clone() }
+    if said != "-" {
+        let w = said.split_whitespace()
+        let list = if is_list(w[0]) { w[0].clone() } else { "${w[0]}[]" }
+        if !all.contains(list) { fail NotNow { why: "${clean(w[0], 60)} isn't a list of $what: ${std.text.join(all, ", ")}" } }
+        next.each = list.clone()
+        next.each_key = if w.len() > 1 { named_leaf(w[1], p.from.leaves, [])?.path.clone() } else { "" }
+        if w.len() == 1 { for id in IDS.split(" ") { if next.each_key.is_empty() && p.from.leaves.any({ l => l.path == "$list.$id" }) { next.each_key = "$list.$id" } } }
+    }
+    unless_wrong(c, next)?
+    c = next
+    if !c.each.is_empty() { say("  every item of ${c.each} becomes a record of its own, told from the others by ${if c.each_key.is_empty() { "its place in the list" } else { c.each_key }}: where a rule reads ${c.each}, it's that item")? }
+}
+
+/// Proposes a record per item where the destination takes one thing at a time, and the values it needs are in a list of the source's.
+fn Talk.offer_each(mut t: Talk, mut c: Contract, p: Pair) needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    if !c.each.is_empty() || c.back is .Some(_) || c.fields.any({ r => depth(r.to) > 0 || r.status == "ok" && r.from.any({ p => depth(p) > 0 }) }) { return }
+    let list = ""
+    for r in c.fields { if list.is_empty() && r.required && r.status != "ok" && !r.from.is_empty() && !r.reduces() { list = list_of_path(r.from[0]) } }
+    if list.is_empty() { return }
+    let (from, to) = (type_name(c.from.type), type_name(c.to.type))
+    say("")?
+    if !t.yes("$to is about one thing at a time, and $from has a list of them in $list. Should every item become a $to of its own?", true)? { return }
+    t.change_each(mut c, p, list) catch {
+        NotNow { why } => say("  $why")?
+        _ => ?
+    }
+}
+
+fn Talk.change_lookup(mut t: Talk, mut c: Contract, p: Pair, rest: str) needs { std.sys.Stdio } fails { std.sys.IoError, Gone, NotNow } {
+    let w = rest.split_whitespace()
+    let name = if !w.is_empty() { std.text.strip_prefix(w[0], "@") ?? w[0].clone() } else { t.put("  What should the value be called that is looked up, such as customer? >", text_form("What should it be called?", "", "One word, such as customer. The rules then read @customer and what is in it."))? }
+    if name.is_empty() { return }
+    let k = c.lookup.find_index({ l => l.name == name }) ?? c.lookup.len()
+    let l = if k < c.lookup.len() { c.lookup[k].clone() } else { Lookup { name: name.clone(), url: "" } }
+    if w.len() > 1 { l = Lookup { url: w[1].clone(), take: if w.len() > 2 && !(w[2] is "stop" | "empty") { w[2].clone() } else { "" }, missing: if w[w.len() - 1] == "empty" { "empty" } else { "stop" }, ..l } } else {
+        let host = std.text.join(c.to.url.split("/").slice(0, 3), "/")
+        let such = "${if host.contains("://") { host } else { "https://crm.example.com" }}/customers?email={email}"
+        let url = t.put("  At which address? Such as $such, with values of the record in braces${if l.url.is_empty() { "" } else { ", Enter for ${l.url}, or - to look nothing up" }} >", text_form("Where is @$name looked up?", l.url, "An address that is asked with GET, such as $such. Values of the record go in braces, after the host.${if l.url.is_empty() { "" } else { " Write - to look nothing up." }}"))?
+        if url.is_empty() && l.url.is_empty() { return }
+        if !url.is_empty() { l.url = url }
+        if l.url != "-" {
+            l.take = t.put("  Where in the answer is it? Such as data, or data[] for the only one in a list. Enter for the whole answer >", text_form("Where in the answer is it?", l.take, "Such as data, or data[] for the only one in a list. Leave it empty for the whole answer."))?
+            l.missing = if t.yes("  When nothing is found, should the record stop?", l.missing != "empty", "When nothing is found, should the record stop?", "Stop it", "Send it without")? { "stop" } else { "empty" }
+        }
+    }
+    let next = c.clone()
+    if l.url == "-" {
+        if k == c.lookup.len() { return }
+        let _ = next.lookup.remove(k) catch { NotFound { .. } => return }
+    } else {
+        // The holes may be written short, as anywhere else.
+        for h in holes(l.url) { l.url = l.url.replace("{$h}", "{${value_named(h, p.from.leaves, [], c.lookup)?.path}}") }
+        if k < next.lookup.len() { next.lookup[k] = l.clone() } else { next.lookup.push(l.clone()) }
+    }
+    unless_wrong(c, next)?
+    c = next
+    if l.url != "-" { say("  the rules can read it as @$name, or a part of it as @$name.id")? }
+}
