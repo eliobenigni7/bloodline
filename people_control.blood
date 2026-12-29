@@ -238,8 +238,8 @@ fn people_do(p: Person, home: str, ask: PeopleAsk, served: Vec<(str, str)>) -> (
 }
 
 /// The files on this computer that a contract reads or writes, with which of the two it does. One that it reads isn't to be written because
-/// of that, nor the other way round.
-fn people_named(c: Contract) -> Vec<str> {
+/// of that, nor the other way round. What counts is where a path leads, however it's spelled.
+fn people_named(c: Contract) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let ends: Vec<(str, str)> = [("read", people_app_file(c.from.app)), ("read", people_url_file(c.from.url))]
     if c.start is .Some(s) { ends.push(("read", people_url_file(s.url))) }
@@ -251,14 +251,32 @@ fn people_named(c: Contract) -> Vec<str> {
         ends.push(("write", people_url_file(to.url)))
         if to.change is .Some(l) { ends.push(("write", people_url_file(l.url))) }
     }
-    for e in ends { if !e.1.is_empty() && !out.contains("${e.0} ${e.1}") { out.push("${e.0} ${e.1}") } }
+    for e in ends {
+        if e.1.is_empty() { continue }
+        let one = "${e.0} ${people_real(e.1)}"
+        if !out.contains(one) { out.push(one) }
+    }
     out
+}
+
+/// Where a path leads, through links and `..`. A pattern such as `*.csv` stays as it is after its folder: a wider one is another. One that can't be
+/// followed is itself, and so is known only when it's spelled the same.
+fn people_real(path: str) -> str needs { std.sys.Fs } {
+    if !path.contains("*") && (std.sys.Fs.exists(path) ?? false) { return std.sys.Fs.resolve(path) ?? path.clone() }
+    let name = std.path.file_name(path) ?? ""
+    let above = std.path.parent(path) ?? ""
+    // `..` isn't a name that could be made there, and a link that leads nowhere yet would be followed when it's written to.
+    if name.is_empty() || name is "." | ".." || (try std.sys.Fs.lstat(path)) is .Ok(_) { return path.clone() }
+    std.path.join(std.sys.Fs.resolve(if above.is_empty() { "." } else { above }) ?? return path.clone(), name)
 }
 
 /// The path in `to.app` or `from.app` is as a person writes it, and the one in an address as an address has it.
 fn people_app_file(app: str) -> str { if !is_data(app) || data_is_far(app) { "" } else { data_file(app) } }
 
-fn people_url_file(url: str) -> str { if !is_data(url) || data_is_far(url) { "" } else if DataUrl.of(url) is .Some(u) { u.place.clone() } else { url.clone() } }
+fn people_url_file(url: str) -> str { if !is_data(url) || data_is_far(url) { "" } else if DataUrl.of(url) is .Some(u) {
+        // With `new` it goes on in other files, beside that one.
+        if u.said("new").is_empty() { u.place.clone() } else { "${u.place} and those that ${u.said("new")} begins" }
+    } else { url.clone() } }
 
 /// Why this command would lead to a file that isn't named yet, or nothing. A role is no account on this computer: with a file of their choice in a
 /// contract somebody could read or write over whatever the account that runs Bloodline can.

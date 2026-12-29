@@ -127,3 +127,26 @@ test "people: nobody gets at a file of the computer by naming it in a contract" 
         assert !people_files("/w/link", ["key", "/w/link"], "csv:/etc/passwd\n").is_empty() && people_files("/w/link", ["key", "/w/link"], "pass.db\n").is_empty() && people_files("/w/link", ["key", "/w/link"], "postgres://a:b@h/d\n").is_empty()
     }
 }
+
+test "people: a file is the one that a path leads to, however it's spelled" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.with_prefix("people")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = std.sys.Fs.resolve(t.path())?
+        for x in ["link", "data", "data/sub", "other"] { std.sys.Fs.make_dir_all("$d/$x")? }
+        for x in ["data/a.csv", "other/a.csv"] { std.sys.write_text("$d/$x", "a\n")? }
+        let put: Vec<str> = ["contract", "$d/link", "--set", "-"]
+        write_contract("$d/link", people_filed("csv:$d/data/a.csv", "$d/data/a.csv"))?
+        for x in ["csv:$d/data//a.csv", "csv:$d/data/sub/../a.csv", "csv:$d/data/./a.csv", "lines:$d/data/a.csv"] { assert people_files("$d/link", put, std.json.encode(people_filed(x, "x"))).is_empty() }
+        for x in ["csv:$d/data/../other/a.csv", "csv:$d/data/*.csv", "csv:$d/data/a.csv?new=day", "csv:$d/data/..", "csv:$d/data/b.csv"] { assert !people_files("$d/link", put, std.json.encode(people_filed(x, "x"))).is_empty() }
+        // A link is what it leads to, one that leads nowhere yet too.
+        if std.r#test.try_make_file_link("$d/data/same.csv", "$d/data/a.csv")? && std.r#test.try_make_file_link("$d/data/away.csv", "$d/other/a.csv")? && std.r#test.try_make_file_link("$d/data/void.csv", "$d/other/new.csv")? {
+            assert people_files("$d/link", put, std.json.encode(people_filed("csv:$d/data/same.csv", "x"))).is_empty()
+            for x in ["away", "void"] { assert !people_files("$d/link", put, std.json.encode(people_filed("csv:$d/data/$x.csv", "x"))).is_empty() }
+        }
+        // Of a folder only the same files in it, and no wider pattern.
+        write_contract("$d/link", people_filed("csv:$d/data/*.csv", "csv:$d/data/*.csv"))?
+        assert people_files("$d/link", put, std.json.encode(people_filed("csv:$d/data/sub/../*.csv", "x"))).is_empty()
+        for x in ["csv:$d/data/*", "csv:$d/*.csv", "csv:$d/other/*.csv", "csv:$d/data/*.tsv"] { assert !people_files("$d/link", put, std.json.encode(people_filed(x, "x"))).is_empty() }
+    }
+}
