@@ -145,7 +145,8 @@ fn Talk.place_ways(mut t: Talk, gaps: Vec<PlaceGap>, there: str, had: Vec<PlaceW
             // What is on this computer is seldom the same for both, so that has to be said.
             let file = is_data(g.text) && !data_is_far(g.text)
             let same = !file && (!is_url(g.text) || !is_here(g.text))
-            let said = t.ask("${if file { place_file_path(g.text) } else { g.text }} is ${g.what}. What is it $there?${if same { " Enter for the same" } else { "" }} >")?
+            let shown_as = if file { place_file_path(g.text) } else { g.text }
+            let said = t.put("$shown_as is ${g.what}. What is it $there?${if same { " Enter for the same" } else { "" }} >", text_form("What is $shown_as $there?", if same { g.text } else { "" }, "Here it's ${g.what}."))?
             if said.ends_with("/") && is_url(said) { said = said[0..said.len() - 1].clone() }
             if said.is_empty() && same { said = g.text.clone() }
             if file {
@@ -198,7 +199,8 @@ fn Talk.place_key(mut t: Talk, folder: str, lack: str, lines: u64, there: str) n
     say("$lack.")?
     let got: Vec<str> = []
     for i in 0..lines {
-        let said = t.ask("${if lines == 1 { "The one $there" } else { "Line ${i + 1} of $lines $there" }}, which shows as you type. Enter to write the file yourself >")?
+        let which = if lines == 1 { "The one $there" } else { "Line ${i + 1} of $lines $there" }
+        let said = t.put("$which, which shows as you type. Enter to write the file yourself >", Form { kind: "secret", title: which.clone(), note: "It's kept in $folder/key, which git leaves out. Leave it empty to write it there yourself." })?
         if said.is_empty() && i == 0 { return }
         got.push(said)
     }
@@ -298,12 +300,12 @@ fn place_keep(dir: str, p: Place) needs { std.sys.Fs } fails { std.sys.IoError, 
 
 /// `promote DIR [--yes]`: puts the rules of the test in force in live, after showing what that changes. The first time it asks where live is.
 /// `busy` are the ports that something listens on.
-fn promote_command(a: Vec<str>, busy: Vec<u16>, reach: Reach) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn promote_command(a: Vec<str>, busy: Vec<u16>, reach: Reach, forms: bool = false) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     if a.len() > 3 || a.len() == 3 && a[2] != "--yes" { return usage() }
-    let t = Talk { }
+    let t = Talk { forms }
     try { t.promote(place_bare(a[1]), a.len() == 3, busy, reach)? } catch {
         Gone { } => {
-            say("Nothing was changed in live. To go on from here: bloodline promote ${a[1]}")?
+            say("Nothing was changed in live.${if forms { "" } else { " To go on from here: bloodline promote ${a[1]}" }}")?
             1
         }
         _ => ?
@@ -328,7 +330,7 @@ fn Talk.promote(mut t: Talk, dir: str, sure: bool, busy: Vec<u16>, reach: Reach)
             return 1
         }
         // One that delivers on this computer only is most likely what somebody tried out.
-        if t.yes("Does $dir deliver for real already? Then it stays as it is, and gets a test inside it for you to change first.", !is_here(here.to.url))? { return t.new_test(dir, here, busy)? }
+        if t.yes("Does $dir deliver for real already? Then it stays as it is, and gets a test inside it for you to change first.", !is_here(here.to.url), "Does this one deliver for real already?", "Yes, make a test of it", "No, make a live one of it", "One that is live stays as it is, and gets a test inside it for you to change first.")? { return t.new_test(dir, here, busy)? }
     }
     let p = if place is .Some(x) { x.clone() } else { Place { folder: PLACE_LIVE.clone() } }
     let odd = place_wrong(p)
@@ -357,7 +359,7 @@ fn Talk.promote(mut t: Talk, dir: str, sure: bool, busy: Vec<u16>, reach: Reach)
     if !sure && reach == .Here { t.place_keys(live, next, "in live")? }
     for w in place_shared((dir.clone(), here.clone()), (live.clone(), next.clone())) { say(w)? }
     let before = std.sys.Fs.read_text("$live/contract.json")?
-    let code = version_put(live, std.json.encode(next), VersionAsk { called: "what $dir has", question: "Put this in force in live?", sure, reach })?
+    let code = version_put(live, std.json.encode(next), VersionAsk { called: "what $dir has", question: "Put this in force in live?", yes: "Put it in force", sure, reach, forms: t.forms })?
     if code == 0 && std.sys.Fs.read_text("$live/contract.json")? != before {
         place_papers(dir, live)?
         say("It's version ${version_kept(live, load(live)?).0} of live.")?
@@ -382,13 +384,14 @@ fn Talk.new_live(mut t: Talk, dir: str, here: Contract, live: str, move next: Co
     say("Live gets the rules of $dir, with these differences:")?
     for x in version_changes(here, next) { say("  $x")? }
     if !left.is_empty() { say("  ${std.text.join(left, ", ")}: left out, since nobody said yes to ${if left.len() == 1 { "it" } else { "them" }} yet")? }
-    if !sure && !t.yes("Make it in $live?", false)? {
+    if !sure && !t.yes("Make it in $live?", false, "Make the live one?", "Make it", "Not now", "It gets a folder of its own inside this one, with a queue and keys of its own.")? {
         say("Nothing was changed.")?
         return 1
     }
     place_make(dir, live, next)?
     say("Done: version ${version_kept(live, next).0} of live is in $live, with a queue and keys of its own.")?
     if next.start_by() == "app" { say("The source app that is live needs the sender from $live: it knows the port ${next.port} and the name.")? }
+    if t.forms { return 0 }
     say("To start it: bloodline run $live")?
     say("To hear about it when something stops there: bloodline tell $live")?
     0
@@ -415,6 +418,6 @@ fn Talk.new_test(mut t: Talk, dir: str, here: Contract, busy: Vec<u16>) -> u8 ne
     let missing = place_lacks(seat, c)
     if !missing.is_empty() { say("? $missing.")? }
     if c.start_by() == "app" { say("The source app that you test with needs the sender from $seat: it knows the port ${c.port} and the name.")? }
-    say("Change the rules there, try them with bloodline run $seat, and put them in force with bloodline promote $seat")?
+    if !t.forms { say("Change the rules there, try them with bloodline run $seat, and put them in force with bloodline promote $seat")? }
     0
 }

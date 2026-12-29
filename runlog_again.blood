@@ -140,7 +140,7 @@ fn again_put(path: str, ask: AgainAsk, which: str) -> i64 needs { std.sys.Clock,
 }
 
 /// `drop DIR KEY --why REASON [--back] [--yes]`: a person gives up on a stopped event. Its body goes, and the log keeps the reason.
-fn drop_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn drop_command(a: Vec<str>, forms: bool = false) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let why = ""
     let sure = false
     let back = false
@@ -152,7 +152,7 @@ fn drop_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
         } else { return usage() }
         i += 1
     }
-    if why.is_empty() { return usage() }
+    if why.is_empty() && !forms { return usage() }
     let (dir, key) = (a[1].clone(), if back { one_key(a[2]) } else { a[2].clone() })
     let path = if back { "$dir/back.db" } else { "$dir/events.db" }
     if !has_queue(path) { return 1 }
@@ -163,7 +163,10 @@ fn drop_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
             note(if state.is_empty() { "no event $key in $dir${back_hint(dir, key, back)?}" } else { "$key is ${runlog_called(state)}: only a stopped event can be dropped" })
             return 1
         }
-        if !agreed(sure, "Drop $key? It will never be sent, and its values are erased.")? { return 1 }
+        if forms && why.is_empty() {
+            why = drop_reason(key)?
+            if why.is_empty() { return report("Nothing was changed.") }
+        } else if !agreed(sure, "Drop $key? It will never be sent, and its values are erased.")? { return 1 }
         if !drop_event(path, key, why)? {
             note("$key isn't stopped any more")
             return 1
@@ -173,6 +176,16 @@ fn drop_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
         std.sys.IoError { .. } => 1
         e => refused(path, e)
     }
+}
+
+/// Asks why, which is the yes at the same time. Whoever stops answering has said no.
+priv fn drop_reason(key: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t = Talk { forms: true }
+    let said = try { t.put("", text_form("Why is it given up?", "", "$key will never be sent, and its values are erased. The log keeps the reason, such as: made by hand."))? } catch {
+        Gone { } => ""
+        _ => ?
+    }
+    if said.is_empty() { "" } else { clean(said, 300) }
 }
 
 /// The key and the digest stay, or the same event sent once more by the source app would pass for a new one. One that was delivered before

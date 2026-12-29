@@ -122,13 +122,13 @@ fn history_shown(dir: str, c: Contract, ask: HistoryAsk) -> Option<HistorySum> n
 }
 
 /// `history DIR [--since WHEN] [--until WHEN] [--by VALUE] [--unsure] [--yes]`, or `--pause`, `--resume` or `--cancel` for what is under way.
-fn history_command(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn history_command(a: Vec<str>, forms: bool = false) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let dir = a[1].clone()
     let path = "$dir/events.db"
     let ask = HistoryAsk { }
     let sure = false
     let i: u64 = 2
-    if a.len() == 3 && a[2] is "--pause" | "--resume" | "--cancel" { return history_change(dir, a[2]) catch { e => refused(path, e) } }
+    if a.len() == 3 && a[2] is "--pause" | "--resume" | "--cancel" { return history_change(dir, a[2], forms) catch { e => refused(path, e) } }
     while i < a.len() {
         match a[i] {
             "--yes" => { sure = true }
@@ -165,10 +165,11 @@ fn history_command(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sy
         let sum = history_shown(dir, c, ask) ?? return 1
         let n = sum.goes
         if n == 0 { return 0 }
-        if !agreed(sure, "Send ${if n == 1 { "it" } else { "these $n" }}, after whatever is new?")? { return 1 }
+        if !agreed(sure, "Send ${if n == 1 { "it" } else { "these $n" }}, after whatever is new?", forms, if n == 1 { "Send it" } else { "Send them" })? { return 1 }
         // What the count went by holds for the reading too.
         ask.by = sum.by.clone()
         history_begin(path, ask, n.to_i64())?
+        if forms { return report(if answers(dir) { "They go now, behind what is new." } else { "They go as soon as it runs, behind what is new." }) }
         report("${if answers(dir) { "They go now, behind what is new" } else { "They go as soon as it runs, behind what is new: bloodline run $dir" }}. How far they are: bloodline history $dir. With --pause they wait, and with --cancel the rest stays out")
     } catch {
         std.sys.IoError { .. } => 1
@@ -176,7 +177,7 @@ fn history_command(a: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sy
     }
 }
 
-fn history_change(dir: str, how: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+fn history_change(dir: str, how: str, forms: bool = false) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     let path = "$dir/events.db"
     if !has_queue(path) { return 1 }
     history_ready(path)?
@@ -187,6 +188,8 @@ fn history_change(dir: str, how: str) -> u8 needs { std.sys.Clock, std.sys.Fs, s
             note("no old records are on their way")
             return 1
         }
+        // At a terminal the word itself is the yes.
+        if forms && !(agreed(false, if going { "Call off the old records that haven't gone yet?" } else { "Leave out those that may be new?" }, true, if going { "Call them off" } else { "Leave them out" }) ?? false) { return 1 }
         let n = history_off(path)?
         return report(if going { "called off: ${if n == 0 { "" } else { "$n that were in the queue stay out, and " }}what was delivered stays there" } else { "those that may be new stay out" })
     }

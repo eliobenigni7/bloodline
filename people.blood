@@ -191,7 +191,7 @@ fn people_typed(question: str) -> str needs { std.sys.Stdio } fails { std.sys.Io
 
 /// `key DIR [--of to|from|back|tell|NAME]`: writes the key for the destination, for the source that is read, or for the source that changes come
 /// back to, or the address that hears of a trouble. A further destination goes by its name in `then`. It's never an argument, which other people on this computer could see.
-fn key_command(a: Vec<str>, reach: Reach) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn key_command(a: Vec<str>, reach: Reach, forms: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let of = if a.len() == 2 { "to" } else if a.len() == 4 && a[2] == "--of" { a[3].clone() } else { return usage() }
     let dir = a[1].clone()
     let (folder, file) = match of { "to" => (dir.clone(), "key"), "from" => (start_folder(dir), "key"), "back" => (back_dir(dir), "key"), "tell" => (dir.clone(), "tell"), _ => (chain_dir(dir, of), "key") }
@@ -207,7 +207,7 @@ fn key_command(a: Vec<str>, reach: Reach) -> u8 needs { std.sys.Fs, std.sys.Stdi
             return 1
         }
     }
-    let said = people_typed("$KEY_ASK >")?
+    let said = if forms { key_asked(dir, of)? } else { people_typed("$KEY_ASK >")? }
     if said.is_empty() || said.len() >= MAX_KEY_FILE {
         note(if said.is_empty() { "nothing was given, so nothing was changed" } else { "that is too long for a key" })
         return 1
@@ -220,6 +220,32 @@ fn key_command(a: Vec<str>, reach: Reach) -> u8 needs { std.sys.Fs, std.sys.Stdi
     leave_out(dir, [file.clone(), "tokens*"])?
     keep_secret(folder, "$said\n", file)?
     report("The $file is written. A running Bloodline uses it from now on")
+}
+
+/// The same in a window, which has a field for each line and hides what is typed. Whoever stops answering gives nothing.
+priv fn key_asked(dir: str, of: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let now: Option<Contract> = try load(dir)
+    let end: Option<End> = if now is .Some(c) { match of {
+        "to" => .Some(c.to.clone())
+        "from" => if c.start_by() == "poll" { .Some(c.from.clone()) } else { .None }
+        "back" => if c.returning() is .Some(r) { .Some(r.to.clone()) } else { .None }
+        "tell" => .None
+        _ => if c.then.find_index({ t => t.name == of }) is .Some(i) { .Some(c.then[i].to.clone()) } else { .None }
+    } } else { .None }
+    let lines = if end is .Some(e) { key_lines(e) } else { 1 }
+    let who = if end is .Some(e) { short_name(e.app) } else { "" }
+    let t = Talk { forms: true }
+    let got: Vec<str> = []
+    for i in 0..lines {
+        let title = if of == "tell" { "The address that is told" } else if end is .Some(e) && data_is_far(e.app) { "The address of $who, with the name and the password in it" } else if of == "from" && end is .None { "The secret that signs the messages" } else if lines == 1 { "The key for $who" } else if end is .Some(e) && e.login is .Some(l) { if l.kind.is_empty() { if i == 0 { "The name to sign in with at $who" } else { "The password" } } else { ["The client id for $who", "The client secret", "The refresh token"][i].clone() } } else if i == 0 { "The key for $who" } else { "The second secret for $who" }
+        let said = try { t.put("", Form { kind: "secret", title, note: "It takes the place of the one before, and only you can read the file that it goes in." })? } catch {
+            Gone { } => return ""
+            _ => ?
+        }
+        if said.is_empty() { return "" }
+        got.push(said)
+    }
+    std.text.join(got, "\n")
 }
 
 const KEY_ASK: str = "The key, which shows as you type. A name and a password, or two secrets, go on a line each"

@@ -979,9 +979,11 @@ fn confirm(dir: str, names: Vec<str>, shown: Option<Contract>) -> Contract needs
     let c = std.json.decode<Contract>(text)?
     let all = std.json.Value.parse(text)?
     let rules: Vec<std.json.Value> = []
-    // The window shows rules only, so what it says yes to are those.
+    // The window shows rules only, so what it says yes to are those: conditions are for the wizard, or the command.
     let too = shown is .None && (names.is_empty() || names.contains("only") && !c.fields.any({ r => r.to == "only" })) && c.only.any({ t => t.status != "ok" })
-    let further = if shown is .None { chain_confirm(mut c, names) } else { [] }
+    let there = c.then.clone()
+    let further = chain_confirm(mut c, names, shown is .Some(_))
+    if shown is .Some(old) { for t in there { for r in t.fields { if r.status == "confirm" && further.contains("${t.name}.${r.to}") && !old.then.any({ x => x.name == t.name && x.fields.contains(r) }) { fail NotNow { why: "the rule for ${t.name}.${r.to} was changed on disk" } } } } }
     for n in names { if !further.contains(n) && !(too && n == "only") && !c.fields.any({ r => r.to == n && r.status == "confirm" }) { fail NotNow { why: "nothing to confirm for $n" } } }
     for i in 0..c.fields.len() {
         let r = c.fields[i]

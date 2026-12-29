@@ -146,13 +146,13 @@ fn versions_command(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Puts version `n` in force again, after a yes.
-fn restore_command(dir: str, n: str, sure: bool, reach: Reach) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn restore_command(dir: str, n: str, sure: bool, reach: Reach, forms: bool = false) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let all = versions_in(dir)
     let k = all.find_index({ v => "${v.n}" == n }) ?? {
         note("$dir has no version $n: see bloodline versions $dir")
         return 1
     }
-    version_put(dir, all[k].read()?, VersionAsk { called: "version $n", question: "Put version $n of ${all[k].at} in force again?", sure, reach })?
+    version_put(dir, all[k].read()?, VersionAsk { called: "version $n", question: "Put version $n of ${all[k].at} in force again?", yes: "Put it in force", sure, reach, forms })?
 }
 
 /// Where a command comes from: this computer, or elsewhere through the control interface. It has no usual value anywhere, so that whoever
@@ -161,7 +161,7 @@ fn restore_command(dir: str, n: str, sure: bool, reach: Reach) -> u8 needs { std
 enum Reach { Here, Afar }
 
 /// What to ask before a contract takes the place of another, unless the person is `sure`. `called` is what they call it.
-struct VersionAsk { called: str, question: str, sure: bool, reach: Reach }
+struct VersionAsk { called: str, question: str, sure: bool, reach: Reach, forms: bool = false, yes: str = "Yes" }
 
 /// Puts the contract in `text` in the place of the one in `dir`, after a yes. `port`, `scope` and `name` stay as they are: the source app
 /// sends to that port under that name, and with another `scope` what is sent again wouldn't be recognised.
@@ -200,7 +200,7 @@ fn version_put(dir: str, text: str, ask: VersionAsk) -> u8 needs { std.sys.Clock
     if changes.is_empty() && (try std.json.decode<Contract>(there)) is .Ok(_) { return report("the contract is already as in ${ask.called}") }
     say("This changes:")?
     for x in changes { say("  $x")? }
-    if !agreed(ask.sure, ask.question)? { return 1 }
+    if !agreed(ask.sure, ask.question, ask.forms, ask.yes)? { return 1 }
     if !lock(held) || std.sys.Fs.read_regular_bounded("$dir/contract.json", MAX_CONTRACT)?.to_str()? != there {
         note("contract.json was changed just now: look again")
         return 1
@@ -209,8 +209,8 @@ fn version_put(dir: str, text: str, ask: VersionAsk) -> u8 needs { std.sys.Clock
     std.sys.Fs.write_durable(aside, std.bytes.of_str(own), .Stable)?
     std.sys.Fs.rename(aside, "$dir/contract.json")?
     say("Done. A running Bloodline takes it at once, and gives it a number of its own.")?
-    if c.start_by() == "app" && c.used() != now.used() || used_back(c) != used_back(now) { say("Its rules use other values of the record: bloodline sender $dir")? }
-    if (std.sys.Fs.exists("$dir/events.db") ?? false) { say("What had stopped stays so until you send it again: bloodline retry $dir")? }
+    if c.start_by() == "app" && c.used() != now.used() || used_back(c) != used_back(now) { say(if ask.forms { "? Its rules use other values of the record: bring the sender up to date." } else { "Its rules use other values of the record: bloodline sender $dir" })? }
+    if (std.sys.Fs.exists("$dir/events.db") ?? false) { say("What had stopped stays so until you send it again${if ask.forms { "." } else { ": bloodline retry $dir" }}")? }
     0
 }
 
@@ -225,11 +225,12 @@ fn version_with(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Valu
     .Object { keys: move names.items, values: move held.items }
 }
 
-/// Asks for a yes, unless it was given with `--yes`. Whoever stops answering has said no.
-fn agreed(sure: bool, question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// Asks for a yes, unless it was given with `--yes`. Whoever stops answering has said no. `yes` is what the button for it says where a window
+/// asks, with `forms`.
+fn agreed(sure: bool, question: str, forms: bool = false, yes: str = "Yes") -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     if sure { return true }
-    let t = Talk { }
-    let yes = try { t.yes(question, false)? } catch {
+    let t = Talk { forms }
+    let yes = try { t.yes(question, false, "", yes, "Leave it as it is")? } catch {
         Gone { } => false
         _ => ?
     }
