@@ -1,0 +1,377 @@
+// node demo/test-back.mjs : what changes in the destination comes back to the source, tested with real processes that are killed in between.
+// First a shop and a depot that `connect` joins by itself, each writing a value that the other one's rules read, so that a change would go
+// round for ever if Bloodline didn't know its own. Then the demo shop and warehouse: a shipment leaves, and its order says shipped.
+// It needs FastAPI as the other demos do, uses ports 3001, 8001, 8005, 8006 and two from 8787 on, and deletes what it makes.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const demo = dirname(fileURLToPath(import.meta.url)), exe = join(demo, '..', 'bloodline' + (process.platform === 'win32' ? '.exe' : '')), work = mkdtempSync(join(tmpdir(), 'bloodline-back-'));
+
+// What both small apps are made with: routes, and a file that survives a kill. `/test` sets what they do and tells what they were asked.
+const WEB = `import { createServer } from 'node:http';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+
+export type Request<P = unknown, A = unknown, B = unknown> = { params: P; answer?: A; body: B; key: string };
+const routes: [string, RegExp, (req: any) => Promise<unknown>][] = [];
+const add = (verb: string) => (path: string, does: (req: any) => Promise<unknown>) => { routes.push([verb, new RegExp('^' + path.replace(':id', '([^/]+)') + '$'), does]); };
+export const app = { get: add('GET'), post: add('POST'), patch: add('PATCH') };
+export const state: { asked: string[]; hold: number; key?: string; rows: any[]; seen: Record<string, unknown> } = existsSync('state.json') ? JSON.parse(readFileSync('state.json', 'utf8')) : { asked: [], hold: 0, rows: [], seen: {} };
+export const keep = () => { writeFileSync('state.new', JSON.stringify(state)); renameSync('state.new', 'state.json'); };
+export function repository<T extends { id: string }>() {
+  return {
+    async findById(id: string): Promise<T> { const row = state.rows.find((r) => r.id === id); if (!row) throw new Error('no ' + id); return { ...row }; },
+    async save(row: T): Promise<T> { state.rows = [...state.rows.filter((r) => r.id !== row.id), row]; keep(); return row; },
+  };
+}
+export const listen = (port: number) => createServer(async (req, res) => {
+  const parts: Buffer[] = [];
+  for await (const part of req) parts.push(part as Buffer);
+  const body = parts.length ? JSON.parse(Buffer.concat(parts).toString()) : undefined;
+  if (req.url === '/test') { Object.assign(state, body); return res.end(JSON.stringify(state)); }
+  const ours = !!req.headers['idempotency-key'], key = req.method + ' ' + req.headers['idempotency-key'];
+  if (ours) state.asked.push(req.method + ' ' + req.url);
+  if (ours && state.key && req.headers['x-api-key'] !== state.key) { res.writeHead(401); return res.end('who are you?'); }
+  for (const [verb, path, does] of routes) {
+    const m = path.exec(req.url!);
+    if (verb !== req.method || !m) continue;
+    try {
+      const said = ours && verb === 'POST' && state.seen[key] || await does({ params: { id: decodeURIComponent(m[1] ?? '') }, body });
+      if (ours && verb === 'POST') state.seen[key] = said;
+      keep();
+      if (ours && state.hold) await new Promise((r) => setTimeout(r, state.hold));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(said));
+    } catch (e) { res.writeHead(409); return res.end(String(e)); }
+  }
+  res.writeHead(404);
+  res.end();
+}).listen(port, '127.0.0.1');
+`;
+const FILES = {
+  'shop/web.ts': WEB,
+  'shop/order.ts': `export interface Order {
+  id: string;
+  buyerName: string;
+  city: string;
+  status: 'open' | 'packed' | 'shipped';
+  trackingCode?: string;
+  /** Goes up with every save. */
+  revision: number;
+  parcelRevision?: number;
+}
+
+export interface OrderPatch {
+  city?: string;
+  status?: 'open' | 'packed' | 'shipped';
+  trackingCode?: string;
+  parcelRevision?: number;
+}
+`,
+  'shop/server.ts': `import type { Order, OrderPatch } from './order.ts';
+import { app, listen, repository, type Request } from './web.ts';
+
+const ordersRepository = repository<Order>();
+
+export async function createOrder(dto: Order): Promise<Order> {
+  const order = await ordersRepository.save({ ...dto, revision: 1 });
+  return order;
+}
+
+export async function changeOrder(id: string, change: OrderPatch): Promise<Order> {
+  const order = await ordersRepository.findById(id);
+  Object.assign(order, change);
+  order.revision += 1;
+  await ordersRepository.save(order);
+  return order;
+}
+
+app.post('/orders', async (req: Request<{}, Order, Order>) => createOrder(req.body));
+app.patch('/orders/:id', async (req: Request<{ id: string }, Order, OrderPatch>) => changeOrder(req.params.id, req.body));
+const PORT = 8005;
+listen(PORT);
+`,
+  'depot/web.ts': WEB,
+  'depot/parcel.ts': `export interface ParcelIn {
+  buyerName: string;
+  city: string;
+  orderRevision: number;
+  orderStatus?: string;
+}
+
+export interface Parcel extends ParcelIn {
+  id: string;
+  status: 'waiting' | 'gone';
+  trackingCode?: string;
+  revision: number;
+}
+`,
+  'depot/server.ts': `import type { Parcel, ParcelIn } from './parcel.ts';
+import { app, listen, repository, state, type Request } from './web.ts';
+
+const parcelsRepository = repository<Parcel>();
+
+export async function changeParcel(id: string, change: Partial<Parcel>): Promise<Parcel> {
+  const parcel = await parcelsRepository.findById(id);
+  Object.assign(parcel, change);
+  parcel.revision += 1;
+  await parcelsRepository.save(parcel);
+  return parcel;
+}
+
+export interface Response<T> { sent?: T }
+export async function addParcel(req: Request<{}, Parcel, ParcelIn>, _res?: Response<Parcel>): Promise<Parcel> {
+  return parcelsRepository.save({ ...req.body, id: 'P/' + (state.rows.length + 1), status: 'waiting', revision: 1 });
+}
+
+app.post('/parcels', async (req: Request<{}, Parcel, ParcelIn>, res?: Response<Parcel>) => addParcel(req, res));
+app.patch('/parcels/:id', async (req: Request<{ id: string }, Parcel, ParcelIn>) => changeParcel(req.params.id, req.body));
+app.post('/parcels/:id/leave', async (req: Request) => changeParcel((req.params as any).id, { status: 'gone', trackingCode: 'T-' + (req.params as any).id }));
+const PORT = 8006;
+listen(PORT);
+`,
+};
+
+const SHOP = 'http://127.0.0.1:8005', DEPOT = 'http://127.0.0.1:8006', running = new Set();
+let log = '';
+const run = (cmd, args, cwd, env = {}) => { const c = spawn(cmd, args, { cwd: join(work, cwd), env: { ...process.env, ...env }, stdio: ['ignore', 'ignore', 'pipe'] }); c.stderr.on('data', (d) => { log += d; }); running.add(c); return c; };
+const stop = (c) => c.exitCode !== null || c.signalCode ? null : new Promise((r) => { c.once('exit', r); c.kill('SIGKILL'); running.delete(c); });
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (what, test, ms = 20000) => { for (const end = Date.now() + ms; ; ) { try { const v = await test(); if (v) return v; } catch {} if (Date.now() > end) throw new Error(`never happened: ${what}\n${log.slice(-4000)}`); await wait(50); } };
+const call = async (url, method = 'GET', body = undefined) => { const r = await fetch(url, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) }); assert(r.ok, `${url} ${r.status}`); return r.json(); };
+const state = (app, now) => call(app + '/test', 'POST', now ?? {});
+const contract = (dir = 'link') => JSON.parse(readFileSync(join(work, dir, 'contract.json'), 'utf8'));
+const status = (dir = 'link') => call(`http://127.0.0.1:${contract(dir).port}/status`);
+const says = (...args) => { const r = spawnSync(exe, args, { cwd: work, encoding: 'utf8', input: 'y\ny\n' }); return r.stdout + r.stderr; };
+const said = (s) => console.log('ok  ' + s);
+const start = async (name) => { const c = run(process.execPath, ['--no-warnings', 'server.ts'], name); await until(name, () => state(name === 'shop' ? SHOP : DEPOT)); return c; };
+const bloodline = async (dir = 'link') => { const b = run(exe, ['run', dir], '.'); await until('bloodline', () => status(dir)); return b; };
+const buy = (id) => call(SHOP + '/orders', 'POST', { id, buyerName: `Buyer ${id}`, city: 'Rome', status: 'open' });
+const order = async (id) => (await state(SHOP)).rows.find((r) => r.id === id);
+const parcel = async (id) => (await state(DEPOT)).rows.find((r) => r.buyerName === `Buyer ${id}`);
+const leaves = async (id) => { const p = await until('parcel ' + id, () => parcel(id)); return call(`${DEPOT}/parcels/${encodeURIComponent(p.id)}/leave`, 'POST', {}); };
+const shipped = (id) => until(id + ' shipped', async () => { const o = await order(id); return o.status === 'shipped' && o.trackingCode === 'T-' + (await parcel(id)).id && o; });
+const settled = (dir = 'link') => until('nothing under way', async () => { const s = await status(dir); return s.counts.pending + (s.back?.counts.pending ?? 0) === 0 && ['shop', 'depot'].every((a) => unsent(a).length === 0) && s; });
+const unsent = (app) => { const d = join(work, app, 'bloodline-unsent'); return existsSync(d) ? readdirSync(d, { recursive: true }).filter((f) => /\.(event|refused)$/.test(f)) : []; };
+const asked = async () => (await state(SHOP)).asked.length + (await state(DEPOT)).asked.length;
+/** Waits until nothing moves, a while longer than any way round takes, and gives how often the two apps were asked. */
+const calm = async () => { await settled(); const n = await asked(); await wait(1200); await settled(); assert.equal(await asked(), n, 'it goes on'); return n; };
+/** Answers the questions of `connect` by what they ask, and gives back all that it said. */
+const connect = (words) => new Promise((done, fail) => {
+  const c = spawn(exe, ['connect', 'shop', 'depot', 'link'], { cwd: work, env: { SystemRoot: process.env.SystemRoot ?? '' } });
+  let all = '', since = 0;
+  const limit = setTimeout(() => { c.kill(); fail(new Error(all)); }, 20000);
+  c.stdout.on('data', (d) => {
+    all += d;
+    if (!/[>\]] $/.test(all)) return;
+    const question = all.slice(since), known = words.findIndex(([about]) => question.includes(about));
+    since = all.length;
+    c.stdin.write((known < 0 ? '' : words.splice(known, 1)[0][1]) + '\n');
+  });
+  c.on('exit', () => { clearTimeout(limit); done(all); });
+});
+
+try {
+  for (const [name, text] of Object.entries(FILES)) { mkdirSync(dirname(join(work, name)), { recursive: true }); writeFileSync(join(work, name), text); }
+  // The shop wants a key of its own, which has nothing to do with the depot's.
+  const KEY = 'k-7f3a91';
+  mkdirSync(join(work, 'link/back'), { recursive: true });
+  writeFileSync(join(work, 'link/back/key'), KEY + '\n');
+  const talk = await connect([['Does it want a key', ''], ['Does it want a key', 'X-Api-Key'], ['should shop send', 'order'], ['become in depot', 'parcel'], ['waiting becomes', 'packed'], ['gone becomes', 'shipped'], ['Start it now', 'n']]);
+  assert(/^Done: every/m.test(talk), talk);
+  assert.match(talk, /shop can take changes back, at PATCH \/orders\/\{@key\}\. depot knows its status, trackingCode, parcelRevision\./, talk);
+  assert.equal(contract().back.url, SHOP + '/orders/{@key}');
+  assert.deepEqual(contract().back.fields.filter((r) => r.status === 'ok').map((r) => [r.to, r.from]), [['status', ['status']], ['trackingCode', ['trackingCode']], ['parcelRevision', ['revision']]]);
+  assert.equal(readFileSync(join(work, 'depot/server.ts'), 'utf8').match(/await sendToBloodline\.change\(parcel, String\(parcel\.id\)\);/g).length, 1);
+  assert.match(says('check', 'link'), /^0 breaks/m);
+  said('the endpoint that takes a change back is found, with what only the depot knows, and the place that changes a parcel');
+
+  // One made before there was a way back: the same command offers it, and puts no line twice.
+  const agreed = contract(), code = readFileSync(join(work, 'depot/server.ts'), 'utf8');
+  writeFileSync(join(work, 'link/contract.json'), JSON.stringify({ ...agreed, back: null }));
+  const again = await connect([['waiting becomes', 'packed'], ['gone becomes', 'shipped'], ['Does it want a key', 'X-Api-Key'], ['Start it now', 'n']]);
+  assert.match(again, /When a Parcel of depot changes, should its Order in shop change too\?/, again);
+  assert.deepEqual(contract(), agreed);
+  assert.equal(readFileSync(join(work, 'depot/server.ts'), 'utf8'), code);
+  said('the same command again offers the way back to an integration that has none');
+
+  let s = await start('shop'), d = await start('depot'), b = await bloodline();
+  await state(SHOP, { key: KEY });
+  await buy('1');
+  await leaves('1');
+  await shipped('1');
+  const first = await calm();
+  assert.equal(first, 2);
+  assert.equal((await parcel('1')).orderStatus, 'open');
+  said('a parcel leaves and its order says shipped: two requests, though what came back changes values that go there');
+
+  await call(SHOP + '/orders/1', 'PATCH', { city: 'Milan' });
+  await until('moved', async () => { const p = await parcel('1'); return p.city === 'Milan' && p.orderStatus === 'shipped'; });
+  assert.equal(await calm(), first + 1);
+  // Back to what it was before Bloodline changed it: that's a change like any other.
+  await call(SHOP + '/orders/1', 'PATCH', { status: 'open' });
+  await until('open again', async () => (await parcel('1')).orderStatus === 'open');
+  assert.equal(await calm(), first + 2);
+  said('a change in the shop goes to the depot once, and none comes back for it');
+
+  await call(DEPOT + '/test', 'POST', { rows: [...(await state(DEPOT)).rows, { id: 'own', buyerName: 'Buyer own', city: 'Bari', status: 'waiting', revision: 1 }] });
+  await leaves('own');
+  await until('left alone', () => /1 record changed there that Bloodline didn't deliver, and was left alone/.test(says('status', 'link')));
+  assert.equal(await calm(), first + 2);
+  assert.deepEqual((await status()).back.counts, { pending: 0, sent: 1, failed: 0 });
+  said('a parcel that Bloodline never delivered is left alone and counted');
+
+  // The depot has the parcel and doesn't answer yet; in the meantime it leaves, and Bloodline is killed.
+  await state(DEPOT, { hold: 60000 });
+  await buy('2');
+  await leaves('2');
+  await until('the news is there', () => /2 records changed there that Bloodline didn't deliver/.test(says('status', 'link')));
+  assert.equal((await order('2')).status, 'open');
+  await stop(b);
+  await state(DEPOT, { hold: 1500 });
+  b = await bloodline();
+  await until('still waiting', () => /2 records changed there/.test(says('status', 'link')));
+  await shipped('2');
+  await state(DEPOT, { hold: 0 });
+  assert.match(says('status', 'link'), /1 record changed there/);
+  assert.equal((await state(DEPOT)).rows.filter((r) => r.buyerName === 'Buyer 2').length, 1);
+  said('news that comes before the answer to the delivery waits for it, also when Bloodline is killed in between');
+
+  // The shop has saved what came back and doesn't answer yet when Bloodline is killed: it is sent again, and is no news again.
+  await buy('3');
+  await until('parcel 3', () => parcel('3'));
+  await settled();
+  await state(SHOP, { hold: 60000 });
+  await leaves('3');
+  await shipped('3');
+  await stop(b);
+  await state(SHOP, { hold: 0 });
+  const before = await asked();
+  b = await bloodline();
+  await until('sent again', async () => (await asked()) > before);
+  assert.equal(await calm(), before + 1);
+  said('killed between the change and its answer, Bloodline sends it again, and still none of it goes round');
+
+  await stop(s);
+  await stop(b);
+  await leaves('own');
+  const later = await call(DEPOT + '/parcels/' + encodeURIComponent((await parcel('3')).id) + '/leave', 'POST', {});
+  b = await bloodline();
+  await until('waits for the shop', async () => (await status()).back.counts.pending === 1);
+  await stop(b);
+  s = await start('shop');
+  b = await bloodline();
+  await until('the last one', async () => (await order('3')).parcelRevision === later.revision);
+  const ids = Array.from({ length: 20 }, (_, i) => 'n' + i);
+  for (const id of ids.slice(0, 10)) await buy(id);
+  await Promise.all(ids.slice(0, 5).map(leaves));
+  await stop(b);
+  await stop(d);
+  for (const id of ids.slice(10)) await buy(id);
+  d = await start('depot');
+  b = await bloodline();
+  await Promise.all(ids.slice(5, 15).map(leaves));
+  await stop(s);
+  s = await start('shop');
+  await Promise.all(ids.slice(15).map(leaves));
+  await stop(b);
+  b = await bloodline();
+  for (const id of ids) await shipped(id);
+  await calm();
+  assert.equal((await state(DEPOT)).rows.length, 24);
+  assert.equal((await status()).counts.failed + (await status()).back.counts.failed, 0);
+  said('the shop, the depot and Bloodline killed in turn: 20 orders, 20 parcels, and each order knows its own');
+
+  // Refused, then sent again by hand; and a contract that changes while it runs.
+  const now = contract();
+  const edit = (change) => { const c = structuredClone(now); change(c.back); writeFileSync(join(work, 'link/contract.json'), JSON.stringify(c)); };
+  edit((k) => { k.url = SHOP + '/nowhere/{@key}'; });
+  await until('taken up', () => log.includes('contract.json changed'));
+  await wait(500);
+  await buy('4');
+  await leaves('4');
+  await until('refused', async () => (await status()).back.counts.failed === 1);
+  assert.match(says('status', 'link'), /^back: 0 pending, \d+ sent, 1 failed$/m);
+  edit(() => {});
+  await wait(500);
+  assert.match(says('retry', 'link'), /^1 failed events/m);
+  await shipped('4');
+  writeFileSync(join(work, 'parcel.json'), JSON.stringify({ status: 'gone', trackingCode: 'x', revision: 7 }));
+  assert.deepEqual(JSON.parse(says('try', 'link', 'parcel.json', '--back')), { status: 'shipped', trackingCode: 'x', parcelRevision: 7 });
+  said('a change that is refused stops, and goes again after `retry`; the running process takes up a changed way back');
+
+  // The proof that this is what stops it: the same apps, with senders that don't mark what Bloodline changed.
+  const senders = ['shop', 'depot'].map((a) => join(work, a, 'send-to-bloodline.ts')), good = senders.map((f) => readFileSync(f, 'utf8'));
+  await calm();
+  await Promise.all([s, d].map(stop));
+  senders.forEach((f, i) => { const bad = good[i].replace('=== true', '=== null'); assert.notEqual(bad, good[i]); writeFileSync(f, bad); });
+  [s, d] = [await start('shop'), await start('depot')];
+  const still = await asked();
+  await buy('5');
+  await leaves('5');
+  await until('it goes round', async () => (await asked()) > still + 40);
+  await Promise.all([s, d].map(stop));
+  senders.forEach((f, i) => writeFileSync(f, good[i]));
+  [s, d] = [await start('shop'), await start('depot')];
+  await calm();
+  said('without that mark the same change goes round and round; with it back, it ends');
+  await Promise.all([s, d, b].map(stop));
+
+  assert(!(log + readFileSync(join(work, 'link/contract.json')) + says('status', 'link')).includes(KEY));
+
+  // The demo apps, whose code `connect` can't read all of: `back` is written by hand, and so are the lines that send.
+  for (const n of ['storefront', 'warehouse']) cpSync(join(demo, n), join(work, n), { recursive: true, filter: (f) => !/\.db|__pycache__/.test(f) });
+  mkdirSync(join(work, 'by-hand'));
+  const c = JSON.parse(readFileSync(join(demo, 'integration/contract.json'), 'utf8')), WEB_SHOP = 'http://127.0.0.1:3001', WH = 'http://127.0.0.1:8001';
+  Object.assign(c.from, { app: 'storefront' });
+  Object.assign(c.to, { app: 'warehouse' });
+  c.back = { from: 'models.py:Shipment', type: 'src/types.ts:OrderChange', method: 'PATCH', url: WEB_SHOP + '/orders/{@key}', fields: [{ to: 'status', status: 'ok', required: true, kind: 'choice', from: ['status'], steps: [{ op: 'map', cases: [{ is: 'to_prepare', then: 'paid' }, { is: 'shipped', then: 'shipped' }] }] }] };
+  writeFileSync(join(work, 'by-hand/contract.json'), JSON.stringify(c));
+  cpSync(join(demo, 'integration/send-to-bloodline.ts'), join(work, 'by-hand/send-to-bloodline.ts'));
+  assert.match(says('sender', 'by-hand'), /wrote by-hand\/back\/send_to_bloodline\.py/);
+  cpSync(join(work, 'by-hand/send-to-bloodline.ts'), join(work, 'storefront/src/send-to-bloodline.ts'));
+  cpSync(join(work, 'by-hand/back/send_to_bloodline.py'), join(work, 'warehouse/send_to_bloodline.py'));
+  const put = (file, ...pairs) => { let text = readFileSync(join(work, file), 'utf8'); for (const [from, to] of pairs) { assert(text.includes(from), from); text = text.replace(from, to); } writeFileSync(join(work, file), text); };
+  put('storefront/src/orders.ts', ["import { randomUUID }", "import { sendToBloodline } from './send-to-bloodline.ts';\nimport { randomUUID }"], ['  await onOrderPaid(order);\n', '  await onOrderPaid(order);\n  await sendToBloodline(order, String(order.id));\n'],
+    ['  update.run(JSON.stringify(order), id);\n', '  update.run(JSON.stringify(order), id);\n  await sendToBloodline.change(order, String(order.id));\n']);
+  put('warehouse/main.py', ['import db\n', 'import db\nfrom send_to_bloodline import send_to_bloodline\n'], ['    return shipped\n', '    send_to_bloodline(shipped, str(shipped.id), change=True)\n    return shipped\n']);
+  assert.match(says('check', 'by-hand'), /^0 breaks/m);
+  const shop = async () => { const p = run(process.execPath, ['--no-warnings', 'src/server.ts'], 'storefront', { PORT: '3001', DATABASE_PATH: 'demo.db' }); await until('the shop', () => call(WEB_SHOP + '/health')); return p; };
+  const warehouse = async () => { const p = run('python', ['-B', 'main.py'], 'warehouse', { PORT: '8001', WAREHOUSE_DB: join(work, 'w.db') }); await until('the warehouse', () => call(WH + '/health')); return p; };
+  [s, d, b] = [await shop(), await warehouse(), await bloodline('by-hand')];
+  const bought = async (n) => (await call(WEB_SHOP + '/checkout', 'POST', JSON.parse(readFileSync(join(demo, 'expected', `order-${n}.json`), 'utf8')))).id;
+  const ship = async (id) => { const { orderNumber } = await call(`${WEB_SHOP}/orders/${id}`); const [x] = await until('a shipment', async () => { const l = await call(`${WH}/shipments?client_reference=${orderNumber}`); return l.length && l; }); await call(`${WH}/shipments/${x.id}/ship`, 'POST', {}); };
+  const marked = (id) => until('the order says shipped', async () => (await call(`${WEB_SHOP}/orders/${id}`)).status === 'shipped');
+  const one = await bought(1), two = await bought(2);
+  await ship(one);
+  await marked(one);
+  assert.equal((await call(`${WEB_SHOP}/orders/${two}`)).status, 'paid');
+  await stop(s);
+  await stop(b);
+  s = await shop();
+  await ship(two);
+  await stop(d);
+  d = await warehouse();
+  b = await bloodline('by-hand');
+  await marked(two);
+  // The forward contract has no endpoint for changes: had what came back been taken for news, it would have stopped here.
+  await wait(1000);
+  // The warehouse, too, knows what Bloodline asks of it from what others do.
+  const three = await bought(1), { orderNumber } = await call(`${WEB_SHOP}/orders/${three}`);
+  const [x] = await until('a third shipment', async () => { const l = await call(`${WH}/shipments?client_reference=${orderNumber}`); return l.length && l; });
+  assert((await fetch(`${WH}/shipments/${x.id}/ship`, { method: 'POST', headers: { 'bloodline-echo': 'storefront-warehouse-back' } })).ok);
+  await wait(1000);
+  assert.equal((await status('by-hand')).back.counts.sent, 2);
+  assert(!says('status', 'by-hand').includes('left alone'));
+  await ship(three);
+  await marked(three);
+  const end = await status('by-hand');
+  assert.deepEqual([end.counts, end.back.counts], [{ pending: 0, sent: 3, failed: 0 }, { pending: 0, sent: 3, failed: 0 }]);
+  said('the demo shop and warehouse: a shipment leaves and its order says shipped, also with Bloodline off meanwhile');
+} finally {
+  await Promise.all([...running].map(stop));
+  rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+}

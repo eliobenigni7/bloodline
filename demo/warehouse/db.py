@@ -57,6 +57,12 @@ def get_shipment(shipment_id: int) -> Shipment | None:
     return to_shipment(row) if row else None
 
 
+def ship(shipment_id: int) -> Shipment | None:
+    with closing(connect()) as connection, connection:
+        connection.execute("UPDATE shipments SET status = 'shipped' WHERE id = ?", (shipment_id,))
+    return get_shipment(shipment_id)
+
+
 def list_shipments(site_code: str | None, client_reference: str | None, limit: int) -> list[Shipment]:
     with closing(connect()) as connection:
         rows = connection.execute(

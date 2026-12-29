@@ -48,5 +48,14 @@ def shipment(shipment_id: int) -> Shipment:
     return found
 
 
+@app.post("/shipments/{shipment_id}/ship")
+def ship(shipment_id: int) -> Shipment:
+    """The driver has taken it."""
+    shipped = db.ship(shipment_id)
+    if shipped is None:
+        raise HTTPException(status_code=404, detail="shipment not found")
+    return shipped
+
+
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "8001")))

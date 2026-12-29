@@ -99,6 +99,7 @@ urlpatterns = [path("api/", include(router.urls)), path("checkout/", views.Check
 }
 came = {}
 changed = []
+echoes = []
 astray = []
 
 
@@ -111,7 +112,9 @@ class Bloodline(BaseHTTPRequestHandler):
             self.send_response(421)
             self.end_headers()
             return
-        if self.headers["bloodline-change"]:
+        if self.headers["bloodline-echo"]:
+            echoes.append(record)
+        elif self.headers["bloodline-change"]:
             changed.append((self.headers["idempotency-key"], record))
         else:
             came.setdefault(self.headers["idempotency-key"], []).append(record)
@@ -219,3 +222,33 @@ with tempfile.TemporaryDirectory() as dir:
     web.post("/api/orders/", {"code": "A4", "total": "1.00"}, content_type="application/json")
     wait_for(3, came, 20)
     check("one that another integration on the port refuses waits, and is sent again", astray == ["", "link", "link"] and len(came) == 3)
+
+    # What Bloodline itself changes says so, with either kind of server, and nothing else does.
+    web.patch(f"/api/orders/{whole['id']}/", {"total": "7.00"}, content_type="application/json", headers={"Bloodline-Echo": "link"})
+    wait_for(1, echoes)
+    web.patch(f"/api/orders/{whole['id']}/", {"total": "6.00"}, content_type="application/json", headers={"Bloodline-Echo": "another"})
+    wait_for(3, changed)
+    check("what Bloodline changes is marked for its own integration only", [r["total"] for r in echoes] == ["7.00"] and changed[2][1]["total"] == "6.00")
+
+    import asyncio
+    from django.core.asgi import get_asgi_application
+
+    async def patch(total, *more):
+        body = json.dumps({"total": total}).encode()
+        asked = iter([{"type": "http.request", "body": body, "more_body": False}])
+        path = f"/api/orders/{whole['id']}/"
+
+        async def receive():
+            return next(asked, None) or await asyncio.sleep(60)
+
+        async def send(_):
+            pass
+
+        head = [(b"host", b"localhost"), (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), *more]
+        await get_asgi_application()({"type": "http", "method": "PATCH", "path": path, "raw_path": path.encode(), "query_string": b"", "headers": head}, receive, send)
+
+    asyncio.run(patch("5.00", (b"bloodline-echo", b"link")))
+    wait_for(2, echoes)
+    asyncio.run(patch("4.00"))
+    wait_for(4, changed)
+    check("and with an ASGI server too", [r["total"] for r in echoes] == ["7.00", "5.00"] and changed[3][1]["total"] == "4.00")

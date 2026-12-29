@@ -516,6 +516,13 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
     }
     c.to.method = way.method.clone()
     c.to.url = "$at${way.path}"
+    t.entry(dir, mut c, app, at)?
+    write_contract(dir, c)?
+}
+
+/// What lets a request in at `at`, which the secret in `dir` goes with.
+fn Talk.entry(mut t: Talk, dir: str, mut c: Contract, app: App, at: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let name = short_name(c.to.app)
     let doors = doors_of(app, c, at)
     if !doors.is_empty() { say("  $name lets people in at ${doors[0].said()}")? }
     loop {
@@ -535,7 +542,6 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
         }
         say("  the name of a header, then : and what comes before the key")?
     }
-    write_contract(dir, c)?
 }
 
 /// Where one signs in, in which header the token goes, and as whom. The name and the password go into the file `key`, nowhere else.
@@ -612,7 +618,7 @@ fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side) ne
         l.fields = own.fields.clone()
         // `bloodline check` compares with it.
         let noted = if std.sys.Fs.exists("$dir/$SHAPES")? { std.sys.Fs.read_regular_bounded("$dir/$SHAPES", MAX_CONTRACT)?.to_str()? } else { "" }
-        if !noted.is_empty() { write_shapes(dir, read_shapes(noted, "from"), read_shapes(noted, "to"), to.leaves)? }
+        if !noted.is_empty() { write_shapes(dir, read_shapes(noted, "from"), read_shapes(noted, "to"), to.leaves, read_shapes(noted, "news"), read_shapes(noted, "back"))? }
     }
     c.to.change = .Some(l)
     write_contract(dir, c)?
@@ -874,11 +880,13 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         t.mark(step_form("address"))?
         if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? }
         t.changes(dir, mut c, to_app, p.from)?
+        t.back(dir, mut c, from_app, to_app)?
         // The answers decide what the source app sends.
         let own = sender(is_py(p.from.place), c)
         std.sys.write_text("$dir/${own.0}", own.1)?
         t.mark(step_form("code"))?
         let ready = t.install(c, from_app, to_app, p.from, spot)?
+        if c.back is .Some(_) { ready = t.install_back(dir, c)? && ready }
         say("")?
         let wrong = problems(c)
         if !wrong.is_empty() {
@@ -886,11 +894,11 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             say("It can't start yet. ${if t.forms { "What you said is kept: choose Go on when you know more." } else { "To go on from here, run the same command again." }}")?
             return t.over(dir, false)?
         }
-        if !ready || !lacks(dir, c).is_empty() {
+        if !ready || !lacks_any(dir, c).is_empty() {
             say("The integration is in $dir. When that is done${if t.forms { ", start it" } else { ": bloodline run $dir" }}")?
             return t.over(dir, false)?
         }
-        say("Done: every new ${type_name(c.from.type)} of $source goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}. The integration is in $dir.")?
+        say("Done: every new ${type_name(c.from.type)} of $source goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}${if c.back is .Some(_) { ". What changes there comes back" } else { "" }}. The integration is in $dir.")?
         say("Restart both apps, so that they run the new lines. ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
         if t.forms { return t.over(dir, true)? }
         if t.yes("Start it now?", true)? { dir } else { "" }

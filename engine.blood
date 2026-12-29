@@ -279,6 +279,7 @@ pub fn problems(c: Contract) -> Vec<str> {
     for r in c.fields { if r.required && r.status != "ok" { out.push("${r.to} is required but its rule is \"${r.status}\", not \"ok\"") } }
     for w in login_problems(c) { out.push(w.clone()) }
     for w in change_problems(c) { out.push(w.clone()) }
+    for w in back_problems(c) { out.push(w.clone()) }
     let rules = c.active()
     if rules.is_empty() { out.push("no rule is \"ok\", so there is nothing to send") }
     for name in holes(c.to.url) { if !rules.any({ r => r.to == name && depth(name) == 0 }) { out.push("to.url needs $name, but no rule that is \"ok\" makes it a single value") } }
@@ -775,6 +776,8 @@ fn make_tables(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Er
     // Made before senders said which values they send.
     if !has_column(mut db, "used")? { let _ = db.exec("alter table events add column used text not null default ''")? }
     if !has_column(mut db, "made")? { let _ = db.exec("alter table events add column made text not null default ''")? }
+    // To tell which record came back.
+    let _ = db.exec("create index if not exists events_made on events(made) where made <> ''")?
     if db.query("select id from origin limit 1")?.is_empty() { let _ = db.exec_params("insert into origin(id) values (?)", [bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns)])? }
 }
 
@@ -890,12 +893,13 @@ fn queue(path: str, states: str) -> Queue needs { std.sys.Clock, std.sys.Fs } fa
 
 /// What `/status` answers. `folder` tells which integration this is; `contract` is empty when the one on disk is in force.
 @derive(std.Json)
-struct Status { name: str, folder: str, contract: str, counts: Counts, latest: Vec<Row> }
+struct Status { name: str, folder: str, contract: str, counts: Counts, latest: Vec<Row>, back: Option<Queue> }
 
 layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.sys.Clock, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Post, "/events", 1u32)?
         b.add(http.Method.Get, "/status", 2u32)?
+        b.add(http.Method.Post, "/back", 3u32)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         // A web page can point its own name at this computer; the name it asks for gives it away.
@@ -903,15 +907,16 @@ layer Intake(name: str, dir: str, folder: str, port: u16): http.App needs { std.
         if host != "127.0.0.1:$port" && host != "localhost:$port" { return http.Response.text(403, "wrong Host") }
         try {
             match req.route_id {
-                1 => {
+                1 | 3 => {
+                    let own = slug(if req.route_id == 3 { "$name$BACK" } else { name })
                     // Two integrations on one port: whoever answers there must not take what is meant for the other. Older senders don't say.
                     let meant = req.header("Bloodline-For") ?? ""
-                    if !meant.is_empty() && meant != slug(name) { return http.Response.text(421, "port $port is answered by the integration ${slug(name)}, not by $meant") }
-                    receive("$dir/events.db", req)?
+                    if !meant.is_empty() && meant != own { return http.Response.text(421, "port $port is answered by the integration $own, not by $meant") }
+                    if req.route_id == 3 { receive_back(dir, req)? } else { receive("$dir/events.db", req)? }
                 }
                 2 => {
                     let q = queue("$dir/events.db", "'pending', 'sent', 'failed'")?
-                    http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), counts: q.counts, latest: q.latest.clone() })
+                    http.Response.json(200, Status { name: name.clone(), folder: folder.clone(), contract: remark(dir, port), counts: q.counts, latest: q.latest.clone(), back: if (try std.sys.Fs.lstat("$dir/back.db")) is .Ok { .Some(queue("$dir/back.db", "'pending', 'sent', 'failed'")?) } else { .None } })
                 }
                 _ => if req.match_status == 405 { http.Response.wrong_method(req.allow) } else { http.Response.status(req.match_status) }
             }
@@ -931,11 +936,17 @@ fn receive(path: str, req: http.Request) -> http.Response needs { std.sys.Clock,
     if (try std.json.Value.parse(body)) is .Err { return http.Response.text(400, "the body isn't valid JSON") }
     let used = req.header("Bloodline-Used") ?? ""
     if !used.is_empty() && (try std.json.Value.parse(used)) is .Err { return http.Response.text(400, "Bloodline-Used must be JSON") }
-    match store(path, key, body, version, used, req.header("Bloodline-Change") == .Some("1"))? {
+    let back = is_back_queue(path)
+    if back { key = one_spelling(key) }
+    let change = back || req.header("Bloodline-Change") == .Some("1")
+    if req.header("Bloodline-Echo") == .Some("1") && is_no_news(path, key, body, version, change)? { return http.Response.text(200, "noted: Bloodline made this change") }
+    let got = store(path, key, body, version, used, change)?
+    if back && got is .Alone && welcome(std.text.strip_suffix(path, "/back.db") ?? path, key)? { got = .New }
+    match got {
         .New => http.Response.text(202, "accepted")
         .Same => http.Response.text(200, "already accepted")
         .Old => http.Response.text(200, "a later version is already here")
-        .Alone => http.Response.text(200, "left alone: this record never came as a new one")
+        .Alone => http.Response.text(200, if back { "left alone, unless it turns out to be a record that Bloodline is delivering now" } else { "left alone: this record never came as a new one" })
         .Other => http.Response.text(409, "this Idempotency-Key was used with another body, and without a Bloodline-Version it can't be told which is the later one")
     }
 }
@@ -1068,8 +1079,11 @@ fn fault(x: std.json.Value) -> str {
     "${if path.is_empty() { "" } else { "${clean(path, 100)}: " }}$said$got"
 }
 
+/// What a request needs besides the record: `echo` is the sender that what it changes isn't news for, `id` where the answer has the id.
+struct Aside { echo: str = "", id: Option<str> = .None }
+
 /// One request; redirects aren't followed.
-fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reached needs { http.Client } {
+fn send(to: End, url: str, key: str, secret: str, body: std.json.Value, more: Aside) -> Reached needs { http.Client } {
     let method = match to.method {
         "PUT" => http.Method.Put
         "PATCH" => http.Method.Patch
@@ -1077,6 +1091,7 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reach
     }
     let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
     let request = http.ClientRequest.new(method, url).with_header("Idempotency-Key", key) catch { e => return Reached { status: 0, why: "the key can't be sent: $e" } }
+    if !more.echo.is_empty() { request = request.with_header("Bloodline-Echo", more.echo) catch { e => return Reached { status: 0, why: "the request can't be sent: $e" } } }
     if !to.auth.is_empty() {
         let .Some(h) = header_of(to.auth, secret) else { return Reached { status: 0, why: "to.auth can't be used" } }
         if secret.is_empty() { return Reached { status: 0, why: "the destination wants a key, and there's none in the file `key` beside contract.json" } }
@@ -1089,7 +1104,7 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reach
     try {
         let r = http.Client.execute(request.with_json_body(text).with_timeout(limit))?
         let got = if graph { answered_graph(r.status, r.body) } else { answered(r.status, r.body) }
-        if to.change is .Some(l) { got.made = id_in(r.body, [(h.name.clone(), std.text.from_utf8_lossy(h.value.view_of())) for h in r.headers.entries()], l.id) }
+        if more.id is .Some(place) { got.made = id_in(r.body, [(h.name.clone(), std.text.from_utf8_lossy(h.value.view_of())) for h in r.headers.entries()], place) }
         got
     } catch {
         http.ClientError.Response { status, body: said, .. } => answered(status, said)
@@ -1103,28 +1118,40 @@ struct Errand { contract: Contract, key: str, record: str, body: str, used: str,
 
 /// What the tasks that deliver share: the contract in force, the records that one of them has in hand, until when there was nothing to
 /// do and when the bodies of old events were last looked at.
-struct Desk { force: InForce, busy: Vec<str> = [], idle_until: i64 = 0, swept: i64 = 0 }
+/// `back` holds for those that bring changes back, whose queue is made ready when the contract first asks for it.
+struct Desk { force: InForce, busy: Vec<str> = [], idle_until: i64 = 0, swept: i64 = 0, back: bool = false, ready: bool = false }
 
 /// The event to send next, now in hand, or `None` when none is due or enough are under way.
 fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
-    let path = "$dir/events.db"
+    let path = if d.back { "$dir/back.db" } else { "$dir/events.db" }
     let now = now_ms()
     // One look for all of them. A time further off means that the computer's clock was put back.
     if d.idle_until > now && d.idle_until <= now + IDLE_MS { return .None }
     d.force.look_again(dir, port)
-    let c = d.force.contract
+    let c = d.force.contract.clone()
+    if d.back {
+        c = c.returning() ?? {
+            d.idle_until = now + IDLE_MS
+            return .None
+        }
+        if !d.ready {
+            open_back(dir)?
+            d.ready = true
+        }
+    }
     if d.busy.len() >= c.at_once { return .None }
     if now - d.swept >= SWEEP_MS || now < d.swept {
         // Whatever is left goes at the next look, so that nobody waits long.
-        let s = sweep(path, c.keep_days, now)?
+        let s = sweep(path, c.keep_days, now, if d.back { LATE_MS } else { DAY_MS })?
         if !s.more {
             d.swept = now
             // Deliveries matter more than room: what fails here is tried again tomorrow.
-            if s.loose { try { compact(path)? } catch { e => note("can't take what was forgotten out of events.db, trying again tomorrow: ${bsqlite.error_text(e)}") } }
+            if s.loose { try { compact(path)? } catch { e => note("can't take what was forgotten out of $path, trying again tomorrow: ${bsqlite.error_text(e)}") } }
         }
     }
     let job = next_due(path, c, d.busy)?
     if job is .Some(j) { d.busy.push(j.record.clone()) } else { d.idle_until = now + IDLE_MS }
+    if d.back && job is .Some(j) { return .Some(j.addressed(dir)?) }
     job
 }
 
@@ -1134,12 +1161,15 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.
     let next = Next.Failed
     let got = Reached { status: 0, why: "" }
     let log = ""
+    let back = is_back_queue(path)
+    let dir = std.text.strip_suffix(path, if back { "/back.db" } else { "/events.db" }) ?? path
+    let more = Aside { echo: if back { slug(std.text.strip_suffix(j.contract.name, BACK) ?? j.contract.name) } else if j.contract.back is .Some(_) { slug("${j.contract.name}$BACK") } else { "" }, id: if j.again && j.contract.to.change is .Some(_) { .None } else { j.contract.id_wanted() } }
     try {
         let changes = j.again && j.contract.to.change is .Some(_)
         let c = if changes { j.contract.for_change(j.made) } else { j.contract.clone() }
         let to = c.to
         let to_scope = c.scope
-        unsent(if changes { c } else { c.for_new() }, j.used, std.text.strip_suffix(path, "/events.db") ?? path)?
+        unsent(if changes { c } else { c.for_new() }, j.used, dir)?
         let body = transform(c, std.json.Value.parse(j.body)?)?
         if changes && j.made.is_empty() && (if j.contract.to.change is .Some(l) { l.url.contains(ITS_ID) } else { false }) {
             got.why = "this record changed, but ${c.to.app} never told which id it gave it, so there's no telling which one to change: change it there by hand. If its answer to a new record has the id, say where in to.change.id"
@@ -1148,10 +1178,10 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.
             got.why = if to.mutation.is_empty() { "this record changed after it was delivered, and POST would make a second one: give contract.json a to.change, which says how to change it there, as `bloodline connect` does by itself" } else { "this record changed after it was delivered, and the mutation would make a second one: change it there by hand" }
             log = "changed after delivery"
         } else {
-            let dir = std.text.strip_suffix(path, "/events.db") ?? path
             let own = if to_scope.is_empty() { j.key.clone() } else { "$to_scope:${j.key}" }
             let there = address(to.url, body)?
-            got = if to.login is .None { send(to, there, own, key_in(dir), body) } else { send_as(door, c, dir, there, own, body) }
+            let keys = if back { back_dir(dir) } else { dir.clone() }
+            got = if to.login is .None { send(to, there, own, key_in(keys), body, more) } else { send_as(door, c, keys, there, own, body, more) }
             next = after(if got.counts == 0 { got.status } else { got.counts }, tries)
             log = if got.why.starts_with("can't sign in") { "not signed in" } else if got.status == 0 { "no answer" } else { "${got.status}${if got.counts == 0 { "" } else { " but refused" }}" }
         }
@@ -1170,6 +1200,17 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.
         if noted is .Err(e) { note("can't note what happened to ${j.key}, trying again: ${bsqlite.error_text(e)}") } else { break }
         // Going on without the note would send it over and over.
         std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return }
+    }
+    if next is .Sent && !got.made.is_empty() && j.contract.back is .Some(_) {
+        // News of the record may be here already, and waits for this.
+        loop {
+            let _ = welcome(dir, escaped(got.made)) catch { e => {
+                note("can't look for early news of ${j.key}, trying again: ${bsqlite.error_text(e)}")
+                std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => return }
+                continue
+            } }
+            break
+        }
     }
     // Several integrations may share this output, and give their records the same keys.
     note("${j.contract.name}: ${match next {
@@ -1254,7 +1295,7 @@ fn compact(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error 
 
 /// Forgets the bodies of events delivered more than `days` ago, a part at a time; 0 keeps them.
 /// The key and the digest stay, or an event sent twice would pass for a new one.
-fn sweep(path: str, days: u64, now: i64) -> Swept needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+fn sweep(path: str, days: u64, now: i64, hold: i64 = DAY_MS) -> Swept needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     let last = number_at(db.query("select id from news order by id desc limit 1")?, 0, 0)
@@ -1262,9 +1303,9 @@ fn sweep(path: str, days: u64, now: i64) -> Swept needs { std.sys.Clock, std.sys
     let upto = std.num.min(last - NEWS_KEPT, first + 10 * SWEEP_AT_ONCE)
     if upto > first { let _ = db.exec("delete from news where id < $upto")? }
     let more = upto > first && upto < last - NEWS_KEPT
-    // The day is over in which the new record might still have come.
-    if !db.query("select 1 from alone where body <> '' and received < ${now - DAY_MS} limit 1")?.is_empty() {
-        let _ = db.exec("update alone set body = '' where received < ${now - DAY_MS}")?
+    // The time is over in which the new record might still have come.
+    if !db.query("select 1 from alone where body <> '' and received < ${now - hold} limit 1")?.is_empty() {
+        let _ = db.exec("update alone set body = '' where received < ${now - hold}")?
         let _ = db.exec("update origin set loose = 1")?
     }
     let loose = number_at(db.query("select loose from origin limit 1")?, 0, 0) == 1
@@ -1284,17 +1325,19 @@ fn sweep(path: str, days: u64, now: i64) -> Swept needs { std.sys.Clock, std.sys
 }
 
 /// Sends what is due, several events at a time, each with the contract as it is on disk when it leaves. One that can't be used changes
-/// nothing.
-fn deliver(first: Contract, dir: str, port: u16) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let path = "$dir/events.db"
-    let desk = std.sync.Mutex.new(Desk { force: InForce { contract: first.clone() } })
+/// nothing. With `back` it does the same for what comes back.
+fn deliver(first: Contract, dir: str, port: u16, back: bool = false) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let path = if back { "$dir/back.db" } else { "$dir/events.db" }
+    let desk = std.sync.Mutex.new(Desk { back, force: InForce { contract: first.clone(), quiet: back } })
     let door = std.sync.Mutex.new(Pass { })
     // Now rather than with the first record, so that whoever just wrote the password sees whether it's right.
-    if first.to.login is .Some(l) {
-        let e = door.with { mut p => p.enter(first, dir) }
-        note("${first.name}: ${if e.token.is_empty() { e.no.why.split("\n")[0].clone() } else { "signed in at ${l.url}" }}")
+    let own = if back { first.returning() ?? Contract { to: End { login: .None, ..first.to.clone() }, ..first.clone() } } else { first.clone() }
+    if own.to.login is .Some(l) {
+        let e = door.with { mut p => p.enter(own, if back { back_dir(dir) } else { dir }) }
+        note("${own.name}: ${if e.token.is_empty() { e.no.why.split("\n")[0].clone() } else { "signed in at ${l.url}" }}")
     }
-    std.tasks.for_n_unordered(MAX_AT_ONCE, MAX_AT_ONCE) { _i =>
+    let workers = if back { BACK_WORKERS } else { MAX_AT_ONCE }
+    std.tasks.for_n_unordered(workers, workers) { _i =>
         loop {
             let got = desk.with { mut d => try d.take(dir, port) }
             let more = match got {
@@ -1317,8 +1360,8 @@ fn deliver(first: Contract, dir: str, port: u16) needs { http.Client, std.sys.Cl
 }
 
 /// The contract that events leave with. `seen` tells the file it comes from, and is `None` when that has to be read again; `said` is
-/// the last remark.
-struct InForce { contract: Contract, seen: Option<Stamp> = .None, said: str = "" }
+/// the last remark. A `quiet` one leaves it to another to say so.
+struct InForce { contract: Contract, seen: Option<Stamp> = .None, said: str = "", quiet: bool = false }
 
 /// Takes the contract on disk if it's another one and can be used. A file that couldn't be read, or was half written, is read again
 /// at the next turn even if it looks the same: its writer may have kept it closed for a moment.
@@ -1329,10 +1372,10 @@ fn InForce.look_again(mut f: InForce, dir: str, port: u16) needs { std.sys.Clock
     f.seen = if next is .Ok { settled(now) } else { .None }
     if next is .Ok(c) && c != f.contract {
         f.contract = c.clone()
-        note("${c.name}: contract.json changed: from now on the new one is used")
+        if !f.quiet { note("${c.name}: contract.json changed: from now on the new one is used") }
     }
     let why = remark(dir, port)
-    if why != f.said && !why.is_empty() { note("${f.contract.name}: $why") }
+    if why != f.said && !why.is_empty() && !f.quiet { note("${f.contract.name}: $why") }
     f.said = why
 }
 
@@ -1360,7 +1403,7 @@ fn usable(dir: str) -> Contract needs { std.sys.Fs } fails { Unusable } {
         std.json.Bad { .. } | std.Malformed { .. } => fail Unusable { why: "$dir/contract.json isn't a contract" }
     }
     let wrong = problems(c)
-    let missing = lacks(dir, c)
+    let missing = lacks_any(dir, c)
     if !missing.is_empty() { wrong.push(missing) }
     if !wrong.is_empty() { fail Unusable { why: std.text.join(wrong, "\n") } }
     c
@@ -1413,6 +1456,7 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std
         let _ = std.sys.Fs.write_at(held, 0, "${c.port}")?
         note("${c.name}: ${c.from.app} ${c.from.type} -> ${c.to.app} ${c.to.type}, listening on 127.0.0.1:${c.port}")
         for r in c.fields { if r.status != "ok" { note("${c.name}: left out: ${r.to} (${r.status})") } }
+        if c.back is .Some(b) { note("${c.name}: what changes in it there comes back to ${c.from.app}, at ${b.method} ${b.url}") }
         note("${c.name}: ${queue(path, "'pending'")?.counts.pending} pending")
     } catch {
         std.sys.IoError { .. } => {
@@ -1427,11 +1471,13 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std
     provide { http.DnsLookup, http.ClientFetch(net), Intake(c.name, dir, folder, c.port) } {
         scope {
             let t = fork { deliver(c, dir, c.port) }
+            let back = fork { deliver(c, dir, c.port, true) }
             try { http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_BODY } }, |_ms: u64| -> http.TickAction { .Continue })? } catch {
                 std.sys.IoError { kind, .. } => note("the server stopped: $kind")
                 e => note("the server stopped: $e")
             }
             std.tasks.Task.cancel(move t)
+            std.tasks.Task.cancel(move back)
         }
     }
     1
@@ -1524,10 +1570,13 @@ pub fn retry(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } 
     try {
         let until = now_ms()
         let n: i64 = 0
-        loop {
-            let some = put_back(path, "", until, LOCK_TRIES)?
-            n += some
-            if some < BACK_AT_ONCE { break }
+        for p in [path.clone(), "$dir/back.db"] {
+            if !((try std.sys.Fs.lstat(p)) is .Ok) { continue }
+            loop {
+                let some = put_back(p, "", until, LOCK_TRIES)?
+                n += some
+                if some < BACK_AT_ONCE { break }
+            }
         }
         report("$n failed events are pending again")
     } catch { e => refused(path, e) }
@@ -1543,6 +1592,7 @@ pub fn status(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
         let old = left_alone(path)?
         if old > 0 { out.push("\n$old ${if old == 1 { "record" } else { "records" }} from before the integration changed, and ${if old == 1 { "was" } else { "were" }} left alone") }
         for r in q.latest { out.push("\n${shown(r.key)}: ${shown(r.error.split("\n")[0])}") }
+        out.push(back_status(dir)?)
         report(out)
     } catch { e => refused(path, e) }
 }

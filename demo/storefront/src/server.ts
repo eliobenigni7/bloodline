@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { InvalidCheckout, parseCheckout } from './checkout.ts';
-import { createPaidOrder, getOrder } from './orders.ts';
+import { InvalidCheckout, parseChange, parseCheckout } from './checkout.ts';
+import { changeOrder, createPaidOrder, getOrder } from './orders.ts';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const MAX_BODY_BYTES = 100_000;
@@ -39,6 +39,10 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   const match = pathname.match(/^\/orders\/([\w-]+)$/);
   if (req.method === 'GET' && match) {
     const order = getOrder(match[1]);
+    return order ? send(res, 200, order) : send(res, 404, { error: 'order not found' });
+  }
+  if (req.method === 'PATCH' && match) {
+    const order = await changeOrder(match[1], parseChange(await readJson(req)));
     return order ? send(res, 200, order) : send(res, 404, { error: 'order not found' });
   }
 

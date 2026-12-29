@@ -19,6 +19,7 @@ Listens on http://127.0.0.1:3001.
 
 - `POST /checkout` creates a paid order. Answers 201 with the order, 400 if the body is wrong.
 - `GET /orders/:id` returns one order.
+- `PATCH /orders/:id` changes its `status`, `paid` or `shipped`.
 - `GET /health`
 
 ```json

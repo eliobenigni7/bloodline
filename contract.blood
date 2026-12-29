@@ -39,6 +39,13 @@ pub struct Later { type: str = "", method: str, url: str, id: str = "", fields: 
 @derive(std.Json, Eq)
 pub struct Login { url: str, send: str, token: str = "" }
 
+/// How a change in the destination comes back to the record that it was made from. `from` is the type that the destination hands over, and
+/// `fields` fill `type`, which the source takes in at `url`: `{@key}` in it is the key that the source gave the record. `id` says where the
+/// destination's answer to a new record has the id by which it calls it from then on, as in `Later`. `auth` and `login` are for the source, as in
+/// `End`; its secret is in the file `back/key`.
+@derive(std.Json, Eq)
+pub struct Back { from: str = "", type: str = "", method: str, url: str, auth: str = "", login: Option<Login> = .None, id: str = "", fields: Vec<Rule> }
+
 /// `port` is where the process listens, on this computer only. `at_once` is how many events may be on their way together, and
 /// `keep_days` how long the body of a delivered event is kept: 0 for ever.
 /// `scope` goes before each record's key on its way to the destination, which may get records with the same key from another integration.
@@ -46,4 +53,4 @@ pub struct Login { url: str, send: str, token: str = "" }
 /// that changes reaches the one it became.
 /// `to.mutation` is the GraphQL request that makes the record; the rules then fill its variables. What it asks of the answer tells whether the record was made: see `is_refused`.
 @derive(std.Json, Eq)
-pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", fields: Vec<Rule> }
+pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", back: Option<Back> = .None, fields: Vec<Rule> }
