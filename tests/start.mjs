@@ -1,4 +1,4 @@
-// node demo/test-start.mjs : connects a shop whose code nobody touches to a depot. First Bloodline reads the shop's list, page by page,
+// node tests/start.mjs : connects a shop whose code nobody touches to a depot. First Bloodline reads the shop's list, page by page,
 // while processes are killed and the shop is off; then signed messages are posted to it, and forged and stale ones are refused.
 // It needs FastAPI as the other demos do, uses ports 8005, 8006 and two from 8787 on, and deletes what it makes.
 import assert from 'node:assert/strict';

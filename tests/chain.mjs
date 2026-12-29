@@ -1,4 +1,4 @@
-// node demo/test-chain.mjs : one order through three apps. `connect` joins a shop to a depot and goes on to the books, whose invoice carries
+// node tests/chain.mjs : one order through three apps. `connect` joins a shop to a depot and goes on to the books, whose invoice carries
 // the number that the depot gave the shipment. It tests that every link is delivered once though processes are killed between them and the books are
 // away, that a refused link stops the order by name and goes on when it's put right, what a change does halfway and later, and that a chain which
 // ends in the shop doesn't go round. Then with an online service as the third app, lookups and a way back. It needs only Node, uses ports 8021 to 8024, 8786 and two from 8787 on, and deletes what it makes.

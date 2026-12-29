@@ -1,4 +1,4 @@
-// node demo/test-governance.mjs : a rule goes from test to live, people with each of the three roles use a Bloodline that runs elsewhere, one
+// node tests/governance.mjs : a rule goes from test to live, people with each of the three roles use a Bloodline that runs elsewhere, one
 // is thrown out, and the audit trail tells of all of it, also when somebody changes it. Then what an attacker, a person who may only look and
 // a web page try. Everything here is made for the test; it takes free ports and needs only Node, and openssl for the proxy with TLS.
 import assert from 'node:assert/strict';

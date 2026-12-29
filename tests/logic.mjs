@@ -1,4 +1,4 @@
-// node demo/test-logic.mjs : connects a shop to a depot so that every line of a paid order becomes a pick of its own, with the customer
+// node tests/logic.mjs : connects a shop to a depot so that every line of a paid order becomes a pick of its own, with the customer
 // looked up at the depot first. It tests that other orders stay out, that lookups that fail are tried again, that a process killed halfway
 // through an order sends only what isn't confirmed, and what follows a change. It needs FastAPI as the other demos do, uses port 8005 and
 // one from 8787 on, and deletes what it makes.

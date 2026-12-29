@@ -1,4 +1,4 @@
-// node demo/test-prisma.mjs [VERSION...] : tests that the file which `bloodline make` puts into an app, as it stands in make.blood, sends
+// node tests/prisma.mjs [VERSION...] : tests that the file which `bloodline make` puts into an app, as it stands in make.blood, sends
 // what a transaction of the real Prisma keeps, and never what it undoes. Prisma doesn't say when a transaction ends, so the file
 // listens inside it: this is what tells when a version of Prisma no longer works that way. It needs Node 22.18 or later, gets
 // Prisma from npm, and deletes what it makes. It uses SQLite, and also the PostgreSQL database that POSTGRES_URL names, if there is
@@ -89,7 +89,7 @@ if (process.argv[2] === 'run') {
   process.exit(0);
 }
 
-const make = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../make.blood'), 'utf8');
+const make = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../core/connect/make.blood'), 'utf8');
 const sender = /const SEND_TS: str = r#"([\s\S]*?)"#\n/.exec(make)[1];
 for (const version of process.argv.length > 2 ? process.argv.slice(2) : VERSIONS) {
   const major = Number(version.split('.')[0]);

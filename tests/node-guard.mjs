@@ -1,4 +1,4 @@
-// node demo/test-node-guard.mjs : tests the guard that `bloodline connect` puts into a NestJS, Express or Fastify app, as it stands in
+// node tests/node-guard.mjs : tests the guard that `bloodline connect` puts into a NestJS, Express or Fastify app, as it stands in
 // guard_node.blood, in front of a plain Node server. It needs Node 22.18 or later and no packages, and deletes what it makes.
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
@@ -42,8 +42,8 @@ if (process.argv[2] === 'serve') {
   const once = oncePerKey(folder);
   const s = createServer((q, r) => once(q, r, () => app(q, r, made))).listen(0, '127.0.0.1', () => process.send(s.address().port));
 } else {
-  const demo = dirname(fileURLToPath(import.meta.url)), work = mkdtempSync(join(tmpdir(), 'bloodline-guard-'));
-  const code = readFileSync(join(demo, '..', 'guard_node.blood'), 'utf8').replaceAll('\r\n', '\n').split('const ONCE_TS: str = r#"')[1].split('"#\n')[0];
+  const here = dirname(fileURLToPath(import.meta.url)), work = mkdtempSync(join(tmpdir(), 'bloodline-guard-'));
+  const code = readFileSync(join(here, '..', 'core/connect/guard_node.blood'), 'utf8').replaceAll('\r\n', '\n').split('const ONCE_TS: str = r#"')[1].split('"#\n')[0];
   const guard = join(work, 'once-per-key.ts'), folder = join(work, 'keys'), made = join(work, 'made');
   writeFileSync(guard, code);
   writeFileSync(join(work, 'package.json'), '{"type":"module"}');
@@ -103,7 +103,7 @@ if (process.argv[2] === 'serve') {
     said('a failure may be tried again, and then its success is kept');
 
     const ask = { accept: 'application/graphql-response+json, application/json' };
-    for (const [i, { made: yes, answer }] of JSON.parse(readFileSync(join(demo, 'graphql-answers.json'), 'utf8')).entries()) {
+    for (const [i, { made: yes, answer }] of JSON.parse(readFileSync(join(here, 'graphql-answers.json'), 'utf8')).entries()) {
       const was = times('/graphql'), body = JSON.stringify(answer);
       for (const to of [one, two]) assert.equal((await send(to, '/graphql', `g${i}`, { headers: ask, body })).text, body);
       assert.equal(times('/graphql') - was, yes ? 1 : 2, body);

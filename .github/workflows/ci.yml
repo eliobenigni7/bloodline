@@ -37,35 +37,35 @@ jobs:
       - run: blood build city.main -o bloodline-city
       - run: blood build city.check.main -o city-check
       - run: ./bloodline check demo/integration
-      - run: node demo/test.mjs
-      - run: node demo/test-city.mjs
-      - run: node demo/test-ai.mjs
-      - run: node demo/test-discover.mjs
-      - run: node demo/test-window.mjs
-      - run: node demo/test-desk.mjs
-      - run: node demo/test-two.mjs
-      - run: node demo/test-node-guard.mjs
-      - run: node demo/test-graphql.mjs
-      - run: node demo/test-login.mjs
-      - run: node demo/test-changes.mjs
-      - run: node demo/test-openapi.mjs
-      - run: node demo/test-back.mjs
-      - run: node demo/test-start.mjs
-      - run: node demo/test-logic.mjs
-      - run: node demo/test-chain.mjs
-      - run: node demo/test-operations.mjs
-      - run: node demo/test-history.mjs
-      - run: node demo/test-governance.mjs
+      - run: node tests/connect.mjs
+      - run: node tests/city.mjs
+      - run: node tests/ai.mjs
+      - run: node tests/discover.mjs
+      - run: node tests/window.mjs
+      - run: node tests/desk.mjs
+      - run: node tests/two.mjs
+      - run: node tests/node-guard.mjs
+      - run: node tests/graphql.mjs
+      - run: node tests/login.mjs
+      - run: node tests/changes.mjs
+      - run: node tests/openapi.mjs
+      - run: node tests/back.mjs
+      - run: node tests/start.mjs
+      - run: node tests/logic.mjs
+      - run: node tests/chain.mjs
+      - run: node tests/operations.mjs
+      - run: node tests/history.mjs
+      - run: node tests/governance.mjs
       - name: A database for the transactions
         run: |
           sudo systemctl start postgresql.service
           sudo -u postgres psql -c "create role demo login superuser password 'demo'"
           echo "POSTGRES_URL=postgres://demo:demo@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
-      - run: node demo/test-prisma.mjs
-      - run: node demo/test-typeorm.mjs
-      - run: node demo/test-knex.mjs
-      - run: node demo/test-data.mjs
-      - run: python -m pip install django==6.1.4 djangorestframework==3.18.3 gunicorn==27.0.1 && python demo/test-django.py && python demo/test-django-guard.py
+      - run: node tests/prisma.mjs
+      - run: node tests/typeorm.mjs
+      - run: node tests/knex.mjs
+      - run: node tests/data.mjs
+      - run: python -m pip install django==6.1.4 djangorestframework==3.18.3 gunicorn==27.0.1 && python tests/django-app.py && python tests/django-guard.py
   container:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

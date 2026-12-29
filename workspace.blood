@@ -1,1 +1,6 @@
-Workspace { members: [".", "city"] }
+Workspace {
+    members: ["core", "city"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

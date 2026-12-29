@@ -75,7 +75,7 @@ Without such an endpoint, `connect` says so in one line. For an integration that
 
 ## Only some records, looked up values, a record per item
 
-What stands between a record and the rules is set on the page of the rules in `connect`, in the window too, or in `contract.json`. All of it is data from closed lists, like the rules. `demo/test-logic.mjs` goes through it with real processes.
+What stands between a record and the rules is set on the page of the rules in `connect`, in the window too, or in `contract.json`. All of it is data from closed lists, like the rules. `tests/logic.mjs` goes through it with real processes.
 
 ### Only some records
 
@@ -139,7 +139,7 @@ After a value and a `|` come steps, wherever `connect` asks for one: `deliveryCo
 
 ## More than two apps
 
-A paid order makes a shipment in the warehouse, and then an invoice in the accounts that carries the shipment's number. `connect` asks for this in one line, after the first two apps are agreed: Enter means that's all; the folder of a third app, or its OpenAPI description, goes on to it. It then goes through that app's values, address and key like the first one's, and asks again. To add an app to an integration that you already have, run the same `connect` on it. An idea of the AI may have three apps from the start. `demo/test-chain.mjs` goes through all of this with real processes.
+A paid order makes a shipment in the warehouse, and then an invoice in the accounts that carries the shipment's number. `connect` asks for this in one line, after the first two apps are agreed: Enter means that's all; the folder of a third app, or its OpenAPI description, goes on to it. It then goes through that app's values, address and key like the first one's, and asks again. To add an app to an integration that you already have, run the same `connect` on it. An idea of the AI may have three apps from the start. `tests/chain.mjs` goes through all of this with real processes.
 
 What the warehouse answered stands beside the record's own values, as `@to.number`: `@to` is the first destination, and the later ones go by their names, as `@accounts.id`. `connect` proposes such a value where it fits better than one of the record. If the warehouse's code doesn't say what it answers, it tells you, and you can type the value.
 

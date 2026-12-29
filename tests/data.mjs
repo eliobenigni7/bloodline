@@ -1,4 +1,4 @@
-// node demo/test-data.mjs : files, databases and mail as the ends of an integration, with real processes that are killed in between.
+// node tests/data.mjs : files, databases and mail as the ends of an integration, with real processes that are killed in between.
 // CSV files in a folder become parcels of a depot; orders of a shop become rows in SQLite and PostgreSQL, lines of a file and messages; and
 // rows of a table become parcels. With names after it, only those parts: tables, lines, mail, chain, files, rows. It needs Node 22.18 or later, uses ports 8021 to 8025 and 8831 to 8839, and deletes what it makes.
 // PostgreSQL is the one that POSTGRES_URL names, if there is one: it works in a new schema there with two roles of its own, and deletes both.

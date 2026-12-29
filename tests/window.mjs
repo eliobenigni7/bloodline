@@ -1,4 +1,4 @@
-// node demo/test-window.mjs : connects the two real apps with what the window's buttons do, and nothing at a terminal: the questions, the
+// node tests/window.mjs : connects the two real apps with what the window's buttons do, and nothing at a terminal: the questions, the
 // lines in both apps, starting and stopping, and a changed rule. Uses ports 3001, 8001 and 8787; at the end it stops what it started and
 // deletes the copies. First: blood build city.check.main -o city-check (on Windows, -o city-check.exe).
 import assert from 'node:assert/strict';
@@ -9,14 +9,14 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const demo = dirname(fileURLToPath(import.meta.url)), exe = join(demo, '..', 'city-check' + (process.platform === 'win32' ? '.exe' : '')), work = realpathSync(mkdtempSync(join(tmpdir(), 'bloodline-window-')));
+const here = dirname(fileURLToPath(import.meta.url)), demo = join(here, '..', 'demo'), exe = join(here, '..', 'city-check' + (process.platform === 'win32' ? '.exe' : '')), work = realpathSync(mkdtempSync(join(tmpdir(), 'bloodline-window-')));
 for (const d of ['storefront', 'warehouse']) cpSync(join(demo, d), join(work, d), { recursive: true, filter: (f) => !/\.db|__pycache__/.test(f) });
 const SHOP = 'http://127.0.0.1:3001', WH = 'http://127.0.0.1:8001', BL = 'http://127.0.0.1:8787', running = new Set();
 const run = (cmd, args, cwd, env = {}, stdio = 'ignore') => { const c = spawn(cmd, args, { cwd: join(work, cwd), env: { ...process.env, ...env }, stdio }); running.add(c); return c; };
 const stop = (c) => c.exitCode !== null || c.signalCode ? null : new Promise((r) => { c.once('exit', r); c.kill('SIGKILL'); running.delete(c); });
 const get = async (url) => (await fetch(url)).json();
 const until = async (what, test, ms = 25000) => { for (const end = Date.now() + ms; ; ) { const v = await Promise.resolve().then(test).catch((e) => { if (e.code === 'ERR_ASSERTION') throw e; }); if (v) return v; if (Date.now() > end) throw new Error(`never happened: ${what}\n${JSON.stringify(now, null, 1)}\n${await fetch(BL + '/status').then((r) => r.text(), () => '')}`); await new Promise((r) => setTimeout(r, 50)); } };
-const order = async (n) => { const r = await fetch(SHOP + '/checkout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: readFileSync(join(demo, 'expected', `order-${n}.json`)) }); assert.equal(r.status, 201); return r.json(); };
+const order = async (n) => { const r = await fetch(SHOP + '/checkout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: readFileSync(join(here, 'expected', `order-${n}.json`)) }); assert.equal(r.status, 201); return r.json(); };
 const shipments = (o) => get(`${WH}/shipments?client_reference=${o.orderNumber}`);
 const answers = () => fetch(BL + '/status').then((r) => r.ok, () => false);
 const said = (s) => console.log('ok  ' + s);

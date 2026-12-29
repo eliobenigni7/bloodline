@@ -1,4 +1,4 @@
-// node demo/test-discover.mjs : the first launch, with what the window's buttons do: the apps on the computer are found, an AI proposes what
+// node tests/discover.mjs : the first launch, with what the window's buttons do: the apps on the computer are found, an AI proposes what
 // to connect, and one of its ideas becomes an integration. The AI is a stand-in called claude, so that it costs nothing. Uses no port; at
 // the end it deletes the copies. First: blood build city.check.main -o city-check. Not on Windows, where a script can't stand in for a program.
 import assert from 'node:assert/strict';
@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const demo = dirname(fileURLToPath(import.meta.url)), exe = join(demo, '..', 'city-check'), work = realpathSync(mkdtempSync(join(tmpdir(), 'bloodline-discover-')));
+const here = dirname(fileURLToPath(import.meta.url)), demo = join(here, '..', 'demo'), exe = join(here, '..', 'city-check'), work = realpathSync(mkdtempSync(join(tmpdir(), 'bloodline-discover-')));
 for (const d of ['storefront', 'warehouse', 'caldaservice', 'fatturaufficio']) cpSync(join(demo, d), join(work, 'projects', d), { recursive: true, filter: (f) => !/\.db|__pycache__/.test(f) });
 const file = (name, text) => { mkdirSync(dirname(join(work, name)), { recursive: true }); writeFileSync(join(work, name), text); };
 file('projects/notes/package.json', '{"name":"notes"}');

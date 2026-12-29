@@ -1,4 +1,4 @@
-// node demo/test-two.mjs : connects one shop to a warehouse and to a CRM, to the CRM twice, all from the same line of its code, and
+// node tests/two.mjs : connects one shop to a warehouse and to a CRM, to the CRM twice, all from the same line of its code, and
 // tests that each gets every order and nothing of the others while processes are killed.
 // Uses ports 3001, 8001, 8002 and three from 8787 on. At the end it stops what it started and deletes the copies.
 import assert from 'node:assert/strict';
@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const demo = dirname(fileURLToPath(import.meta.url)), exe = join(demo, '..', 'bloodline' + (process.platform === 'win32' ? '.exe' : '')), work = mkdtempSync(join(tmpdir(), 'bloodline-two-'));
+const here = dirname(fileURLToPath(import.meta.url)), demo = join(here, '..', 'demo'), exe = join(here, '..', 'bloodline' + (process.platform === 'win32' ? '.exe' : '')), work = mkdtempSync(join(tmpdir(), 'bloodline-two-'));
 for (const d of ['storefront', 'warehouse']) cpSync(join(demo, d), join(work, d), { recursive: true, filter: (f) => !/\.db|__pycache__/.test(f) });
 mkdirSync(join(work, 'crm'));
 writeFileSync(join(work, 'crm/main.py'), `import json
@@ -53,7 +53,7 @@ const warehouse = () => run('python', ['-B', 'main.py'], 'warehouse', { PORT: '8
 const crm = () => run('python', ['-B', 'main.py'], 'crm');
 const get = async (url) => (await fetch(url)).json();
 const until = async (what, test, ms = 25000) => { for (const end = Date.now() + ms; ; ) { try { const v = await test(); if (v) return v; } catch {} if (Date.now() > end) throw new Error('never happened: ' + what); await new Promise((r) => setTimeout(r, 50)); } };
-const order = async (n) => { const r = await fetch(SHOP + '/checkout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: readFileSync(join(demo, 'expected', `order-${n}.json`)) }); assert.equal(r.status, 201); return r.json(); };
+const order = async (n) => { const r = await fetch(SHOP + '/checkout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: readFileSync(join(here, 'expected', `order-${n}.json`)) }); assert.equal(r.status, 201); return r.json(); };
 const said = (s) => console.log('ok  ' + s);
 const links = ['integration', 'to-crm', 'to-crm-again'];
 const contract = (d) => JSON.parse(readFileSync(join(work, d, 'contract.json'), 'utf8'));
