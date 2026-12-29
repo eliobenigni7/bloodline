@@ -11,7 +11,7 @@ fn oauth_deal(l: Login) -> Contract {
 }
 
 /// What the service answers from now on.
-priv fn gives(status: u16, body: str) needs { http.ClientStubCtrl } {
+priv fn token_gives(status: u16, body: str) needs { http.ClientStubCtrl } {
     http.ClientStubCtrl.clear_routes()
     http.ClientStubCtrl.on_post("/token", status, body)
 }
@@ -62,7 +62,7 @@ test "a refresh token is used once, what comes instead is kept, and one that's r
         let p = Pass { }
         assert p.enter(c, "/l").token == "A1" && http.ClientStubCtrl.request_count() == 0
         std.sys.Clock.sleep(std.time.seconds(2))
-        gives(200, r#"{"access_token":"A2","refresh_token":"refresh-2","expires_in":1000}"#)
+        token_gives(200, r#"{"access_token":"A2","refresh_token":"refresh-2","expires_in":1000}"#)
         assert p.enter(c, "/l").token == "A2" && p.enter(c, "/l").token == "A2"
         let kept = oauth_kept("/l")
         assert kept.access == "A2" && kept.refresh == "refresh-2" && kept.until == now_ms() + 940000
@@ -72,10 +72,10 @@ test "a refresh token is used once, what comes instead is kept, and one that's r
         // A service that gives no new one means the old one to stay.
         assert p.renew(c, "/l", "A2").token == "A2"
         std.sys.Clock.sleep(std.time.seconds(100))
-        gives(200, r#"{"access_token":"A3","expires_in":1000}"#)
+        token_gives(200, r#"{"access_token":"A3","expires_in":1000}"#)
         assert p.renew(c, "/l", "A2").token == "A3" && oauth_kept("/l").refresh == "refresh-2"
         std.sys.Clock.sleep(std.time.seconds(5000))
-        gives(400, r#"{"error":"invalid_grant","error_description":"refresh-2 is used up"}"#)
+        token_gives(400, r#"{"error":"invalid_grant","error_description":"refresh-2 is used up"}"#)
         let no = p.enter(c, "/l")
         assert no.token.is_empty() && no.no.counts == 401 && no.no.why.contains("invalid_grant, *** is used up") && no.no.why.contains("bloodline connect")
         assert oauth_kept("/l").refresh.is_empty() && lacks("/l", c).contains("in the browser")

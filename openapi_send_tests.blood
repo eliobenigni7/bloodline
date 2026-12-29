@@ -94,3 +94,40 @@ test "a service that says no with 200 has said no" {
     for yes in [r#"{"ok":true}"#, r#"{"id":1}"#, "", "[]", "done"] { assert answered_service(200, std.bytes.of_str(yes)).counts == 0 }
     assert answered_service(400, std.bytes.of_str(r#"{"ok":false}"#)).counts == 0
 }
+
+test "a lookup asks as the destination is asked, and only there" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/key", "s3cret\nother\n")?
+        let c = deal([rule("a", "a", [])])
+        c.to = End { method: "PUT", ..end_with(["X-Client: {key2}", "Api-Version: 2"], "X-Sign: {hex method}", "X-Key: {key}") }
+        http.ClientStubCtrl.on_get("/customers", 200, r#"{"id":7}"#)
+        let door = std.sync.Mutex.new(Pass { })
+        for host in ["https://h.example.com", "https://elsewhere.example.com"] {
+            let found: std.json.Value = .Null
+            let got = ask_signed(door, c, "/l", Lookup { name: "x", url: "$host/customers" }, "$host/customers", mut found)
+            assert got.why == "" && found.encode() == r#"{"id":7}"#
+        }
+        let asked = http.ClientStubCtrl.requests()
+        assert asked[0].headers.get("X-Key") == .Some("s3cret") && asked[0].headers.get("X-Client") == .Some("other") && asked[0].headers.get("Api-Version") == .Some("2")
+        // A lookup is a GET, whatever the record goes with.
+        assert asked[0].headers.get("X-Sign") == .Some(hex(std.crypto.hmac_sha256(std.bytes.of_str("other"), std.bytes.of_str("GET"))))
+        for h in ["X-Key", "X-Client", "Api-Version", "X-Sign"] { assert asked[1].headers.get(h) is .None }
+        let _ = std.sync.Mutex.into_inner(move door)
+    }
+}
+
+test "too many lookups let everybody wait, and spend no try" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Clock.sleep(std.time.seconds(5000))
+        let c = deal([rule("a", "@x.id", [])])
+        c.lookup = [Lookup { name: "x", url: "https://h.example.com/customers" }]
+        http.ClientStubCtrl.on_get("/customers", 429, "slow down")
+        let desk = std.sync.Mutex.new(Desk { force: InForce { contract: c.clone() } })
+        let door = std.sync.Mutex.new(Pass { })
+        let a = attempt(Errand { contract: c, key: "1", record: "1", body: r#"{"a":1}"#, used: "", tries: MAX_TRIES - 1, again: false }, [], mut Looks { }, "/l/events.db", desk, door)
+        assert a.next is .Again { .. } && a.tries == MAX_TRIES - 1
+        assert std.sync.Mutex.into_inner(move desk).rest.holds(now_ms())
+        let _ = std.sync.Mutex.into_inner(move door)
+    }
+}

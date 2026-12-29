@@ -18,7 +18,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Finding apps, proposing what to connect, mapping with an AI | works | |
 | The destination's news back in the source record | first wave | return |
 | Starting from a schedule, from polling an API, from a signed webhook | works | triggers |
-| Conditions, looking values up, one record into many, richer steps | first wave | logic |
+| Conditions, looking values up, one record into many, richer steps | works | logic |
 | Services without code at hand, from their OpenAPI description, as destinations and as sources; OAuth 2, signed requests, more headers, forms, rate limits | works | services |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | first wave | operations |
 | Chains over more than two apps | second wave | chains |
@@ -36,9 +36,10 @@ Each part owns the types below and adds them to `contract.blood` with these name
 ```
 Contract.back:   Option<Back>        return      Back { type, method, url, id: str = "", fields: Vec<Rule> }
 Contract.start:  Option<Start>       triggers    Start { by: "app" | "poll" | "webhook", every: str, url, items, key, since, pages, all: bool, sign, type, types: Vec<str> }
-Contract.only:   Vec<Test>           logic       Test { value: str, is: str, arg: str }     all must hold
+Contract.only:   Vec<Test>           logic       Test { value: str, is: str, arg: str, status: "ok" | "confirm" }     all must hold
 Contract.lookup: Vec<Lookup>         logic       Lookup { name, url, take, missing: "stop" | "empty" }
 Contract.each:   str                 logic       the source list whose items become a record each
+Contract.each_key: str               logic       the value that tells its items apart, or their place in the list when empty
 End.headers:     Vec<str>            services    beside `auth`, with {key} where the secret goes, {key2} for a second one, {time}
 End.body:        str                 services    "" for JSON, form, brackets, or a kind of JSON; Later.body the same for changes
 End.login.kind:  str                 services    "" as today, or client_credentials, authorization_code, refresh_token; with start, scope, client
@@ -50,7 +51,7 @@ Contract.tell:   Vec<Tell>           operations  who hears of a stopped event
 
 **Triggers** put events into `events.db` through `store`, as the listener does. Nothing after the queue knows where an event came from. What lets Bloodline into the source is in `Contract.from`, an `End` like the destination, with its key in `from/key`: `Contract.start_side` turns the contract round, so that `login.blood` works for both. `start_ask` is the source's counterpart of `send`, and what `End` gets for signing and headers has to go in there too.
 
-**Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error.
+**Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error: its `state` in `events.db` is `left`. A lookup asks for itself, in `ask_for` of `logic_lookup.blood`: on the destination's own server with the same key, headers and signature as `send`, through `End.with_more`. When there are too many of them, `Rest.after` deals with it as for a record.
 
 **Services** give the same `App` that reading code gives, so that matching, the wizard and `check` work on them unchanged. `App.service` has what isn't about types: requests, ways in, where it answers. As a source a service is read through the triggers: `Service.start_ways` finds its lists, and `End.with_more` puts headers and signature into `start_ask` as into `send`. `read_copy` reads the description that an integration keeps. What `connect` does on the network goes through `Abroad`, which tests replace. An answer that there were too many requests is dealt with in `Rest.after`, before `settle`.
 

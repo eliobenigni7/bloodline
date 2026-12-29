@@ -248,9 +248,9 @@ Approve the rules in the window, or with `./bloodline approve my-integration --a
 }
 ```
 
-The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`, `upper`, `join`, `first_word`, `rest_words`, `date`, `iso_to_unix`, `unix_to_iso`, `scale`, `round`, `fixed`, `add`, `subtract`, `multiply`, `first`, `count` and `sum`. Check the result on a real record with `./bloodline try my-integration record.json`, follow the folder's `README.md`, then `./bloodline run my-integration`.
+The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`, `upper`, `join`, `first_word`, `rest_words`, `date`, `iso_to_unix`, `unix_to_iso`, `scale`, `round`, `fixed`, `add`, `subtract`, `multiply`, `first`, `count` and `sum`, and [those for texts, lists, divisions and moments](#only-some-records-looked-up-values-a-record-per-item). Check the result on a real record with `./bloodline try my-integration record.json`, follow the folder's `README.md`, then `./bloodline run my-integration`.
 
-If the destination wants a key, `to` in `contract.json` says in which header, as in `"auth": "Authorization: Bearer {key}"`. The key stays in the file `key`, never in the contract. It goes only to the address in `to.url`: redirects aren't followed.
+If the destination wants a key, `to` in `contract.json` says in which header, as in `"auth": "Authorization: Bearer {key}"`. The key stays in the file `key`, never in the contract. It goes only to the server in `to.url`: redirects aren't followed.
 
 With `login`, the header takes the token that signing in gives. `send` is what goes to `url`, as JSON or as a form, with the two lines of the file `key` in the places of `{user}` and `{password}`. Without `{user}` the file has one line, as for a client secret:
 
@@ -362,6 +362,62 @@ Some destinations know a record by a value of yours, and make or change it at th
 
 `{client_reference}` is a value that the rules fill. Values may stand only after the host, so a record never decides where it's sent.
 
+### Only some records, looked up values, a record per item
+
+What stands between a record and the rules is set on the page of the rules in `connect`, in the window too, or in `contract.json`. All of it is data from closed lists, like the rules. `demo/test-logic.mjs` goes through it with real processes.
+
+**Only some records.** Write `only status is paid` on that page, or press **Which ones** in the window. With an AI your wish can say it: "only paid orders" becomes a condition, which stands on the page like a rule and does nothing before your yes. A condition that the code doesn't bear out is told and left out.
+
+```json
+"only": [{"value": "status", "is": "one_of", "arg": "paid, shipped"}, {"value": "total", "is": "greater", "arg": "100"}]
+```
+
+All of them have to hold. `is` can be `is`, `is_not`, `one_of`, `has_value`, `is_empty`, `greater`, `less`, `contains` or `starts_with`. Numbers are compared exactly, texts as they are written. A missing value only meets `is_not` and `is_empty`. A list can be asked for `contains`, `has_value` and `is_empty`.
+
+A record that doesn't meet them is left out. That isn't an error, and `status` counts it. What follows when it changes:
+
+- A later version that meets the conditions goes, as a new record if none went before.
+- When a version was delivered and a later one no longer meets the conditions, nothing is sent. What the destination has stays as it is, and `status` says how many of those there are. If the destination should hear of a cancelled order, let the condition include it.
+- After you change a condition, `./bloodline retry my-integration --left` holds those that were left out against the new one.
+
+It's the same for records that Bloodline [reads from a list or gets as messages](#without-touching-the-source-app): one that was left out is looked at again only when it changes. What was in the list at the first look stays out whatever the conditions say, also when it meets them later, unless `start.all` lets it in.
+
+**Values looked up first.** When a rule needs something that the record doesn't have, such as the destination's id of a customer, a lookup gets it before the rules run. On the page, write `lookup customer http://127.0.0.1:8001/customers?email={buyer.email} data[]`, or only `lookup` to be asked.
+
+```json
+"lookup": [{"name": "customer", "url": "http://127.0.0.1:8001/customers?email={buyer.email}", "take": "data[]", "missing": "stop"}]
+```
+
+The rules and conditions then read `@customer`, or a part of it such as `@customer.id`. The address is asked with `GET`. Values of the record, or of a lookup before it, stand in braces, and only after the host. `take` says where the answer has the value; a list on the way there must have exactly one item, since of two nobody knows which one is meant. When nothing is found, which is also what a 404 says, `stop` stops the record and `empty` goes on without the value. When the server is down or busy, it's tried again like a delivery, and the record waits. The same address is asked once for an event, and nothing is asked for a record that the conditions leave out anyway. The destination's key or sign-in, its other headers and its signature go along only when the address is on the destination's own server.
+
+**A record per item.** Where the destination takes one thing at a time, `connect` proposes that each item of a list becomes a record of its own. You can also write `each lines` on the page.
+
+```json
+"each": "lines[]", "each_key": "lines[].id"
+```
+
+A rule, a condition or a lookup that reads `lines[].sku` then reads that item's, beside the values of the whole record. `first`, `count` and `sum` still work on the whole list. `each_key` tells the items apart; without it their place in the list does, so an item that moves counts as a change of two. Don't change either once records have gone out, or the items count as new.
+
+- Each item goes with an `Idempotency-Key` of its own, `ORDER/ITEM`, the same however often it is tried and whichever version of the order it first came with. Only a later change of that item has the version in it, `ORDER#2/ITEM`, since the destination would take it for a repeat otherwise.
+- What arrived is noted at once, item by item. After a crash only the rest is sent, and the one that was on its way goes again with the same key.
+- One that is refused doesn't hold up the others. The event then stops with the reason, and **Retry event** or a corrected order sends only that one.
+- When the order changes, only new items and those whose values differ are sent: as a change if the destination can [change records](#records-that-change).
+- An item that is no longer in the list stays in the destination, as deleted records do. `status` counts them.
+
+**More steps.** After a value and a `|` come steps, wherever `connect` asks for one: `deliveryCode | split - | item 2`, `price | divide_by 1.22 2`, `payments[].amount | filter kind is refund | sum`.
+
+| Step | What it does |
+|---|---|
+| `split`, `item` | A text into a list at every `arg`; the item with that number, `-1` for the last |
+| `replace` | Every `is` of its `cases` becomes the `then`; `replace -=` takes the dashes out |
+| `substring`, `pad`, `length` | Characters `2-5`, `3-` or `last 4`; `8 0` fills up with zeros in front, `20 right` with spaces after; how many characters |
+| `absolute`, `divide`, `divide_by` | Without the minus; `a / b`, to `arg` decimals; `1.22 2` divides by 1.22, to 2 decimals. Halves go away from zero |
+| `add_days`, `moment` | `30` or `-7` days; a moment as `dd/mm/yyyy hh:mi:ss Europe/Rome`, with `mi` for the minutes and `zz` for the time zone |
+| `filter`, `sort` | The items for which a condition holds, on `it` or on another value of the same item, as `kind is billing`; by `it` or another value, with `down` for the largest first |
+| `default_when` | A value for when there's none, depending on another one: `default_when country is US = NA` |
+
+`try` asks the lookups for real, since the rules read what they give, and says beside the result what was found, which conditions hold and why a record would be left out. It sends nothing. `check` also looks at the values that only conditions and lookups read, and says when a condition asks for a choice that the code no longer has.
+
 ### Settings
 
 These go at the top of `contract.json`. The running process picks them up by itself, except `port`.
@@ -461,7 +517,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - With webhooks the first message about a record makes it at the destination, also when the record is older than the integration: choose `types` with care. Only the signatures above are known, and only Stripe's has a time in it, so somebody who caught another service's message could send it again. The signatures were checked against the examples in the services' documentation and with messages of our own, not with real accounts.
 - Codex and the built-in Claude were tested only against stand-ins, not with a real account. For Codex we also checked its sandbox for real on Linux. On Windows, `claude` and `codex` installed with npm aren't found, since those are scripts and not programs.
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST, and mutations in GraphQL schemas.
-- With GraphQL one record becomes one mutation. It can't look a record up first, and a change of a delivered record stops, since the mutation would make a second one. Mutations grouped under another field aren't found. Errors that say `INTERNAL_SERVER_ERROR` or that there were too many requests are tried again; all others, also those without a code, stop the event.
+- With GraphQL one record becomes one mutation. A lookup is a `GET`, so it can't ask GraphQL, and a change of a delivered record stops, since the mutation would make a second one. Mutations grouped under another field aren't found. Errors that say `INTERNAL_SERVER_ERROR` or that there were too many requests are tried again; all others, also those without a code, stop the event.
 - Senders made by earlier versions keep their limits until you [bring them up to date](#after-updating-bloodline). Those made before each integration had a folder of its own share `bloodline-unsent`, so with two of them in one app records meant for one may reach the other: `check` says so. What waited in the shared folder until then goes to whichever looks first.
 - Integrations are told apart by the name in `contract.json`, which `connect` takes from the folder. Two with the same name in one app count as one. When two end up on the same port, records of the one that isn't running wait in the source app, whose log says so, until you give one of them another `port`.
 - `make` doesn't take a service as the source: `connect` does. With a service, files (`multipart/form-data`) can't be sent, nor lists of records in one request, and values with a point in their name, such as `card.number`, are left out. A value that is required but may be null counts as one that may be missing. Of a description in several files only the first is read. YAML tags and `<<` are refused.
@@ -474,6 +530,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - The values that the rules use wait in a folder of the integration's own, inside `bloodline-unsent` of the source app, until Bloodline has them, readable by whoever can read that folder. What an early sender, which sent the whole record, has already put in the queue stays whole, until 30 days after its delivery or, for an event that stopped, until you decide about it.
 - A rule that uses a whole object, such as `customer`, sends all that is in it.
 - `check` compares names, kinds and what may be missing. It doesn't see a value that keeps its name and changes meaning. It sees a new choice, such as a status that no `map` names, only in the description of a service.
+- `connect` proposes a record per item and conditions, but no lookups: those are yours to add. `check` doesn't look at whether the address of a lookup is still in the destination's code. The window counts a record that was left out nowhere, and doesn't try a rule that reads a looked up value on the last event: `status` and `try` say more.
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
@@ -496,7 +553,8 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `check DIR [--from APP] [--to APP] [--accept]` | Says which rules no longer fit the apps' code |
 | `sender DIR [--from APP]` | Brings the sender in the source app up to date with the rules, if it has one |
 | `run DIR...` | Receives and delivers events until you stop it, for one integration or several |
-| `status DIR`, `retry DIR` | Counts events, with the changed records that were left alone, and sends the stopped ones again. `status` also says how reading a list or taking messages goes |
+| `status DIR`, `retry DIR` | Counts events, with the changed records that were left alone and those that the conditions left out, and sends the stopped ones again. `status` also says how reading a list or taking messages goes |
+| `retry DIR --left` | Holds the records that were left out against the conditions again |
 
 `bloodline-city [--reduced-motion] [DIR... | --showcase]` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation. Without a folder it opens those in `~/Bloodline`, or in `BLOODLINE_HOME` if that is set, and those opened before with **Open one**.
 
@@ -510,7 +568,7 @@ blood lint
 
 CI runs these and all the demos below. `node demo/test-ai.mjs` plays the three AIs with stand-ins, so it costs nothing; not on Windows. `python demo/test-django.py` connects a small Django app and checks what it sends, changes included (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-openapi.mjs` connects a shop to three services known only by their descriptions, and one of them to another, with OAuth 2 whose tokens run out, too many requests, a signature, and processes that are killed; it needs `city-check` and uses ports 8005 and 8786. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-start.mjs` connects a shop that nobody changes: it reads its list page by page while processes are killed and the shop is off, then posts signed, forged and stale messages; it uses ports 8005 and 8006. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-openapi.mjs` connects a shop to three services known only by their descriptions, and one of them to another, with OAuth 2 whose tokens run out, too many requests, a signature, and processes that are killed; it needs `city-check` and uses ports 8005 and 8786. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-start.mjs` connects a shop that nobody changes: it reads its list page by page while processes are killed and the shop is off, then posts signed, forged and stale messages; it uses ports 8005 and 8006. `node demo/test-logic.mjs` connects a shop to a depot so that every line of a paid order becomes a record, with its customer looked up; the lookup fails for a while, Bloodline is killed halfway through an order and lines are changed, added and taken out; it uses port 8005. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 

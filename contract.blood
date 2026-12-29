@@ -13,7 +13,8 @@ pub struct Case { is: str, then: str }
 /// order, exactly; first step only; nothing when one is missing), `trim`, `lower`, `upper`, `join` (all sources with `arg` between, skipping empty ones), `map` (`cases`),
 /// `first_word`, `rest_words`, `date` (the day of an ISO moment: as written, or as `arg` says, such as
 /// `dd/mm/yyyy` or `dd/mm/yyyy Europe/Rome`), `unix_to_iso` and `iso_to_unix` (`arg` is `s` or
-/// `ms`), `first` (item of a list), `count` (items of a list), `sum` (numbers of a list).
+/// `ms`), `first` (item of a list), `count` (items of a list), `sum` (numbers of a list). The steps for texts, lists, divisions and moments
+/// that aren't here are in `logic_steps.blood`.
 @derive(std.Json, Eq)
 pub struct Step { op: str, arg: str = "", cases: Vec<Case> = [] }
 
@@ -68,6 +69,18 @@ pub struct Login {
     @std.Json(omit_empty) client: str = ""
 }
 
+/// A condition on a value of the record, or on one that was looked up. `is` is one of `TESTS`, and `arg` what the value is held against:
+/// for `one_of` several with commas between, or a JSON list of texts. With `confirm` as `status` a person still has to say yes, and until
+/// then the contract can't be used: without the condition records would go that shouldn't.
+@derive(std.Json, Eq)
+pub struct Test { value: str, is: str, arg: str = "", status: str = "ok" }
+
+/// A value to get before the rules run, which they read as `@name.path`. `url` is asked with GET and may have values of the record after
+/// its host, as in `http://host/customers?email={buyer.email}`. `take` is where the answer has the value, as `data[]`: a list on the way
+/// there must have one item, since of two nobody knows which is meant. `missing` is `stop` or `empty`: what follows when there's none.
+@derive(std.Json, Eq)
+pub struct Lookup { name: str, url: str, take: str = "", missing: str = "stop" }
+
 /// Where the records come from when no line in the source app sends them. `by` is `app` (that line does), `poll` or `webhook`.
 /// `key` is the value that tells one record from the others, and `items` where the records are in what comes: empty for the usual names.
 ///
@@ -89,6 +102,9 @@ pub struct Start { by: str = "app", every: str = "", url: str = "", items: str =
 /// `scope` goes before each record's key on its way to the destination, which may get records with the same key from another integration.
 /// `to.url` may name destination values, as in `http://host/shipments/{client_reference}`: with `PUT` or `PATCH`, that is how a record
 /// that changes reaches the one it became.
+/// `only` are the conditions that a record has to meet, all of them, to be sent. With `each`, a list such as `lines[]`, every item of it
+/// becomes a record of its own; paths that begin with it then mean that item. `each_key`, such as `lines[].id`, tells the items apart;
+/// without it their place in the list does.
 /// `to.mutation` is the GraphQL request that makes the record; the rules then fill its variables. What it asks of the answer tells whether the record was made: see `is_refused`.
 @derive(std.Json, Eq)
-pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", start: Option<Start> = .None, fields: Vec<Rule> }
+pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", start: Option<Start> = .None, @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], @std.Json(omit_empty) each: str = "", @std.Json(omit_empty) each_key: str = "", fields: Vec<Rule> }

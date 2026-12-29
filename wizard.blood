@@ -47,7 +47,7 @@ fn Talk.yes(mut t: Talk, question: str, usual: bool, title: str = "", yes: str =
 fn Rule.plainly(r: Rule) -> str {
     let out = std.text.join(r.from, " and ")
     for s in r.steps {
-        if is_sum(s.op) { out = std.text.join(r.from, match s.op { "add" => " + ", "subtract" => " - ", _ => " * " }) }
+        if is_sum(s.op) { out = std.text.join(r.from, match s.op { "add" => " + ", "subtract" => " - ", "divide" => " / ", _ => " * " }) }
         out = match s.op {
             "const" => "always ${s.arg}"
             "default" => "$out, or ${s.arg} when there's none"
@@ -61,7 +61,7 @@ fn Rule.plainly(r: Rule) -> str {
             "first_word" => "the first word of $out"
             "rest_words" => "$out without its first word"
             "unix_to_iso" | "iso_to_unix" => "$out as ${if s.op == "unix_to_iso" { "a date" } else { "a number" }}"
-            _ => out
+            _ => if step_words(s).is_empty() || is_sum(s.op) { out } else { "$out, ${step_words(s)}" }
         }
     }
     out
@@ -130,8 +130,10 @@ fn day_form(doc: str) -> str {
     ""
 }
 
-/// The rule that an answer stands for: `a`, `a + b`, `a - b`, `a * b`, `sum list[].x`, `upper a`, or `=text` for the same value every time.
-fn answered_rule(said: str, old: Rule, to: Leaf, from: Vec<Leaf>, from_type: str, to_type: str, near: Vec<str>) -> Rule fails { NotNow } {
+/// The rule that an answer stands for: `a`, `a + b`, `a - b`, `a * b`, `a / b`, `sum list[].x`, `upper a`, or `=text` for the same value every
+/// time. Steps may follow, as in `a | split - | item 2`. `each` and `known` are what it may read besides the record as a whole.
+fn answered_rule(whole: str, old: Rule, to: Leaf, from: Vec<Leaf>, from_type: str, to_type: str, near: Vec<str>, each: str = "", known: Vec<Lookup> = []) -> Rule fails { NotNow } {
+    let (said, more) = written_steps(whole)?
     let r = Rule { status: "ok", from: [], steps: [], why: "chosen by hand", seen: ["to ${to.file}:${to.line}"], ..old.clone() }
     if said.starts_with("=") {
         let text = said[1..said.len()].trim()
@@ -151,12 +153,12 @@ fn answered_rule(said: str, old: Rule, to: Leaf, from: Vec<Leaf>, from_type: str
     let sign = ""
     for i in 0..words.len() {
         if i % 2 == 0 {
-            let l = named_leaf(words[i], from, if used.is_empty() { near } else { [used[0].path.clone()] })?
+            let l = value_named(words[i], from, if used.is_empty() { near } else { [used[0].path.clone()] }, known)?
             r.from.push(l.path.clone())
             r.seen.push("from ${l.file}:${l.line}")
             used.push(l)
-        } else if !(words[i] is "+" | "-" | "*") || !sign.is_empty() && sign != words[i] {
-            fail NotNow { why: "put one of + - * between the values, and always the same one" }
+        } else if !(words[i] is "+" | "-" | "*" | "/") || !sign.is_empty() && sign != words[i] {
+            fail NotNow { why: "put one of + - * / between the values, and always the same one" }
         } else { sign = words[i].clone() }
     }
     if words.len() % 2 == 0 { fail NotNow { why: "a value is missing at the end" } }
@@ -165,12 +167,15 @@ fn answered_rule(said: str, old: Rule, to: Leaf, from: Vec<Leaf>, from_type: str
         if doing == "sum" && used[0].sort != .Number { fail NotNow { why: "${used[0].path} isn't a list of numbers" } }
     }
     if doing is "sum" | "count" | "first" { r.steps.push(Step { op: doing.clone() }) }
-    let numbers = used.all({ l => l.sort == .Number })
+    let numbers = used.all({ l => l.sort == .Number || l.file == LOOKED && sign is "-" | "*" | "/" })
     if used.len() > 1 {
         if !numbers && sign != "+" { fail NotNow { why: "$sign needs numbers on both sides" } }
-        r.steps.push(if numbers { Step { op: match sign { "+" => "add", "-" => "subtract", _ => "multiply" } } } else { Step { op: "join", arg: " " } })
+        if sign == "/" {
+            // To two decimals, unless it's said otherwise.
+            if more.is_empty() || more[0].op != "divide" { r.steps.push(Step { op: "divide", arg: "2" }) }
+        } else { r.steps.push(if numbers { Step { op: match sign { "+" => "add", "-" => "subtract", _ => "multiply" } } } else { Step { op: "join", arg: " " } }) }
     }
-    if doing != "count" && (used.len() == 1 || numbers) {
+    if more.is_empty() && doing != "count" && (used.len() == 1 || numbers) {
         // Of a price times a quantity, only one has a unit.
         let best: Vec<Step> = []
         for l in used {
@@ -180,9 +185,11 @@ fn answered_rule(said: str, old: Rule, to: Leaf, from: Vec<Leaf>, from_type: str
         for s in best { r.steps.push(s.clone()) }
     }
     if doing is "upper" | "lower" { r.steps.push(Step { op: doing.clone() }) }
+    for s in more { r.steps.push(s.clone()) }
+    if !more.is_empty() || used[0].file == LOOKED { for s in last_step(r.steps, if used[0].file != LOOKED { used[0].sort } else if to.sort == .Text { Sort.Number } else { Sort.Text }, to) { r.steps.push(s.clone()) } }
     let form = day_form(to.doc)
-    if !form.is_empty() && used.len() == 1 && used[0].sort is .Text | .Moment { r.steps.push(Step { op: "date", arg: form }) }
-    let alone = Contract { name: "x", from: End { app: "", type: "" }, to: End { app: "", type: "", method: "POST", url: "http://127.0.0.1/" }, fields: [r.clone()] }
+    if more.is_empty() && !form.is_empty() && used.len() == 1 && used[0].sort is .Text | .Moment { r.steps.push(Step { op: "date", arg: form }) }
+    let alone = Contract { name: "x", from: End { app: "", type: "" }, to: End { app: "", type: "", method: "POST", url: "http://127.0.0.1/" }, each: each.clone(), lookup: known.clone(), fields: [r.clone()] }
     let wrong = problems(alone)
     if !wrong.is_empty() { fail NotNow { why: wrong[0].replace("add first, join, count or sum", "write first, count or sum before it") } }
     r
@@ -247,7 +254,7 @@ fn Talk.cases(mut t: Talk, r: Rule, to: Leaf, from: Vec<Leaf>) -> Rule needs { s
 }
 
 /// What the questions about one pair of types go by.
-struct Pair { from: Side, to: Side, links: Vec<Link> }
+struct Pair { from: Side, to: Side, links: Vec<Link>, each: str = "", lookup: Vec<Lookup> = [] }
 
 fn Pair.to_leaf(p: Pair, r: Rule) -> Leaf {
     for l in p.to.leaves { if l.path == r.to { return l.clone() } }
@@ -297,7 +304,7 @@ fn Talk.value(mut t: Talk, p: Pair, old: Rule, others: Vec<Rule>, unsure: bool =
         let k = std.num.parse_u64(said) ?? 0
         try {
             let usual: Option<Step> = if none.is_empty() { .None } else { .Some(answered_rule(none, old, to, p.from.leaves, p.from.spec, p.to.spec, likely)?.steps[0].clone()) }
-            let r = answered_rule(if k > 0 && k <= near.len() { near[k - 1].clone() } else { said }, old, to, p.from.leaves, p.from.spec, p.to.spec, likely)?
+            let r = answered_rule(if k > 0 && k <= near.len() { near[k - 1].clone() } else { said }, old, to, p.from.leaves, p.from.spec, p.to.spec, likely, p.each, p.lookup)?
             let done = t.cents(t.cases(r, to, p.from.leaves)?, p)?
             if done.has("date") { done = t.zone(done)? }
             if usual is .Some(s) { done.steps.push(Step { op: "default", arg: s.arg.clone() }) }
@@ -345,8 +352,8 @@ fn may_stop(r: Rule, from: Vec<Leaf>) -> bool { r.required && !r.has("default") 
 fn is_weak(r: Rule) -> bool { r.why.contains("related:") || r.why.contains("as likely:") || r.why.contains(" as well") || r.from.len() > r.sources().len() }
 
 /// Whether the rule can be carried out by itself.
-fn works(r: Rule) -> bool {
-    problems(Contract { name: "x", from: End { app: "", type: "" }, to: End { app: "", type: "", method: "POST", url: "http://127.0.0.1/" }, fields: [Rule { status: "ok", ..r.clone() }] }).is_empty()
+fn works(r: Rule, each: str = "", known: Vec<Lookup> = []) -> bool {
+    problems(Contract { each: each.clone(), lookup: known.clone(), name: "x", from: End { app: "", type: "" }, to: End { app: "", type: "", method: "POST", url: "http://127.0.0.1/" }, fields: [Rule { status: "ok", ..r.clone() }] }).is_empty()
 }
 
 fn list_of_path(p: str) -> str { if (try std.text.rfind(p, "[]")) is .Ok(i) { p[0..i + 2].clone() } else { "" } }
@@ -378,6 +385,7 @@ fn strays(rules: Vec<Rule>) -> Vec<str> {
 
 fn help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     say("For each, a number or the name of a value will do. Also: a - b, a * b, a + b    =the same text every time    a or =text, for when a is empty    ? to see all values    - for nothing    Enter to go on")?
+    say("After a value and a | come steps, such as: code | split - | item 2    note | substring 1-30    price | divide_by 1.22 2    items[].price | filter kind is gift | sum")?
 }
 
 /// What a value gets, on one line.
@@ -394,16 +402,18 @@ fn rule_reason(r: Rule, by_agent: bool) -> str { if r.why.contains("related: ") 
 
 /// The rules after the questions: first what is required and open, then everything on one page to say yes to. Without a `dir` nothing is
 /// written down on the way.
-fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, when: str = "") needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, given: Pair, by_agent: bool, when: str = "") needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    if when.is_empty() { t.offer_each(mut c, given)? }
+    let p = given.within(c)
     t.mark(route_form(c.from, c.to, [p.from.leaves.len(), p.to.leaves.len()]))?
     let told: u64 = 0
     let astray = strays(c.fields)
     let open: u64 = 0
-    for r in c.fields { if r.required && r.status != "ok" && (r.status == "empty" || !works(r) || astray.contains(r.to) || !by_agent && is_weak(r)) { open += 1 } }
+    for r in c.fields { if r.required && r.status != "ok" && (r.status == "empty" || !works(r, p.each, p.lookup) || astray.contains(r.to) || !by_agent && is_weak(r)) { open += 1 } }
     for i in 0..c.fields.len() {
         let r = c.fields[i].clone()
         if r.status == "ok" { continue }
-        let weak = r.status == "empty" || !works(r) || astray.contains(r.to) || !by_agent && is_weak(r)
+        let weak = r.status == "empty" || !works(r, p.each, p.lookup) || astray.contains(r.to) || !by_agent && is_weak(r)
         if weak && !r.required {
             c.fields[i] = Rule { status: "empty", from: [], steps: [], why: if r.from.is_empty() { r.why.clone() } else { "perhaps ${r.plainly()}" }, ..r.clone() }
             continue
@@ -425,6 +435,7 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, w
         if !dir.is_empty() { write_contract(dir, c)? }
     }
     t.list("")?
+    if when.is_empty() { t.show_logic(c, p)? }
     t.list("What ${p.to.name()} will get$when:")?
     let wide: u64 = 0
     for r in c.fields { wide = std.num.min(std.num.max(wide, r.to.len()), 40) }
@@ -438,6 +449,11 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, w
         let form = Form { kind: "", title: "" }
         if t.forms {
             form = Form { kind: "rules", title: "What ${p.to.name()} will get$when", usual: p.from.name(), free: clean(std.text.join(idle, ", "), 2000), options: [Pickable { say: "${i + 1}", name: c.fields[i].to.clone(), note: rule_words(c.fields[i], p), place: rule_reason(c.fields[i], by_agent), near: c.fields[i].status != "empty", alert: c.fields[i].required && c.fields[i].status == "empty" } for i in 0..c.fields.len()] }
+            if when.is_empty() {
+                let rows = logic_rows(c, p)
+                rows.append_move(form.options.clone())
+                form.options = rows
+            }
         }
         let said = t.put("Enter if it's right, or the number of a line to change >", form)?
         if said.is_empty() {
@@ -445,6 +461,11 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, w
             if warned || open.is_empty() { break }
             warned = true
             say("${if t.forms { "?" } else { " " }} Nothing can be sent without ${std.text.join(open, ", ")}: ${if t.forms { "choose it, or go on to leave it for later" } else { "give its number, or Enter again to leave it for later" }}")?
+            continue
+        }
+        if when.is_empty() && t.logic(mut c, p, said)? {
+            p = given.within(c)
+            if !dir.is_empty() { write_contract(dir, c)? }
             continue
         }
         let k = std.num.parse_u64(said) ?? 0
@@ -460,6 +481,7 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, w
         if !dir.is_empty() { write_contract(dir, c)? }
     }
     for r in mut c.fields { if r.status == "confirm" { r.status = "ok" } }
+    for o in mut c.only { o.status = "ok" }
     if !dir.is_empty() { write_contract(dir, c)? }
 }
 
@@ -791,6 +813,8 @@ fn Talk.offered(mut t: Talk, from: (str, str), mut a: App, to: (str, str), mut b
     say("")?
     say("${type_name(o.from)} of ${from.1} becomes ${type_name(o.to)} of ${to.1}${if o.way.path.is_empty() { "" } else { ", at ${o.way.method} ${o.way.path}  (${if o.place.is_empty() { "the AI shows no line for that" } else { o.place }})" }}.")?
     if !o.why.is_empty() { say(o.why)? }
+    if !o.only.is_empty() { say("Only those${which_go(o.only)}.")? }
+    if !o.lost.is_empty() { say("? It would only send those where ${std.text.join(o.lost, " and ")}, but the code doesn't show that. Every one goes, unless you say which on the page of the values.")? }
     for x in [(from.1.clone(), o.found.from.clone()), (to.1.clone(), o.found.to.clone())] {
         if x.1.name.is_empty() { continue }
         say("${x.0} doesn't declare ${x.1.name} in a way that I can read. The AI found these values in its code: ${clean(std.text.join([v.path.clone() for v in x.1.fields], ", "), 600)}")?
@@ -833,7 +857,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             to = goal_of(to_app, to_root, c.to.type)
         } else {
             t.mark(step_form("ideas"))?
-            if offer is .Some(x) { say("${type_name(x.from)} of $source becomes ${type_name(x.to)} of $target.")? } else {
+            if offer is .Some(x) { say("${type_name(x.from)} of $source becomes ${type_name(x.to)} of $target${if x.only.is_empty() { "" } else { ", only those${which_go(x.only)}" }}.")? } else {
                 if by.is_empty() && o.model != NO_HELPER { by = t.helper()? }
                 if !by.is_empty() { offer = t.offered((files_of(dir, from_root, false), source.clone()), mut from_app, (files_of(dir, to_root, true), target.clone()), mut to_app, by, wish)? }
                 if offer is .None {
@@ -879,6 +903,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             // The agent may know the path better than the reader; the rest of the address is still to be asked.
             d.contract.to.url = (std.text.strip_prefix(d.contract.to.url, if base.is_empty() { DEFAULT_BASE } else { base }) ?? "").clone()
             if !by.is_empty() && !d.contract.to.url.is_empty() && d.contract.to.url != way.path { say("Going by the AI, the endpoint is ${d.contract.to.method} ${d.contract.to.url}.")? }
+            if offer is .Some(x) { d.contract.only = x.only.clone() }
             spot = d.spot.clone()
             if d.spot is .None {
                 let found = [s.clone() for s in places(from_app, p.from) if s.bad.is_empty() && s.swap is .None]
@@ -895,7 +920,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             return t.over(dir, false)?
         }
         t.mark(step_form("values"))?
-        if c.fields.any({ r => r.status == "confirm" || r.required && r.status != "ok" }) { t.rules(dir, mut c, p, !by.is_empty())? }
+        if c.fields.any({ r => r.status == "confirm" || r.required && r.status != "ok" }) || c.only.any({ o => o.status != "ok" }) { t.rules(dir, mut c, p, !by.is_empty())? }
         t.mark(step_form("address"))?
         if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? } else if c.to.login is .Some(l) && !l.kind.is_empty() && !oauth_lacks(dir, c, l).is_empty() {
             // Tokens that ran out for good, or were never given.
@@ -927,7 +952,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             say("The integration is in $dir. When that is done${if t.forms { ", start it" } else { ": bloodline run $dir" }}")?
             return t.over(dir, false)?
         }
-        say("Done: every new ${type_name(c.from.type)} of $source goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}. The integration is in $dir.")?
+        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}. The integration is in $dir.")?
         let whom = if to_app.service is .None { "both apps, so that they run" } else { "$source, so that it runs" }
         say("${if c.start_by() == "app" { "Restart $whom the new lines." } else if to_app.service is .None { "Restart $target if lines went into it." } else { "" }} ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
         if t.forms { return t.over(dir, true)? }
