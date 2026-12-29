@@ -5,7 +5,8 @@ namespace bloodline
 struct AgainAsk { key: str = "", since: i64 = 0, until: i64 = std.i64.MAX, delivered: bool = false, sure: bool = false }
 
 /// Only the latest version of a record goes again: an earlier one would undo it.
-const AGAIN_LATEST: str = "(record = '' or id = (select max(id) from events later where later.record = events.record))"
+/// Where every item is a record, only the first version: of a later one it isn't known any more which of its items it sent, and under which key.
+const AGAIN_LATEST: str = "(record = '' or id = (select max(id) from events later where later.record = events.record)) and (key = record or record not in (select record from items))"
 
 /// `retry DIR [KEY] [--since WHEN] [--until WHEN] [--delivered] [--yes]`
 fn again_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -51,14 +52,14 @@ fn again(dir: str, path: str, ask: AgainAsk) -> u8 needs { std.sys.Clock, std.sy
             return 1
         }
         if state != "failed" && state != "sent" {
-            note(match state { "" => "no event ${ask.key} in $dir", "pending" => "${ask.key} is waiting already: Bloodline tries it by itself", s => "${ask.key} is ${runlog_called(s)}: there's nothing left of it to send" })
+            note(match state { "" => "no event ${ask.key} in $dir", "left" => "${ask.key} was left out by the conditions. Once those are changed: bloodline retry $dir --left", "pending" => "${ask.key} is waiting already: Bloodline tries it by itself", s => "${ask.key} is ${runlog_called(s)}: there's nothing left of it to send" })
             return 1
         }
     }
     let stopped = again_count(path, ask, "state = 'failed'")?
     let sent = if ask.delivered { again_count(path, ask, "state = 'sent' and body <> '' and $AGAIN_LATEST")? } else { 0 }
     let lost = if ask.delivered { again_count(path, ask, "state = 'sent' and not (body <> '' and $AGAIN_LATEST)")? } else { 0 }
-    if lost > 0 { say("$lost delivered can't go again: their bodies were forgotten, or a later version of the record came after them")? }
+    if lost > 0 { say("$lost delivered can't go again: their bodies were forgotten, a later version of the record came after them, or they are later versions whose items are records of their own")? }
     if stopped + sent == 0 { return report("nothing to send again") }
     if sent > 0 {
         let c: Option<Contract> = try load(dir)
@@ -116,7 +117,11 @@ fn again_put(path: str, ask: AgainAsk, which: str) -> i64 needs { std.sys.Clock,
         let some = db.query_params("select id from events where id > $from and ${ask.where(which)} order by id limit $BACK_AT_ONCE", ask.given())?
         if some.is_empty() { return n }
         let ids = std.text.join(["${number_at(some, i, 0)}" for i in 0..some.len()], ",")
+        let _ = db.exec("begin immediate")?
+        // Items that arrived with it would pass for done.
+        let _ = db.exec("update items set sure = 0 where record in (select record from events where id in ($ids) and state = 'sent') and event in (select key from events where id in ($ids) and state = 'sent')")?
         n += db.exec_params("update events set state = 'pending', tries = 0, due = ? where id in ($ids) and state in ('failed', 'sent')", [bsqlite.OwnedVal.Int(now_ms())])?
+        let _ = db.exec("commit")?
         from = number_at(some, some.len() - 1, 0)
     }
 }
@@ -168,6 +173,7 @@ fn drop_event(path: str, key: str, why: str) -> bool needs { std.sys.Clock, std.
     let sum = if text_at(rows, 0, 1).is_empty() { digest(text_at(rows, 0, 0)) } else { text_at(rows, 0, 1) }
     let state = if number_at(rows, 0, 2) > 0 { "sent" } else { "dropped" }
     let _ = db.exec_params("update events set state = '$state', body = '', error = '', digest = ? where key = ?", [bsqlite.OwnedVal.text(sum), mine])?
+    if state == "sent" { let _ = db.exec_params("update items set sure = 1 where event = ? and record in (select record from events where key = ?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(key)])? }
     let _ = db.exec("update origin set loose = 1")?
     runlog_note(mut db, key, "dropped", why, now_ms())?
     let _ = db.exec("commit")?

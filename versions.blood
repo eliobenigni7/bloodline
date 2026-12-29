@@ -149,6 +149,8 @@ fn restore_command(dir: str, n: str, sure: bool) -> u8 needs { std.sys.Clock, st
     let wrong = problems(c)
     let missing = lacks(dir, c)
     if !missing.is_empty() { wrong.push(missing) }
+    let wanting = start_lacks(dir, c)
+    if !wanting.is_empty() { wrong.push(wanting) }
     if !wrong.is_empty() {
         for w in wrong { note("version $n can't be used: $w") }
         return 1
@@ -166,7 +168,7 @@ fn restore_command(dir: str, n: str, sure: bool) -> u8 needs { std.sys.Clock, st
     std.sys.Fs.write_durable(aside, std.bytes.of_str(paper(old)), .Stable)?
     std.sys.Fs.rename(aside, "$dir/contract.json")?
     say("Done. A running Bloodline takes it at once, and gives it a number of its own.")?
-    if c.used() != now.used() { say("Its rules use other values of the record: bloodline sender $dir")? }
+    if c.start_by() == "app" && c.used() != now.used() { say("Its rules use other values of the record: bloodline sender $dir")? }
     if (std.sys.Fs.exists("$dir/events.db") ?? false) { say("What had stopped stays so until you send it again: bloodline retry $dir")? }
     0
 }

@@ -1,9 +1,9 @@
 namespace bloodline
 
 /// What there is to tell now, noted as told, as `keep_telling` does.
-priv fn alert_words(path: str, t: Tell) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+priv fn alert_words(path: str, t: Tell, by: str = "app") -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let now = now_ms()
-    let all = alerts_now(path, t, now, 0)?
+    let all = alerts_now(path, t, by, now, 0)?
     for a in all { alert_noted(path, t.file, a, now)? }
     std.text.join(["${a.what}${if a.over { " over" } else { " ${a.n}" }}" for a in all], ", ")
 }
@@ -107,4 +107,46 @@ test "a contract can't tell just any file or form" {
     assert problems(c).len() == 1
     // A contract from before has nobody to tell.
     assert std.json.decode<Contract>(r#"{"name":"x","from":{"app":"","type":""},"to":{"app":"","type":""},"fields":[]}"#)?.tell.is_empty()
+}
+
+test "a list that can't be read has an alert of its own, and silence isn't told beside it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        alert_later(1000)
+        set_up(path)?
+        let t = Tell { down: "10m", quiet: "1h" }
+        start_keep(path, StartState { tries: 1, error: "it answered 500: Anna" }, [], "")?
+        alert_later(500)
+        start_keep(path, StartState { tries: 2, error: "it answered 500: Anna" }, [], "")?
+        assert alert_words(path, t, "poll")? == ""
+        alert_later(4000)
+        assert alert_words(path, t, "poll")? == "unreadable 0" && alert_words(path, t, "poll")? == ""
+        start_keep(path, StartState { seen: true, begun: now_ms() }, [], "")?
+        // It can be read again, and nothing new was in it for more than an hour.
+        assert alert_words(path, t, "poll")? == "unreadable over, quiet 0"
+        let _ = store(path, "a", "1", 0)?
+        assert alert_words(path, t, "poll")? == "quiet over"
+        // Of a source that sends by itself nobody asks whether it can be read.
+        start_keep(path, StartState { tries: 1 }, [], "")?
+        alert_later(700)
+        assert alert_words(path, t, "app")? == ""
+        let c = Contract { start: .Some(Start { by: "poll" }), ..pair([step("join", " ")]) }
+        let said = Alert { what: "unreadable", over: false, since: 0 }.text(c, 700000)
+        assert said.contains("the list of A can't be read for 11 min") && !said.contains("Anna")
+    }
+}
+
+test "a message that holds nothing new is a sign of life too" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        alert_later(1000)
+        set_up(path)?
+        let t = Tell { quiet: "1h" }
+        alert_later(3000)
+        start_keep(path, StartState { seen: true, begun: now_ms() }, [], "")?
+        alert_later(1000)
+        assert alert_words(path, t, "webhook")? == "" && alert_words(path, Tell { file: "tell-b", quiet: "1h" }, "app")? == "quiet 0"
+        alert_later(3000)
+        assert alert_words(path, t, "webhook")? == "quiet 0"
+    }
 }

@@ -135,3 +135,54 @@ test "an event that is dropped is gone for good, and its values with it" {
         assert drop_event(path, "a#2", "it's there")? && event_state(path, "a#2")? == "sent"
     }
 }
+
+test "each item of an event has its own rows, and only they count as tries" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        set_up(path)?
+        let _ = store(path, "r", "1", 1)?
+        let sent = RunlogItem { item: "a", next: .Sent, try: 1, status: 201, took_ms: 3, asked: true, why: "" }
+        settle(path, "r", .Again { wait_ms: 1 }, 1, Reached { status: 0, why: "no answer" }, RunlogTry { why: "one of its items: no answer", whole: true, items: [RunlogItem { item: "b", next: .Again { wait_ms: 1 }, status: 0, why: "no answer", ..sent.clone() }] })?
+        assert !alarm_over(path)?
+        keep_item(path, "r", "a", Item { made: "P1", print: "x", event: "r", sure: true, gone: false }, .Some(sent.clone()), 4)?
+        // One that got through says that the destination is there.
+        assert alarm_over(path)?
+        settle(path, "r", .Sent, 2, Reached { status: 0, why: "" }, RunlogTry { why: "1 item, 1 left out", asked: false, whole: true, items: [RunlogItem { item: "c", next: .Left, try: 0, asked: false, status: 0, why: "kind is paid", ..sent.clone() }] })?
+        assert runlog_rows(path)? == "r came 0 0 0 0 \nr waits 1 0 3 0 no answer\nr waits 0 0 0 0 one of its items: no answer\nr sent 1 201 3 4 \nr left 0 0 3 0 kind is paid\nr sent 0 0 0 0 1 item, 1 left out"
+        let m = metrics(path, "s", now_ms())?
+        assert m.contains("result=\"delivered\"} 1\n") && m.contains("result=\"again\"} 1\n") && m.contains("try_seconds_count{integration=\"s\"} 2\n") && m.contains("state=\"left\"} 0\n")
+        // Sent again on purpose, its items don't pass for done.
+        assert again_put(path, AgainAsk { key: "r" }, "state = 'sent' and body <> '' and $AGAIN_LATEST")? == 1
+        assert known_items(path, "r")?.lookup("a") is .Some(i) && !i.sure && i.made == "P1"
+        settle(path, "r", .Failed, 1, Reached { status: 422, why: "no" })?
+        assert drop_event(path, "r", "it's there")? && known_items(path, "r")?.lookup("a") is .Some(k) && k.sure
+        // Of a later version nobody knows any more which items it sent.
+        let _ = store(path, "r", "2", 2)?
+        settle(path, "r#2", .Sent, 1, Reached { status: 0, why: "" })?
+        assert again_count(path, AgainAsk { key: "r#2" }, "state = 'sent' and $AGAIN_LATEST")? == 0
+    }
+}
+
+priv fn alarm_over(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    number_at(db.query("select over from alarm where kind = 'down'")?, 0, 0) == 1
+}
+
+test "a record that is left out is in the log and the counts, and one that was delivered stays so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "q.db"
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        set_up(path)?
+        let _ = store(path, "r", "1", 1)?
+        settle(path, "r", .Left, 1, Reached { status: 0, why: "" }, RunlogTry { why: "status is paid", asked: false })?
+        let _ = store(path, "s", "1", 1)?
+        settle(path, "s", .Sent, 1, Reached { status: 201, why: "", made: "P1" })?
+        let _ = again_put(path, AgainAsk { key: "s" }, "state = 'sent'")?
+        settle(path, "s", .Left, 1, Reached { status: 0, why: "" }, RunlogTry { why: "status is paid", asked: false })?
+        assert event_state(path, "r")? == "left" && runlog_state_of(path, "s")? == "sent P1 1 once"
+        let m = metrics(path, "s", now_ms())?
+        assert m.contains("state=\"left\"} 1\n") && m.contains("state=\"stopped\"} 0\n") && m.contains("try_seconds_count{integration=\"s\"} 1\n")
+    }
+}

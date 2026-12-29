@@ -5,6 +5,13 @@
 /// Only addresses are told, not commands: a contract that could name a program to run would no longer be only data.
 namespace bloodline
 
+/// Since when there is a trouble, and whether it's `over`; and what each address was told. `down` is the destination out of reach and `source`
+/// the list that can't be read, both noted by whoever finds out.
+const ALARM_TABLES: str = """
+create table if not exists alarm(kind text primary key, since integer not null, over integer not null default 0) without rowid;
+create table if not exists alarm_told(kind text not null, file text not null, n integer not null, at integer not null, primary key(kind, file)) without rowid;
+"""
+
 const ALERT_EVERY_MS: i64 = 1000
 /// How long the first stopped event waits for others that stop with it.
 const ALERT_GATHER_MS: i64 = 3000
@@ -17,7 +24,7 @@ const ALERT_START_MS: i64 = 60000
 const ALERT_TIMEOUT_MS: u64 = 10000
 const ALERT_MOST: u64 = 10
 
-/// What there is to tell. `what` is `stopped`, `unreachable` or `quiet`, or `test` for the first word to an address; with `over` it's well again. `n` counts the stopped events.
+/// What there is to tell. `what` is `stopped`, `unreachable`, `unreadable` (the source that is polled) or `quiet`, or `test` for the first word to an address; with `over` it's well again. `n` counts the stopped events.
 @derive(Eq)
 struct Alert { what: str, over: bool, since: i64, n: i64 = 0, why: str = "" }
 
@@ -49,11 +56,14 @@ fn alert_address(dir: str, file: str) -> str needs { std.sys.Fs } {
 fn Alert.text(a: Alert, c: Contract, now: i64) -> str {
     let long = span_text(now - a.since)
     let to = type_name(c.to.type)
+    let from = type_name(c.from.type)
     match a.what {
         "stopped" => if a.over { "${c.name} is well again: no event is stopped any more." } else { "${c.name}: ${a.n} ${if a.n == 1 { "event has stopped and needs" } else { "events have stopped and need" }} you${if a.why.is_empty() { "" } else { ". The last one: ${a.why}" }}. To see them: bloodline log, with --state stopped." }
         "test" => "${c.name}: this is where Bloodline will tell you when something needs you."
         "unreachable" => if a.over { "${c.name} is well again: the destination of $to answers, and what waited is on its way." } else { "${c.name}: the destination of $to hasn't taken anything for $long${if a.why.is_empty() { "" } else { " (${a.why})" }}. ${a.n} ${if a.n == 1 { "event waits" } else { "events wait" }}; Bloodline goes on trying by itself." }
-        _ => if a.over { "${c.name} is well again: events come in." } else { "${c.name}: no event has come for $long, longer than expected. Is ${type_name(c.from.type)} still being sent by the source app?" }
+        // What the source said may have anything in it, so that stays in `status`.
+        "unreadable" => if a.over { "${c.name} is well again: the list of $from can be read." } else { "${c.name}: the list of $from can't be read for $long. Bloodline goes on trying by itself. To see why: bloodline status." }
+        _ => if a.over { "${c.name} is well again: events come in." } else { "${c.name}: ${match c.start_by() { "poll" => "nothing new or changed was in the list of $from", "webhook" => "no message with a $from has come", _ => "no $from has come from the source app" }} for $long, longer than expected." }
     }
 }
 
@@ -79,8 +89,24 @@ fn alert_send(url: str, body: str) -> str needs { http.Client } {
     }
 }
 
-/// What is wrong now, or was told and is over, for one address. `started` is when this process began.
-fn alerts_due(mut db: bsqlite.Database, t: Tell, now: i64, started: i64) -> Vec<Alert> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Notes whether the list that is polled could be read, in the write that keeps how far the looks have come.
+fn alarm_source(mut db: bsqlite.Database, bad: bool, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(ALARM_TABLES)?
+    if bad { let _ = db.exec("insert into alarm(kind, since) values ('source', $now) on conflict(kind) do update set since = case when over = 1 then excluded.since else since end, over = 0")? } else { let _ = db.exec("update alarm set over = 1 where kind = 'source' and over = 0")? }
+}
+
+/// When the source last gave a sign of life: a record that was new, or a message, also one that held nothing new.
+fn alert_heard(mut db: bsqlite.Database, by: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let last = number_at(db.query("select received from events order by id desc limit 1")?, 0, 0)
+    // A queue where nothing ever came counts from when it was made.
+    if last == 0 { last = number_at(db.query("select id from origin limit 1")?, 0, 0) / 1000000 }
+    if by != "webhook" { return last }
+    let r = db.query("select begun from start where seen = 1") catch { bsqlite.Error.NotFound => return last, e => fail e }
+    std.num.max(last, number_at(r, 0, 0))
+}
+
+/// What is wrong now, or was told and is over, for one address. `by` says how records come in, and `started` when this process began.
+fn alerts_due(mut db: bsqlite.Database, t: Tell, by: str, now: i64, started: i64) -> Vec<Alert> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<Alert> = []
     let told = db.query_params("select kind, n, at from alarm_told where file = ?", [bsqlite.OwnedVal.text(t.file)])?
     let tally = counts_in(db.query("select state, n from tally")?)
@@ -106,13 +132,19 @@ fn alerts_due(mut db: bsqlite.Database, t: Tell, now: i64, started: i64) -> Vec<
         out.push(Alert { what: "unreachable", over: false, since: number_at(down, 0, 0), n: tally.pending, why: text_at(last, 0, 0) })
     }
 
-    // A queue where nothing ever came counts from when it was made.
-    let last = number_at(db.query("select received from events order by id desc limit 1")?, 0, 0)
-    if last == 0 { last = number_at(db.query("select id from origin limit 1")?, 0, 0) / 1000000 }
+    // One that isn't polled any more has nothing to be read.
+    let blind = db.query("select since from alarm where kind = 'source' and over = 0")?
+    let dark = by == "poll" && !blind.is_empty()
+    if !dark {
+        if alert_told(told, "unreadable") is .Some(i) { out.push(Alert { what: "unreadable", over: true, since: number_at(told, i, 2) }) }
+    } else if alert_told(told, "unreadable") is .None && !t.down.is_empty() && now - number_at(blind, 0, 0) >= (span_ms(t.down) ?? std.i64.MAX) { out.push(Alert { what: "unreadable", over: false, since: number_at(blind, 0, 0) }) }
+
+    let last = alert_heard(mut db, by)?
     let silent = !t.quiet.is_empty() && now - last >= (span_ms(t.quiet) ?? std.i64.MAX)
     if alert_told(told, "quiet") is .Some(i) {
         if !silent { out.push(Alert { what: "quiet", over: true, since: number_at(told, i, 2) }) }
-    } else if silent && now - started >= std.num.min(ALERT_START_MS, span_ms(t.quiet) ?? 0) { out.push(Alert { what: "quiet", over: false, since: last }) }
+    // A list that can't be read is the trouble then, and it has an alert of its own.
+    } else if silent && !dark && now - started >= std.num.min(ALERT_START_MS, span_ms(t.quiet) ?? 0) { out.push(Alert { what: "quiet", over: false, since: last }) }
     out
 }
 
@@ -169,7 +201,7 @@ fn keep_telling(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs { 
 
 /// Tells one address what it has to know. Told is only what it took: if this process dies in between, it hears it twice.
 fn tell_one(c: Contract, dir: str, path: str, t: Tell, now: i64, started: i64) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
-    let due = alerts_now(path, t, now, started)?
+    let due = alerts_now(path, t, c.start_by(), now, started)?
     if due.is_empty() { return "" }
     let url = alert_address(dir, t.file)
     if url.is_empty() { return "there's no address in $dir/${t.file}" }
@@ -182,10 +214,10 @@ fn tell_one(c: Contract, dir: str, path: str, t: Tell, now: i64, started: i64) -
     ""
 }
 
-fn alerts_now(path: str, t: Tell, now: i64, started: i64) -> Vec<Alert> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+fn alerts_now(path: str, t: Tell, by: str, now: i64, started: i64) -> Vec<Alert> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
-    alerts_due(mut db, t, now, started)?
+    alerts_due(mut db, t, by, now, started)?
 }
 
 // Setting it up.

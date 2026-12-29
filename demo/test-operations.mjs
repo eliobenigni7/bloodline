@@ -55,7 +55,7 @@ const counts = async () => (await (await fetch(BL + '/status')).json()).counts;
 const lines = (...a) => ask('log', dir, ...a, '--json').out.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
 const metric = async (name) => Number((await (await fetch(BL + '/metrics')).text()).split('\n').find((l) => l.startsWith(name + ' '))?.split(' ').pop());
 
-let depot = await listen(shop, TO);
+let depot = await listen(shop, TO), sourceOff = false, sourceServer, r;
 const depotOff = () => new Promise((r) => { depot.close(r); depot.closeAllConnections(); });
 try {
   await start();
@@ -177,8 +177,73 @@ try {
     said(`SIGTERM with ${under} requests under way: they are finished and noted, the other ${60 - kept} go at the next start, and none is sent twice`);
   }
 
+  // A source that is read, page by page, whose orders become a record for each line.
+  const RP = await free(), reader = join(work, 'reader'), orders = [], line = (id, n) => ({ id, paid: true, mail: SECRET, lines: Array.from({ length: n }, (_, i) => ({ id: `${id}-${i}`, name: 'n' })) });
+  let slowly = 0, pages = 0;
+  const source = await listen(async (q, a) => {
+    if (sourceOff) return a.writeHead(500).end(JSON.stringify({ detail: `no list for ${SECRET}` }));
+    const page = Number(new URL(q.url, 'http://x').searchParams.get('page') ?? 1);
+    const rows = orders.slice((page - 1) * 2, page * 2);
+    pages++;
+    await wait(slowly);
+    a.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(rows));
+  });
+  sourceServer = source;
+  mkdirSync(reader);
+  writeFileSync(join(reader, 'tell'), readFileSync(join(dir, 'tell')));
+  writeFileSync(join(reader, 'contract.json'), JSON.stringify({
+    ...contract, name: 'reader', scope: 'reader', port: RP, from: { app: 'shop', type: 'orders.ts:Order' }, start: { by: 'poll', every: '1s', url: `http://127.0.0.1:${source.address().port}/orders`, key: 'id', pages: 'page page' },
+    only: [{ value: 'paid', is: 'is', arg: 'true' }], each: 'lines[]', each_key: 'lines[].id', at_once: 1, fields: [rule('label', ['lines[].name']), rule('mail', ['mail'])],
+  }));
+  const read = (...a) => ask('log', reader, ...a, '--json').out.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const startReader = async () => { r = spawn(exe, ['run', reader], { stdio: ['ignore', 'ignore', 'pipe'] }); r.stderr.on('data', (d) => { log += d; }); await until('the reader', async () => (await fetch(`http://127.0.0.1:${RP}/health`)).ok); };
+  const endReader = (signal) => new Promise((done) => { r.once('exit', (code) => done(code)); r.kill(signal); });
+  const arrived = (id) => [...made.keys()].filter((k) => k.startsWith(`reader:${id}/`)).length;
+  for (let i = 0; i < 5; i++) orders.push(line(`old${i}`, 1));
+  slowly = 300;
+  await startReader();
+  await until('the first look', () => pages >= 1);
+  if (!win) {
+    // The first look tells what was there before: cut in half, what comes now would pass for old.
+    assert.equal(await endReader('SIGTERM'), 0);
+    assert.match(log, /reader: 5 records were at .* already and stay out/);
+    orders.push(line('new', 40), { ...line('unpaid', 2), paid: false });
+    slowly = 0;
+    slow = 50;
+    const from = asked.length;
+    await startReader();
+    await until('some lines', () => arrived('new') >= 3);
+    assert.equal(await endReader('SIGTERM'), 0);
+    const half = arrived('new');
+    assert(half < 40, `${half}`);
+    // What arrived is in the log already, line by line, and the order still waits.
+    assert.equal(read('new').filter((x) => x.item && x.what === 'sent').length, half);
+    assert.equal(read('--state', 'waiting').find((x) => x.key === 'new')?.key, 'new');
+    slow = 0;
+    await startReader();
+    await until('all its lines', () => arrived('new') === 40);
+    await until('the one that is left out', () => read('--state', 'left').length === 1);
+    assert.equal(read('--state', 'left')[0].key, 'unpaid');
+    await until('its end', () => read('--state', 'delivered').length === 1);
+    assert.equal(read('--state', 'delivered')[0].why, '40 items');
+    assert(arrived('old0') === 0 && asked.length - from === 40);
+    said(`SIGTERM in the first look at a list, and after ${half} of the 40 lines of an order: what came later goes, each line once, and the log has them line by line`);
+  }
+  const told = alerts.length;
+  sourceOff = true;
+  await until('the alert about the source', () => alerts.length > told);
+  assert(alerts.at(-1).what === 'unreadable' && alerts.at(-1).integration === 'reader', JSON.stringify(alerts.at(-1)));
+  assert.equal((await fetch(`http://127.0.0.1:${RP}/ready`)).status, 503);
+  assert.match(await (await fetch(`http://127.0.0.1:${RP}/metrics`)).text(), /bloodline_source_readable{integration="reader"} 0/);
+  sourceOff = false;
+  await until('the source is back', () => alerts.length === told + 2);
+  assert(alerts.at(-1).what === 'unreadable' && alerts.at(-1).state === 'well');
+  assert.equal((await fetch(`http://127.0.0.1:${RP}/ready`)).status, 200);
+  const outside = log.split('\n').filter((l) => !l.includes("reader: can't read"));     // what the source said is for the person at the terminal
+  said('a list that can\'t be read makes one alert of its own, and one when it is back');
+
   // What no log and no alert may have. The queue has the bodies, as before.
-  const everything = log + JSON.stringify(alerts) + JSON.stringify(lines()) + lines().map((x) => ask('log', dir, x.key).out).slice(0, 5).join('') + (await (await fetch(BL + '/metrics')).text()) + ask('log', dir, '--last', '1000').out + ask('versions', dir).out;
+  const everything = outside.join('\n') + JSON.stringify(read()) + JSON.stringify(read('new')) + JSON.stringify(alerts) + JSON.stringify(lines()) + lines().map((x) => ask('log', dir, x.key).out).slice(0, 5).join('') + (await (await fetch(BL + '/metrics')).text()) + ask('log', dir, '--last', '1000').out + ask('versions', dir).out;
   assert(!everything.includes(SECRET) && !everything.includes('T0P5ECRET'));
   assert.match(JSON.stringify(ask('status', dir).out), /0 failed/);
   said('nobody\'s data and no secret address in the output, the log, the alerts, the numbers or the versions');
@@ -214,6 +279,8 @@ try {
   }
 } finally {
   await end('SIGKILL');
+  r?.kill('SIGKILL');
+  sourceServer?.close(); sourceServer?.closeAllConnections();
   hook.close(); hook.closeAllConnections();
   await depotOff();
   rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

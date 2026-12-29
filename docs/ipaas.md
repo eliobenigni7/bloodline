@@ -17,8 +17,8 @@ The plan for covering what an integration platform does, and the seams that let 
 | Record to record, with rules, changes, retries, order, repeats recognised | works | |
 | Finding apps, proposing what to connect, mapping with an AI | works | |
 | The destination's news back in the source record | first wave | return |
-| Starting from a schedule, from polling an API, from a signed webhook | first wave | triggers |
-| Conditions, looking values up, one record into many, richer steps | first wave | logic |
+| Starting from a schedule, from polling an API, from a signed webhook | works | triggers |
+| Conditions, looking values up, one record into many, richer steps | works | logic |
 | Services without code at hand, from their OpenAPI description; OAuth 2, signed requests, more headers | first wave | services |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | works | operations |
 | Chains over more than two apps | second wave | chains |
@@ -35,10 +35,11 @@ Each part owns the types below and adds them to `contract.blood` with these name
 
 ```
 Contract.back:   Option<Back>        return      Back { type, method, url, id: str = "", fields: Vec<Rule> }
-Contract.start:  Option<Start>       triggers    Start { by: "app" | "poll" | "webhook", every: str, url, items, key, since, sign }
-Contract.only:   Vec<Test>           logic       Test { value: str, is: str, arg: str }     all must hold
+Contract.start:  Option<Start>       triggers    Start { by: "app" | "poll" | "webhook", every: str, url, items, key, since, pages, all: bool, sign, type, types: Vec<str> }
+Contract.only:   Vec<Test>           logic       Test { value: str, is: str, arg: str, status: "ok" | "confirm" }     all must hold
 Contract.lookup: Vec<Lookup>         logic       Lookup { name, url, take, missing: "stop" | "empty" }
 Contract.each:   str                 logic       the source list whose items become a record each
+Contract.each_key: str               logic       the value that tells its items apart, or their place in the list when empty
 End.headers:     Vec<str>            services    beside `auth`, with {key} where the secret goes
 End.login.kind:  str                 services    "" as today, or an OAuth 2 grant
 End.sign:        str                 services    how the request is signed
@@ -48,9 +49,9 @@ Contract.log_days: u64                operations  how long the run log is kept
 
 **Return.** The destination app gets a sender as the source app has one, for changes only. It hands the changed record to the same port, at a path of its own. Bloodline knows which source record it became, since it keeps the id the destination gave, and changes that one at `back.url`, where `{@key}` is the source's key. The way back has a queue of its own, `back.db`, with the same functions as `events.db`.
 
-**Triggers** put events into `events.db` through `store`, as the listener does. Nothing after the queue knows where an event came from.
+**Triggers** put events into `events.db` through `store`, as the listener does. Nothing after the queue knows where an event came from. What lets Bloodline into the source is in `Contract.from`, an `End` like the destination, with its key in `from/key`: `Contract.start_side` turns the contract round, so that `login.blood` works for both. `start_ask` is the source's counterpart of `send`, and what `End` gets for signing and headers has to go in there too.
 
-**Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error.
+**Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error: its `state` in `events.db` is `left`. A lookup asks for itself, in `ask_for` of `logic_lookup.blood`, with the header of `to.auth` when it's on the destination's own server: whatever `send` learns about headers and signatures has to be added there too.
 
 **Operations** keep the log in the queue's own file. Whatever settles an event through `settle` is in the log, and whatever comes in through `store`. A new state of an event has to be known to `RUNLOG_STATES`, and has its row in `tally`.
 

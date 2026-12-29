@@ -103,7 +103,7 @@ fn check_from(c: Contract, was: Vec<Leaf>, now: Vec<Leaf>) -> Finding {
     let used: Vec<str> = []
     let lost: Vec<Loss> = []
     let dim: Vec<Loss> = []
-    for r in c.every() {
+    for r in c.readers() {
         if r.status == "empty" { continue }
         for p in r.sources() {
             used.push(p.clone())
@@ -248,8 +248,11 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.
         let s = side_of(app, root, c.from.type)
         if s.leaves.is_empty() { return not_found(s) }
         f.add(check_from(c, was_from, s.leaves))
-        f.add(check_senders(dir, SENDERS, c, dir))
-        f.add(check_senders(root, app.files, c, dir))
+        f.add(check_only(c, s.leaves))
+        if c.start_by() == "app" {
+            f.add(check_senders(dir, SENDERS, c, dir))
+            f.add(check_senders(root, app.files, c, dir))
+        } else { f.add(start_check(c, was_from, s.leaves, app, root)) }
         now_from = s.leaves.clone()
     }
     if both || !to.is_empty() {

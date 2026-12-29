@@ -175,6 +175,8 @@ A type that Bloodline can't read by itself, such as a body checked by hand, the 
 
 With Django the record goes out as your serializer shows it, once its transaction is over, and never if that is undone. With Prisma, TypeORM, Objection and Knex the line gets the transaction, and does the same; a relation that a rule needs, such as an item's category, is read along, with Prisma only the values that the rules use. Prisma doesn't say when a transaction ends, so the file listens inside it: that works with versions 4 to 7, and a version where it no longer does is in the app's log. With the other TypeScript libraries it can't know: when the save is inside a transaction, `connect` says so. Sending never breaks the app: what can't be sent is in its log. When it finds no place, point at one, as in `src/orders.ts:62 order`, or add the line yourself, as the folder's `README.md` shows.
 
+When it finds no place but an endpoint that lists the records, or you'd rather leave the source's code alone, Bloodline [fetches them by itself](#without-touching-the-source-app).
+
 **GraphQL.** When the destination has a schema, in `.graphql` files or in its TypeScript, its mutations are offered like any other type: a `Buyer` becomes `createCustomer`, and the values fill `input.firstName` and the rest. `connect` asks at which path GraphQL is answered, since no schema says it, and proposes what it finds in the code. A GraphQL server also says no with status 200. So the request asks for the type of the answer and for `errors`, `userErrors` or `success` where the schema has them, and only the answer that is the record counts as delivered. `EmailInUse` stops the event, and the window says why. An app that keeps its schema only in code, as NestJS, type-graphql, Strawberry and Graphene can, has to write it to a file first: `connect` says how.
 
 **Signing in.** Many apps have no key to give out, only a login. `connect` looks for it in the code: a type with a name and a password at an endpoint such as `/auth/signin`, a GraphQL mutation, the token views of Django REST, FastAPI's form. You confirm the place and give the name and the password once. Bloodline then signs in by itself, keeps the token in memory only, and gets a new one before it runs out, or when the destination stops taking it. The record that was refused for it goes again at once. When signing in itself is refused, `status` says why; that isn't tried again for 5 minutes, or until you change the file `key`, so that the account doesn't get locked. Then `./bloodline retry my-integration` sends what stopped. Give Bloodline an account of its own, with no more rights than it needs.
@@ -203,9 +205,9 @@ Approve the rules in the window, or with `./bloodline approve my-integration --a
 }
 ```
 
-The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`, `upper`, `join`, `first_word`, `rest_words`, `date`, `iso_to_unix`, `unix_to_iso`, `scale`, `round`, `fixed`, `add`, `subtract`, `multiply`, `first`, `count` and `sum`. Check the result on a real record with `./bloodline try my-integration record.json`, follow the folder's `README.md`, then `./bloodline run my-integration`.
+The operations are `const`, `default`, `map`, `text`, `number`, `trim`, `lower`, `upper`, `join`, `first_word`, `rest_words`, `date`, `iso_to_unix`, `unix_to_iso`, `scale`, `round`, `fixed`, `add`, `subtract`, `multiply`, `first`, `count` and `sum`, and [those for texts, lists, divisions and moments](#only-some-records-looked-up-values-a-record-per-item). Check the result on a real record with `./bloodline try my-integration record.json`, follow the folder's `README.md`, then `./bloodline run my-integration`.
 
-If the destination wants a key, `to` in `contract.json` says in which header, as in `"auth": "Authorization: Bearer {key}"`. The key stays in the file `key`, never in the contract. It goes only to the address in `to.url`: redirects aren't followed.
+If the destination wants a key, `to` in `contract.json` says in which header, as in `"auth": "Authorization: Bearer {key}"`. The key stays in the file `key`, never in the contract. It goes only to the server in `to.url`: redirects aren't followed.
 
 With `login`, the header takes the token that signing in gives. `send` is what goes to `url`, as JSON or as a form, with the two lines of the file `key` in the places of `{user}` and `{password}`. Without `{user}` the file has one line, as for a client secret:
 
@@ -238,6 +240,50 @@ $ ./bloodline check my-integration
 It ends with 1 when something breaks, so it can stop a pull request. In the repository of one app, name that app and only its end is checked: `./bloodline check my-integration --from .`
 
 It also reads the sender in the source app, and says so when it leaves out a value that a rule uses. `?` is what Bloodline can't tell by reading. It never stops anything. `shapes.txt`, written by `make`, holds what the apps looked like when you agreed. After a change that's fine, `--accept` writes it again. Lines that begin with `change` are about what a [later change](#records-that-change) sends.
+
+### Without touching the source app
+
+The source app may have no good place for a line, be somebody else's, or be written in a language that Bloodline doesn't read well. Then nothing goes into it. `connect` proposes this when it finds no place that saves the record but an endpoint that lists it, and also after you answer `none` or say no to the lines. One question decides: `5m` reads the list every 5 minutes, `webhook` takes what is posted. Enter is `5m` when there was no place, and changes nothing after a no. When it finds neither, type the path of a list, or `webhook`, where it asks for a line of code.
+
+**Reading a list.** Bloodline asks for the list every so often, `5m` or `1h`, or at set times: `daily 06:00 Europe/Rome`, `mon 08:00 Europe/Rome`. It finds the parameters for pages and for what changed in the endpoint's code, and asks where the app answers and whether it wants a key.
+
+```json
+"start": {"by": "poll", "every": "5m", "url": "https://shop.example.com/api/orders", "items": "rows", "key": "id",
+          "since": "updated_since=updatedAt", "pages": "page page", "all": false}
+```
+
+| In `start` | What it says |
+|---|---|
+| `items` | Where the list is in the answer, as `data.orders`. Empty looks under the usual names |
+| `key` | The value that tells one record from the others |
+| `since` | The parameter that asks only for what changed, and the value of a record that goes in it. Empty reads the whole list each time |
+| `pages` | How to get the rest: `next` or `next PATH` for a link in the answer, `link` for the `Link` header, `page PARAMETER`, `offset PARAMETER`, `cursor PARAMETER` or `cursor PARAMETER PATH`, and `one` when there's no more. Empty follows a link to the next page if there is one |
+| `all` | Whether the records that are there at the first look go too. Usually they don't, and when one of them changes, `status` counts it as left alone |
+
+- A record that has the same values as before, as far as the rules use them, sends nothing. One that changed is a new version, and goes the way of [records that change](#records-that-change).
+- The place to go on from moves only after a whole look, and the next one goes back 5 minutes further. So a look that was cut short is done again, and the queue knows what it already has.
+- When the source is off or refuses, Bloodline asks again after 1 second, then 2, up to every 5 minutes, for as long as it takes. `status` says why and when it's next.
+- When an answer says that there are more pages but not where, Bloodline stops and says so rather than leaving some out.
+- `from` takes `auth` and `login` as [`to` does](#in-a-script-or-by-hand). The key, or the name and the password, go into the file `from/key` of the integration's folder. A link to the next page is followed only at the same address, so the key goes nowhere else.
+- `./bloodline try my-integration` reads the first page now and shows what its first record becomes, without sending it.
+
+**Taking messages.** The source, or a service such as Stripe, GitHub or Shopify, posts its own JSON to `http://127.0.0.1:8787/hooks/shop`. For a service outside this computer, let a tunnel or a proxy hand on that path and no other.
+
+```json
+"start": {"by": "webhook", "url": "/hooks/shop", "sign": "stripe", "items": "data.object", "key": "id",
+          "since": "created", "type": "type", "types": ["invoice.paid"]}
+```
+
+`sign` says how the messages are signed, with the secret in the file `from/key`:
+
+| `sign` | The signature |
+|---|---|
+| `stripe` | `Stripe-Signature`. A message signed more than 5 minutes ago, or ahead, is refused |
+| `github` | `X-Hub-Signature-256` |
+| `hex HEADER`, `base64 HEADER` | The HMAC-SHA256 of the body in a header of its own, such as `base64 X-Shopify-Hmac-SHA256` |
+| `none` | Nothing is signed: any program on this computer can post one. It has to be said, or the integration doesn't start |
+
+`items` is the path to the record in the message, or to a list of them, and `key` a value of that record. `type` says where the message has its type, as `type` or `header X-GitHub-Event`, and `types` which ones to take. `since` is a value of the whole message that grows with each change, such as `created`: with it a message that comes late never undoes a later one, and without it the last to arrive counts. A message is answered once it's on the disk. One that is refused is in `status`, with the reason.
 
 ### Records that change
 
@@ -273,6 +319,62 @@ Some destinations know a record by a value of yours, and make or change it at th
 
 `{client_reference}` is a value that the rules fill. Values may stand only after the host, so a record never decides where it's sent.
 
+### Only some records, looked up values, a record per item
+
+What stands between a record and the rules is set on the page of the rules in `connect`, in the window too, or in `contract.json`. All of it is data from closed lists, like the rules. `demo/test-logic.mjs` goes through it with real processes.
+
+**Only some records.** Write `only status is paid` on that page, or press **Which ones** in the window. With an AI your wish can say it: "only paid orders" becomes a condition, which stands on the page like a rule and does nothing before your yes. A condition that the code doesn't bear out is told and left out.
+
+```json
+"only": [{"value": "status", "is": "one_of", "arg": "paid, shipped"}, {"value": "total", "is": "greater", "arg": "100"}]
+```
+
+All of them have to hold. `is` can be `is`, `is_not`, `one_of`, `has_value`, `is_empty`, `greater`, `less`, `contains` or `starts_with`. Numbers are compared exactly, texts as they are written. A missing value only meets `is_not` and `is_empty`. A list can be asked for `contains`, `has_value` and `is_empty`.
+
+A record that doesn't meet them is left out. That isn't an error, and `status` counts it. What follows when it changes:
+
+- A later version that meets the conditions goes, as a new record if none went before.
+- When a version was delivered and a later one no longer meets the conditions, nothing is sent. What the destination has stays as it is, and `status` says how many of those there are. If the destination should hear of a cancelled order, let the condition include it.
+- After you change a condition, `./bloodline retry my-integration --left` holds those that were left out against the new one.
+
+It's the same for records that Bloodline [reads from a list or gets as messages](#without-touching-the-source-app): one that was left out is looked at again only when it changes. What was in the list at the first look stays out whatever the conditions say, also when it meets them later, unless `start.all` lets it in.
+
+**Values looked up first.** When a rule needs something that the record doesn't have, such as the destination's id of a customer, a lookup gets it before the rules run. On the page, write `lookup customer http://127.0.0.1:8001/customers?email={buyer.email} data[]`, or only `lookup` to be asked.
+
+```json
+"lookup": [{"name": "customer", "url": "http://127.0.0.1:8001/customers?email={buyer.email}", "take": "data[]", "missing": "stop"}]
+```
+
+The rules and conditions then read `@customer`, or a part of it such as `@customer.id`. The address is asked with `GET`. Values of the record, or of a lookup before it, stand in braces, and only after the host. `take` says where the answer has the value; a list on the way there must have exactly one item, since of two nobody knows which one is meant. When nothing is found, which is also what a 404 says, `stop` stops the record and `empty` goes on without the value. When the server is down or busy, it's tried again like a delivery, and the record waits. The same address is asked once for an event, and nothing is asked for a record that the conditions leave out anyway. The destination's key or sign-in goes along only when the address is on the destination's own server.
+
+**A record per item.** Where the destination takes one thing at a time, `connect` proposes that each item of a list becomes a record of its own. You can also write `each lines` on the page.
+
+```json
+"each": "lines[]", "each_key": "lines[].id"
+```
+
+A rule, a condition or a lookup that reads `lines[].sku` then reads that item's, beside the values of the whole record. `first`, `count` and `sum` still work on the whole list. `each_key` tells the items apart; without it their place in the list does, so an item that moves counts as a change of two. Don't change either once records have gone out, or the items count as new.
+
+- Each item goes with an `Idempotency-Key` of its own, `ORDER/ITEM`, the same however often it is tried and whichever version of the order it first came with. Only a later change of that item has the version in it, `ORDER#2/ITEM`, since the destination would take it for a repeat otherwise.
+- What arrived is noted at once, item by item. After a crash only the rest is sent, and the one that was on its way goes again with the same key.
+- One that is refused doesn't hold up the others. The event then stops with the reason, and **Retry event** or a corrected order sends only that one.
+- When the order changes, only new items and those whose values differ are sent: as a change if the destination can [change records](#records-that-change).
+- An item that is no longer in the list stays in the destination, as deleted records do. `status` counts them.
+
+**More steps.** After a value and a `|` come steps, wherever `connect` asks for one: `deliveryCode | split - | item 2`, `price | divide_by 1.22 2`, `payments[].amount | filter kind is refund | sum`.
+
+| Step | What it does |
+|---|---|
+| `split`, `item` | A text into a list at every `arg`; the item with that number, `-1` for the last |
+| `replace` | Every `is` of its `cases` becomes the `then`; `replace -=` takes the dashes out |
+| `substring`, `pad`, `length` | Characters `2-5`, `3-` or `last 4`; `8 0` fills up with zeros in front, `20 right` with spaces after; how many characters |
+| `absolute`, `divide`, `divide_by` | Without the minus; `a / b`, to `arg` decimals; `1.22 2` divides by 1.22, to 2 decimals. Halves go away from zero |
+| `add_days`, `moment` | `30` or `-7` days; a moment as `dd/mm/yyyy hh:mi:ss Europe/Rome`, with `mi` for the minutes and `zz` for the time zone |
+| `filter`, `sort` | The items for which a condition holds, on `it` or on another value of the same item, as `kind is billing`; by `it` or another value, with `down` for the largest first |
+| `default_when` | A value for when there's none, depending on another one: `default_when country is US = NA` |
+
+`try` asks the lookups for real, since the rules read what they give, and says beside the result what was found, which conditions hold and why a record would be left out. It sends nothing. `check` also looks at the values that only conditions and lookups read, and says when a condition asks for a choice that the code no longer has.
+
 ### Leave it running
 
 **As a service.** On Linux with systemd, one command makes the integration start with your session and again after a failure. It shows the unit first and asks:
@@ -289,7 +391,7 @@ docker build -t bloodline . && docker run -d --name my-integration --restart unl
 
 Bloodline listens on `127.0.0.1` only, in a container too. So it shares the network of the computer, as here, or that of the source app's own container with `--network container:shop`.
 
-Told to stop (SIGTERM, or Ctrl+C), it takes no more events, finishes the requests that are under way, at most 30 seconds for each, and ends. The rest goes at the next start. Killed outright, it sends again what it can't know about, with the same `Idempotency-Key`.
+Told to stop (SIGTERM, or Ctrl+C), it takes no more events, finishes the requests that are under way, at most 30 seconds for each, and ends. The rest goes at the next start: of an order whose lines are records of their own, the lines that are left. Only the first look at a [list that it reads](#without-touching-the-source-app) is always finished, since it tells the records that were there before from those that come. Killed outright, it sends again what it can't know about, with the same `Idempotency-Key`.
 
 **What happened.** `log` shows the latest events, each with its last try. With a key it shows all that happened to that one:
 
@@ -298,7 +400,7 @@ $ ./bloodline log my-integration --state stopped --since 2h
 2026-12-29T08:44:03Z  order-17  stopped, 1 try, 2026-12-29T08:44:03Z, version 3: the destination answered 422, about service
 ```
 
-`--json` gives a line of JSON for each, for other programs. The log is kept for `log_days` and has no values of a record. Of a refusal it says the status and which of the rules' values the answer names; the destination's own words are in `status`, as long as the event is stopped. A key is what the source app calls the record, usually its id.
+`--json` gives a line of JSON for each, for other programs. The log is kept for `log_days` and has no values of a record. Of a refusal it says the status and which of the rules' values the answer names; the destination's own words are in `status`, as long as the event is stopped. Where each item of a list is a record, `log my-integration order-17` has them one by one. A key is what the source app calls the record, usually its id.
 
 **Sending again.** All with the same `Idempotency-Key` as the first time:
 
@@ -310,9 +412,9 @@ $ ./bloodline log my-integration --state stopped --since 2h
 | `retry my-integration order-17 --delivered` | Also one that was delivered. It says what the destination will do with a repeat and asks first: with the guard nothing, without one it makes a second record |
 | `drop my-integration order-17 --why "made by hand"` | Never: the event is given up, its values are erased and the log keeps the reason |
 
-Of a record that was delivered in several versions only the latest goes again. One whose body was forgotten after `keep_days` can't.
+Of a record that was delivered in several versions only the latest goes again, and not even that when its items are records of their own. One whose body was forgotten after `keep_days` can't.
 
-**Being told.** `./bloodline tell my-integration` asks for the address of a webhook and sends a first message there. Slack and Teams get the form that they want, any other address gets JSON with `integration`, `what`, `state`, `since`, `count` and `text`. You hear when events have stopped, when the destination has taken nothing for 10 minutes, if you like when nothing has come for longer than you expect, and once more when it's well again. A broken destination makes one message, not one for each event; while more events go on stopping there's one an hour at most. A message has no key and no value of a record. The address is a secret, so it's in the file `tell`, which git leaves out.
+**Being told.** `./bloodline tell my-integration` asks for the address of a webhook and sends a first message there. Slack and Teams get the form that they want, any other address gets JSON with `integration`, `what`, `state`, `since`, `count` and `text`. You hear when events have stopped, when the destination has taken nothing, or a list that Bloodline reads couldn't be read, for 10 minutes, if you like when nothing has come for longer than you expect, and once more when it's well again. A broken destination makes one message, not one for each event; while more events go on stopping there's one an hour at most. A message has no key and no value of a record. The address is a secret, so it's in the file `tell`, which git leaves out.
 
 **Going back.** Each contract that comes into force is kept in the folder `versions`. `versions` lists them with what changed, and `restore` puts one in force again after your yes, while events go through:
 
@@ -331,8 +433,8 @@ $ ./bloodline restore my-integration 1
 | | |
 |---|---|
 | `/health` | 200 while the process answers. `able` in it says whether events get through, and `why` what is in the way. `./bloodline health my-integration` asks it |
-| `/ready` | The same, with 503 while the destination takes nothing |
-| `/metrics` | For Prometheus: events by state, the age of the oldest that waits, tries by result and how long they took |
+| `/ready` | The same, with 503 while the destination takes nothing or the list can't be read |
+| `/metrics` | For Prometheus: events by state, the age of the oldest that waits, tries by result and how long they took, and whether the destination and the list can be reached |
 
 ### Settings
 
@@ -344,7 +446,7 @@ These go at the top of `contract.json`. The running process picks them up by its
 | `at_once` | How many events may be on their way together: 8, at most 16. With 1 they go one by one. One that has to be tried again still lets the others pass |
 | `keep_days` | How long the bodies of delivered events are kept: 30, or 0 for ever |
 | `log_days` | How long the [log](#leave-it-running) is kept: 30, or 0 for ever |
-| `tell` | Who hears of it when something needs you: a list of `{"form": "json", "file": "tell", "down": "10m", "quiet": "24h"}`. `form` is `json`, `slack` or `teams`; `file` holds the address, and is `tell` or begins with `tell-`; `down` is how long the destination may stay away first and `quiet` how long nothing may come, each empty for never |
+| `tell` | Who hears of it when something needs you: a list of `{"form": "json", "file": "tell", "down": "10m", "quiet": "24h"}`. `form` is `json`, `slack` or `teams`; `file` holds the address, and is `tell` or begins with `tell-`; `down` is how long the destination, or a list that is read, may stay away first and `quiet` how long nothing may come, each empty for never |
 | `scope` | Goes before each record's key in `Idempotency-Key`, so that a destination fed by two integrations doesn't take one's record 1 for the other's. Contracts made before it have none and go on as they were; add one, such as the folder's name, only when nothing waits to be delivered |
 
 Leave `name` as it is: the sender in the source app belongs to the integration with that name.
@@ -431,9 +533,11 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 
 ## Limits
 
+- When Bloodline [reads a list](#without-touching-the-source-app), what appears and disappears between two looks is never seen, and a deleted record stays at the destination. The first whole look decides what was there before: a record made before it, also while the source couldn't be reached yet, stays out. The list has to be JSON over `GET`. An answer that is cut off and doesn't say so, such as one that always stops at 50, passes for the whole list. `since` counts on the source to move that value with every change.
+- With webhooks the first message about a record makes it at the destination, also when the record is older than the integration: choose `types` with care. Only the signatures above are known, and only Stripe's has a time in it, so somebody who caught another service's message could send it again. The signatures were checked against the examples in the services' documentation and with messages of our own, not with real accounts.
 - Codex and the built-in Claude were tested only against stand-ins, not with a real account. For Codex we also checked its sandbox for real on Linux. On Windows, `claude` and `codex` installed with npm aren't found, since those are scripts and not programs.
 - It reads TypeScript (interfaces, classes, zod, Prisma) and Python (Pydantic, dataclasses, Django REST serializers, SQLAlchemy). It finds endpoints in Express, NestJS, tRPC, FastAPI and Django REST, and mutations in GraphQL schemas.
-- With GraphQL one record becomes one mutation. It can't look a record up first, and a change of a delivered record stops, since the mutation would make a second one. Mutations grouped under another field aren't found. Errors that say `INTERNAL_SERVER_ERROR` or that there were too many requests are tried again; all others, also those without a code, stop the event.
+- With GraphQL one record becomes one mutation. A lookup is a `GET`, so it can't ask GraphQL, and a change of a delivered record stops, since the mutation would make a second one. Mutations grouped under another field aren't found. Errors that say `INTERNAL_SERVER_ERROR` or that there were too many requests are tried again; all others, also those without a code, stop the event.
 - Senders made by earlier versions keep their limits until you [bring them up to date](#after-updating-bloodline). Those made before each integration had a folder of its own share `bloodline-unsent`, so with two of them in one app records meant for one may reach the other: `check` says so. What waited in the shared folder until then goes to whichever looks first.
 - Integrations are told apart by the name in `contract.json`, which `connect` takes from the folder. Two with the same name in one app count as one. When two end up on the same port, records of the one that isn't running wait in the source app, whose log says so, until you give one of them another `port`.
 - Changes go only to destinations with a REST endpoint for them, and one that answers a new record with its id. With GraphQL they stop. Records delivered before you turned changes on have no id kept, so their changes stop too. A value that is left out because it's empty now isn't emptied at a destination that takes `PATCH`, and one that takes `PUT` may empty what the rules don't fill, also when somebody wrote it there by hand: `connect` says so. A deleted record stays there. What changes a record without saving it through your code's models, such as plain SQL, isn't found.
@@ -443,6 +547,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - The values that the rules use wait in a folder of the integration's own, inside `bloodline-unsent` of the source app, until Bloodline has them, readable by whoever can read that folder. What an early sender, which sent the whole record, has already put in the queue stays whole, until 30 days after its delivery or, for an event that stopped, until you decide about it.
 - A rule that uses a whole object, such as `customer`, sends all that is in it.
 - `check` compares names, kinds and what may be missing. It doesn't see a new choice, such as a status that no `map` names, nor a value that keeps its name and changes meaning.
+- `connect` proposes a record per item and conditions, but no lookups: those are yours to add. `check` doesn't look at whether the address of a lookup is still in the destination's code. The window counts a record that was left out nowhere, and doesn't try a rule that reads a looked up value on the last event: `status` and `try` say more.
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
@@ -464,18 +569,19 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `connect FROM_APP TYPE TO_APP TYPE` | Shows proposed matches without writing anything |
 | `make DIR FROM_APP TYPE TO_APP TYPE` | Writes an integration to `DIR` |
 | `approve DIR (--all \| VALUE...)` | Approves rules |
-| `try DIR RECORD.json` | Shows what a record becomes, waiting rules included |
+| `try DIR [RECORD.json]` | Shows what a record becomes, waiting rules included. Without a file, the first one of the [list that is read](#without-touching-the-source-app) |
 | `check DIR [--from APP] [--to APP] [--accept]` | Says which rules no longer fit the apps' code |
-| `sender DIR [--from APP]` | Brings the sender in the source app up to date with the rules |
+| `sender DIR [--from APP]` | Brings the sender in the source app up to date with the rules, if it has one |
 | `run DIR...` | Receives and delivers events until you stop it, for one integration or several |
-| `status DIR` | Counts events, with the changed records that were left alone, and says why the latest stopped |
-| `log DIR [KEY] [--state STATE] [--since WHEN] [--until WHEN] [--last N] [--json]` | Shows [what happened](#leave-it-running) to the events, or to one. The states are `waiting`, `delivered`, `stopped`, `dropped` and `replaced`, for those that a later version of the record overtook; `WHEN` is `2h` ago, a day or a moment |
+| `status DIR` | Counts events, with the changed records that were left alone and those that the conditions left out, says why the latest stopped and how reading a list or taking messages goes |
+| `log DIR [KEY] [--state STATE] [--since WHEN] [--until WHEN] [--last N] [--json]` | Shows [what happened](#leave-it-running) to the events, or to one. The states are `waiting`, `delivered`, `stopped`, `left` out by the conditions, `dropped` and `replaced`, for those that a later version of the record overtook; `WHEN` is `2h` ago, a day or a moment |
 | `retry DIR [KEY \| --since WHEN --until WHEN] [--delivered] [--yes]` | Sends stopped events again, or also delivered ones |
 | `drop DIR KEY --why REASON [--yes]` | Gives up on a stopped event |
 | `tell DIR` | Asks who should hear when something needs a person, and tries the address |
 | `versions DIR`, `restore DIR N [--yes]` | Lists the contracts that were in force, and puts one in force again |
 | `health DIR [--ready]` | Says whether the process is alive and able to deliver. It ends with 1 when it isn't alive or, with `--ready`, not able |
 | `service DIR... [--print \| --system] [--yes]` | Has systemd run the integration for good |
+| `retry DIR --left` | Holds the records that were left out against the conditions again |
 
 `bloodline-city [--reduced-motion] [DIR... | --showcase]` opens the [city](#explore-the-city) on integration folders or runs the isolated simulation. Without a folder it opens those in `~/Bloodline`, or in `BLOODLINE_HOME` if that is set, and those opened before with **Open one**.
 
@@ -489,7 +595,7 @@ blood lint
 
 CI runs these and all the demos below. `node demo/test-ai.mjs` plays the three AIs with stand-ins, so it costs nothing; not on Windows. `python demo/test-django.py` connects a small Django app and checks what it sends, changes included (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-operations.mjs` turns a destination off, stops, drops and repeats events, puts a rule back under load and ends Bloodline in the middle of its requests; it needs only Node and takes free ports. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-start.mjs` connects a shop that nobody changes: it reads its list page by page while processes are killed and the shop is off, then posts signed, forged and stale messages; it uses ports 8005 and 8006. `node demo/test-logic.mjs` connects a shop to a depot so that every line of a paid order becomes a record, with its customer looked up; the lookup fails for a while, Bloodline is killed halfway through an order and lines are changed, added and taken out; it uses port 8005. `node demo/test-operations.mjs` turns a destination off, stops, drops and repeats events, puts a rule back under load, ends Bloodline in the middle of its requests, and turns off a source that is read; it needs only Node and takes free ports. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 

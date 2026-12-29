@@ -8,7 +8,7 @@ struct Want { stops: Vec<str>, whole: bool }
 /// The rules that send something, or will when a person says yes.
 fn Contract.wants(c: Contract, waiting: bool) -> Vec<(str, Want)> {
     let out: Vec<(str, Want)> = []
-    for r in c.every() {
+    for r in c.readers() {
         if !(r.status == "ok" || waiting && r.status == "confirm") { continue }
         let counts = !r.steps.is_empty() && r.steps[0].op == "count"
         for p in r.sources() { out.push((r.to.clone(), Want { stops: stops(if counts && !is_list(p) { "$p[]" } else { p }), whole: !counts })) }
@@ -239,6 +239,7 @@ fn stale(root: str, files: Vec<str>, c: Contract) -> Vec<Change> needs { std.sys
 /// Brings the sender of the integration in `dir` up to date with its rules, there and, after a yes, in the source app.
 fn renew_senders(dir: str, from: str, forms: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let c = load(dir)?
+    if c.start_by() != "app" { return start_no_sender(c)? }
     let root = if from.is_empty() { c.from.app.clone() } else { from.clone() }
     if senders_in(dir, SENDERS, c).is_empty() {
         std.sys.Stdio.eprintln("no sender of this integration in $dir")

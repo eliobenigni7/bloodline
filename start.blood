@@ -1,0 +1,313 @@
+/// The other ways in which an event starts: Bloodline asks the source for its records, or the source posts them. What the contract says of
+/// them, when to ask, and how to find the records, their keys and the next page in what comes.
+namespace bloodline
+
+/// Who hands over the records: `app`, `poll` or `webhook`.
+fn Contract.start_by(c: Contract) -> str { if c.start is .Some(s) { s.by.clone() } else { "app" } }
+
+/// The contract seen from the other end, so that what lets a request into the destination does the same for the source.
+fn Contract.start_side(c: Contract) -> Contract { Contract { to: c.from.clone(), ..c.clone() } }
+
+/// Where the source's key is, or the secret that signs its messages: beside the contract, in a folder of its own.
+fn start_folder(dir: str) -> str { "$dir/from" }
+
+const START_HOOKS: str = "/hooks/"
+
+fn start_problems(c: Contract) -> Vec<str> {
+    let .Some(s) = c.start else { return [] }
+    let out: Vec<str> = []
+    if !is_one(s.by, "app poll webhook") { return ["start.by must be app, poll or webhook, not \"${s.by}\""] }
+    if s.by == "app" { return out }
+    if !is_sound(s.key) || s.key.contains("[]") { out.push("start.key must say which value tells one record from the others, such as id") }
+    if !s.items.is_empty() && (!is_sound(s.items) || s.items.contains("[]")) { out.push("start.items: \"${s.items}\" is not a path") }
+    if s.by == "webhook" {
+        let name = std.text.strip_prefix(s.url, START_HOOKS) ?? ""
+        if name.is_empty() || slug(name) != name { out.push("start.url must be a path such as ${START_HOOKS}shop, in small letters, digits and -") }
+        if start_signed(s.sign) is .None { out.push("start.sign must say how the messages are signed: stripe, github, hex HEADER or base64 HEADER. none takes them unsigned") }
+        if !s.since.is_empty() && !is_sound(s.since) { out.push("start.since: \"${s.since}\" is not a path") }
+        if s.types.is_empty() != s.type.is_empty() { out.push("start.type says where the type of a message is, and start.types which ones to take: give both or neither") }
+        if !s.type.is_empty() && !s.type.starts_with("header ") && !is_sound(s.type) { out.push("start.type: \"${s.type}\" is not a path") }
+        return out
+    }
+    if start_next(s.every, START_SOME_DAY) is .None { out.push("start.every must be such as 5m, 1h, daily 06:00 Europe/Rome or mon 08:00 Europe/Rome, not \"${s.every}\"") }
+    if !is_url(s.url) || !holes(s.url).is_empty() { out.push("start.url must be the full address of a list, such as https://shop.example.com/orders") } else if start_tells(s.url) { out.push("start.url has a key in it: say in from.auth in which header it goes, and write it in the file from/key") }
+    if !start_pages_known(s.pages) { out.push("start.pages must be link, next, page PARAMETER, offset PARAMETER, cursor PARAMETER or one, not \"${s.pages}\"") }
+    if !s.since.is_empty() && start_since(s.since) is .None { out.push("start.since must be a parameter and the value that goes in it, such as updated_since=updatedAt") }
+    let own = c.start_side()
+    if !own.to.auth.is_empty() && header_of(own.to.auth, "x") is .None { out.push("from.auth must be a header with the place of the key, such as \"Authorization: Bearer {key}\"") }
+    for w in login_problems(own) { out.push(w.replace("to.auth", "from.auth").replace("to.login", "from.login")) }
+    out
+}
+
+/// What a person still has to write in the source's file `key`, or nothing.
+fn start_lacks(dir: str, c: Contract) -> str needs { std.sys.Fs } {
+    let .Some(s) = c.start else { return "" }
+    if s.by == "poll" { return lacks(start_folder(dir), c.start_side()) }
+    if s.by == "webhook" && s.sign != "none" && key_in(start_folder(dir)).is_empty() { "the messages for $START_HOOKS are signed: write the secret in ${start_folder(dir)}/key" } else { "" }
+}
+
+/// Whether an address carries what should stay a secret: a password before the host, or a parameter that is called like one.
+fn start_tells(url: str) -> bool {
+    let rest = url.split("://")
+    if rest.len() > 1 && rest[1].split("/")[0].contains("@") { return true }
+    let halves = url.split("?")
+    if halves.len() < 2 { return false }
+    for p in halves[1].split("&") {
+        let name = plain_name(p.split("=")[0])
+        if name is "key" | "token" | "secret" | "sig" | "signature" || ["apikey", "accesskey", "accesstoken", "authtoken", "apitoken", "password", "secret"].any({ w => name.contains(w) }) { return true }
+    }
+    false
+}
+
+/// An address as it may be shown: without its parameters.
+fn start_shown(url: str) -> str { url.split("?")[0].clone() }
+
+// When.
+
+/// A moment when every place that `offset` knows has its rules.
+const START_SOME_DAY: i64 = 1800000000000
+const START_DAYS: Vec<str> = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+/// The first time after `last` that `every` names, both in milliseconds, or `None` when it names none.
+fn start_next(every: str, last: i64) -> Option<i64> {
+    let parts = every.split(" ")
+    if parts.len() == 1 {
+        if every.len() < 2 || every.len() > 5 || !all_digits(every[0..every.len() - 1]) { return .None }
+        let n = std.num.parse_i64(every[0..every.len() - 1]) ?? return .None
+        let unit: i64 = match every.byte(every.len() - 1) { 's' => 1000, 'm' => 60000, 'h' => 3600000, 'd' => DAY_MS, _ => return .None }
+        return if n == 0 { .None } else { .Some(last + n * unit) }
+    }
+    let clock = parts[1].split(":")
+    if parts.len() > 3 || clock.len() != 2 || clock[0].len() != 2 || clock[1].len() != 2 || !all_digits(clock[0]) || !all_digits(clock[1]) { return .None }
+    let h = std.num.parse_i64(clock[0]) ?? 99
+    let m = std.num.parse_i64(clock[1]) ?? 99
+    let day = START_DAYS.find_index({ d => d == parts[0] })
+    if h > 23 || m > 59 || day is .None && parts[0] != "daily" { return .None }
+    let place = if parts.len() == 3 { parts[2].clone() } else { "UTC" }
+    let at = last / 1000
+    let today = (at + offset(place, at)?) / 86400
+    for d in today - 1..today + 9 {
+        // 1970 began on a Thursday.
+        if day is .Some(k) && (d + 3) % 7 != k.to_i64() { continue }
+        let there = d * 86400 + h * 3600 + m * 60
+        // A time that the clocks skip comes an hour later, and one that they show twice counts once.
+        let utc = there - offset(place, there - offset(place, there)?)?
+        if utc * 1000 > last { return .Some(utc * 1000) }
+    }
+    .None
+}
+
+fn start_time(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1000000000 }) }
+
+// Finding things in what came.
+
+/// The value at `path`, as in `data.object`; all of it when it's empty.
+fn start_at(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    let at = v.clone()
+    if path.is_empty() { return .Some(at) }
+    for step in path.split(".") {
+        let .Some(x) = at.get_view(step) else { return .None }
+        at = x.to_owned()
+    }
+    .Some(at)
+}
+
+/// The text of a number or a text, and nothing for anything else.
+fn start_text(v: Option<std.json.Value>) -> str {
+    let .Some(x) = v else { return "" }
+    if x is .Number(n) { n.text.clone() } else { (x.as_str() ?? "").clone() }
+}
+
+/// The record's key as the senders write it, or nothing when it has none that can be used.
+fn start_key(record: std.json.Value, path: str) -> str {
+    let key = escaped(start_text(start_at(record, path)))
+    if key.len() > MAX_KEY { "" } else { key }
+}
+
+/// The part of a value that `form` names, as the senders make it. What isn't what the rules take it for stays wrong, so that Bloodline says so.
+fn start_only(v: std.json.Value, form: std.json.Value) -> std.json.Value {
+    if form is .Bool(_) || v is .Null { return v.clone() }
+    if form is .List { items: forms } {
+        let .List { items } = v else { return std.json.object().finish() }
+        return list_of([start_only(x, forms[0]) for x in items.view_of()])
+    }
+    let .Object { keys, .. } = form else { return v.clone() }
+    if !v.is_object() { return .Null }
+    let names: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for k in keys.view_of() {
+        if v.get_view(k) is .Some(x) && form.get_view(k) is .Some(f) {
+            names.push(k.clone())
+            values.push(start_only(x.to_owned(), f.to_owned()))
+        }
+    }
+    .Object { keys: move names.items, values: move values.items }
+}
+
+/// The names that apps give the list in an answer, the surest first.
+const START_LISTS: str = "data items results records rows value entries content list"
+
+/// The records in an answer: at `place` or, when that's empty, the answer itself, the list under a usual name, or the only list in it.
+fn start_list(v: std.json.Value, place: str) -> Option<Vec<std.json.Value>> {
+    if !place.is_empty() { return if start_at(v, place)? is .List { items } { .Some([x.clone() for x in items.view_of()]) } else { .None } }
+    if v is .List { items } { return .Some([x.clone() for x in items.view_of()]) }
+    let .Object { keys, values } = v else { return .None }
+    for name in START_LISTS.split(" ") { if v.get_view(name) is .Some(x) { if x.to_owned() is .List { items } { return .Some([y.clone() for y in items.view_of()]) } } }
+    let all = [i for i in 0..keys.len() if values[i].is_array()]
+    if all.len() == 1 { return start_list(values[all[0]], "") }
+    if all.is_empty() && v.get_view("data") is .Some(x) && x.is_object() { start_list(x.to_owned(), "") } else { .None }
+}
+
+// Pages.
+
+/// What an answer says of the rest: the address of the next page, or nothing at the end. `why` holds when that can't be told.
+struct StartPage { url: str = "", why: str = "" }
+
+const START_NEXTS: str = "next next_url nextUrl next_page_url nextPageUrl links.next links.next.href _links.next.href paging.next paging.next.link pagination.next meta.next @odata"
+const START_CURSORS: str = "next_cursor nextCursor cursor.next cursors.after paging.cursors.after meta.next_cursor meta.nextCursor pagination.next_cursor pagination.nextCursor page_info.end_cursor pageInfo.endCursor next_page_token nextPageToken response_metadata.next_cursor"
+const START_MORES: str = "has_more hasMore has_next hasNext has_next_page hasNextPage"
+
+fn start_param(p: str) -> bool {
+    for i in 0..p.len() { if !is_word_byte(p.byte(i)) && !(p.byte(i) is '-' | '.' | '[' | ']') { return false } }
+    !p.is_empty()
+}
+
+fn start_pages_known(pages: str) -> bool {
+    let w = pages.split_whitespace()
+    if w.is_empty() { return true }
+    match w[0] {
+        "one" | "link" => w.len() == 1
+        "next" => w.len() == 1 || w.len() == 2 && is_sound(w[1])
+        "page" | "offset" => w.len() == 2 && start_param(w[1])
+        "cursor" => w.len() > 1 && w.len() < 4 && start_param(w[1]) && (w.len() == 2 || is_sound(w[2]))
+        _ => false
+    }
+}
+
+/// Whether records may move from one page to another while they are read.
+fn start_shifts(pages: str) -> bool { pages.starts_with("page ") || pages.starts_with("offset ") }
+
+/// `url` with `value` for the parameter `name`.
+fn start_with(url: str, name: str, value: str) -> str {
+    let halves = url.split("#")[0].split("?")
+    let rest = if halves.len() > 1 { [p.clone() for p in halves[1].split("&") if !p.is_empty() && p.split("=")[0] != name] } else { [] }
+    rest.push("$name=${escaped(value)}")
+    "${halves[0]}?${std.text.join(rest, "&")}"
+}
+
+/// The number that the parameter `name` has in `url`.
+fn start_number(url: str, name: str) -> Option<u64> {
+    let halves = url.split("?")
+    if halves.len() < 2 { return .None }
+    for p in halves[1].split("&") { if p.starts_with("$name=") { return (try std.num.parse_u64(p[name.len() + 1..p.len()])).ok() } }
+    .None
+}
+
+/// Where a link leads, always at the host of `url`: the key goes nowhere else, and an app behind a proxy often gives another name.
+fn start_follow(url: str, to: str) -> StartPage {
+    let host = std.text.join(url.split("/").slice(0, 3), "/")
+    let path = to.clone()
+    if to.starts_with("http://") || to.starts_with("https://") {
+        let steps = to.split("/")
+        path = if steps.len() < 4 { "/" } else { "/${std.text.join(steps.slice(3, steps.len()), "/")}" }
+    }
+    let next = if path.starts_with("?") { "${start_shown(url)}$path" } else if path.starts_with("/") { "$host$path" } else { return StartPage { why: "the link to the next page isn't an address" } }
+    if next == url { StartPage { why: "the link to the next page leads to the same one" } } else { StartPage { url: next } }
+}
+
+/// `<https://host/orders?page=2>; rel="next"`
+fn start_link(header: str) -> str {
+    for part in header.split("<") {
+        let end = part.find(">") ?? continue
+        let rest = part[end + 1..part.len()].clone().replace(" ", "").replace("\"", "").lower()
+        if rest.starts_with(";") && rest.split(",")[0].split(";").any({ w => w == "rel=next" }) { return part[0..end].clone() }
+    }
+    ""
+}
+
+fn start_first_text(v: std.json.Value, names: str) -> str {
+    for n in names.split(" ") {
+        let s = start_text(if n == "@odata" { if v.get_view("@odata.nextLink") is .Some(x) { .Some(x.to_owned()) } else { .None } } else { start_at(v, n) })
+        if !s.is_empty() { return s }
+    }
+    ""
+}
+
+/// What stands at one of `names`, at the top of an answer or in the part that tells about its pages.
+fn start_about(v: std.json.Value, names: str) -> Option<std.json.Value> {
+    for part in ["", "meta", "pagination", "paging", "page_info", "pageInfo"] {
+        let .Some(x) = start_at(v, part) else { continue }
+        for n in names.split(" ") { if x.get_view(n) is .Some(y) { return .Some(y.to_owned()) } }
+    }
+    .None
+}
+
+/// The page after the one at `url`, which held `here` records and is number `done` of this look, after `all` records with its own.
+/// `first` is the address of the first.
+fn start_after(pages: str, first: str, url: str, v: std.json.Value, link: str, here: u64, done: u64, all: u64) -> StartPage {
+    let w = pages.split_whitespace()
+    let how = if w.is_empty() { "" } else { w[0].clone() }
+    if how == "one" { return StartPage { } }
+    if how is "page" | "offset" {
+        if here == 0 { return StartPage { } }
+        let from = start_number(first, w[1]) ?? (if how == "page" { 1 } else { 0 })
+        return StartPage { url: start_with(url, w[1], "${from + (if how == "page" { done } else { all })}") }
+    }
+    let next = if how == "cursor" { if w.len() == 3 { start_text(start_at(v, w[2])) } else { start_first_text(v, START_CURSORS) } } else if how == "next" && w.len() == 2 { start_text(start_at(v, w[1])) } else {
+        let l = start_link(link)
+        if !l.is_empty() || how == "link" { l } else { start_first_text(v, START_NEXTS) }
+    }
+    let more: Option<bool> = if start_about(v, START_MORES) is .Some(m) { m.as_bool() } else { .None }
+    // A cursor may also be there at the end.
+    if how == "cursor" && !next.is_empty() && more != .Some(false) {
+        let to = start_with(url, w[1], next)
+        return if to == url { StartPage { why: "the next page is the same one" } } else { StartPage { url: to } }
+    }
+    if how != "cursor" && !next.is_empty() && !all_digits(next) { return start_follow(url, next) }
+    let total = if how.is_empty() && start_about(v, "total total_count totalCount total_items totalItems count") is .Some(n) { std.num.parse_u64(start_text(.Some(n))) ?? 0 } else { 0 }
+    let last = if how.is_empty() && start_about(v, "total_pages totalPages page_count pageCount last_page lastPage") is .Some(n) { std.num.parse_u64(start_text(.Some(n))) ?? 0 } else { 0 }
+    if more == .Some(true) || total > all || last > done || how.is_empty() && !next.is_empty() { StartPage { why: "the list has more pages, and the answer doesn't say where the next one is: say it in start.pages, such as page page or cursor after" } } else { StartPage { } }
+}
+
+// What changed since.
+
+/// `updated_since=updatedAt`: the parameter and the path of the value.
+fn start_since(since: str) -> Option<(str, str)> {
+    let two = since.split("=")
+    if two.len() == 2 && start_param(two[0]) && is_sound(two[1]) && !two[1].contains("[]") { .Some((two[0].clone(), two[1].clone())) } else { .None }
+}
+
+fn start_whole(text: str) -> Option<i64> { .Some(std.num.parse_i64(text) ?? return .None) }
+
+/// A moment in microseconds, and how many of them its writing can't tell apart. A number that is no time stands for itself.
+fn start_moment(text: str) -> Option<(i64, i64)> {
+    if start_whole(text) is .Some(n) {
+        return if n < 0 { .None } else if n < 1000000000 { .Some((n, 1)) } else if n < 100000000000 { .Some((n * 1000000, 1000000)) } else if n < 100000000000000 { .Some((n * 1000, 1000)) } else { .Some((n, 1)) }
+    }
+    let t = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => std.time.parse_rfc3339("${text}Z") ?? return .None }
+    .Some((t.ns / 1000, if text.contains(".") { 1 } else { 1000000 }))
+}
+
+/// How far back a look goes before the last change that was seen. A record that was being saved then may show up after a later one.
+const START_BACK_US: i64 = 300000000
+
+/// What to ask with: a little before `mark`, in the way that `mark` is written.
+fn start_from(mark: str) -> str {
+    if start_whole(mark) is .Some(n) {
+        return if n < 1000000000 { "${std.num.max(n - 1, 0)}" } else if n < 100000000000 { "${n - START_BACK_US / 1000000}" } else if n < 100000000000000 { "${n - START_BACK_US / 1000}" } else { "${n - START_BACK_US}" }
+    }
+    let .Some((us, _)) = start_moment(mark) else { return mark.clone() }
+    let out = std.time.format_rfc3339(std.time.Timestamp { ns: (us - START_BACK_US) * 1000 })
+    // One without a time zone is given back without one.
+    if (try std.time.parse_rfc3339(mark)) is .Ok { out } else { std.text.strip_suffix(out, "Z") ?? out }
+}
+
+/// The later of two marks. One far in the future is somebody's mistake: with it, nothing would ever be new again.
+fn start_later(a: str, b: str, now: i64) -> str {
+    if b.is_empty() { return a.clone() }
+    let y = start_moment(b)
+    if y is .Some((at, _)) && at > (now + DAY_MS) * 1000 { return a.clone() }
+    if a.is_empty() { return b.clone() }
+    let x = start_moment(a)
+    if x is .Some((p, _)) && y is .Some((q, _)) { if q > p { b.clone() } else { a.clone() } } else if b.cmp(a) == .Greater { b.clone() } else { a.clone() }
+}
