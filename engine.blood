@@ -1113,8 +1113,8 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value, more: As
 }
 
 /// An event on its way out. `again` holds when an earlier version of the same record may already have made something there, and `made` is
-/// the id that this got.
-struct Errand { contract: Contract, key: str, record: str, body: str, used: str, tries: i64, again: bool, made: str = "" }
+/// the id that this got. `stop` is why it must not go at all.
+struct Errand { contract: Contract, key: str, record: str, body: str, used: str, tries: i64, again: bool, made: str = "", stop: str = "" }
 
 /// What the tasks that deliver share: the contract in force, the records that one of them has in hand, until when there was nothing to
 /// do and when the bodies of old events were last looked at.
@@ -1150,9 +1150,14 @@ fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys
         }
     }
     let job = next_due(path, c, d.busy)?
-    if job is .Some(j) { d.busy.push(j.record.clone()) } else { d.idle_until = now + IDLE_MS }
-    if d.back && job is .Some(j) { return .Some(j.addressed(dir)?) }
-    job
+    let .Some(j) = job else {
+        d.idle_until = now + IDLE_MS
+        return .None
+    }
+    let ready = Errand { stop: goes_round(dir, j, d.back)?, ..if d.back { j.addressed(dir)? } else { j.clone() } }
+    // Last, since what fails above has to leave the record free.
+    d.busy.push(j.record.clone())
+    .Some(ready)
 }
 
 /// Sends one event and notes what came of it.
@@ -1171,7 +1176,10 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.
         let to_scope = c.scope
         unsent(if changes { c } else { c.for_new() }, j.used, dir)?
         let body = transform(c, std.json.Value.parse(j.body)?)?
-        if changes && j.made.is_empty() && (if j.contract.to.change is .Some(l) { l.url.contains(ITS_ID) } else { false }) {
+        if !j.stop.is_empty() {
+            got.why = j.stop.clone()
+            log = "going round"
+        } else if changes && j.made.is_empty() && (if j.contract.to.change is .Some(l) { l.url.contains(ITS_ID) } else { false }) {
             got.why = "this record changed, but ${c.to.app} never told which id it gave it, so there's no telling which one to change: change it there by hand. If its answer to a new record has the id, say where in to.change.id"
             log = "changed, id unknown"
         } else if j.again && !changes && to.method == "POST" {

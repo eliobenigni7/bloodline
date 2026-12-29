@@ -179,3 +179,48 @@ test "a place that calls the record by another id" {
     let py = Site { emit: Emit { file: "a.py", line: 1, quote: "", record: "p", key: "p.id", call: "send_to_bloodline(p, \"id\", P)" }, lines: ["send_to_bloodline(p, \"id\", P)"] }
     assert py.known_by("code").lines == ["send_to_bloodline(p, \"code\", P)"] && py.known_by("code").emit.key == "p.code"
 }
+
+test "how often a record turns round" {
+    // Many changes on one side are no turn at all, nor is what follows on the same side.
+    assert turns([1, 2, 3, 4, 5, 6, 7, 8, 9], [], false) == 0 && turns([], [], true) == 0 && turns([1, 2, 3], [], true) == 1
+    assert turns([1, 3, 5], [2, 4], true) == 5 && turns([1, 3, 5], [2, 4], false) == 4 && turns([1, 2, 6], [3, 4, 5], false) == 2
+}
+
+test "a record that two apps change for each other is stopped, and goes on when a person says so" {
+    let c = both_ways()
+    let back_way = c.returning() ?? c
+    let ok = Reached { status: 200, why: "" }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        set_up("d/events.db")?
+        open_back("d")?
+        // The test's clock starts at 0, which stands for never.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        delivered("a", "1")?
+        let stopped = Errand { contract: c.clone(), key: "", record: "", body: "", used: "", tries: 0, again: false }
+        let n: u64 = 0
+        while stopped.stop.is_empty() && n < 40 {
+            n += 1
+            let back = n % 2 == 1
+            let path = if back { "d/back.db" } else { "d/events.db" }
+            std.sys.Clock.Test.advance(std.time.seconds(60))
+            let _ = store(path, if back { "1" } else { "a" }, "{\"name\":\"secret\",\"at\":{\"n\":$n}}", n.to_i64() + 1, "", true)?
+            if n == 1 { assert welcome("d", "1")? }
+            let j = next_due(path, if back { back_way } else { c }, [])? ?? stopped.clone()
+            stopped = Errand { stop: goes_round("d", j, back)?, ..j.clone() }
+            if stopped.stop.is_empty() { settle(path, j.key, .Sent, 1, ok)? }
+        }
+        assert n == MOST_ROUND && stopped.stop.starts_with("going round: a of shop and 1 of depot changed each other 20 times") && stopped.stop.contains("at.n of shop, at.n of depot") && !stopped.stop.contains("secret")
+        settle("d/events.db", stopped.key, .Failed, 1, Reached { status: 0, why: stopped.stop.clone() })?
+        // Another record isn't held up.
+        delivered("b", "2")?
+        assert goes_round("d", Errand { key: "b", record: "b", ..stopped.clone() }, false)? == ""
+        let _ = put_back("d/events.db", stopped.key, 0, 1)?
+        assert goes_round("d", stopped, false)? == ""
+        settle("d/events.db", stopped.key, .Sent, 1, ok)?
+        // From there it counts anew.
+        let _ = store("d/back.db", "1", "{}", 100, "", true)?
+        let j = next_due("d/back.db", back_way, [])? ?? stopped
+        assert goes_round("d", j, true)? == ""
+    }
+}

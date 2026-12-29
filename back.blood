@@ -1,7 +1,7 @@
 /// The way back: when a record that Bloodline delivered changes in the destination, the source's record changes too. A return is a
 /// contract with its ends swapped, so that rules, sender, checks and deliveries are those of any other.
 /// It can't go round in circles: each request says which sender it isn't news for. The sender marks what the app saves while it answers
-/// one, and Bloodline notes how the record is now and sends it nowhere.
+/// one, and Bloodline notes how the record is now and sends it nowhere. Where two apps lose that mark, `goes_round` stops it.
 namespace bloodline
 
 /// Stands for the key that the source app gave a record, which is how its sender calls it.
@@ -12,6 +12,16 @@ const LATE_MS: i64 = 172800000
 
 /// How many workers bring changes back.
 const BACK_WORKERS: u64 = 4
+
+/// How often one record may turn round within how long: a turn is a delivery one way after one the other way. Changes on one side only
+/// never turn, and what Bloodline is told not to take for news isn't delivered, so it never counts. Two people would have to change the
+/// same record ten times each, in turn, within the hour. Apps that answer each other are stopped after 20 requests, if each takes less
+/// than three minutes on average.
+const MOST_ROUND: u64 = 20
+const TURNS_MS: i64 = 3600000
+
+/// How the reason begins that a record going round is stopped with. An event that has it and is pending was put back by a person.
+const ROUND: str = "going round: "
 
 /// The way back as a contract of its own, from the destination to the source.
 fn Contract.returning(c: Contract) -> Option<Contract> {
@@ -112,10 +122,18 @@ fn welcome(dir: str, id: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails 
     true
 }
 
+/// `calm` says from when on the turns of a record count again, by the destination's id.
+fn set_up_back(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    set_up("$dir/back.db")?
+    let db = open("$dir/back.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("create table if not exists calm(record text primary key, since integer not null) without rowid")?
+}
+
 /// Makes the queue of the way back ready, and looks again at all the news that came too early: the last process may have stopped
 /// between an answer and `welcome`.
 fn open_back(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
-    set_up("$dir/back.db")?
+    set_up_back(dir)?
     let ids: Vec<str> = []
     {
         let db = open("$dir/back.db", LOCK_TRIES)?
@@ -131,7 +149,7 @@ fn receive_back(dir: str, req: http.Request) -> http.Response needs { std.sys.Cl
     // One that can't be read now may well have a way back: what comes is kept.
     let now: Option<Contract> = try load(dir)
     if now is .Some(c) && c.back is .None { return http.Response.text(200, "left alone: contract.json has no way back") }
-    if !((try std.sys.Fs.lstat("$dir/back.db")) is .Ok) { set_up("$dir/back.db")? }
+    if !((try std.sys.Fs.lstat("$dir/back.db")) is .Ok) { set_up_back(dir)? }
     receive("$dir/back.db", req)?
 }
 
@@ -329,4 +347,94 @@ fn Talk.install_back(mut t: Talk, dir: str, c: Contract) -> bool needs { std.sys
     }
     say("Written.")?
     true
+}
+
+// The brake for apps that answer each other.
+
+/// Why the event `j` must not go: its record went back and forth too often. Nothing when it may. Both queues know when each delivery
+/// arrived, so nothing else is counted, and a restart forgets nothing. After a person put it back, counting begins anew.
+fn goes_round(dir: str, j: Errand, back: bool) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if !back && j.contract.back is .None || !((try std.sys.Fs.lstat("$dir/back.db")) is .Ok) { return "" }
+    let record = if back { source_of(dir, j.record)? } else { j.record.clone() }
+    let id = if back { j.record.clone() } else { id_given(dir, record)? }
+    if record.is_empty() || id.is_empty() { return "" }
+    let now = now_ms()
+    let since = now - TURNS_MS
+    {
+        let db = open("$dir/back.db", LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        // Made by a version that had no brake.
+        if !db.query("select 1 from sqlite_schema where type = 'table' and name = 'calm'")?.is_empty() { since = std.num.max(since, number_at(db.query_params("select since from calm where record = ?", [bsqlite.OwnedVal.text(id)])?, 0, 0)) }
+    }
+    let there = sent_times("$dir/events.db", record, since, now)?
+    let here = sent_times("$dir/back.db", id, since, now)?
+    if turns(there, here, back) < MOST_ROUND { return "" }
+    let path = if back { "$dir/back.db" } else { "$dir/events.db" }
+    {
+        let db = open(path, LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        if !text_at(db.query_params("select error from events where key = ?", [bsqlite.OwnedVal.text(j.key)])?, 0, 0).starts_with(ROUND) {
+            let (source, target) = if back { (j.contract.to.app.clone(), j.contract.from.app.clone()) } else { (j.contract.from.app.clone(), j.contract.to.app.clone()) }
+            let a = restless("$dir/events.db", record)?
+            let b = restless("$dir/back.db", id)?
+            let what: Vec<str> = []
+            if !a.is_empty() { what.push("${few(a)} of ${short_name(source)}") }
+            if !b.is_empty() { what.push("${few(b)} of ${short_name(target)}") }
+            return "$ROUND${as_written(record)} of ${short_name(source)} and ${as_written(id)} of ${short_name(target)} changed each other $MOST_ROUND times within an hour, so it stops here.${if what.is_empty() { "" } else { " What keeps changing: ${std.text.join(what, ", ")}." }} Take the rules that use it out of contract.json, or let the apps keep Bloodline's mark where they save after answering, as the README says under What comes back. Then send this again"
+        }
+    }
+    let db = open("$dir/back.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("create table if not exists calm(record text primary key, since integer not null) without rowid")?
+    let _ = db.exec_params("insert or replace into calm(record, since) values (?, ?)", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(now)])?
+    ""
+}
+
+/// The id that the destination gave the source's record, as `back.db` writes it.
+fn id_given(dir: str, record: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open("$dir/events.db", LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    escaped(text_at(db.query_params("select made from events where record = ? and made <> '' order by id desc limit 1", [bsqlite.OwnedVal.text(record)])?, 0, 0))
+}
+
+/// When the versions of a record arrived, after `since`. A time to come means that the computer's clock was put back.
+fn sent_times(path: str, record: str, since: i64, now: i64) -> Vec<i64> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("select sent from events where record = ? and state = 'sent' and sent > $since and sent <= $now order by sent", [bsqlite.OwnedVal.text(record)])?
+    [number_at(rows, i, 0) for i in 0..rows.len()]
+}
+
+/// How often the direction changes in these deliveries, both in order of time, when one more goes `back` or not.
+fn turns(there: Vec<i64>, here: Vec<i64>, back: bool) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    let k: u64 = 0
+    let last: Option<bool> = .None
+    while i < there.len() || k < here.len() {
+        let is_back = i == there.len() || k < here.len() && here[k] < there[i]
+        if is_back { k += 1 } else { i += 1 }
+        if last is .Some(l) && l != is_back { n += 1 }
+        last = .Some(is_back)
+    }
+    if last is .Some(l) && l != back { n + 1 } else { n }
+}
+
+/// The names of the values that differ between the last two versions of a record: never what they hold.
+fn restless(path: str, record: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("select body from events where record = ? and body <> '' order by id desc limit 2", [bsqlite.OwnedVal.text(record)])?
+    let out: Vec<str> = []
+    if rows.len() == 2 { differing(std.json.Value.parse(text_at(rows, 0, 0)) ?? .Null, std.json.Value.parse(text_at(rows, 1, 0)) ?? .Null, "", mut out) }
+    out
+}
+
+fn differing(a: std.json.Value, b: std.json.Value, path: str, mut out: Vec<str>) {
+    if a.encode() == b.encode() { return }
+    if a is .Object { keys, .. } && b.is_object() {
+        let names: Vec<str> = [k.clone() for k in keys.view_of()]
+        if b is .Object { keys: more, .. } { for k in more.view_of() { if !names.contains(k) { names.push(k.clone()) } } }
+        for k in names { differing(a.get(k) ?? .Null, b.get(k) ?? .Null, if path.is_empty() { k.clone() } else { "$path.$k" }, mut out) }
+    } else if !path.is_empty() { out.push(clean(path, 100)) }
 }

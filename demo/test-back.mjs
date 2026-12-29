@@ -27,6 +27,10 @@ export function repository<T extends { id: string }>() {
     async save(row: T): Promise<T> { state.rows = [...state.rows.filter((r) => r.id !== row.id), row]; keep(); return row; },
   };
 }
+// A worker that does its jobs after the answer: what a job saves doesn't belong to the request any more.
+const jobs: (() => unknown)[] = [];
+export const later = (job: () => unknown) => { jobs.push(job); return {}; };
+setInterval(async () => { for (const job of jobs.splice(0)) await job(); }, 20);
 export const listen = (port: number) => createServer(async (req, res) => {
   const parts: Buffer[] = [];
   for await (const part of req) parts.push(part as Buffer);
@@ -312,12 +316,69 @@ try {
   const still = await asked();
   await buy('5');
   await leaves('5');
-  await until('it goes round', async () => (await asked()) > still + 40);
+  await until('it goes round until it is stopped', async () => { const v = await status(); return v.counts.failed + v.back.counts.failed === 1; });
+  assert((await asked()) > still + 15);
   await Promise.all([s, d].map(stop));
   senders.forEach((f, i) => writeFileSync(f, good[i]));
   [s, d] = [await start('shop'), await start('depot')];
+  says('retry', 'link');
   await calm();
-  said('without that mark the same change goes round and round; with it back, it ends');
+  said('without that mark the same change goes round until Bloodline stops it; with it back, it ends by itself');
+
+  // Many changes on one side, and a few on both, are what an app may do.
+  await buy('8');
+  await until('parcel 8', () => parcel('8'));
+  for (let i = 0; i < 60; i++) await call(SHOP + '/orders/8', 'PATCH', { city: 'Rome ' + i });
+  await until('the last city', async () => (await parcel('8')).city === 'Rome 59');
+  for (let i = 0; i < 4; i++) {
+    const p = await leaves('8');
+    await until('back', async () => (await order('8')).parcelRevision === p.revision);
+    await call(SHOP + '/orders/8', 'PATCH', { city: 'Bari ' + i });
+    await until('there', async () => (await parcel('8')).city === 'Bari ' + i);
+  }
+  await calm();
+  const failed = async () => { const v = await status(); return v.counts.failed + v.back.counts.failed; };
+  assert.equal(await failed(), 0);
+  said('60 changes on one side and 4 in turn on each go through');
+
+  // Both apps save in a job, after they have answered, and each save brings a new value: the mark is lost.
+  await Promise.all([s, d].map(stop));
+  const servers = [['shop', 'changeOrder'], ['depot', 'changeParcel']], plain = servers.map(([a]) => readFileSync(join(work, a, 'server.ts'), 'utf8'));
+  const inJobs = (how) => servers.forEach(([a, does], i) => {
+    const from = `=> ${does}(req.params.id, req.body)`, text = plain[i].replace(from, `=> later(${how(`() => ${does}(req.params.id, req.body)`)})`).replace('import { app,', "import { AsyncResource } from 'node:async_hooks';\nimport { app, later,");
+    assert(text.includes('=> later('));
+    writeFileSync(join(work, a, 'server.ts'), text);
+  });
+  inJobs((job) => job);
+  [s, d] = [await start('shop'), await start('depot')];
+  const from = await asked();
+  await buy('6');
+  await leaves('6');
+  await until('on its way round', async () => (await asked()) > from + 6);
+  await stop(b);
+  b = await bloodline();
+  await until('stopped', async () => (await failed()) === 1);
+  const spent = (await calm()) - from;
+  assert(spent >= 18 && spent <= 22, `${spent} requests`);
+  const why = says('status', 'link');
+  assert.match(why, /going round: 6 of shop and P\/\d+ of depot changed each other 20 times within an hour, so it stops here\. What keeps changing: revision of shop, revision of depot\./, why);
+  await buy('9');
+  await until('parcel 9', () => parcel('9'));
+  assert.equal(await failed(), 1);
+  said(`two apps that save after they have answered go round for ${spent} requests, a restart included, and stop with the reason; other orders go on`);
+
+  // The job takes along what it was asked in.
+  await calm();
+  await Promise.all([s, d].map(stop));
+  inJobs((job) => `AsyncResource.bind(${job})`);
+  [s, d] = [await start('shop'), await start('depot')];
+  assert.match(says('retry', 'link'), /^1 failed events/m);
+  const kept = await calm();
+  await leaves('6');
+  await until('back once', async () => (await asked()) > kept && (await order('6')).parcelRevision > 1);
+  assert.equal(await calm(), kept + 1);
+  assert.equal(await failed(), 0);
+  said('with a job that keeps the mark the same apps are quiet, and `retry` lets the order go on');
   await Promise.all([s, d, b].map(stop));
 
   assert(!(log + readFileSync(join(work, 'link/contract.json')) + says('status', 'link')).includes(KEY));
