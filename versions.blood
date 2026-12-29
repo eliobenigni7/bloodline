@@ -172,7 +172,7 @@ fn version_put(dir: str, text: str, ask: VersionAsk) -> u8 needs { std.sys.Clock
     next = version_with(next, "port", std.json.Value.from_u64(now.port.to_u64()))
     let c = std.json.decode<Contract>(next.encode())?
     let wrong = problems(c)
-    let missing = lacks_any(dir, c)
+    let missing = lacks(dir, c)
     if !missing.is_empty() { wrong.push(missing) }
     let wanting = start_lacks(dir, c)
     if !wanting.is_empty() { wrong.push(wanting) }
