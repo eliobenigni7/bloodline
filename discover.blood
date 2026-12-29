@@ -524,7 +524,7 @@ fn Talk.add_place(t: Talk, mut d: Discovery, said: str, mut on: Vec<str>, home: 
 }
 
 /// Adds a service by its description, and keeps what that says now.
-fn Talk.add_service(t: Talk, mut d: Discovery, place: str, mut on: Vec<str>, home: str) needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn Talk.add_service(t: Talk, mut d: Discovery, place: str, mut on: Vec<str>, home: str) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let root = if is_remote(place) { place.clone() } else { std.sys.Fs.resolve(place) ?? place.clone() }
     if d.apps.any({ k => k.root == root }) { return }
     try {

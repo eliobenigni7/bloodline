@@ -428,7 +428,9 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, w
     t.list("What ${p.to.name()} will get$when:")?
     let wide: u64 = 0
     for r in c.fields { wide = std.num.min(std.num.max(wide, r.to.len()), 40) }
-    for i in 0..c.fields.len() { t.list("${if i < 9 { "  " } else { " " }}${i + 1}  ${c.fields[i].to}${" ".repeat(wide - std.num.min(c.fields[i].to.len(), wide))}  ${rule_line(c.fields[i], p, by_agent)}")? }
+    let on_page = lines_to_show(c.fields)
+    for i in on_page { t.list("${if i < 9 { "  " } else { " " }}${i + 1}  ${c.fields[i].to}${" ".repeat(wide - std.num.min(c.fields[i].to.len(), wide))}  ${rule_line(c.fields[i], p, by_agent)}")? }
+    if on_page.len() < c.fields.len() { t.list("  and ${c.fields.len() - on_page.len()} more, which are left out: type part of a name to see them")? }
     let idle = [l.path.clone() for l in p.from.leaves if !c.fields.any({ r => r.from.contains(l.path) })]
     if !idle.is_empty() { t.list("Not sent: ${clean(std.text.join(idle, ", "), 600)}")? }
     let warned = false
@@ -446,7 +448,10 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, w
             continue
         }
         let k = std.num.parse_u64(said) ?? 0
-        if k == 0 || k > c.fields.len() { continue }
+        if k == 0 || k > c.fields.len() {
+            if k == 0 { for i in lines_about(c.fields, said) { t.list("  ${i + 1}  ${c.fields[i].to}  ${rule_line(c.fields[i], p, by_agent)}")? } }
+            continue
+        }
         if told == 0 {
             told = 1
             if !t.forms { help()? }

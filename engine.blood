@@ -1083,13 +1083,13 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reach
     // This is also how the guards against repeats know that they have to look into the answer.
     if graph { request = request.with_header("Accept", "application/graphql-response+json, application/json") catch { e => return Reached { status: 0, why: "the request can't be sent: $e" } } }
     let text = if graph { "{\"query\":${std.json.encode(to.mutation)},\"variables\":${body.encode()}}" } else if to.body is "form" | "brackets" { form_text(body, to.body == "brackets") } else { body.encode() }
-    let ready = match move to.dressed(request, url, key, secret, text) {
+    let ready = match move to.dressed(request, key, secret, text) {
         .Ok(r) => r
         .Err(why) => return Reached { status: 0, why }
     }
-    try {
+    let done = try {
         let r = http.Client.execute(ready.with_timeout(limit))?
-        let got = if graph { answered_graph(r.status, r.body) } else { answered(r.status, r.body) }
+        let got = if graph { answered_graph(r.status, r.body) } else if is_service(to.app) { answered_service(r.status, r.body) } else { answered(r.status, r.body) }
         if to.change is .Some(l) { got.made = id_in(r.body, [(h.name.clone(), std.text.from_utf8_lossy(h.value.view_of())) for h in r.headers.entries()], l.id) }
         got.rest_ms = rest_in(r.headers.entries(), now_ms())
         got
@@ -1097,6 +1097,9 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reach
         http.ClientError.Response { status, headers, body: said, .. } => Reached { rest_ms: rest_in(headers.entries(), now_ms()), ..answered(status, said) }
         http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
     }
+    // A destination may write back what it was shown.
+    done.why = oauth_hushed(done.why, secret.split("\n"))
+    done
 }
 
 /// An event on its way out. `again` holds when an earlier version of the same record may already have made something there, and `made` is

@@ -56,7 +56,7 @@ fn Service.ways_in(s: Service, call: ServiceCall) -> (Vec<ServiceWay>, Vec<str>)
     }
     let each: Vec<ServiceWay> = []
     // What works without a person comes first, and nothing at all last.
-    for kinds in ["client_credentials", "key basic", "authorization_code password", "none"] { for w in out { if is_one(w.kind, kinds) && !each.any({ e => e.label == w.label }) { each.push(w.clone()) } } }
+    for kinds in ["client_credentials", "key", "basic", "authorization_code password", "none"] { for w in out { if is_one(w.kind, kinds) && !each.any({ e => e.label == w.label }) { each.push(w.clone()) } } }
     (each, no)
 }
 
@@ -83,7 +83,7 @@ fn openid_flows(text: str) -> Vec<ServiceFlow> {
 
 /// What a request to the service needs beside the record: how the body is written, headers and parts of the address that are always there, and what
 /// lets it in. True when the last is settled; if not, the usual question about keys comes next.
-fn Talk.service_rest(mut t: Talk, dir: str, mut c: Contract, s: Service, at: str) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+fn Talk.service_rest(mut t: Talk, dir: str, mut c: Contract, s: Service, at: str) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let name = short_name(c.to.app)
     let .Some(call) = s.call_at(c.to.method, c.to.url) else {
         say("? The description of $name has no ${c.to.method} ${c.to.url[at.len()..c.to.url.len()]}, so I can't tell what else it wants.")?
@@ -126,7 +126,15 @@ fn Talk.service_rest(mut t: Talk, dir: str, mut c: Contract, s: Service, at: str
         "basic" => t.basic(dir, name)?
         "password" => t.login(dir, mut c, [Door { login: Login { url: token_place(w.flow.token, at), send: "grant_type=password&username={user}&password={password}${if w.scopes.is_empty() { "" } else { "&scope=${escaped(std.text.join(w.scopes, " "))}" }}" }, path: "POST ${token_place(w.flow.token, at)}", user: "username", password: "password" }], at)?
         _ => {
-            c.to.login = .Some(Login { url: token_place(w.flow.token, at), kind: w.kind.clone(), start: if w.kind == "authorization_code" { token_place(w.flow.start, at) } else { "" }, scope: t.scopes(name, w)? })
+            let l = Login { url: token_place(w.flow.token, at), kind: w.kind.clone(), start: if w.kind == "authorization_code" { token_place(w.flow.start, at) } else { "" } }
+            let wrong = oauth_problems(c, l)
+            if !wrong.is_empty() {
+                say("? The description of $name leads to a sign-in that I don't trust: ${wrong[0]}.")?
+                c.to.auth = ""
+                return false
+            }
+            l.scope = t.scopes(name, w)?
+            c.to.login = .Some(l)
             t.enter(dir, mut c)?
         }
     }
@@ -195,10 +203,12 @@ fn Talk.how_signed(mut t: Talk, mut c: Contract) needs { std.sys.Stdio } fails {
 }
 
 /// Signs in with OAuth 2 for the first time, so that a wrong id or secret comes out now and not with the first record.
-fn Talk.enter(mut t: Talk, dir: str, mut c: Contract) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+fn Talk.enter(mut t: Talk, dir: str, mut c: Contract) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
     let name = short_name(c.to.app)
     let .Some(l) = c.to.login else { return }
     let person = l.kind == "authorization_code"
+    // The description says so, and not the person: they should see who gets the secret.
+    say("  It gives tokens at ${l.url}.")?
     if person { say("  Register Bloodline as an app at $name first, if you haven't, with $OAUTH_BACK as the address to come back to.")? }
     loop {
         let id = t.put("The client id that $name gave you. Enter to write it in $dir/key yourself, with the client secret on the next line >", text_form("The client id", "", "$name gives it to an app that you register there${if person { ", with $OAUTH_BACK as the address to come back to" } else { "" }}. Leave it empty to write it in $dir/key yourself, with the client secret on the next line."))?
@@ -215,7 +225,7 @@ fn Talk.enter(mut t: Talk, dir: str, mut c: Contract) needs { Abroad, std.sys.Fs
 }
 
 /// Signs in with what the file `key` has, and keeps the tokens. Says how it went.
-fn Talk.signed_in(mut t: Talk, dir: str, mut c: Contract) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+fn Talk.signed_in(t: Talk, dir: str, mut c: Contract) -> bool needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(told) = c.to.login else { return true }
     let l = told.clone()
     let k = oauth_keys(dir, l)
@@ -243,6 +253,15 @@ fn Talk.signed_in(mut t: Talk, dir: str, mut c: Contract) -> bool needs { Abroad
     if l.kind == "authorization_code" && got.refresh.is_empty() { say("? It gave nothing to renew this with, so you'll have to sign in again${if got.life > 0 { " in ${std.num.max(got.life / 60, 1)} minutes" } else { "" }}. Some services do when asked for offline access: see their documentation.")? }
     true
 }
+
+/// More values than this aren't read through one by one.
+const MOST_SHOWN: u64 = 60
+
+/// The lines of the page of rules that are worth a look: all of them, unless there are very many. Then those that nobody needs and nothing fills are only counted.
+fn lines_to_show(all: Vec<Rule>) -> Vec<u64> { [i for i in 0..all.len() if all.len() <= MOST_SHOWN || all[i].required || all[i].status != "empty"] }
+
+/// The lines of the values that have `word` in their names.
+fn lines_about(all: Vec<Rule>, word: str) -> Vec<u64> { if word.is_empty() { [] } else { [i for i in 0..all.len() if all[i].to.lower().contains(word.lower())] } }
 
 /// What a person should know of a service that may get the same record twice.
 fn repeats_said(s: Service, to: End) -> str {

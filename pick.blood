@@ -20,7 +20,8 @@ fn candidates(app: App, out: bool, word: str) -> Vec<Candidate> {
     let within = Set.new<str>()
     if !out { for d in app.decls { if d.graph && !d.mutation { let _ = within.insert(d.name.clone()) } } }
     for e in endpoint_types(app) { if e.out == out { specs.push((e.file.clone(), e.name.clone(), true)) } }
-    if specs.is_empty() || !word.is_empty() { for d in app.decls { if !d.name.is_empty() && !d.choice && !d.makes && !d.graph && !within.contains(d.name) { specs.push((d.file.clone(), d.name.replace("~", ""), false)) } } }
+    // A service says all that it takes: another type can't be sent, and one that only a change takes makes nothing.
+    if app.service is .Some(s) && !out { specs.retain { x => !s.ways("${x.0}:${x.1}").is_empty() } } else if specs.is_empty() || !word.is_empty() { for d in app.decls { if !d.name.is_empty() && !d.choice && !d.makes && !d.graph && !within.contains(d.name) { specs.push((d.file.clone(), d.name.replace("~", ""), false)) } } }
     let lex = Lexicon.new()
     let asked = words_of(lex, word).words
     let done = Set.new<str>()

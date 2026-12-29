@@ -19,7 +19,8 @@ The plan for covering what an integration platform does, and the seams that let 
 | The destination's news back in the source record | first wave | return |
 | Starting from a schedule, from polling an API, from a signed webhook | first wave | triggers |
 | Conditions, looking values up, one record into many, richer steps | first wave | logic |
-| Services without code at hand, from their OpenAPI description; OAuth 2, signed requests, more headers | first wave | services |
+| Services without code at hand, from their OpenAPI description, as destinations; OAuth 2, signed requests, more headers, forms, rate limits | works | services |
+| The same as sources | first wave | triggers |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | first wave | operations |
 | Chains over more than two apps | second wave | chains |
 | Files (CSV, JSON lines), SQL databases, mail | second wave | data |
@@ -39,9 +40,10 @@ Contract.start:  Option<Start>       triggers    Start { by: "app" | "poll" | "w
 Contract.only:   Vec<Test>           logic       Test { value: str, is: str, arg: str }     all must hold
 Contract.lookup: Vec<Lookup>         logic       Lookup { name, url, take, missing: "stop" | "empty" }
 Contract.each:   str                 logic       the source list whose items become a record each
-End.headers:     Vec<str>            services    beside `auth`, with {key} where the secret goes
-End.login.kind:  str                 services    "" as today, or an OAuth 2 grant
-End.sign:        str                 services    how the request is signed
+End.headers:     Vec<str>            services    beside `auth`, with {key} where the secret goes, {key2} for a second one, {time}
+End.body:        str                 services    "" for JSON, form, brackets, or a kind of JSON; Later.body the same for changes
+End.login.kind:  str                 services    "" as today, or client_credentials, authorization_code, refresh_token; with start, scope, client
+End.sign:        str                 services    how the request is signed, as "X-Signature: t={time},v1={hex time.body}"
 Contract.tell:   Vec<Tell>           operations  who hears of a stopped event
 ```
 
@@ -51,7 +53,7 @@ Contract.tell:   Vec<Tell>           operations  who hears of a stopped event
 
 **Logic** runs between the queue and `transform`. A record that `only` leaves out is settled as left out, counted, and isn't an error.
 
-**Services** give the same `App` that reading code gives, so that matching, the wizard and `check` work on them unchanged.
+**Services** give the same `App` that reading code gives, so that matching, the wizard and `check` work on them unchanged. `App.service` has what isn't about types: requests, ways in, where it answers. `cannot_start` in `openapi_end.blood` is where a service is refused as a source, until triggers answers there; `read_copy` reads the description that an integration keeps. What `connect` does on the network goes through `Abroad`, which tests replace. An answer that there were too many requests is dealt with in `Rest.after`, before `settle`.
 
 ## Who touches what
 
@@ -62,7 +64,7 @@ Names are global in the namespace, tests included, so new names start from the p
 | return | `back*.blood`, `demo/test-back.mjs` | `later.blood`, `saves.blood`, `sender.blood`, `make.blood`, `engine.blood`: `serve`, `receive`, `deliver` |
 | triggers | `start*.blood`, `demo/test-start.mjs` | `engine.blood`: `serve`; the wizard's choice of the source |
 | logic | `logic*.blood`, `demo/test-logic.mjs` | `engine.blood`: `deliver_one`, `Step.apply`, `Step.problem` |
-| services | `openapi*.blood`, `oauth*.blood`, `demo/test-openapi.mjs` | `shape.blood`, `login.blood`, `engine.blood`: `send` |
+| services | `openapi*.blood`, `oauth*.blood`, `demo/test-openapi.mjs` | `login.blood`, `engine.blood`: `send`, `deliver_one`, `Desk.take`; `wizard.blood`: `address`, `guided_from`; `check.blood`, `discover.blood`, `city/` |
 | operations | `runlog*.blood`, `alert*.blood`, `versions*.blood`, `demo/test-operations.mjs` | `engine.blood`: `settle`; `main.blood` |
 
 Each part is a branch from this one and a pull request into it. The README section of a part is written with it, and its row above is updated.

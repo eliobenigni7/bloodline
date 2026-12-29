@@ -162,6 +162,7 @@ A type that Bloodline can't read by itself, such as a body checked by hand, the 
 | `shapes.txt` | What both apps looked like when the rules were made, for [`check`](#when-the-apps-change) |
 | `README.md` | Where each piece goes, for when you'd rather do it by hand |
 | `key` | The destination's key, or the name and the password to sign in with, if it wants them. Git leaves it out |
+| `to/`, `tokens` | Only for a [service](#services-without-code): the copy of its description, and what OAuth 2 gave. Git leaves the second out |
 
 **Where it sends from.** It looks for the places where your code saves a new record and puts the line there, after what belongs to the record and before the function returns. If there are several, such as a web page and an API, you choose which ones.
 
@@ -178,9 +179,51 @@ With Django the record goes out as your serializer shows it, once its transactio
 
 **Signing in.** Many apps have no key to give out, only a login. `connect` looks for it in the code: a type with a name and a password at an endpoint such as `/auth/signin`, a GraphQL mutation, the token views of Django REST, FastAPI's form. You confirm the place and give the name and the password once. Bloodline then signs in by itself, keeps the token in memory only, and gets a new one before it runs out, or when the destination stops taking it. The record that was refused for it goes again at once. When signing in itself is refused, `status` says why; that isn't tried again for 5 minutes, or until you change the file `key`, so that the account doesn't get locked. Then `./bloodline retry my-integration` sends what stopped. Give Bloodline an account of its own, with no more rights than it needs.
 
+**A service instead of an app.** Where a folder is asked for, `connect` and the window also take the OpenAPI description of a service, a file or its https address: see [services without code](#services-without-code).
+
 **More than one destination.** Run `connect` again, from the same app to another one: each integration gets a free port, a waiting folder and a sender of its own, and its line goes beside the first, as `sendToBloodlineShopToCrm(..)` where the name is taken. Records of one never reach the other, and one destination that is down doesn't hold up the rest. `./bloodline run shop-to-warehouse shop-to-crm` runs both in one process.
 
 **What leaves the app.** Only the values that the rules use, those that wait for your yes included. The sender drops the rest before it writes anything, so a password's hash that was loaded with a customer stays where it is. The list is the line `const used = ..` of the file. When you let a rule in `contract.json` use another value, run `./bloodline sender my-integration`: it shows what changes in the app's copy and writes it after your yes. Until then an event that lacks the value stops and says which one, instead of arriving without it.
+
+### Services without code
+
+A service such as a payment provider doesn't show its code, but many publish what they take and give in an OpenAPI description. That stands in for the code of the app that records go to:
+
+```sh
+./bloodline connect path/to/shop https://api.example.com/openapi.yaml
+```
+
+```
+Where does example answer? Enter for https://api.example.com/v2 >
+  Each request says X-Tenant: main, as the description has it.
+  example wants OAuth 2: Bloodline signs in as an app of its own, as its description says.
+  It gives tokens at https://id.example.com/oauth/token.
+The client id that example gave you >
+The client secret, which shows as you type >
+  Signed in at https://id.example.com/oauth/token. What it gave is in shop-to-example/tokens, which only you can read and git leaves out.
+```
+
+It reads OpenAPI 3.0 and 3.1 and Swagger 2.0, in JSON or YAML, and only asks what they leave open. Matching, conversions, changes and `check` work as with an app. With code at hand, give the folder: the code says more than the description that it serves.
+
+- **Signing in.** Keys in a header or a cookie, a name and a password, bearer tokens, and OAuth 2 as an app of its own or for a person. For the last you say yes once in the browser, which comes back to `http://127.0.0.1:8786/callback` on this computer: the service wants to know that address beforehand. Tokens are kept in the file `tokens`, which only you can read, and are renewed before they run out or when the service stops taking them, by one task at a time. When it takes back your yes, `status` says so and the same `connect` signs in again. A key that belongs in the address isn't sent, since addresses end up in logs.
+- **Too many requests.** With 429, or 503 with a `Retry-After`, the whole integration waits for as long as the service says, then goes on with one record at a time until one gets through. A 429 doesn't count as a try, so no record is given up because of it.
+- **Repeats.** Bloodline can't put a guard into a service. It says whether the description knows `Idempotency-Key`; where it doesn't, a crash at the wrong moment may make a record twice.
+- **When the service changes.** The integration keeps a copy of the description in its folder `to`. `check` reads what the service says today and compares: values, choices, the request itself, headers that it needs now, and how one is let in. `--accept` keeps the new copy.
+
+In `contract.json` this is what `to` may have besides:
+
+| Field | What it says |
+|---|---|
+| `headers` | More headers beside `auth`, as `["organization-id: 12", "X-App: {key2}"]`. `{key}` is the key or the token, `{key2}` the second line of the file `key`, `{time}` the seconds since 1970 |
+| `body` | How the record is written: nothing for JSON, `form`, `brackets` for a form with `address[city]=..` in it, or a kind of JSON such as `application/vnd.api+json` |
+| `sign` | A header that signs each request with HMAC-SHA256, as `X-Signature: t={time},v1={hex time.body}`. `{hex ..}` or `{base64 ..}` holds what is signed: `time`, `body`, `method`, `path` and `id`, the `Idempotency-Key`, with `.`, `:`, `|`, a line break or `+` for nothing between them. It's signed with the key, or with the second line of the file `key` when the first is shown in a header |
+| `login.kind` | `client_credentials`, `refresh_token` or `authorization_code`. Then `url` is where tokens are given, `start` where a person says yes, `scope` the rights to ask for, `send` what else goes along, as `audience=https://api.example.com`, and `client` is `body` for a service that wants the client's name and secret in the form. The file `key` has the client id, the secret and, for `refresh_token`, that token, on a line each |
+
+These work with an app too: write them by hand.
+
+**How well it reads.** We ran it on 18 public descriptions of up to 45 MB, among them those of GitHub, Stripe, Square, Xero, Asana, Box, Plaid, Twilio, Discord, Slack, Kubernetes, Docker and Microsoft Graph. It reads each in less than half a second. On 16 of them we compared the values of every request that creates or changes something, 10,671 at the top level, and whether each is required, with a second reader written from the specification. That showed two mistakes; since they are fixed, all agree. DigitalOcean's keeps its requests in other files, which aren't read, and Bloodline says so.
+
+This tells that the descriptions are read right, not that they are right, nor that the matching is. We went through `connect` with the demo shop and those 16, and sent nothing to any of these services. Given a plain word such as `customer`, `invoice` or `message`, the fitting request came first for Stripe, Square, Xero, Asana, Twilio and Discord, and second for Slack and PagerDuty. For `issue`, GitHub's own `issues/create` came only fourth. Large requests leave much to a person: Stripe's for a customer has 41 values.
 
 ### In a script, or by hand
 
@@ -372,13 +415,16 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 - With GraphQL one record becomes one mutation. It can't look a record up first, and a change of a delivered record stops, since the mutation would make a second one. Mutations grouped under another field aren't found. Errors that say `INTERNAL_SERVER_ERROR` or that there were too many requests are tried again; all others, also those without a code, stop the event.
 - Senders made by earlier versions keep their limits until you [bring them up to date](#after-updating-bloodline). Those made before each integration had a folder of its own share `bloodline-unsent`, so with two of them in one app records meant for one may reach the other: `check` says so. What waited in the shared folder until then goes to whichever looks first.
 - Integrations are told apart by the name in `contract.json`, which `connect` takes from the folder. Two with the same name in one app count as one. When two end up on the same port, records of the one that isn't running wait in the source app, whose log says so, until you give one of them another `port`.
+- A service known by its description can only be a destination so far. Files (`multipart/form-data`) can't be sent, nor lists of records in one request, and values with a point in their name, such as `card.number`, are left out. A value that is required but may be null counts as one that may be missing. Of a description in several files only the first is read. YAML tags and `<<` are refused.
+- What a description doesn't say, Bloodline can't know: that a service recognises repeats, takes a signature of something other than the body, or wants more than it declares. A service that says no with status 200 is understood only when its answer has `"ok": false` or `"success": false`.
+- OAuth 2 needs a client id from the service, and the port 8786 free while you say yes. It was tested against a stand-in, not with the real sign-in of any service.
 - Changes go only to destinations with a REST endpoint for them, and one that answers a new record with its id. With GraphQL they stop. Records delivered before you turned changes on have no id kept, so their changes stop too. A value that is left out because it's empty now isn't emptied at a destination that takes `PATCH`, and one that takes `PUT` may empty what the rules don't fill, also when somebody wrote it there by hand: `connect` says so. A deleted record stays there. What changes a record without saving it through your code's models, such as plain SQL, isn't found.
-- It sends JSON over HTTP in one direction, one event at a time. It can send a key, or the token of a login, in one header. It can't sign in with a second step, a cookie or a single sign-on page, and an app that wants another header besides the token, such as BigCapital with `organization-id`, needs a key of its own. The address of a new record can only use values that the record has.
+- It sends JSON or a form over HTTP in one direction, one event at a time. It can't sign in with a second step, a cookie or a single sign-on page. `connect` asks for more headers only when a service's description says that they're needed: for an app that wants one besides the token, such as BigCapital with `organization-id`, add it to `headers`. The address of a new record can only use values that the record has.
 - It finds single records that are saved, not lists (`bulk_create`, `insertMany`, `insert(rows)`), those made inside `Promise.all([..])`, or triggers. What it adds has to be read before you say yes: a place that it finds may be one of several, or save the record before it's finished.
 - With Mongoose, Sequelize and Drizzle it doesn't wait for a transaction to end: `connect` says when a save is inside one, and the record has gone even if that is undone. With TypeORM it waits when the save goes through the transaction's manager or repository, or in a file that uses `@Transactional()`. Where a method of your own hides that, hand it to the line as the third argument.
 - The values that the rules use wait in a folder of the integration's own, inside `bloodline-unsent` of the source app, until Bloodline has them, readable by whoever can read that folder. What an early sender, which sent the whole record, has already put in the queue stays whole, until 30 days after its delivery or, for an event that stopped, until you decide about it.
 - A rule that uses a whole object, such as `customer`, sends all that is in it.
-- `check` compares names, kinds and what may be missing. It doesn't see a new choice, such as a status that no `map` names, nor a value that keeps its name and changes meaning.
+- `check` compares names, kinds and what may be missing. It doesn't see a value that keeps its name and changes meaning. It sees a new choice, such as a status that no `map` names, only in the description of a service.
 - It listens on `127.0.0.1` only, and has no users or permissions.
 - It knows the time zones of the EU, UTC and fixed offsets. Others are refused.
 - An approval can't be undone in the window. Set the rule's `status` back to `confirm` in `contract.json`.
@@ -393,7 +439,7 @@ AI agents wrote both the answer keys and the small apps, separately from the too
 | `scan APP` | Counts types and lists routes |
 | `types APP` | Lists the types its endpoints use |
 | `discover [FOLDER...] [--agent [AI]] [--again]` | Finds the apps on this computer, or in these folders, proposes what to connect and connects what you choose. `--again` looks anew instead of showing the ideas that are left. At a terminal, `bloodline` alone does this too |
-| `connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]` | Connects two apps from start to end, asking what it needs |
+| `connect FROM_APP TO_APP [DIR] [--url BASE] [--agent [AI]]` | Connects two apps from start to end, asking what it needs. `TO_APP` may be the [description of a service](#services-without-code), here and in the commands above and below |
 | `connect FROM_APP TYPE TO_APP TYPE` | Shows proposed matches without writing anything |
 | `make DIR FROM_APP TYPE TO_APP TYPE` | Writes an integration to `DIR` |
 | `approve DIR (--all \| VALUE...)` | Approves rules |
@@ -415,7 +461,7 @@ blood lint
 
 CI runs these and all the demos below. `node demo/test-ai.mjs` plays the three AIs with stand-ins, so it costs nothing; not on Windows. `python demo/test-django.py` connects a small Django app and checks what it sends, changes included (needs Django and Django REST framework). `python demo/test-django-guard.py` and `node demo/test-node-guard.mjs` repeat requests to the guards and kill servers halfway; the first needs Django and gunicorn. `node demo/test-prisma.mjs`, `node demo/test-typeorm.mjs` and `node demo/test-knex.mjs` get Prisma 6 and 7, TypeORM 0.3 and 1.1 and Knex 3 from npm and check that only what a transaction keeps is sent; they need Node 22.18 or later, and take other versions as arguments. They use SQLite, and PostgreSQL too when `POSTGRES_URL` names a database, in a schema of their own that they delete at the end.
 
-`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
+`node demo/test.mjs` connects copies of the demo apps with `connect` and delivers real orders while it kills processes and stops the warehouse. It needs Node 24 and a built `bloodline`. `node demo/test-city.mjs` does the same while watching what the window would show; build it first with `blood build city.check.main -o city-check` (`city-check.exe` on Windows). Both run on Windows and Linux and use ports 3001, 8001 and 8787. `node demo/test-window.mjs` connects the two apps with what the window's buttons do, starts and stops the integration and changes a rule; it needs `city-check` too. `node demo/test-discover.mjs` goes through the first launch in the same way, from finding the apps to taking an idea, with a stand-in for the AI; not on Windows. `node demo/test-graphql.mjs` gets Apollo Server from npm, connects an app to two mutations of one schema, and checks that a refusal with status 200 stops a record and that a killed process makes none twice; it needs Node 22.18 or later and port 4001. `node demo/test-login.mjs` does the same with an app that wants a login, while its tokens run out, it forgets them and its password changes; it uses port 8003. `node demo/test-openapi.mjs` connects a shop to three services known only by their descriptions, with OAuth 2 whose tokens run out, too many requests, a signature, and processes that are killed; it needs `city-check` and uses ports 8005 and 8786. `node demo/test-changes.mjs` moves and pays orders after they were delivered, also with one side off, and checks that each change reaches the parcel that the order became, and that another integration on the same port takes nothing; it uses port 8004. `node demo/test-two.mjs` connects one shop to a warehouse and twice to a CRM, and checks that each gets its own while it kills them; it also uses port 8002.
 
 ### How the city is drawn
 

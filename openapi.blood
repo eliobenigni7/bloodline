@@ -30,9 +30,12 @@ pub struct Service { title: str = "", about: str = "", version: str = "", base: 
 /// A longer description is somebody's mistake.
 const MAX_DESCRIPTION: u64 = 100000000
 
+/// What making types may cost, in bytes. The largest real descriptions take a small part of it; one made to never end stops here.
+const OAS_FUEL: u64 = 500000000
+
 /// What the types are made from. `place` tells which declaration a part of the description became, `refs` where a `$ref` leads, `far` the
-/// other files that it leads to, `taken` the names that types have.
-struct OasMake { app: App, file: str, old: bool, place: Map<u64, u64>, refs: Map<str, u64>, far: Set<str>, taken: Set<str>, dotted: u64 = 0 }
+/// other files that it leads to, `taken` the names that types have, and `left` what may still be spent.
+struct OasMake { app: App, file: str, old: bool, place: Map<u64, u64>, refs: Map<str, u64>, far: Set<str>, taken: Set<str>, dotted: u64 = 0, left: u64 = OAS_FUEL }
 
 /// The app that the description `src` stands for. `file` is what its places are called, and `from` its address or path, which a relative address in it goes by.
 fn oas_app(src: str, file: str, from: str) -> App fails { OasBad } {
@@ -144,13 +147,14 @@ const OAS_LOOSE: u64 = 9999
 /// The type that the schema `i` stands for.
 fn oas_ty(p: OasPaper, mut m: OasMake, i: u64, deep: u64) -> str {
     let n = p.real(i)
-    if deep > OAS_DEEPEST || p.nodes[n].kind != .Map { return "unknown" }
+    if deep > OAS_DEEPEST || p.nodes[n].kind != .Map || m.left == 0 { return "unknown" }
     let to = p.said(n, "$$ref")
     if !to.is_empty() {
         let at = m.point(p, to)
         return if at == 0 { "unknown" } else { oas_held(p, mut m, at, deep) }
     }
     let ty = oas_own_ty(p, mut m, n, deep)
+    m.left -= std.num.min(m.left, ty.len() + 100)
     if (p.is_true(n, "nullable") || p.is_true(n, "x-nullable")) && !may_be_null(ty) { "${whole(ty)} | null" } else { ty }
 }
 
@@ -285,13 +289,15 @@ fn oas_fill(p: OasPaper, mut m: OasMake, i: u64, k: u64, deep: u64) {
         // `required` may stand beside the part that has the value, or in a part of its own.
         let needs: Vec<str> = [r.clone() for r in p.words(n, "required") if !own.contains(r)]
         let from: Vec<str> = []
-        for x in parts {
-            from.push(whole(oas_ty(p, mut m, x, deep + 1)))
-            let v = p.real(x)
-            let has = p.at(v, "properties")
-            for r in p.words(v, "required") { if !p.holds(has, r) {
-                if own.contains(r) { for f in mut d.fields { if f.name == r { f.optional = false } } } else { needs.push(r.clone()) }
-            } }
+        let there = [m.whole(p, x) for x in parts]
+        for at in 0..parts.len() {
+            from.push(whole(oas_ty(p, mut m, parts[at], deep + 1)))
+            let has = p.at(there[at], "properties")
+            for r in p.words(there[at], "required") {
+                for f in mut d.fields { if f.name == r { f.optional = false } }
+                // What one part requires, another may have, or say again without a word about that.
+                if !own.contains(r) && (!p.holds(has, r) || there.count({ o => p.holds(p.at(o, "properties"), r) }) > 1) && !needs.contains(r) { needs.push(r.clone()) }
+            }
         }
         let ways = oas_ways(p, n)
         if !ways.is_empty() { from.push("( ${oas_either(p, mut m, ways, deep + 1)} )") }
@@ -338,6 +344,8 @@ fn oas_base(p: OasPaper, at: u64, from: str, old: bool) -> str {
             out = if out.starts_with("/") || out.is_empty() { "${origin_of(from)}$out" } else { "$folder/$out" }
         }
     }
+    // Only the path is told, as for something that anybody can run for themselves: then perhaps it's here.
+    if out.len() > 1 && out.starts_with("/") { out = "$DEFAULT_BASE$out" }
     while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
     if is_base(out) { out } else { "" }
 }
@@ -484,8 +492,12 @@ fn oas_need(p: OasPaper, mut m: OasMake, x: u64, place: str) -> ServiceNeed {
 /// The name of the type that a body is, given its schema: one record, not a list. An object described on the spot gets the name of its request.
 fn oas_one(p: OasPaper, mut m: OasMake, schema: u64, name: str) -> str {
     let n = m.whole(p, schema)
-    if n == 0 || p.said(n, "type") == "array" || p.holds(n, "items") { return "" }
-    let ty = oas_ty(p, mut m, schema, 0)
+    if n == 0 || oas_is_list(p, n) { return "" }
+    // Of an object or a list of names, only the object is a record.
+    let ways = oas_ways(p, n)
+    let some = [w for w in ways if !oas_is_list(p, m.whole(p, w)) && !(p.said(m.whole(p, w), "type") is "string" | "integer" | "number" | "boolean")]
+    let alone = some.len() < ways.len() && !p.holds(n, "properties") && !p.holds(n, "allOf")
+    let ty = if alone { oas_either(p, mut m, some, 0) } else { oas_ty(p, mut m, schema, 0) }
     let k = m.number(ty)
     if k == m.app.decls.len() {
         // `oneOf` several records, or an object that says nothing about itself.
@@ -499,6 +511,8 @@ fn oas_one(p: OasPaper, mut m: OasMake, schema: u64, name: str) -> str {
     }
     m.app.decls[k].name.clone()
 }
+
+fn oas_is_list(p: OasPaper, n: u64) -> bool { p.said(n, "type") == "array" || p.holds(n, "items") }
 
 /// The declaration that `#7:9999` names, or one more than there are.
 fn OasMake.number(m: OasMake, ty: str) -> u64 { if ty.starts_with("#") && !ty.contains(" ") { std.num.parse_u64(ty[1..ty.len()].clone().split(":")[0]) ?? m.app.decls.len() } else { m.app.decls.len() } }

@@ -136,7 +136,7 @@ fn oauth_ask(l: Login, k: OauthKeys, form: Vec<(str, str)>) -> OauthGot needs { 
     }
     if !l.send.is_empty() { parts.push(l.send.clone()) }
     let ask = http.ClientRequest.new(http.Method.Post, l.url).with_text_body(std.text.join(parts, "&"))
-    for h in headers { ask = ask.with_header(h.0, h.1) catch { _ => return OauthGot { no: Reached { status: 0, why: "the header ${h.0} can't be sent" } } } }
+    for h in headers { ask = ask.with_header(h.0, h.1) catch { e => return oauth_no("the header ${h.0} can't be sent: $e") } }
     let secrets: Vec<str> = [k.secret.clone()]
     for x in form { if !(x.0 is "grant_type" | "scope" | "redirect_uri") { secrets.push(x.1.clone()) } }
     let got = try {

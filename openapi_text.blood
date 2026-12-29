@@ -133,7 +133,7 @@ fn OasIn.flow(mut p: OasIn, src: str, b: [u8], deep: u64) -> u64 fails { OasBad 
             let k: u64 = 0
             if c == '{' {
                 let at = p.line
-                key = if b[p.at] is '"' | '\'' { p.quoted(src, b)? } else { p.flow_bare(src, b)? }
+                key = if b[p.at] is '"' | '\'' { p.quoted(src, b)? } else { p.flow_bare(src, b) }
                 p.skip(b, true)?
                 if p.at < b.len() && b[p.at] == ':' {
                     p.at += 1
@@ -164,14 +164,14 @@ fn OasIn.flow(mut p: OasIn, src: str, b: [u8], deep: u64) -> u64 fails { OasBad 
         return k
     }
     if c == '!' { p.no("a tag, such as !!str, which I don't know what to do with")? }
-    let text = p.flow_bare(src, b)?
+    let text = p.flow_bare(src, b)
     if text.is_empty() { p.no("a value is missing here")? }
     p.add(oas_bare(text), text, line)
 }
 
 fn oas_bare(text: str) -> OasKind { if text is "" | "~" | "null" | "Null" | "NULL" { .Null } else { .Bare } }
 
-fn OasIn.flow_bare(mut p: OasIn, src: str, b: [u8]) -> str fails { OasBad } {
+fn OasIn.flow_bare(mut p: OasIn, src: str, b: [u8]) -> str {
     let from = p.at
     while p.at < b.len() {
         let c = b[p.at]
