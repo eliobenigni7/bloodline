@@ -183,3 +183,11 @@ fn folders_like(typed: str) -> Vec<str> needs { std.sys.Fs } {
     out.sort_by { a, b => a.lower().cmp(b.lower()) }
     out
 }
+
+/// Whether an address has a password in it. Here everybody sees it, and what a program is started with can be read by others.
+fn tells_password(address: str) -> bool {
+    if !bloodline.data_is_far(address) { return false }
+    let at = address.split("://")
+    let who = at[at.len() - 1].split("@")
+    who.len() > 1 && who[0].contains(":")
+}

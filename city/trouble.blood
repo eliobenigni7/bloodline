@@ -55,7 +55,7 @@ fn Line.troubles(l: Line) -> Vec<Trouble> {
         let link = l.link_of(of)
         let who = if of == "from" { source } else { app_name(c.link(link).to.app) }
         let browser = l.more.lacks.contains("browser")
-        out.push(Trouble { kind: .Key, title: if browser { "$who wants you to sign in" } else { "The key for $who is missing" }, text: if browser { "You say yes once in the browser, and Bloodline does the rest by itself from then on." } else if of == "from" && c.start_by() == "webhook" { "Its messages are signed, and only the secret tells which are real." } else { "Without it $who lets nobody in. It's kept in a file that only you can read." }, label: if browser { "Sign in" } else { "Write the key" }, deed: if browser { "resume" } else { "key $of" } })
+        out.push(Trouble { kind: .Key, title: if browser { "$who wants you to sign in" } else if of == "from" && c.start_by() == "webhook" { "The secret of $who is missing" } else { "The key for $who is missing" }, text: if browser { "You say yes once in the browser, and Bloodline does the rest by itself from then on." } else if of == "from" && c.start_by() == "webhook" { "Its messages are signed, and only the secret tells which are real." } else { "Without it $who lets nobody in. It's kept in a file that only you can read." }, label: if browser { "Sign in" } else if of == "from" && c.start_by() == "webhook" { "Write the secret" } else { "Write the key" }, deed: if browser { "resume" } else { "key $of" } })
     }
     for i in 0..=c.then.len() {
         let end = c.link(i).to

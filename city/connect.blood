@@ -322,7 +322,7 @@ fn draw_folders(j: Join, d: Desk, mut v: ui.View<Msg>) {
         heading(mut v, "title", j.title, d.title)
         space(mut v, "gap", 6.0)
         let what = match j.stage {
-            .Folders => "Choose the folders that hold their code. For a service, give the file or the https address of its OpenAPI description. Nothing in them changes before you have seen every line and said yes."
+            .Folders => "Choose the folder that holds the code of each. It can also be a service, by the file or the https address of its OpenAPI description, a folder of files, or a database or a mail server, by its address. Nothing changes before you have seen every line and said yes."
             .Open => "Choose the folder of an integration that was made with bloodline connect or bloodline make: the one that holds contract.json."
             _ => "Choose a JSON file with one record as the source app has it. You see what the destination would get, and nothing is sent."
         }
@@ -336,7 +336,7 @@ fn draw_folders(j: Join, d: Desk, mut v: ui.View<Msg>) {
             v.row("do $box", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 press(mut v, d, "browse", if j.stage == .Record { "Browse files..." } else { "Browse folders..." }, label, d.act, .Do(.Browse { box }))
                 let fine = if box == BOX_FROM { j.fine_from } else { j.fine_to }
-                if two && !j.typed(box).is_empty() { v.text("fine", if fine { "Found" } else if bloodline.is_remote(j.typed(box)) { "Not an https address yet" } else { "No such folder yet" }, if fine { d.quiet } else { d.amber }) }
+                if two && !j.typed(box).is_empty() { v.text("fine", if fine { if bloodline.data_is_far(j.typed(box)) { if tells_password(j.typed(box)) { "Without the password: it's asked for next" } else { "An address" } } else { "Found" } } else if bloodline.is_remote(j.typed(box)) { "Not an https address yet" } else { "No such folder yet" }, if fine { d.quiet } else { d.amber }) }
             }
             if j.stage != .Record && (j.at == box || j.typed(box).is_empty()) {
                 let some = j.like[box.to_u64()]
@@ -639,7 +639,10 @@ fn draw_one(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     typing(mut v, d, j, BOX_ANSWER, f.free, .Send)
     space(mut v, "gap 4", 10.0)
     let empty = j.typed(BOX_ANSWER).is_empty()
-    press(mut v, d, "go", if f.free.starts_with("Look for") { "Look" } else { "Use this" }, f.free, if empty { d.done } else { d.act }, .Send, empty)
+    v.row("free", ui.Box { gap: 12.0 }) { mut v =>
+        if f.free.starts_with("The folder") { press(mut v, d, "browse", "Browse folders...", f.free, d.act, .Do(.Browse { box: BOX_ANSWER })) }
+        press(mut v, d, "go", if f.free.starts_with("Look for") { "Look" } else { "Use this" }, f.free, if empty { d.done } else { d.act }, .Send, empty)
+    }
 }
 
 fn draw_many(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {

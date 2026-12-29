@@ -138,6 +138,7 @@ test "folders are found while one types, and a new integration never takes one t
             assert folders_like("shop").is_empty() && is_folder("$root/crm") && !is_folder("$root/shut.txt") && !is_folder("")
             assert neat("  \"C:\\apps\\shop\\\" ") == "C:/apps/shop" && neat("/") == "/"
             assert bloodline.free_folder("$root/home", "$root/shop/", "$root/crm") == "$root/home/shop-to-crm-2"
+            assert bloodline.free_folder("$root/home", "$root/shop", "postgres://ada@db.example.test:5432/books") == "$root/home/shop-to-books"
             // Integrations elsewhere are remembered once.
             std.sys.Fs.make_dir_all("$root/old")?
             std.sys.write_text("$root/old/contract.json", "{}")?
@@ -210,4 +211,9 @@ test "two folders stand in the city as soon as they are found, and a small windo
     s.join.fine_to = true
     assert s.redraw() && s.scene.world.towns.len() == 2 && s.lit() == .Line(0)
     assert desk_width(1360.0) == 544.0 && desk_width(700.0) == 700.0
+}
+
+test "a password in an address isn't taken where everybody sees it" {
+    assert tells_password("postgres://ada:s3cret@db.example.test/shop") && tells_password("smtps://ada:x@mail.example.test")
+    assert !tells_password("postgres://ada@db.example.test:5432/shop") && !tells_password("smtp://mail.example.test:25") && !tells_password("/srv/shop")
 }

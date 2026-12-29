@@ -221,6 +221,7 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
         .Fill { box, path } => {
             // The next look shows what is in it.
             s.join.write(box, "$path/")
+            s.join.hint = ""
             s.join.at = box
             s.deeds.push(.Look)
             c.focus(box_id(box))

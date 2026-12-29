@@ -16,6 +16,8 @@ fn State.work(mut s: State, mut h: Hands) -> (bool, bool) needs { std.sys.Clock,
         if ended is .Some(good) && s.join.over is .None {
             s.join.over = .Some(good)
             news = true
+            // It ended before there was an integration, so there is none to go back to.
+            if !good && !(std.sys.Fs.exists("${s.join.dir}/contract.json") ?? false) { s.join.dir = "" }
             if good && s.join.brief { s.hurry_back() }
         }
         if !lines.is_empty() { news = true }
@@ -245,7 +247,7 @@ fn State.go(mut s: State, mut h: Hands) needs { std.sys.Clock, std.sys.Env, std.
     match j.stage {
         .Folders => {
             let odd = [bloodline.address_fault(p) for p in [from.clone(), to.clone()] if bloodline.is_remote(p) && !bloodline.address_fault(p).is_empty()]
-            if !odd.is_empty() { hint = "I can't take that address: ${odd[0]}." } else if !no_app(from).is_empty() || !no_app(to).is_empty() { hint = "Choose two folders that exist." } else if (std.sys.Fs.resolve(from) ?? from.clone()) == (std.sys.Fs.resolve(to) ?? to.clone()) { hint = "Both are the same folder: choose the two apps." } else {
+            if [from.clone(), to.clone()].any({ a => tells_password(a) }) { hint = "Leave the password out of the address: it's asked for next, in a field that hides it." } else if !odd.is_empty() { hint = "I can't take that address: ${odd[0]}." } else if !no_app(from).is_empty() || !no_app(to).is_empty() { hint = "Choose two folders that exist." } else if (std.sys.Fs.resolve(from) ?? from.clone()) == (std.sys.Fs.resolve(to) ?? to.clone()) { hint = "Both are the same folder: choose the two apps." } else {
                 // `connect` says it when the folder can't be made.
                 let _ = (try std.sys.Fs.make_dir_all(s.home)).ok()
                 let dir = bloodline.free_folder(s.home, neat(from), neat(to))

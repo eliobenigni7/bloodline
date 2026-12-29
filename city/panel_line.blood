@@ -282,7 +282,7 @@ priv fn draw_old(l: Line, i: u64, lead: Lead, d: Desk, mut v: ui.View<Msg>) {
             v.row("bar", ui.Box { style: track, h: .Fixed(6.0) }) { mut v => if far > 0.0 { v.rect("done", ui.Box { w: .Fixed(std.num.max(far * (panel_width(v.width()) - 2.0 * SIDE), 2.0)), h: .Fill, style: done }) } }
             space(mut v, "gap 2", 8.0)
             let all = "${if o.state == .Reading { "about " } else { "" }}${grouped(o.all)}"
-            v.text_box("far", "${grouped(o.sent)} of $all delivered${if o.failed > 0 { ", ${grouped(o.failed)} stopped" } else { "" }}. ${if o.stuck { "Their list can't be read now." } else if !l.live { "Nothing goes while it doesn't run." } else if o.held { "What is new still goes." } else { "They go behind whatever is new." }}", .Fill, .Hug, d.body)
+            v.text_box("far", if o.all == 0 { "They are counted once it runs." } else { "${grouped(o.sent)} of $all delivered${if o.failed > 0 { ", ${grouped(o.failed)} stopped" } else { "" }}. ${if o.stuck { "Their list can't be read now." } else if !l.live { "Nothing goes while it doesn't run." } else if o.held { "What is new still goes." } else { "They go behind whatever is new." }}" }, .Fill, .Hug, d.body)
             space(mut v, "gap 3", 12.0)
             v.row("do", ui.Box { gap: 18.0, align: .Center }) { mut v =>
                 press(mut v, d, "hold", if o.held { "Go on" } else { "Pause" }, "the old records", if o.held && lead == .Calm { d.works } else { d.act }, .Hold { line: i, on: !o.held })
