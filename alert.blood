@@ -189,8 +189,7 @@ fn keep_telling(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs { 
         let now = now_ms()
         let paper = stamp("$dir/contract.json")
         if paper != seen {
-            // One that can't be used changes nothing here either.
-            if (try usable(dir)) is .Ok(next) { c = next.clone() }
+            c = told_by(dir, c)
             seen = settled(paper)
         }
         for t in c.tell {
@@ -203,6 +202,13 @@ fn keep_telling(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs { 
         }
         std.tasks.sleep(std.time.millis(ALERT_EVERY_MS)) catch { std.tasks.Cancelled { .. } => return }
     }
+}
+
+/// The contract on disk, which says who is told, or `was` when that one is broken. It counts without the key or the sign-in that it wants,
+/// too: that they are missing is what somebody has to hear of.
+fn told_by(dir: str, was: Contract) -> Contract needs { std.sys.Fs } {
+    let next: Option<Contract> = try load(dir)
+    if next is .Some(n) && problems(n).is_empty() { n.clone() } else { was.clone() }
 }
 
 /// Tells one address about both ways. Of the way back only what is stopped or out of reach: nobody expects changes there.
