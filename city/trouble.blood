@@ -12,7 +12,13 @@ fn Line.long_away(l: Line, link: u64) -> bool {
 }
 
 /// Whether events wait since a server offers no encryption: that doesn't pass by itself.
-fn Line.is_plain(l: Line, link: u64) -> bool { l.stuck.any { s => s.waiting && s.link == link && bloodline.data_unsafe(l.contract.link(std.num.min(link, l.contract.then.len())).to.app, s.why) } }
+fn Line.is_plain(l: Line, link: u64) -> bool { !l.plain_why(link).is_empty() }
+
+/// What the engine says of that.
+priv fn Line.plain_why(l: Line, link: u64) -> str {
+    for s in l.stuck { if s.waiting && s.link == link && bloodline.data_unsafe(l.contract.link(std.num.min(link, l.contract.then.len())).to.app, s.why) { return s.why.clone() } }
+    ""
+}
 
 /// Whether signing in was refused, so that only another key helps.
 fn Line.is_locked(l: Line, link: u64) -> bool { l.stuck.any { s => s.link == link && bloodline.wants_person(s.why) } }
@@ -61,7 +67,15 @@ fn Line.troubles(l: Line) -> Vec<Trouble> {
         let end = c.link(i).to
         let who = app_name(end.app)
         let of = if i == 0 { "to" } else { c.link_name(i) }
-        if l.is_plain(i) { out.push(Trouble { kind: .Plain, title: "$who offers no encryption", text: "So nothing goes there, neither a name nor a record: ${many(l.pending, "event waits", "events wait")}. Have TLS turned on at the server. If the way there is a private network that you trust, write the address again with ?sslmode=disable at its end.", label: "Write the address", deed: "key $of" }) }
+        if l.is_plain(i) {
+            let why = l.plain_why(i)
+            // A server may offer it with a certificate that nobody vouches for, which is another thing to put right.
+            let bad = why.contains("certificate isn't one") && !why.contains("doesn't offer")
+            let help = if bad { "Its certificate isn't one that this computer trusts for that name, or it is too old for TLS 1.3. That is put right at the server." } else { "Have TLS turned on at the server." }
+            // Only where the engine would take it.
+            let trust = if why.contains("sslmode=disable") { " If the way there is a private network that you trust, write the address again with ?sslmode=disable at its end." } else { "" }
+            out.push(Trouble { kind: .Plain, title: if bad { "$who can't be reached safely" } else { "$who offers no encryption" }, text: "So nothing goes there, neither a name nor a record: ${many(l.pending, "event waits", "events wait")}. $help$trust", label: "Write the address", deed: "key $of" })
+        }
         if l.is_locked(i) {
             let browser = l.stuck.any({ s => s.link == i && s.why.contains("in the browser") })
             out.push(Trouble { kind: .Locked, title: "$who lets nobody in", text: if browser { "It took back your yes. Sign in once more and what waits goes on." } else { "Signing in was refused. Write the name and the password again, then send what stopped once more." }, label: if browser { "Sign in again" } else { "Write the key again" }, deed: if browser { "resume" } else { "key $of" } })
