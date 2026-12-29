@@ -200,7 +200,7 @@ fn chain_both(a: std.json.Value, b: std.json.Value) -> std.json.Value {
 /// One row of `chain`.
 struct ChainRow { event: str, link: str, state: str, made: str = "", print: str = "", kept: str = "", names: str = "" }
 
-/// All that is known of a record's links, the latest last. `delivered` holds when an earlier version went all the way.
+/// All that is known of a record's links, the latest last. `delivered` holds when an earlier version went all the way, unless a person sends this one again.
 struct ChainPast { rows: Vec<ChainRow> = [], delivered: bool = false }
 
 /// One job in the queue for the links of a record.
@@ -231,7 +231,8 @@ fn chain_past(path: str, record: str, key: str) -> ChainPast needs { std.sys.Clo
     defer bsqlite.Database.close(move db)
     let rows = db.query_params("select event, link, state, made, print, kept, names from chain where record = ? order by id", [bsqlite.OwnedVal.text(record)])?
     let went = db.query_params("select 1 from events where record = ? and key <> ? and (state = 'sent' or sent is not null) limit 1", [bsqlite.OwnedVal.text(record), bsqlite.OwnedVal.text(key)])?
-    ChainPast { delivered: !went.is_empty(), rows: [ChainRow { event: text_at(rows, i, 0), link: text_at(rows, i, 1), state: text_at(rows, i, 2), made: text_at(rows, i, 3), print: text_at(rows, i, 4), kept: text_at(rows, i, 5), names: text_at(rows, i, 6) } for i in 0..rows.len()] }
+    let own = db.query_params("select sent from events where key = ?", [bsqlite.OwnedVal.text(key)])?
+    ChainPast { delivered: !went.is_empty() && number_at(own, 0, 0) == 0, rows: [ChainRow { event: text_at(rows, i, 0), link: text_at(rows, i, 1), state: text_at(rows, i, 2), made: text_at(rows, i, 3), print: text_at(rows, i, 4), kept: text_at(rows, i, 5), names: text_at(rows, i, 6) } for i in 0..rows.len()] }
 }
 
 /// Notes what came of a link, with what the run log has to say of it in the same write. Once the first link has the record as it is now, versions that
@@ -435,7 +436,8 @@ fn attempt_chain(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.syn
         }
         let wait_ms = desk.with { mut d => d.rest_of(name, now_ms()) }
         if wait_ms > 0 { return .Some(Attempt { next: .Again { wait_ms: std.num.min(wait_ms, LONGEST_WAIT_MS) }, tries, log: "$who: $TOO_MANY", why: "$who: $TOO_MANY", got: Reached { status: 0, why: "$who: it asked to be left alone for a while" }, busy: true, took_ms: runlog_since(began), ..stopped }) }
-        let sent_before = if old is .Some(o) { o.state == "sent" || o.state == "again" } else { false }
+        // Who is asked once more by a person is asked, whether something else goes or not.
+        let sent_before = !(if mine is .Some(m) { m.state == "again" } else { false }) && if old is .Some(o) { o.state is "sent" | "again" } else { false }
         let e = Errand {
             contract: own.clone(), link: name.clone(), echo: c.link_echo(i), keep: c.link_wanted(i), body: event.encode(), tries, made: id.clone()
             key: if i == 0 { j.key.clone() } else { "${j.key}/$name" }, again: old is .Some(_) || i == 0 && j.again

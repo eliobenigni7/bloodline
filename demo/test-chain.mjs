@@ -4,7 +4,7 @@
 // ends in the shop doesn't go round. It needs only Node, uses ports 8021 to 8023 and one from 8787 on, and deletes what it makes.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -180,8 +180,8 @@ const forget = () => Promise.all(['shop', 'depot', 'books'].map((a) => state(a, 
 /** Every order has one shipment and one invoice with its number. */
 const whole = async (ids) => { for (const id of ids) { const [s, ...more] = await of('depot', id), [i, ...others] = await of('books', id); assert(s && i && !more.length && !others.length, id); assert.equal(i.shipmentNumber, s.number, id); } };
 /** Answers the questions of `connect` by what they ask, each answer once, and gives back all that it said. */
-const connect = (words) => new Promise((done, fail) => {
-  const c = spawn(exe, ['connect', 'shop', 'depot', 'link'], { cwd: work, env: { SystemRoot: process.env.SystemRoot ?? '', BLOODLINE_HOME: join(work, 'home') } });
+const connect = (words, args = ['connect', 'shop', 'depot', 'link'], env = {}) => new Promise((done, fail) => {
+  const c = spawn(exe, args, { cwd: work, env: { SystemRoot: process.env.SystemRoot ?? '', BLOODLINE_HOME: join(work, 'home'), ...env } });
   let all = '', since = 0;
   const limit = setTimeout(() => { c.kill(); fail(new Error(all)); }, 20000);
   for (const o of [c.stdout, c.stderr]) o.on('data', (d) => {
@@ -225,6 +225,28 @@ try {
   assert.match(await says('check', 'link'), /! books: shipmentNumber is made from @to\.number, which the app doesn't answer any more/);
   writeFileSync(join(work, 'depot/shipment.ts'), typed);
   said('try shows what each app would get, and check sees that the depot no longer answers with a number that the invoice needs');
+
+  // An idea of an AI may have three apps: a stand-in, which costs nothing. Not on Windows, where a script can't stand in for a program.
+  if (process.platform !== 'win32') {
+    const type = (name, file) => ({ name, file, line: 1, quote: `export interface ${name}` });
+    const way = (path) => ({ method: 'POST', path, file: 'server.ts', line: 1, quote: `app.post('${path}'` });
+    const idea = { title: 'Every order becomes a shipment and an invoice with its number', why: 'Nobody types it three times.', from_app: 'shop', to_app: 'depot', from: type('Order', 'order.ts'), to: type('ShipmentIn', 'shipment.ts'), only: [], route: way('/shipments'), then: [{ app: 'books', to: type('InvoiceIn', 'invoice.ts'), route: way('/invoices') }] };
+    mkdirSync(join(work, 'bin'));
+    writeFileSync(join(work, 'bin/claude'), `#!${process.execPath}
+const a = process.argv.slice(2), schema = a[a.indexOf('--json-schema') + 1];
+if (a[0] === 'auth') { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
+if (schema.includes('"ideas"') && !schema.includes('"then"')) process.exit(9);
+console.log(JSON.stringify({ is_error: false, subtype: 'success', total_cost_usd: 0.01, structured_output: schema.includes('"ideas"') ? { apps: [], note: '', ideas: [${JSON.stringify(idea)}] } : schema.includes('"rules"') ? { rules: [], route: { method: '', path: '' }, emit: { file: '', line: 1, quote: '', record: '', key: '' } } : { answers: [] } }));
+`);
+    chmodSync(join(work, 'bin/claude'), 0o755);
+    for (const app of ['shop', 'depot', 'books']) writeFileSync(join(work, app, 'package.json'), JSON.stringify({ name: app }));
+    const words = await connect([['A number to connect it', '1'], ['Write them?', 'n']], ['discover', 'shop', 'depot', 'books', '--agent', 'claude'], { PATH: join(work, 'bin'), HOME: work });
+    assert.match(words, /shop {2}\u2192 {2}depot {2}\u2192 {2}books/, words);
+    assert.match(words, /Order then becomes InvoiceIn of books/, words);
+    const made = JSON.parse(readFileSync(join(work, 'home/shop-to-depot/contract.json'), 'utf8'));
+    assert.deepEqual(made.then.map((t) => [t.name, t.to.url, t.fields.find((r) => r.to === 'shipmentNumber').from]), [['books', 'http://127.0.0.1:8023/invoices', ['@to.number']]], words);
+    said('an idea of an AI goes on to the third app by itself, with the same questions about its values');
+  }
 
   const shop = await start('shop'), depot = await start('depot');
   let books = await start('books'), b = await bloodline();

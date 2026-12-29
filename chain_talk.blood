@@ -155,7 +155,7 @@ fn Talk.go_on(mut t: Talk, dir: str, mut c: Contract, from_app: App, from: Side,
 }
 
 /// Adds to the integration's README.md what belongs to the last destination of the chain.
-fn chain_guide(dir: str, c: Contract, service: bool, py: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn chain_guide(dir: str, c: Contract, service: bool, py: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = std.bytes.to_str(std.sys.Fs.read("$dir/README.md") ?? []) ?? ""
     let n: u64 = 8
     while text.contains("\n$n. ") { n += 1 }
