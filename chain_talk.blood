@@ -49,8 +49,8 @@ fn of_answer(l: Link, name: str) -> Link { Link { guesses: [Guess { from: "@$nam
 /// Offers to go on to another app, as often as the person wants, and finishes what was left open before. `planned` is what an idea said already.
 fn Talk.further(mut t: Talk, dir: str, mut c: Contract, from_app: App, from: Side, by: str, planned: Vec<Onward>) needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
     // One record that became many has no single answer to go on with.
-    if !c.each.is_empty() || !is_url(c.to.url) { return }
-    for i in 1..=c.then.len() { if !is_url(c.then[i - 1].to.url) { t.further_end(dir, mut c, i, from)? } else { t.further_sign(dir, mut c, i)? } }
+    if !c.each.is_empty() || !is_address(c.to.url) { return }
+    for i in 1..=c.then.len() { if !is_address(c.then[i - 1].to.url) { t.further_end(dir, mut c, i, from)? } else { t.further_sign(dir, mut c, i)? } }
     for o in planned { if c.then.len() < CHAIN_MOST && !c.then.any({ x => same_app(x.to.app, o.app) }) { let _ = t.go_on(dir, mut c, from_app, from, by, o.app, o)? } }
     let known = discovery_in(home_folder()).apps
     let what = type_name(c.from.type)
@@ -66,7 +66,7 @@ fn Talk.further(mut t: Talk, dir: str, mut c: Contract, from_app: App, from: Sid
         let place = said.replace("\"", "")
         if place.starts_with("~") { place = "${user_folder()}${place[1..place.len()]}" }
         for k in others { if std.text.lower(k.name) == std.text.lower(place) { place = k.root.clone() } }
-        let wrong = if is_remote(place) { address_fault(place) } else if is_service(place) { if std.sys.Fs.exists(place)? { "" } else { "there's no file $place" } } else if is_dir(place) { "" } else { "there's no folder $place" }
+        let wrong = if data_is_far(place) || !data_files_in(place).is_empty() { "" } else if is_remote(place) { address_fault(place) } else if is_service(place) { if std.sys.Fs.exists(place)? { "" } else { "there's no file $place" } } else if is_dir(place) { "" } else { "there's no folder $place" }
         if wrong.is_empty() && c.start_by() != "app" && same_app(place, c.from.app) { wrong = "the records come from there, and without a line in its code nothing could tell what Bloodline changes in it from news" }
         if !wrong.is_empty() {
             say("${if t.forms { "?" } else { " " }} $wrong")?
@@ -77,16 +77,23 @@ fn Talk.further(mut t: Talk, dir: str, mut c: Contract, from_app: App, from: Sid
 }
 
 /// Adds the app at `root` to the chain: what the record becomes there, the rules, the address. False when nothing came of it.
-fn Talk.go_on(mut t: Talk, dir: str, mut c: Contract, from_app: App, from: Side, by: str, root: str, plan: Onward) -> bool needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
+fn Talk.go_on(mut t: Talk, dir: str, mut c: Contract, from_app: App, from: Side, by: str, typed: str, plan: Onward) -> bool needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
+    let root = data_root(typed)
     let name = chain_name(root, c)
     let place = chain_dir(dir, name)
     std.sys.Fs.make_dir_all(place)?
     // Before a key is written there.
     leave_out(place, ["key", "$TOKENS_FILE*"])?
-    let app = first_look(place, root, true) catch { std.sys.IoError { path, .. } => {
-        say("${if t.forms { "?" } else { " " }} I can't read $path")?
-        return false
-    } }
+    let app = try {
+        t.data_ready(place, typed, true)?
+        first_look(place, root, true)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            say("${if t.forms { "?" } else { " " }} I can't read $path")?
+            return false
+        }
+        _ => ?
+    }
     let record = c.from.type.clone()
     let what = type_name(record)
     let body = plan.body.clone()
@@ -125,7 +132,7 @@ fn Talk.go_on(mut t: Talk, dir: str, mut c: Contract, from_app: App, from: Side,
         marks.push(Lookup { name: c.link_name(k), url: CHAIN_ANSWER.clone() })
         let ty = answer_type(near, end)
         if ty.is_empty() {
-            if end.to.mutation.is_empty() { say("? I can't tell from the code what ${c.link_said(k)} answers. If you know a value of it that belongs here, write it as @${c.link_name(k)}.number.")? }
+            if end.to.mutation.is_empty() && !is_data(end.to.app) { say("? I can't tell from the code what ${c.link_said(k)} answers. If you know a value of it that belongs here, write it as @${c.link_name(k)}.number.")? }
             continue
         }
         // What it only gives back is taken from where it came from.

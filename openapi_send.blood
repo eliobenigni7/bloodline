@@ -28,11 +28,11 @@ fn End.secret_in(e: End, dir: str) -> str needs { std.sys.Fs } {
 }
 
 /// Whether the file `key` is needed at all, when nobody signs in.
-fn End.wants_key(e: End) -> bool { e.shows_key() || e.wants_two() || !e.sign.is_empty() }
+fn End.wants_key(e: End) -> bool { data_is_far(e.app) || e.shows_key() || e.wants_two() || !e.sign.is_empty() }
 
 /// What a person still has to write into the file `key`, or nothing.
 fn End.lacks_key(e: End, dir: str) -> str needs { std.sys.Fs } {
-    if !e.wants_key() || !e.secret_in(dir).is_empty() { "" } else if e.wants_two() { "${e.app} wants two secrets: write them in $dir/key, on a line each" } else { "${e.app} wants a key: write it in $dir/key" }
+    if !e.wants_key() || !e.secret_in(dir).is_empty() { "" } else if data_is_far(e.app) { "${e.app} needs its address in $dir/key, such as ${data_wants(e.app)}" } else if e.wants_two() { "${e.app} wants two secrets: write them in $dir/key, on a line each" } else { "${e.app} wants a key: write it in $dir/key" }
 }
 
 /// Headers that belong to the request itself, or to Bloodline.
@@ -177,7 +177,8 @@ fn End.dressed(to: End, move request: http.ClientRequest, key: str, secret: str,
 fn End.with_more(to: End, move request: http.ClientRequest, key: str, secret: str, body: str) -> Result<http.ClientRequest, str> needs { std.sys.Clock } {
     let now = now_ms() / 1000
     let (one, two) = both_keys(secret)
-    let all: Vec<(str, str)> = []
+    // Only for the layer that opens the database or the mail server: it goes nowhere else.
+    let all: Vec<(str, str)> = if data_is_far(request.url) { [(DATA_SECRET.clone(), one.clone())] } else { [] }
     for h in to.headers { all.push(more_header(h, secret, now) ?? return .Err("to.headers can't be used")) }
     if !to.sign.is_empty() {
         let p = sign_plan(to.sign) ?? return .Err("to.sign can't be used")

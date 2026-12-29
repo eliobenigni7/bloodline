@@ -1,0 +1,372 @@
+/// Files as a source and as a destination. A file is read when it's whole, a row at a time, and what was read isn't read again. A line is
+/// added whole or not at all, and once, whatever happens to this process in the middle of it.
+namespace bloodline
+
+/// `data_files` has the files that were read: `done` bytes of it, whose digest is `head`, up to `line`; `sum` is the digest of all of it. `data_lines` has the lines
+/// that were added, by the digest of their key; `text` is there only until the line is known to be in the file.
+const DATA_TABLES: str = """
+create table if not exists data_files(name text primary key, stamp text not null, sum text not null, head text not null, done integer not null, line integer not null) without rowid;
+create table if not exists data_lines(key text primary key, file text not null, at integer not null, text text not null, done integer not null) without rowid;
+"""
+
+/// How long a file has to stay as it is before it counts as whole.
+const DATA_STILL_MS: i64 = 2000
+
+/// How many rows go into the queue in one go.
+const DATA_BATCH: u64 = 200
+
+fn data_open(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open(path, LOCK_TRIES)?
+    try { let _ = db.exec(DATA_TABLES)? } catch { e => {
+        bsqlite.Database.close(move db)
+        fail e
+    } }
+    db
+}
+
+/// What tells that a file was written again, or nothing when it isn't there.
+fn data_stamp(path: str) -> str needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return ""
+    "${s.inode} ${s.len} ${s.modified.ns}"
+}
+
+struct DataFile { stamp: str = "", sum: str = "", head: str = "", done: u64 = 0, line: u64 = 1 }
+
+/// How each file was when it was read last: in one go, since a folder may have thousands and is looked at often.
+fn data_stamps(path: str) -> Map<str, str> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = data_open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("select name, stamp from data_files")?
+    let out: Map<str, str> = Map.new()
+    for i in 0..rows.len() { out.insert(text_at(rows, i, 0), text_at(rows, i, 1)) }
+    out
+}
+
+fn data_file_known(path: str, name: str) -> DataFile needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = data_open(path)?
+    defer bsqlite.Database.close(move db)
+    let r = db.query_params("select stamp, sum, head, done, line from data_files where name = ?", [bsqlite.OwnedVal.text(name)])?
+    if r.is_empty() { DataFile { } } else { DataFile { stamp: text_at(r, 0, 0), sum: text_at(r, 0, 1), head: text_at(r, 0, 2), done: number_at(r, 0, 3).to_u64(), line: number_at(r, 0, 4).to_u64() } }
+}
+
+fn data_file_keep(path: str, name: str, f: DataFile) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = data_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("insert or replace into data_files(name, stamp, sum, head, done, line) values (?, ?, ?, ?, ?, ?)", [bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(f.stamp), bsqlite.OwnedVal.text(f.sum), bsqlite.OwnedVal.text(f.head), bsqlite.OwnedVal.Int(f.done.to_i64()), bsqlite.OwnedVal.Int(f.line.to_i64())])?
+}
+
+/// Another file with the very same content that was read before, or nothing.
+fn data_file_twin(path: str, name: str, sum: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = data_open(path)?
+    defer bsqlite.Database.close(move db)
+    text_at(db.query_params("select name from data_files where sum = ? and name <> ? limit 1", [bsqlite.OwnedVal.text(sum), bsqlite.OwnedVal.text(name)])?, 0, 0)
+}
+
+fn data_sum(b: [u8]) -> str { hex(std.crypto.sha256(b)) }
+
+/// The names of the values that the rules use at the top of a record.
+fn data_used(c: Contract) -> Vec<str> { if c.used() is .Object { keys, .. } { [k.clone() for k in keys.view_of()] } else { [] } }
+
+/// What came of one look at the files. `why` holds when it broke off.
+struct DataRound { news: u64 = 0, wrong: u64 = 0, before: Vec<StartRecord> = [], left: Vec<StartRecord> = [], took: Vec<(str, DataFile)> = [], why: str = "", cut: bool = false }
+
+/// One whole look at the files of `s.url`. As with a list, the first one notes what is there, unless that should go too.
+fn data_files_look(path: str, c: Contract, s: Start, mut st: StartState, stop: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bsqlite.Error } {
+    let u = DataUrl.of(s.url) ?? return
+    let begun = now_ms()
+    let note_only = st.of != s.key && !s.all
+    let out = DataRound { }
+    let files = data_paths(u.place) catch { std.sys.IoError { .. } => {
+        out.why = "there's no folder ${std.path.parent(u.place) ?? u.place}"
+        []
+    } }
+    if !u.place.contains("*") && data_stamp(u.place).is_empty() { out.why = "there's no file ${u.place}" }
+    let due: Vec<(str, str)> = []
+    let known = data_stamps(path)?
+    for f in files {
+        let now = data_stamp(f)
+        if !now.is_empty() && known.lookup(std.path.file_name(f) ?? f) != .Some(now.clone()) { due.push((f.clone(), now)) }
+    }
+    if !due.is_empty() {
+        // Whoever writes a file may still be at it.
+        std.tasks.sleep(std.time.millis(DATA_STILL_MS)) catch { std.tasks.Cancelled { .. } => return }
+        for d in due {
+            if stop.load(.Acquire) && !note_only || !out.why.is_empty() { break }
+            if data_stamp(d.0) == d.1 { data_file_read(path, c, s, u, d.0, d.1, note_only, mut out, stop)? }
+        }
+    }
+    if out.news > 0 { note("${c.name}: ${out.news} new or changed in ${data_shown(u)}") }
+    if out.cut { return }
+    if !out.why.is_empty() { return start_failed(path, c, s, mut st, out.why, 0)? }
+    if note_only { note("${c.name}: ${out.before.len()} records were in ${data_shown(u)} already and stay out: only those that come from now on go${if out.left.is_empty() { "" } else { ", and ${out.left.len()} more when they meet the conditions" }}") }
+    st.of = s.key.clone()
+    st.begun = begun
+    st.seen = true
+    st.tries = 0
+    st.error = ""
+    start_keep(path, st, out.before, c.used().encode(), out.left)?
+    // After the records, so that a crash in between only reads them again.
+    for t in out.took { data_file_keep(path, t.0, t.1)? }
+}
+
+fn data_shown(u: DataUrl) -> str { u.place.clone() }
+
+/// The key of a row, as the senders write keys: the value of its column, or its file and line.
+fn data_row_key(v: std.json.Value, key: str, name: str, line: u64) -> str { if key == DATA_LINE { data_line_key(name, line) } else { start_key(v, key) } }
+
+/// Long names of files are cut, so that the key stays one.
+fn data_line_key(name: str, line: u64) -> str {
+    let own = escaped(name)
+    "${if own.len() > MAX_KEY - 30 { "${own[0..MAX_KEY - 50]}${digest(name)[0..16]}" } else { own }}:$line"
+}
+
+/// Reads one file from where the last look ended, or from its start when what was read isn't there any more as it was.
+fn data_file_read(path: str, c: Contract, s: Start, u: DataUrl, file: str, stamp: str, note_only: bool, mut out: DataRound, stop: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let name = std.path.file_name(file) ?? file
+    let raw = std.sys.Fs.read_regular_bounded(file, DATA_LARGEST) catch { std.sys.IoError { .. } => {
+        // One that was taken away meanwhile is no fault.
+        if !data_stamp(file).is_empty() { out.why = "$name can't be read, or has more than ${DATA_LARGEST / 1000000} MB" }
+        return
+    } }
+    if data_stamp(file) != stamp { return }
+    let form = DataForm.of(u)
+    let bytes = data_plain(std.bytes.Bytes.into_vec(move raw), form.encoding)
+    let old = data_file_known(path, name)?
+    let now = DataFile { stamp: stamp.clone(), sum: data_sum(bytes), ..old.clone() }
+    if now.sum == old.sum {
+        out.took.push((name, now))
+        return
+    }
+    let twin = data_file_twin(path, name, now.sum)?
+    if !twin.is_empty() {
+        note("${c.name}: $name has the same content as $twin, which was read before, so nothing of it is sent again")
+        data_file_keep(path, name, DataFile { head: now.sum.clone(), done: bytes.len(), ..now })?
+        return
+    }
+    let used = c.used()
+    let r = DataReader.new(u.kind, form, bytes)
+    let wrong: Vec<(u64, str)> = []
+    let fault = r.begin()
+    if fault.is_empty() && u.kind == "csv" {
+        let need = data_used(c)
+        if s.key != DATA_LINE && !need.contains(s.key) { need.push(s.key.clone()) }
+        let gone = [n.clone() for n in need if !r.names.contains(n)]
+        if !gone.is_empty() { fault = "it has no column ${std.text.join(gone, ", ")}, which the contract uses. Its columns are ${clean(std.text.join(r.names, ", "), 300)}" }
+    }
+    if !fault.is_empty() { wrong.push((1, fault.clone())) }
+    // Only more lines at its end: what comes before them was read.
+    let grown = fault.is_empty() && old.done > 0 && old.done <= r.bytes.len() && data_sum(r.bytes.view_of()[0..old.done]) == old.head
+    if grown {
+        r.at = old.done
+        r.line = old.line
+    }
+    let (end, end_line) = (r.at, r.line)
+    let seen: Map<str, u64> = Map.new()
+    let batch: Vec<StartRecord> = []
+    while fault.is_empty() {
+        let row = r.next()
+        if batch.len() == DATA_BATCH || row is .None {
+            if note_only { for x in batch { if surely_out(c, x.whole) { out.left.push(x.bare()) } else { out.before.push(x.bare()) } } } else { out.news += start_store(path, batch, used)? }
+            batch.clear()
+            if stop.load(.Acquire) && !note_only {
+                out.cut = true
+                return
+            }
+        }
+        let .Some(x) = row else { break }
+        // A last line without its end may still become longer.
+        if r.bytes[r.at - 1] == '\n' {
+            end = r.at
+            end_line = r.line
+        }
+        let why = x.wrong.clone()
+        let key = if why.is_empty() { data_row_key(x.value, s.key, name, x.line) } else { "" }
+        if why.is_empty() && key.is_empty() { why = "it has no ${s.key} that can tell it from the others" }
+        if why.is_empty() && seen.lookup(key) is .Some(l) { why = "it has the same ${s.key} as line $l" }
+        if !why.is_empty() {
+            wrong.push((x.line, why))
+            continue
+        }
+        seen.insert(key.clone(), x.line)
+        batch.push(StartRecord.new(key, x.value, used))
+    }
+    // What was wrong before the integration is nobody's business now.
+    if !note_only { data_rows_wrong(path, c, name, wrong, if grown { old.line } else { 1 })? }
+    out.wrong += wrong.len()
+    now.done = end
+    now.line = end_line
+    now.head = data_sum(r.bytes.view_of()[0..end])
+    if note_only { out.took.push((name, now)) } else { data_file_keep(path, name, now)? }
+}
+
+/// Puts the rows that can't be read into the queue, where they stop at once and somebody hears of them. Those of the lines from `from` on
+/// that were wrong before and aren't any more are over.
+fn data_rows_wrong(path: str, c: Contract, name: str, wrong: Vec<(u64, str)>, from: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let front = data_line_key(name, 0)
+    front = front[0..front.len() - 1].clone()
+    let mine: Vec<str> = []
+    for w in wrong {
+        let key = "${front}${w.0}!"
+        mine.push(key.clone())
+        let _ = store(path, key, data_wrong_body("$name, line ${w.0}: ${w.1}"), std.sys.Clock.wall().ns / 1000)?
+        note("${c.name}: $name, line ${w.0}: ${w.1}")
+    }
+    let old: Vec<(str, str)> = []
+    {
+        let db = open(path, LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query_params("select key, record from events where state = 'failed' and record >= ? and record < ?", [bsqlite.OwnedVal.text(front), bsqlite.OwnedVal.text("${front[0..front.len() - 1]};")])?
+        for i in 0..rows.len() { old.push((text_at(rows, i, 0), text_at(rows, i, 1))) }
+    }
+    for o in old {
+        let line = std.num.parse_u64(std.text.strip_suffix(o.1[front.len()..o.1.len()], "!") ?? "") ?? continue
+        if line >= from && !mine.contains(o.1) { let _ = drop_event(path, o.0, "put right in $name")? }
+    }
+}
+
+/// The first record there is, for `try`, or why there's none.
+fn data_first(u: DataUrl) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let all = data_paths(u.place) catch { std.sys.IoError { .. } => return .Err("there's no such folder") }
+    if all.is_empty() { return .Err("there's no file yet") }
+    let form = DataForm.of(u)
+    let raw = std.sys.Fs.read_regular_bounded(all[0], DATA_LARGEST) catch { std.sys.IoError { .. } => return .Err("there's no such file") }
+    let r = DataReader.new(u.kind, form, data_plain(std.bytes.Bytes.into_vec(move raw), form.encoding))
+    let fault = r.begin()
+    if !fault.is_empty() { return .Err(fault) }
+    while r.next() is .Some(row) { if row.wrong.is_empty() { return .Ok(row.value.clone()) } }
+    .Err("there's no row that can be read")
+}
+
+// Adding lines.
+
+/// Whether the message or the line with this key was sent before, as far as this queue knows.
+fn data_is_done(path: str, key: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = data_open(path)?
+    defer bsqlite.Database.close(move db)
+    !db.query_params("select 1 from data_lines where key = ? and done = 1", [bsqlite.OwnedVal.text(digest(key))])?.is_empty()
+}
+
+fn data_set_done(path: str, key: str, file: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = data_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("insert into data_lines(key, file, at, text, done) values (?, ?, 0, '', 1) on conflict(key) do update set text = '', done = 1", [bsqlite.OwnedVal.text(digest(key)), bsqlite.OwnedVal.text(file)])?
+}
+
+/// The file that the next line goes into: `orders-2026-12-31.csv` with a new one every day, or `orders-2.csv` once `orders.csv` is full.
+fn data_current(place: str, fresh: str, more: u64) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if fresh.is_empty() { return place.clone() }
+    let cut = std.text.rfind(place, ".") ?? place.len()
+    let (stem, ending) = (place[0..cut].clone(), place[cut..place.len()].clone())
+    if fresh == "day" { return "$stem-${std.time.format_rfc3339(std.sys.Clock.wall())[0..10]}$ending" }
+    let limit = data_size(fresh)
+    let n: u64 = 1
+    let now = place.clone()
+    loop {
+        let next = "$stem-${n + 1}$ending"
+        if !(std.sys.Fs.exists(next) ?? false) { break }
+        n += 1
+        now = next
+    }
+    let size: u64 = if (try std.sys.Fs.stat(now)) is .Ok(s) { s.len } else { 0 }
+    if size > 0 && size + more > limit { "$stem-${n + 1}$ending" } else { now }
+}
+
+/// Brings a file into order after a crash: a line that was begun is there whole, or gone. The file is locked meanwhile.
+fn data_mend(mut db: bsqlite.Database, fd: std.os.Fd, file: str) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let open_ones = db.query_params("select key, at, text from data_lines where file = ? and done = 0", [bsqlite.OwnedVal.text(file)])?
+    for i in 0..open_ones.len() {
+        let key = bsqlite.OwnedVal.text(text_at(open_ones, i, 0))
+        let text = std.enc.base64_decode_vec(std.bytes.of_str(text_at(open_ones, i, 2)), .Standard) ?? []
+        let at = number_at(open_ones, i, 1).to_u64()
+        let size = std.sys.Fs.size(fd)?
+        let there = if size > at { std.sys.Fs.read_exact_at(fd, at, std.num.min(size - at, text.len()))? } else { [] }
+        if there.len() == text.len() && there == text {
+            let _ = db.exec_params("update data_lines set text = '', done = 1 where key = ?", [key])?
+            continue
+        }
+        if !there.is_empty() && at + there.len() == size && text.view_of()[0..there.len()].to_vec() == there {
+            std.sys.Fs.truncate(fd, at)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        let _ = db.exec_params("delete from data_lines where key = ?", [key])?
+    }
+}
+
+/// The same for the files that no more lines go into, such as yesterday's.
+fn data_mend_others(path: str, now: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = data_open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("select distinct file from data_lines where done = 0 and file <> ?", [bsqlite.OwnedVal.text(now)])?
+    for i in 0..rows.len() {
+        let file = text_at(rows, i, 0)
+        if !std.sys.Fs.exists(file)? {
+            let _ = db.exec_params("delete from data_lines where done = 0 and file = ?", [bsqlite.OwnedVal.text(file)])?
+            continue
+        }
+        let fd = std.sys.Fs.open(file, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        data_mend(mut db, fd, file)?
+    }
+}
+
+/// Adds one record as a line, and says how that went as a server would: `path` is the queue, whose file also remembers the lines.
+/// What will be written, and where, is on the disk before the file is touched. So after a crash the next one to come sees whether it's there.
+fn data_append(path: str, u: DataUrl, key: str, v: std.json.Value) -> (u16, str) needs { std.sys.Clock, std.sys.Fs } {
+    let form = DataForm.of(u)
+    let name = std.path.file_name(u.place) ?? u.place
+    let line = if u.kind == "lines" { std.bytes.of_str(v.encode()) } else { [] }
+    try {
+        if data_is_done(path, key)? { return (200, "the line is there already") }
+        let file = data_current(u.place, form.fresh, 1000)
+        data_mend_others(path, file)?
+        let fd = std.sys.Fs.open(file, .ReadWriteCreate) catch { std.sys.IoError { kind, .. } => return (503, "$name can't be opened: ${kind.message()}") }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let db = data_open(path)?
+        defer bsqlite.Database.close(move db)
+        data_mend(mut db, fd, file)?
+        // The same key may have been on its way when the last process ended.
+        if !db.query_params("select 1 from data_lines where key = ? and done = 1", [bsqlite.OwnedVal.text(digest(key))])?.is_empty() { return (200, "the line is there already") }
+        let size = std.sys.Fs.size(fd)?
+        let text: Vec<u8> = []
+        let end = "\n"
+        if size > 0 && std.sys.Fs.read_exact_at(fd, size - 1, 1)? != ['\n'] { text.push('\n') }
+        if u.kind == "csv" {
+            let own = form.clone()
+            if size > 0 {
+                let r = DataReader.new("csv", form, data_plain(std.sys.Fs.read_exact_at(fd, 0, std.num.min(size, MAX_BODY))?, form.encoding))
+                let fault = r.begin()
+                if !fault.is_empty() { return (422, "$name: $fault") }
+                own.titles = if form.titled { r.titles.clone() } else { r.names.clone() }
+                if r.at > 1 && r.bytes[r.at - 2] == '\r' { end = "\r\n" }
+            }
+            line = match own.line(v) {
+                .Ok(l) => l
+                .Err(why) => return (422, "$name: $why")
+            }
+            if size == 0 && form.titled {
+                let titles = std.json.Value.Object { keys: (data_names(own.titles)).items, values: ([std.json.Value.Str(t.clone()) for t in own.titles]).items }
+                match own.line(titles) {
+                    .Ok(l) => {
+                        for b in l { text.push(b) }
+                        for b in std.bytes.of_str(end) { text.push(b) }
+                    }
+                    .Err(why) => return (422, "$name: $why")
+                }
+            }
+        }
+        for b in line { text.push(b) }
+        for b in std.bytes.of_str(end) { text.push(b) }
+        let mine = bsqlite.OwnedVal.text(digest(key))
+        let _ = db.exec_params("insert into data_lines(key, file, at, text, done) values (?, ?, ?, ?, 0)", [mine.clone(), bsqlite.OwnedVal.text(file), bsqlite.OwnedVal.Int(size.to_i64()), bsqlite.OwnedVal.text(std.enc.base64_str(text, .Standard))])?
+        let at = size
+        while at - size < text.len() { at += std.sys.Fs.write_at(fd, at, text.view_of()[at - size..text.len()])? }
+        std.sys.Fs.sync(fd, .Stable)?
+        let _ = db.exec_params("update data_lines set text = '', done = 1 where key = ?", [mine])?
+        (200, "added to ${std.path.file_name(file) ?? file}")
+    } catch {
+        std.sys.IoError { kind, .. } => (503, "$name can't be written: ${kind.message()}")
+        e => (503, "the queue can't be used now: ${bsqlite.error_text(e)}")
+    }
+}

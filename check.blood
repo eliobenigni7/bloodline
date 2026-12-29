@@ -234,7 +234,7 @@ fn write_shapes(dir: str, from: Vec<Leaf>, to: Vec<Leaf>, change: Vec<Leaf> = []
 
 /// What the app at `root` takes in now, against the contract. `text` has the shapes of last time. `None` when a type is gone, which is said.
 fn end_look(dir: str, c: Contract, root: str, text: str) -> Option<EndLook> needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let app = if is_service(root) { read_any(root)? } else { read_end(dir, root, true)? }
+    let app = if is_service(root) { described(root, end_now(dir, root, true)?)? } else { read_end(dir, root, true)? }
     let s = goal_of(app, root, c.to.type)
     if s.leaves.is_empty() {
         let _ = not_found(s)
@@ -278,7 +278,7 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
     let link = c.link_at(to)
     if both || !from.is_empty() {
         let root = if from.is_empty() { c.from.app } else { from }
-        let app = if is_service(root) { read_any(root)? } else { read_end(dir, root, false)? }
+        let app = if is_service(root) { described(root, end_now(dir, root, false)?)? } else { read_end(dir, root, false)? }
         let s = side_of(app, root, c.from.type)
         if s.leaves.is_empty() { return not_found(s) }
         f.add(check_from(c, was_from, s.leaves))
@@ -328,8 +328,8 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
         std.sys.Stdio.eprintln("not accepted: ${f.fixable} of these need another rule in contract.json first")
         return 1
     }
-    if is_service(c.from.app) && (both || !from.is_empty()) { keep_copy(copy_folder(dir, false), c.from.app, description_now(if from.is_empty() { c.from.app } else { from })?)? }
-    if is_service(c.to.app) && (both || !to.is_empty() && link == 0) { keep_copy(copy_folder(dir, true), c.to.app, description_now(if to.is_empty() { c.to.app } else { to })?)? }
+    if is_service(c.from.app) && (both || !from.is_empty()) { keep_copy(copy_folder(dir, false), c.from.app, end_now(dir, if from.is_empty() { c.from.app } else { from }, false)?)? }
+    if is_service(c.to.app) && (both || !to.is_empty() && link == 0) { keep_copy(copy_folder(dir, true), c.to.app, end_now(dir, if to.is_empty() { c.to.app } else { to }, true)?)? }
     write_shapes(dir, now_from, now_to, now_change, now_news, now_back)?
     for i in 1..=c.then.len() { if both || link == i { let _ = chain_look(dir, c, i, if link == i { to } else { c.then[i - 1].to.app }, true)? } }
     say("accepted: wrote $dir/$SHAPES")?
