@@ -286,6 +286,7 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, 
         std.sys.Stdio.eprintln("not accepted: ${f.fixable} of these need another rule in contract.json first")
         return 1
     }
+    if is_service(c.from.app) && (both || !from.is_empty()) { keep_copy(copy_folder(dir, false), c.from.app, description_now(if from.is_empty() { c.from.app } else { from })?)? }
     if is_service(c.to.app) && (both || !to.is_empty()) { keep_copy(copy_folder(dir, true), c.to.app, description_now(if to.is_empty() { c.to.app } else { to })?)? }
     write_shapes(dir, now_from, now_to, now_change)?
     say("accepted: wrote $dir/$SHAPES")?

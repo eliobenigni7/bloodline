@@ -226,6 +226,14 @@ fn Rest.holds(r: Rest, now: i64) -> bool { now >= r.from && now < r.until }
 /// Whether the answer says that there were too many requests, which isn't the record's fault. GitHub says it with 403 too.
 fn is_too_many(got: Reached) -> bool { got.status == 429 || got.counts == 429 || got.status == 403 && got.rest_ms > 0 }
 
+/// The reason, with how long it wants to be left alone: `status` shows it while nothing seems to move.
+fn Reached.rested(got: Reached) -> str {
+    if got.rest_ms < 1000 || !(is_too_many(got) || got.status >= 500) { return got.why.clone() }
+    let lines = std.text.splitn(got.why, "\n", 2)
+    lines[0].push(". It asks to be left alone for ${got.rest_ms / 1000} seconds")
+    std.text.join(lines, "\n")
+}
+
 /// What follows an answer, given what would follow by itself. When there were too many requests, everybody waits for as long as the
 /// destination says, or longer each time, and the second value says that the try doesn't count.
 fn Rest.after(mut r: Rest, got: Reached, next: Next, now: i64) -> (Next, bool) {

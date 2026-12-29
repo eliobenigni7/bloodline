@@ -82,6 +82,7 @@ test "a server that is down for a while spends tries, and a refusal stays one" {
     let r = Rest { }
     assert r.after(Reached { status: 503, why: "", rest_ms: 30000 }, .Again { wait_ms: 1000 }, 0) == (Next.Again { wait_ms: 30000 }, true) && r.slow == 0
     assert r.after(Reached { status: 422, why: "", rest_ms: 30000 }, .Failed, 0) == (Next.Failed, true)
+    assert Reached { status: 429, why: "slow\nraw", rest_ms: 61000 }.rested() == "slow. It asks to be left alone for 61 seconds\nraw" && Reached { status: 429, why: "slow" }.rested() == "slow" && Reached { status: 422, why: "no", rest_ms: 9000 }.rested() == "no"
     // GitHub says too many with 403, and a time.
     assert r.after(Reached { status: 403, why: "", rest_ms: 1000 }, .Failed, 0) == (Next.Again { wait_ms: 1000 }, false) && r.after(Reached { status: 403, why: "" }, .Failed, 0).0 == .Failed
 }

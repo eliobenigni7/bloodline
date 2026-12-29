@@ -1102,7 +1102,7 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reach
         http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
     }
     // A destination may write back what it was shown.
-    done.why = oauth_hushed(done.why, secret.split("\n"))
+    done.why = oauth_hushed(done.rested(), secret.split("\n"))
     done
 }
 
@@ -1120,8 +1120,11 @@ fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys
     let now = now_ms()
     // One look for all of them. A time further off means that the computer's clock was put back.
     if d.idle_until > now && d.idle_until <= now + IDLE_MS { return .None }
+    let before = d.force.contract.to.url.clone()
     d.force.look_again(dir, port)
     let c = d.force.contract
+    // Whoever asked for rest isn't who gets the records now.
+    if c.to.url != before { d.rest = Rest { } }
     if d.busy.len() >= c.at_once || d.rest.holds(now) || d.rest.slow > 0 && !d.busy.is_empty() { return .None }
     if now - d.swept >= SWEEP_MS || now < d.swept {
         // Whatever is left goes at the next look, so that nobody waits long.
@@ -1165,7 +1168,7 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.
             let (then, counts) = desk.with { mut d => d.rest.after(got, next, now_ms()) }
             next = then
             if !counts { tries -= 1 }
-            log = if got.why.starts_with("can't sign in") { "not signed in" } else if got.status == 0 { "no answer" } else { "${got.status}${if got.counts == 0 { "" } else { " but refused" }}" }
+            log = if !counts { "too many requests" } else if got.why.starts_with("can't sign in") { "not signed in" } else if got.status == 0 { "no answer" } else { "${got.status}${if got.counts == 0 { "" } else { " but refused" }}" }
         }
     } catch {
         Unfit { to, why } => {
