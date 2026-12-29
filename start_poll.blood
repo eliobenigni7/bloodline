@@ -238,14 +238,14 @@ fn start_round(path: str, dir: str, c: Contract, s: Start, first: str, mark: str
                 continue
             }
             seen.insert(key.clone(), batch.len())
-            if !moment.is_empty() { out.mark = start_later(out.mark, start_text(start_at(x, moment)), now_ms()) }
+            if !moment.is_empty() { out.mark = if is_data(first) { data_later(out.mark, start_at(x, moment), now_ms()) } else { start_later(out.mark, start_text(start_at(x, moment)), now_ms()) } }
             batch.push(r)
         }
         if note_only { for r in batch { if surely_out(c, r.whole) { out.left.push(r.bare()) } else { out.before.push(r.bare()) } } } else { out.news += start_store(path, batch, used)? }
         let next = start_after(s.pages, first, at, v, got.link, items.len(), out.pages, out.records)
         out.why = next.why.clone()
         if !out.why.is_empty() { return out }
-        if out.pages == START_MOST_PAGES && !next.url.is_empty() {
+        if out.pages == START_MOST_PAGES && !next.url.is_empty() && !is_data(first) {
             out.why = "the list has more than $START_MOST_PAGES pages"
             return out
         }
@@ -264,7 +264,7 @@ fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mu
     }
     let note_only = st.of != s.key && !s.all
     let url = s.url.clone()
-    if start_since(s.since) is .Some(x) && !st.mark.is_empty() { url = start_with(url, x.0, start_from(st.mark)) }
+    if start_since(s.since) is .Some(x) && !st.mark.is_empty() { url = start_with(url, x.0, if is_data(s.url) { data_since(st.mark, st.begun, begun) } else { start_from(st.mark) }) }
     let news: u64 = 0
     let got = StartRound { }
     for _ in 0..START_ROUNDS {
@@ -275,18 +275,7 @@ fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mu
     }
     if news > 0 { note("${c.name}: $news new or changed at ${start_shown(s.url)}") }
     if got.cut { return }
-    let now = now_ms()
-    if !got.why.is_empty() {
-        st.tries += 1
-        let wait_ms = FIRST_WAIT_MS
-        for _ in 1..std.num.min(st.tries, 20) { wait_ms = std.num.min(wait_ms * 2, LONGEST_WAIT_MS) }
-        // As long as it asks for, as far as `StartState.due` knows a wait from a clock that was put back.
-        wait_ms = std.num.max(wait_ms, std.num.min(got.rest_ms, LONGEST_WAIT_MS))
-        st.again = now + wait_ms
-        st.error = got.why.clone()
-        note("${c.name}: can't read ${start_shown(s.url)}, trying again in ${wait_ms / 1000} s: ${got.why}")
-        return start_keep(path, st, [], "")?
-    }
+    if !got.why.is_empty() { return start_failed(path, c, s, mut st, got.why, got.rest_ms)? }
     if note_only { note("${c.name}: ${got.before.len()} records were at ${start_shown(s.url)} already and stay out: only those that come from now on go${if got.left.is_empty() { "" } else { ", and ${got.left.len()} more when they meet the conditions" }}") }
     if !got.odd.is_empty() && got.odd != st.error { note("${c.name}: ${start_shown(s.url)}: ${got.odd}") }
     // What was wrong with a record may be put right without a trace in what changed since.
@@ -297,6 +286,19 @@ fn start_look(path: str, dir: str, c: Contract, s: Start, mut st: StartState, mu
     st.tries = 0
     st.error = got.odd.clone()
     start_keep(path, st, got.before, c.used().encode(), got.left)?
+}
+
+/// Notes a look that broke off, and when to try again.
+fn start_failed(path: str, c: Contract, s: Start, mut st: StartState, why: str, rest_ms: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    st.tries += 1
+    let wait_ms = FIRST_WAIT_MS
+    for _ in 1..std.num.min(st.tries, 20) { wait_ms = std.num.min(wait_ms * 2, LONGEST_WAIT_MS) }
+    // As long as it asks for, as far as `StartState.due` knows a wait from a clock that was put back.
+    wait_ms = std.num.max(wait_ms, std.num.min(rest_ms, LONGEST_WAIT_MS))
+    st.again = now_ms() + wait_ms
+    st.error = why.clone()
+    note("${c.name}: can't read ${start_shown(s.url)}, trying again in ${wait_ms / 1000} s: $why")
+    start_keep(path, st, [], "")?
 }
 
 /// When to look next, in milliseconds.
@@ -326,7 +328,7 @@ fn start_polling(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs {
         if c.start is .Some(s) && s.by == "poll" {
             try {
                 let st = held ?? start_read(path)?
-                if st.due(s, now_ms()) <= now_ms() { start_look(path, dir, c, s, mut st, mut pass, stop)? }
+                if st.due(s, now_ms()) <= now_ms() { if data_is_file(s.url) { data_files_look(path, c, s, mut st, stop)? } else { start_look(path, dir, c, s, mut st, mut pass, stop)? } }
                 held = .Some(st)
             } catch { e => {
                 held = .None

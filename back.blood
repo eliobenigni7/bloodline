@@ -259,7 +259,7 @@ fn is_good(r: Rule) -> bool { r.status != "empty" && works(r) && !is_weak(r) }
 
 /// Offers that a change in the destination changes the source's record, if the source has an endpoint for it.
 fn Talk.back(mut t: Talk, dir: str, mut c: Contract, from_app: App, to_app: App) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
-    if c.back is .Some(_) || !c.to.mutation.is_empty() || !c.each.is_empty() || !is_url(c.to.url) { return }
+    if c.back is .Some(_) || !c.to.mutation.is_empty() || !c.each.is_empty() || is_data(c.from.app) || !is_url(c.to.url) { return }
     let source = short_name(c.from.app)
     let target = short_name(c.to.app)
     if to_app.service is .Some(_) {

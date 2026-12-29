@@ -1,0 +1,178 @@
+/// PostgreSQL: the address, with who signs in, comes from the file `key`. The connection is encrypted and the server's certificate checked, but on
+/// this computer; on a private network a server without encryption is accepted, and `connect` says so.
+namespace bloodline
+
+const DATA_CONNECT_MS: u64 = 10000
+
+/// How far away a server is: on this computer, on a private network, or anywhere.
+@derive(Copy, Eq, Show)
+enum DataReach { Here, Near, Far }
+
+fn data_reach_of(ip: std.sys.IpAddr) -> DataReach {
+    match ip {
+        .V4(a) => {
+            let o = a.octets()
+            if o[0] == 127 { .Here } else if o[0] == 10 || o[0] == 192 && o[1] == 168 || o[0] == 172 && o[1] >= 16 && o[1] < 32 { .Near } else { .Far }
+        }
+        .V6(a) => if a.hi == 0 && a.lo == 1 { .Here } else if a.octets()[0] is 252 | 253 { .Near } else { .Far }
+    }
+}
+
+/// How far the host is, and its addresses. One that has a far address is far.
+fn data_reach(host: str) -> Result<(DataReach, Vec<str>), str> needs { std.sys.Dns } {
+    let bare = host.replace("[", "").replace("]", "")
+    let all: Vec<str> = if (try std.sys.IpAddr.parse(bare)) is .Ok(_) { [bare] } else { std.sys.Dns.resolve(bare) catch { _ => return .Err("the server's name isn't known") } }
+    if all.is_empty() { return .Err("the server's name isn't known") }
+    let out = DataReach.Here
+    for a in all {
+        let r = if (try std.sys.IpAddr.parse(a)) is .Ok(ip) { data_reach_of(ip) } else { DataReach.Far }
+        if r == .Far || r == .Near && out == .Here { out = r }
+    }
+    .Ok((out, all))
+}
+
+/// Why something failed, as a status and a sentence. Neither the address nor what a row holds is in it: PostgreSQL has the latter in its details.
+fn data_pg_fault(e: pg.Error) -> (u16, str) {
+    match e {
+        pg.Error.Server(s) => {
+            let class = if s.code.len() == 5 { s.code[0..2].clone() } else { "" }
+            let what = if s.column.is_empty() { "" } else { " (column ${s.column})" }
+            let status: u16 = if class == "28" { 401 } else if s.code == "42501" { 403 } else if class is "08" | "53" | "55" | "57" | "40" | "58" | "XX" { 503 } else { 422 }
+            (status, clean("${s.message}$what", 400))
+        }
+        pg.Error.Auth(_) => (401, "it doesn't let Bloodline in: it wants a sign-in that I don't know, or a password that isn't there")
+        pg.Error.Tls(why) => (503, "the connection can't be encrypted safely: ${if why.contains("Cert") { "its certificate isn't one that I trust for this name" } else { "the server doesn't offer it, or has no TLS 1.3" }}. On a private network that you trust, ?sslmode=disable at the end of the address does without")
+        pg.Error.Config(why) => (401, "the address in the file key can't be used: ${clean(why, 200)}")
+        pg.Error.Unsupported(why) => (422, clean(why, 200))
+        _ => (503, "no answer from the database")
+    }
+}
+
+/// Opens the database. What goes over a public network is always encrypted, whatever the address says.
+fn data_pg_open(address: str) -> pg.Conn needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let c = pg.Config.from_url(address)?
+    let said = address.contains("sslmode=")
+    let (reach, all) = match data_reach(c.host) {
+        .Ok(x) => x
+        .Err(why) => fail .Io(why)
+    }
+    if reach == .Far { if !(c.sslmode is .VerifyFull) { c.sslmode = .Require } } else if reach == .Here && !said { c.sslmode = .Disable }
+    // The address that was looked at is the one that is asked.
+    if c.sslmode is .Disable { for a in all { if !a.contains(":") {
+        c.host = a.clone()
+        break
+    } } }
+    c.connect_timeout_ms = DATA_CONNECT_MS
+    c.application_name = "bloodline"
+    pg.connect(c)?
+}
+
+/// What each transaction begins with: no request may take for ever, and times are told in one zone.
+fn data_pg_calm(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = db.simple_query("set local statement_timeout = 30000; set local lock_timeout = 10000; set local timezone = 'UTC'; set local datestyle = 'ISO'")?
+}
+
+fn data_pg_cell(r: pg.QueryResult, row: u64, column: u64) -> Option<str> {
+    if row >= r.rows.len() || column >= r.rows[row].len() { return .None }
+    if r.rows[row][column] is .Some(b) { .Some(std.text.from_utf8_lossy(b.view_of())) } else { .None }
+}
+
+fn data_pg_ask(mut db: pg.Conn, sql: str, given: Vec<pg.Param>) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } { db.query(sql, given, 0, .None)? }
+
+/// Every table and view that whoever signs in may use, as one text of JSON.
+const DATA_PG_TABLES: str = """
+select coalesce(json_agg(t order by t.schema, t.name), '[]')::text from (
+  select n.nspname as schema, c.relname as name, coalesce(obj_description(c.oid, 'pg_class'), '') as about,
+    c.relkind in ('r', 'p') and has_any_column_privilege(c.oid, 'INSERT') and has_any_column_privilege(c.oid, 'UPDATE') as writes,
+    has_table_privilege(c.oid, 'SELECT') as reads,
+    (select coalesce(json_agg(json_build_object('name', a.attname, 'kind', format_type(case when y.typtype = 'd' then y.typbasetype else y.oid end, null), 'must', a.attnotnull,
+        'fills', a.atthasdef or a.attidentity <> '', 'own', a.attidentity = 'a' or a.attgenerated <> '', 'about', coalesce(col_description(c.oid, a.attnum), ''),
+        'choices', (select coalesce(json_agg(e.enumlabel order by e.enumsortorder), '[]') from pg_enum e where e.enumtypid = a.atttypid)) order by a.attnum), '[]')
+      from pg_attribute a join pg_type y on y.oid = a.atttypid where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped) as columns,
+    (select coalesce(json_agg(k.name order by k.main desc, k.name), '[]') from (
+      select a.attname as name, bool_or(i.indisprimary) as main from pg_index i join pg_attribute a on a.attrelid = c.oid and a.attnum = i.indkey[0]
+      where i.indrelid = c.oid and i.indisunique and i.indisvalid and i.indnkeyatts = 1 and i.indpred is null and i.indexprs is null group by a.attname) k) as keys
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where c.relkind in ('r', 'p', 'v', 'm', 'f') and n.nspname not like 'pg\\_%' and n.nspname <> 'information_schema' and not c.relispartition) t
+"""
+
+fn data_pg_tables(address: str) -> Result<Vec<DataSqlTable>, str> needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let db = data_pg_open(address)?
+        defer pg.Conn.close(move db)
+        let text = db.tx_with(pg.TxOptions { read_only: true }) { mut c =>
+            data_pg_calm(mut c)?
+            data_pg_cell(data_pg_ask(mut c, DATA_PG_TABLES, [])?, 0, 0) ?? "[]"
+        }?
+        let all = std.json.decode<Vec<DataSqlTable>>(text) catch { std.json.Bad { .. } => return .Err("I don't understand what it says of its tables") }
+        for t in mut all { for c in mut t.columns { c.kind = data_sql_kind(c.kind) } }
+        if all.is_empty() { .Err("there's no table in it that I may use") } else { .Ok(all) }
+    } catch { e => .Err(data_pg_fault(e).1) }
+}
+
+/// A value for the database as text: it knows the type itself.
+fn data_pg_param(v: std.json.Value) -> pg.Param { if v.is_null() { pg.Param.null() } else { pg.Param.text(if v.as_str() is .Some(s) { s.clone() } else { v.encode() }) } }
+
+/// One page of a table, in a transaction that can't write.
+fn data_pg_read(u: DataUrl, address: str) -> (u16, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let a = DataAsk.of(u)
+    let (table, by, id) = (u.table(), "t.${data_quoted(a.by)}", "t.${data_quoted(a.id)}")
+    try {
+        let db = data_pg_open(address)?
+        defer pg.Conn.close(move db)
+        let r = db.tx_with(pg.TxOptions { read_only: true }) { mut c =>
+            data_pg_calm(mut c)?
+            let given: Vec<pg.Param> = []
+            let where_text = ""
+            if !a.after.is_empty() {
+                where_text = if a.after.len() == 2 { " where ($by, $id) > (\u{24}1, \u{24}2)" } else { " where $id > \u{24}1" }
+                for v in a.after { given.push(data_pg_param(v)) }
+            } else if !a.since.is_empty() && !a.by.is_empty() {
+                let back = data_pg_ask(mut c, "select to_json($by) #>> '{}' from $table t where $by <= \u{24}1 order by $by desc limit 1 offset $DATA_BACK", [pg.Param.text(a.since)])?
+                // Without so many rows before the mark, all of them.
+                if data_pg_cell(back, 0, 0) is .Some(x) {
+                    where_text = " where ($by >= \u{24}1 or $by >= \u{24}2)"
+                    given.push(pg.Param.text(x))
+                    given.push(pg.Param.text(data_early(a.since)))
+                }
+            }
+            data_pg_ask(mut c, "select row_to_json(t)::text, ${if a.by.is_empty() { "''" } else { "to_json($by)::text" }}, to_json($id)::text from $table t$where_text order by ${if a.by.is_empty() { id } else { "$by, $id" }} limit $DATA_PAGE", given)?
+        }?
+        let out = [data_pg_cell(r, i, 0) ?? "{}" for i in 0..r.rows.len()]
+        let last: Vec<std.json.Value> = []
+        if !out.is_empty() { for k in 1..3u64 { if k == 1 && a.by.is_empty() { continue }
+             last.push(std.json.Value.parse(data_pg_cell(r, out.len() - 1, k) ?? "null") ?? .Null) } }
+        (200, data_page(out, last))
+    } catch { e => data_pg_fault(e) }
+}
+
+/// Writes one row: a new one, or over the one that has the same value in the column that the address names. All of it or nothing.
+/// The whole record is one parameter, and the database itself makes its types of it.
+fn data_pg_write(u: DataUrl, address: str, v: std.json.Value) -> (u16, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let table = u.table()
+    try {
+        let db = data_pg_open(address)?
+        defer pg.Conn.close(move db)
+        let why = db.tx { mut c =>
+            data_pg_calm(mut c)?
+            let has = data_pg_ask(mut c, "select attname from pg_attribute where attrelid = to_regclass(\u{24}1) and attnum > 0 and not attisdropped and attgenerated = '' and attidentity <> 'a'", [pg.Param.text(table)])?
+            match data_columns(u, v, [data_pg_cell(has, i, 0) ?? "" for i in 0..has.rows.len()]) {
+                .Ok((own, by)) => {
+                    let _ = data_pg_ask(mut c, data_upsert(table, own, by, "select ${std.text.join(["r.${data_quoted(k)}" for k in own], ", ")} from json_populate_record(null::$table, \u{24}1::json) r"), [pg.Param.text(v.encode())])?
+                    ""
+                }
+                .Err(why) => why
+            }
+        }?
+        if why.is_empty() { (200, "written") } else { (422, why) }
+    } catch { e => data_pg_fault(e) }
+}
+
+/// Whether the database lets Bloodline in, and what a person should know of the connection.
+fn data_pg_knock(address: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let db = data_pg_open(address)?
+        defer pg.Conn.close(move db)
+        .Ok(if db.is_tls() { "" } else { "The connection to the database isn't encrypted. That's only accepted since it's on this computer or a private network" })
+    } catch { e => .Err(data_pg_fault(e).1) }
+}

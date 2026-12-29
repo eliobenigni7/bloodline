@@ -22,7 +22,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Services without code at hand, from their OpenAPI description, as destinations and as sources; OAuth 2, signed requests, more headers, forms, rate limits | works | services |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | works | operations |
 | Chains over more than two apps | being built | chains |
-| Files (CSV, JSON lines), SQL databases, mail | being built | data |
+| Files (CSV, JSON lines) and SQL databases (PostgreSQL, SQLite) as source and destination, mail as destination | works | data |
 | The records that were there before, and lists in bulk | being built | history |
 | People, roles, an audit trail, test and live environments | being built | governance |
 | All of the above seen and handled in the city | second wave | city |
@@ -66,9 +66,10 @@ Each part settles its fields and writes them here; these names are the start.
 
 ```
 Contract.then:   Vec<Then>           chains      Then { name, to: End, only, fields }     further destinations in order; rules read earlier answers as `@to.path` and `@name.path`
-End.kind:        str                 data        "" for an app or a service, or csv, lines, postgres, sqlite, mail
 End.batch:       Option<Batch>       history     Batch { items, most, wait, results }     many records in one request
 ```
+
+**Data** needs no field. What kind of end it is stands at the start of its address, in `to.app`, `to.url`, `from.app` and `start.url`: `csv:/data/orders.csv?separator=semicolon`, `postgres:shop/orders?code={code}`, `mail:example?from=..`. `data_kind` tells it, and `End` stays as it is, so chains and the rest get it for free. `data_door.blood` is a layer around `http.Client` that answers these addresses as a server would, with a status and JSON: `send`, `start_ask`, retries, lookups and the log don't know the difference. Whoever provides an `http.Client` that is to reach data has to provide `DataEnds(dir)` beside it, as `serve_one` does. A database's address with its password is the whole of the file `key`, goes to that layer in the header `Bloodline-Address`, and is added only for such an address, in `End.with_more`. A data end describes itself in OpenAPI (`data_look`), which is why it counts as a service in `is_service` and `App.service`; the copy that an integration keeps has `x-bloodline` for what the wizard needs afterwards. Files that are watched have a look of their own, `data_files_look`, and what was read or added is in `events.db`, in `data_files` and `data_lines`. A row that can't be read is an event whose body has `@wrong`: it stops at once, with its line.
 
 **Environments** (governance) aren't in the contract: a file beside it holds what differs, addresses, ports, keys and who is told, so that the rules are one and the same everywhere.
 

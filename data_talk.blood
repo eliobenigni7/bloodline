@@ -1,0 +1,177 @@
+/// What `connect` asks about files, databases and mail: only what can't be seen by looking at them, or what was only guessed.
+namespace bloodline
+
+/// Gets the end that a person typed ready to be read: its address and password go into the file `key`, how a file is written is shown and put
+/// right, and what the end is like goes into the copy that the integration keeps. Nothing happens for an app, or when it was done before.
+fn Talk.data_ready(mut t: Talk, dir: str, typed: str, takes: bool) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let root = data_root(typed)
+    if !is_data(root) { return }
+    let done = (std.sys.Fs.exists("$dir/contract.json") ?? false) && !copy_in(copy_folder(dir, takes)).is_empty()
+    if done && !typed.contains("://") { return }
+    if data_kind(root) == "mail" && !takes { fail std.sys.IoError { path: "$root: mail can only be sent, so it can't be where records come from", kind: .Invalid } }
+    if takes && root.contains("*") { fail std.sys.IoError { path: "$root: a folder can only be where records come from. Name the file that the lines go into", kind: .Invalid } }
+    let address = if data_is_far(root) { t.data_address(dir, typed, root, takes)? } else { "" }
+    if done { return }
+    let src = if data_kind(root) == "csv" { t.data_shape(root, takes)? } else { data_look(root, address, "", takes)? }
+    keep_copy(copy_folder(dir, takes), root, src)?
+}
+
+/// Where the database or the mail server is and who signs in. It's tried before it's kept, so that a wrong password comes out now.
+fn Talk.data_address(mut t: Talk, dir: str, typed: str, root: str, takes: bool) -> str needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let folder = if takes { dir.clone() } else { start_folder(dir) }
+    let at = if typed.contains("://") { typed.clone() } else { key_in(folder) }
+    let kept = !typed.contains("://") && !at.is_empty()
+    while !at.contains("://") || data_kind(at) != data_kind(root) { at = t.put("The address of ${short_name(root)}, such as ${data_wants(root)}, which shows as you type >", Form { kind: "secret", title: "The address of ${short_name(root)}", note: "Such as ${data_wants(root)}. It's kept in $folder/key, which git leaves out." })? }
+    let v = std.url.parse_view(at) ?? fail std.sys.IoError { path: "$root: its address isn't one, such as ${data_wants(root)}. What means something in an address, such as @ or /, is written %40 or %2F in a name or a password", kind: .Invalid }
+    let who = v.userinfo.to_owned()
+    if !who.is_empty() && !who.contains(":") {
+        let password = t.put("The password of ${clean(oas_percent(who), 60)}, which shows as you type. Enter if there's none >", Form { kind: "secret", title: "The password of ${clean(oas_percent(who), 60)}", note: "It's kept in $folder/key, which git leaves out. Leave it empty if there's none." })?
+        if !password.is_empty() { at = at.replace("$who@", "$who:${escaped(password)}@") }
+    }
+    match Abroad.knock(at) {
+        .Ok(n) => if !n.is_empty() { say("? $n.")? }
+        .Err(why) => fail std.sys.IoError { path: "$root: $why", kind: .Invalid }
+    }
+    if !kept {
+        std.sys.Fs.make_dir_all(folder)?
+        keep_secret(folder, "$at\n")?
+        say("  The address of ${short_name(root)} is kept in $folder/key, which only you can read and git leaves out.")?
+    }
+    at
+}
+
+/// Shows how a CSV file is taken to be written, with its first rows, until the person says that it's right.
+fn Talk.data_shape(mut t: Talk, root: str, takes: bool) -> str needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let given = ""
+    let name = short_name(root)
+    loop {
+        let src = data_look(root, "", given, takes)?
+        let v = std.json.Value.parse(src) ?? .Null
+        let about = start_text(start_at(v, "info.description"))
+        say("")?
+        say("$name: $about.")?
+        if start_at(v, "x-bloodline.notes") is .Some(n) { for i in 0..n.len() { say("? ${clean(start_text((try n.at(i)).ok()), 300)}.")? } }
+        let rows = data_preview(root, given)
+        for r in rows { say("    $r")? }
+        let such = if takes { "semicolon, tab, windows-1252, decimal comma, daily for a new file every day, 10mb for one at that size" } else { "semicolon, tab, windows-1252, decimal comma, no names, key NAME for the column that tells the rows apart, key line" }
+        let said = t.put("Is that right? Enter for yes, or what is different, such as $such >", Form { kind: "one", title: "Is $name written like this?", note: "$about.\n${std.text.join(rows, "\n")}", options: [Pickable { say: "", name: "Yes" }], free: "What is different, such as $such" })?
+        if said.is_empty() { return src }
+        let (_, odd) = data_words(said)
+        if !odd.is_empty() {
+            say("? I don't know \"${clean(odd, 60)}\".")?
+            continue
+        }
+        given = if given.is_empty() { said } else { "$given, $said" }
+    }
+}
+
+/// The names of the columns and the first rows, for the person to look at.
+fn data_preview(root: str, given: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = data_paths(data_file(root)) ?? []
+    if all.is_empty() { return [] }
+    let s = data_recognised(std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(all[all.len() - 1], DATA_LARGEST) ?? std.bytes.Bytes.new()), given)
+    let out = [clean(std.text.join(s.form.names, " | "), 200)]
+    for r in s.rows { if out.len() < 4 { out.push(clean(std.text.join(r, " | "), 200)) } }
+    if s.many > 3 { out.push("and ${s.many - 3} more") }
+    out
+}
+
+/// Where the records go: which column finds a row again, or what a change does to a file or a mailbox.
+fn Talk.data_to(mut t: Talk, dir: str, mut c: Contract) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let noted = data_noted(dir, true)
+    let (name, what) = (short_name(c.to.app), type_name(c.from.type))
+    let base = data_base(c.to.app)
+    say("")?
+    match data_kind(c.to.app) {
+        "postgres" | "sqlite" => {
+            let table = type_name(c.to.type)
+            let own = noted.get_view("tables") ?? std.json.Value.Null
+            let mine = own.get(table) ?? .Null
+            c.to.method = "PUT"
+            c.to.url = "$base${start_text((try mine.get("path")).ok())}"
+            let keys: Vec<str> = []
+            if mine.get_view("keys") is .Some(k) { for i in 0..k.len() { keys.push(start_text((try k.at(i)).ok())) } }
+            // Only what the rules make of the record can find its row again.
+            let good = [k.clone() for k in keys if c.fields.any({ r => r.to == k && r.status == "ok" && !r.from.is_empty() })]
+            if good.is_empty() {
+                say("? $table has no unique column that a rule fills, so a record that comes twice, or changes, would make a second row. ${if keys.is_empty() { "Make one unique in the database, such as a column for the ${what}'s own number" } else { "Fill ${std.text.join(keys, " or ")} with the ${what}'s own number, or make another column unique in the database" }}, and connect them again.")?
+                write_contract(dir, c)?
+                return
+            }
+            let by = good[0].clone()
+            if good.len() > 1 {
+                loop {
+                    let said = t.put("By which column does Bloodline find the row of a $what again? Enter for $by, or ${std.text.join(good.slice(1, good.len()), ", ")} >", Form { kind: "one", title: "By which column does Bloodline find the row of a $what again?", options: [Pickable { say: k.clone(), name: k.clone() } for k in good], usual: by.clone() })?
+                    if said.is_empty() { break }
+                    if good.contains(said) {
+                        by = said
+                        break
+                    }
+                }
+            }
+            c.to.url.push("?${escaped(by)}={$by}")
+            say("Each $what becomes a row of $table, found again by $by: when one with the same $by is there, it's written over.")?
+        }
+        "mail" => {
+            let usual = if DataMailServer.of(key_in(dir)) is .Some(s) && data_mail_fault(s.user) is .None { s.user.clone() } else { "" }
+            let from = ""
+            while from.is_empty() {
+                let said = t.put(if usual.is_empty() { "Which address do the messages come from? >" } else { "Which address do the messages come from? Enter for $usual >" }, text_form("Which address do the messages come from?", usual, "The mail server has to allow it."))?
+                if said.is_empty() { said = usual.clone() }
+                if data_mail_fault(said) is .Some(why) { say("? $why.")? } else { from = said }
+            }
+            c.to.method = if t.yes("When a $what changes later, should another message go out?", false, "", "Another message", "Only one for each")? { "PUT" } else { "POST" }
+            c.to.url = "$base?from=${escaped(from)}"
+        }
+        _ => {
+            c.to.method = if t.yes("When a $what changes later, should $name get another line with it?", false, "", "Another line", "Only one for each")? { "PUT" } else { "POST" }
+            c.to.url = "$base/${data_path_text(std.path.file_name(data_file(c.to.app)) ?? "")}${start_text((try noted.get("url")).ok())}"
+            say("Each $what becomes a line at the end of $name.")?
+        }
+    }
+    write_contract(dir, c)?
+}
+
+/// How the rows come in: how often to look, and whether those that are there go too.
+fn Talk.data_from(mut t: Talk, dir: str, mut c: Contract, from: Side) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+    let noted = data_noted(dir, false)
+    let (source, name) = (short_name(c.from.app), type_name(c.from.type))
+    let base = data_base(c.from.app)
+    let file = data_is_file(c.from.app)
+    let s = Start { by: "poll" }
+    say("")?
+    if file {
+        s.url = "$base/${data_path_text(std.path.file_name(data_file(c.from.app)) ?? "")}${start_text((try noted.get("url")).ok())}"
+        s.key = start_text((try noted.get("key")).ok())
+        say("Bloodline reads $source by itself, ${if s.url.contains("*") { "every file that comes into it" } else { "and what is added to it" }}. ${if s.key == DATA_LINE { "A row is known by its file and its line" } else { "${s.key} tells one row from the others" }}.")?
+    } else {
+        let own = noted.get_view("tables") ?? std.json.Value.Null
+        let mine = own.get(name) ?? .Null
+        let (by, id) = (start_text((try mine.get("by")).ok()), start_text((try mine.get("id")).ok()))
+        if id.is_empty() { id = t.start_keyed(from)? }
+        s.key = id.clone()
+        s.pages = "cursor cursor"
+        s.url = "$base${start_text((try mine.get("path")).ok())}?${if by.is_empty() { "" } else { "by=${escaped(by)}&" }}id=${escaped(id)}"
+        if !by.is_empty() { s.since = "after=$by" }
+        say("Bloodline reads the table by itself and never writes in it. $id tells one row from the others${if by.is_empty() { ", and since no column says when a row changed, it reads all of it each time" } else if by == id { ", and grows with each new one. What changes in a row is seen once a day, as no column says when that was" } else { ", and $by says what is new or changed" }}.")?
+    }
+    while s.every.is_empty() {
+        let said = t.put("How often should it look? Enter for every minute, or 10s, 1h, daily 06:00 Europe/Rome, mon 08:00 Europe/Rome >", Form { kind: "one", title: "How often should Bloodline look at $source?", options: [Pickable { say: "1m", name: "Every minute" }, Pickable { say: "5m", name: "Every 5 minutes" }, Pickable { say: "1h", name: "Every hour" }, Pickable { say: "daily 06:00", name: "Every day at 6", note: "UTC, or name a place: daily 06:00 Europe/Rome" }], usual: "1m", free: "Such as 10s or mon 08:00 Europe/Rome" })?
+        if said.is_empty() { said = "1m" }
+        if start_next(said, START_SOME_DAY) is .Some(_) { s.every = said } else { say("? such as 1m, 1h, daily 06:00 or mon 08:00, with a time zone if you like")? }
+    }
+    // Whoever names a file means what is in it. A table may have years of rows.
+    s.all = t.yes("Should the rows that are there already go too? ${if file { "Otherwise only what comes from now on does." } else { "Otherwise only what is new or changes from now on does." }}", file, "Should the rows that are there already go too?", "Those too", "Only new ones")?
+    c.start = .Some(s)
+    t.start_written(dir, c)?
+}
+
+/// What happens when the same record goes twice, after a crash, for a person.
+fn data_repeats(to: End) -> str {
+    let name = short_name(to.app)
+    match data_kind(to.app) {
+        "mail" => "Should this computer stop in the very moment in which the mail server takes a message, it may go out twice, with the same Message-ID, by which many mail programs show it once."
+        "postgres" | "sqlite" => "A record that is sent again, after a crash for instance, writes over its own row, so none is there twice."
+        _ => "A record that is sent again, after a crash for instance, is known by its key, so $name never gets a line twice, nor half of one."
+    }
+}
