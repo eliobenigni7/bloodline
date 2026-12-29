@@ -24,7 +24,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Chains over more than two apps | being built | chains |
 | Files (CSV, JSON lines), SQL databases, mail | being built | data |
 | The records that were there before, and lists in bulk | being built | history |
-| People, roles, an audit trail, test and live environments | being built | governance |
+| People, roles, an audit trail, test and live environments | works | governance |
 | All of the above seen and handled in the city | second wave | city |
 
 Not planned: hosting it for others, and a catalogue of hand-made connectors. A service is reached through its own description instead.
@@ -70,7 +70,11 @@ End.kind:        str                 data        "" for an app or a service, or 
 End.batch:       Option<Batch>       history     Batch { items, most, wait, results }     many records in one request
 ```
 
-**Environments** (governance) aren't in the contract: a file beside it holds what differs, addresses, ports, keys and who is told, so that the rules are one and the same everywhere.
+**Environments** (governance) aren't in the contract. A place is an ordinary integration folder inside the other, `live/` or `test/`, so whatever works on an integration works on it. `live.json`, beside the contract that is worked on, says which address there stands for which one here, and `promote` makes the live contract from that. Whoever adds an address to the contract adds it to `Contract.placed`, or it goes live as it is. The port, the name, the keys and who is told belong to each place.
+
+**The trail** (governance) is written by looking at the folder before and after a command: `audit_command_run` knows which commands may change something, and `AUDIT_ALWAYS` those that have to be noted though the contract stays the same. A process that finds a contract which no command left behind notes it as changed by hand. Whoever writes a contract outside a command calls `audited`.
+
+**The control interface** (governance) runs the commands themselves, with their output kept. `PEOPLE_MAY` has every command that may be used that way, with the role it needs; `history` is in it already. A command there never prints a key or a value of a record, unless its role is above `look`, and never takes the name of a file on that computer.
 
 **One key per delivery.** A link of a chain, a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
 

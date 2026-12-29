@@ -5,6 +5,7 @@
 *.db-*
 running.lock
 contract.lock
+people.lock
 /demo/*/key
 bloodline-unsent/
 __pycache__/

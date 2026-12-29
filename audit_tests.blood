@@ -1,0 +1,108 @@
+namespace bloodline
+
+fn audit_line(who: str, what: str) -> AuditLine { AuditLine { who: who.clone(), what: what.clone() } }
+
+test "audit: every line hangs on the one before, and what is missing shows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for w in ["a", "b", "c", "d"] { assert audit_add("d", audit_line(w, "retry")).is_empty() }
+        let all = audit_lines("d")
+        let last = audit_last("d")
+        assert all.len() == 4 && last is .Some((4, _)) && audit_wrong(all, last).is_empty() && std.sys.Fs.read_text("d/audit/.gitignore")? == "*\n"
+        assert std.json.decode<AuditLine>(all[1])?.was == digest(all[0])
+        assert audit_wrong([all[0].clone(), all[1].replace("\"b\"", "\"x\""), all[2].clone(), all[3].clone()], last) == ["line 2 was changed after it was written"]
+        assert audit_wrong([all[0].clone(), all[3].clone()], last) == ["lines 2 to 3 were taken out"]
+        assert audit_wrong(all.slice(1, 4), last) == ["line 1 was taken out"]
+        assert audit_wrong(all.slice(0, 3), last) == ["line 4 was taken out at the end"]
+        assert audit_wrong([all[0].clone(), all[1].clone(), all[2].clone(), all[3].replace("\"d\"", "\"x\"")], last) == ["line 4 was changed after it was written"]
+        assert audit_wrong([all[0].clone(), all[2].clone(), all[1].clone(), all[3].clone()], last).len() > 0
+        assert audit_wrong([], last) == ["lines 1 to 4 were taken out at the end"] && audit_wrong(all, .None).len() == 1
+        assert audit_wrong(["{", all[1].clone()], last).contains("line 1 can't be read")
+    }
+}
+
+test "audit: going on after a part was cut off doesn't cover it up" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for w in ["a", "b", "c"] { assert audit_add("d", audit_line(w, "retry")).is_empty() }
+        let all = audit_lines("d")
+        std.sys.write_text(audit_file("d"), "${all[0]}\n")?
+        assert audit_add("d", audit_line("e", "retry")).is_empty()
+        assert audit_wrong(audit_lines("d"), audit_last("d")) == ["lines 2 to 3 were taken out"]
+        std.sys.Fs.remove(audit_file("d"))?
+        assert audit_add("d", audit_line("f", "retry")).is_empty()
+        assert audit_wrong(audit_lines("d"), audit_last("d")) == ["lines 1 to 4 were taken out"]
+    }
+}
+
+test "audit: a computer that goes off in the middle is no tampering" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for w in ["a", "b"] { assert audit_add("d", audit_line(w, "retry")).is_empty() }
+        let one = "1 ${digest(audit_lines("d")[0])}\n"
+        // The line was written, and the note of it wasn't.
+        std.sys.write_text("d/audit/last", one)?
+        assert audit_wrong(audit_lines("d"), audit_last("d")).is_empty()
+        assert audit_add("d", audit_line("c", "retry")).is_empty() && audit_wrong(audit_lines("d"), audit_last("d")).is_empty()
+        // Half a line stays one of its own, and the next begins after it.
+        std.sys.write_text(audit_file("d"), "${std.text.join(audit_lines("d"), "\n")}\n{\"n\":4,\"at")?
+        assert audit_add("d", audit_line("d", "retry")).is_empty()
+        let all = audit_lines("d")
+        assert all.len() == 5 && std.json.decode<AuditLine>(all[4])?.who == "d" && audit_wrong(all, audit_last("d")).any { w => w.contains("can't be read") }
+    }
+}
+
+test "audit: a command is noted by what it changed, with no key in it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        std.sys.Fs.make_dir_all("d")?
+        let c = pair([step("join", " ")])
+        write_contract("d", c)?
+        let me = Actor { name: "anna" }
+        // What only looks isn't noted, nor is what failed without changing anything.
+        assert audited(["d"], me, "approve", "") { => 0 } == (0, "") && audited(["d"], me, "retry", "") { => 1 }.0 == 1 && audit_lines("d").is_empty()
+        assert audited(["d"], me, "retry", "k1") { => 0 }.0 == 0 && audit_lines("d").len() == 1
+        let _ = audited(["d"], me, "key", "") { =>
+            let _ = try keep_secret("d", "s3cret\n")
+            0
+        }
+        let e = c.clone()
+        e.at_once = 2
+        // Also when it fails after having changed something.
+        let _ = audited(["d", "none"], me, "restore", "1") { =>
+            let _: Option<()> = try write_contract("d", e)
+            1
+        }
+        let all = [std.json.decode<AuditLine>(l)? for l in audit_lines("d")]
+        assert [x.what.clone() for x in all] == ["retry", "key", "restore"] && all[1].changes == ["key: written"] && all[2].changes == ["at_once: 2, it was 8"] && all[2].contract == audit_print(e)
+        assert !std.sys.Fs.read_text(audit_file("d"))?.contains("s3cret") && !std.sys.Fs.read_text(audit_file("d"))?.contains(digest("s3cret\n"))
+        assert !std.sys.Fs.exists("none")?
+        // By hand, and then by a command: both are told, each for its own part.
+        write_contract("d", c)?
+        let _ = audited(["d"], me, "contract", "") { =>
+            let _: Option<()> = try write_contract("d", Contract { keep_days: 3, ..c.clone() })
+            0
+        }
+        let more = [std.json.decode<AuditLine>(l)? for l in audit_lines("d")]
+        assert more.len() == 5 && more[3].what == AUDIT_BY_HAND && more[3].who.is_empty() && more[4].changes == ["keep_days: 3, it was 30"]
+    }
+}
+
+test "audit: the process knows a command's contract from one written by hand" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        std.sys.Fs.make_dir_all("d")?
+        let c = pair([step("join", " ")])
+        write_contract("d", c)?
+        audit_process("d", c, "running")
+        assert audit_seen("d", c, 1) && audit_lines("d").len() == 1
+        let e = Contract { at_once: 3, ..c.clone() }
+        write_contract("d", e)?
+        // While a command is at work, it's the command's to say.
+        let held = audit_hold(["d"])
+        assert !audit_seen("d", e, 2) && audit_lines("d").len() == 1
+        audit_let_go(move held)
+        assert audit_seen("d", e, 2) && audit_seen("d", e, 2)
+        let all = [std.json.decode<AuditLine>(l)? for l in audit_lines("d")]
+        assert all.len() == 2 && all[1].what == AUDIT_BY_HAND && all[1].changes == ["at_once: 3, it was 8"] && all[1].version == 2
+        // One that isn't the latest any more is left to the next look.
+        assert audit_seen("d", c, 1) && audit_lines("d").len() == 2
+    }
+}

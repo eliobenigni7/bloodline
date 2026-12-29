@@ -52,6 +52,7 @@ jobs:
       - run: node demo/test-start.mjs
       - run: node demo/test-logic.mjs
       - run: node demo/test-operations.mjs
+      - run: node demo/test-governance.mjs
       - name: A database for the transactions
         run: |
           sudo systemctl start postgresql.service

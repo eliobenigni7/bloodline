@@ -1468,12 +1468,13 @@ fn deliver(first: Contract, dir: str, port: u16, stop: std.sync.Atomic<bool>, ba
 }
 
 /// The contract that events leave with. `seen` tells the file it comes from, and is `None` when that has to be read again; `said` is
-/// the last remark. A `quiet` one leaves it to another to say so, and to keep the version.
-struct InForce { contract: Contract, version: i64 = 0, seen: Option<Stamp> = .None, said: str = "", quiet: bool = false }
+/// the last remark. A `quiet` one leaves it to another to say so, and to keep the version. `told` holds once the audit trail has it.
+struct InForce { contract: Contract, version: i64 = 0, seen: Option<Stamp> = .None, said: str = "", quiet: bool = false, told: bool = true }
 
 /// Takes the contract on disk if it's another one and can be used. A file that couldn't be read, or was half written, is read again
 /// at the next turn even if it looks the same: its writer may have kept it closed for a moment.
 fn InForce.look_again(mut f: InForce, dir: str, port: u16) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !f.told { f.told = audit_seen(dir, f.contract, f.version) }
     let now = stamp("$dir/contract.json")
     if now == f.seen && !(now is .None) { return }
     let next = try usable(dir)
@@ -1481,6 +1482,7 @@ fn InForce.look_again(mut f: InForce, dir: str, port: u16) needs { std.sys.Clock
     if next is .Ok(c) && c != f.contract {
         f.contract = c.clone()
         f.version = if f.quiet { 0 } else { keep_version(dir, c) }
+        f.told = f.quiet
         if !f.quiet { note("${c.name}: contract.json changed: from now on the new one is used") }
     }
     let why = remark(dir, port)
@@ -1572,6 +1574,7 @@ fn serve_one(dir: str, stop: std.sync.Atomic<bool>) -> u8 needs { std.sys.Clock,
         for r in c.fields { if r.status != "ok" { note("${c.name}: left out: ${r.to} (${r.status})") } }
         if c.back is .Some(b) { note("${c.name}: what changes in it there comes back to ${c.from.app}, at ${b.method} ${b.url}") }
         note("${c.name}: ${queue(path, "'pending'")?.counts.pending} pending")
+        audit_process(dir, c, "running")
     } catch {
         std.sys.IoError { .. } => {
             note("cannot write in $dir")
@@ -1608,7 +1611,10 @@ fn serve_one(dir: str, stop: std.sync.Atomic<bool>) -> u8 needs { std.sys.Clock,
             }
         }
     }
-    if code == 0 { note("${c.name}: stopped") }
+    if code == 0 {
+        audit_process(dir, c, "stopped")
+        note("${c.name}: stopped")
+    }
     code
 }
 

@@ -3,7 +3,7 @@ namespace bloodline
 
 /// What Bloodline does out in the world while it connects: reading a description at its address, and signing in. A service of its own, so
 /// that everything else that asks questions can be tried without a network.
-pub service Abroad {
+pub shareable service Abroad {
     /// The text at an address, or why it can't be had.
     fn text(url: str) -> Result<str, str>;
     /// A first token for an app that signs in as itself, or with a refresh token.

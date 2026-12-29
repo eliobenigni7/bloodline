@@ -837,13 +837,18 @@ fn guided(apps: (str, str), folder: str, o: Options) -> str needs { Abroad, std.
     guided_from(Talk { forms: o.forms }, apps, folder, o, .None, "")?
 }
 
+/// The folder that an integration of the two gets unless somebody names one.
+fn connect_folder(from: str, to: str) -> str needs { std.sys.Fs } { "${called_app(from)}-to-${called_app(to)}" }
+
+fn called_app(root: str) -> str needs { std.sys.Fs } { short_name(if is_remote(root) { root } else { std.sys.Fs.resolve(root) ?? root }) }
+
 /// The same after something was said already: `offer` is what the person took, or else `wish` says it in words.
 fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move offer: Option<Offer>, wish: str) -> str needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let (from_root, to_root) = apps.clone()
     let base = o.base.clone()
-    let source = short_name(if is_remote(from_root) { from_root } else { std.sys.Fs.resolve(from_root) ?? from_root })
-    let target = short_name(if is_remote(to_root) { to_root } else { std.sys.Fs.resolve(to_root) ?? to_root })
-    let dir = if folder.is_empty() { "$source-to-$target" } else { folder.clone() }
+    let source = called_app(from_root)
+    let target = called_app(to_root)
+    let dir = if folder.is_empty() { connect_folder(from_root, to_root) } else { folder.clone() }
     let from_app = first_look(dir, from_root, false)?
     let to_app = first_look(dir, to_root, true)?
     try {

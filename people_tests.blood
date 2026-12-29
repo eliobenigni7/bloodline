@@ -1,0 +1,85 @@
+namespace bloodline
+
+fn people_one(name: str, role: str, id: str, until: str = "") -> (Person, str) {
+    let token = "$PEOPLE_MARK${id}_0$id${"012345678901234567890123456789"}"
+    (Person { name: name.clone(), role: role.clone(), id: id.clone(), token: digest(token), until: until.clone() }, token)
+}
+
+test "people: a role may what it says and what is below it" {
+    assert people_need(["status"]) == "look" && people_need(["retry", "x"]) == "run" && people_need(["history", "x"]) == "run" && people_need(["key", "x"]) == "change"
+    // Reading isn't writing, and the trail about the people isn't that of an integration.
+    assert people_need(["contract", "x"]) == "look" && people_need(["contract", "x", "--set", "-"]) == "change" && people_need(["audit", "x"]) == "look" && people_need(["audit"]) == "change" && people_need(["audit", "--json"]) == "change"
+    for c in ["run", "connect", "think", "try", "tell", "service", "sender", "check", "make", "--helper", ""] { assert people_need([c.clone(), "x"]).is_empty() }
+    assert people_need([]).is_empty() && people_rank("look") < people_rank("run") && people_rank("run") < people_rank("change") && people_rank("admin") == 0
+}
+
+test "people: only the right token, while it lasts" {
+    let (a, ta) = people_one("a", "look", "aaaaaaaaaaaa")
+    let (b, tb) = people_one("b", "look", "bbbbbbbbbbbb", "1970-01-01T00:01:00Z")
+    let (d, td) = people_one("d", "look", "dddddddddddd", "soon")
+    let all: Vec<Person> = [a, b, d]
+    let w = PeopleWrong { }
+    assert people_seen(all, ta, 1000, mut w).who is .Some(p) && p.name == "a"
+    assert people_seen(all, tb, 59000, mut w).who is .Some(_) && people_seen(all, tb, 60000, mut w).why.contains("ended") && people_seen(all, td, 1, mut w).who is .None
+    for bad in ["", "x", ta[0..59].clone(), "${ta}x", ta.replace("t_aaaaaaaaaaaa", "t_bbbbbbbbbbbb"), ta.replace("t_aaaaaaaaaaaa", "t_cccccccccccc"), "blt_ààààààà_0123456789012345678901234567890123456789012"] { assert people_seen(all, bad, 1000, mut w).who is .None }
+    // The digest is of no use as a token.
+    assert people_seen(all, all[0].token, 1000, mut w).status == 401
+}
+
+test "people: guessing closes the id it's about, and nobody else's" {
+    let (a, ta) = people_one("a", "look", "aaaaaaaaaaaa")
+    let (b, tb) = people_one("b", "look", "bbbbbbbbbbbb")
+    let all: Vec<Person> = [a, b]
+    let w = PeopleWrong { }
+    let bad = ta.replace("_0", "_9")
+    for _ in 0..PEOPLE_TRIES { assert people_seen(all, bad, 1000, mut w).status == 401 }
+    let shut = people_seen(all, ta, 2000, mut w)
+    assert shut.status == 429 && shut.who is .None && shut.rest_s > 800 && people_seen(all, tb, 2000, mut w).who is .Some(_)
+    assert people_seen(all, ta, 1000 + PEOPLE_SHUT_MS, mut w).who is .Some(_)
+    for _ in 0..PEOPLE_STRANGERS { assert people_seen(all, "x", 5000, mut w).status == 401 }
+    assert people_seen(all, "x", 5000, mut w).status == 429 && people_seen(all, tb, 5000, mut w).who is .Some(_) && people_seen(all, "x", 5000 + PEOPLE_MINUTE_MS, mut w).status == 401
+}
+
+test "people: what gets as far as the token" {
+    // From this computer, or through a tunnel that ends on it under any port.
+    for h in ["127.0.0.1:8780", "localhost:9000", "LOCALHOST", "[::1]:8780"] { assert people_shut(PeopleCall { host: h.clone(), web: false, passed: false, proto: "" }, "", false).is_empty() }
+    for h in ["", "evil.example.com", "127.0.0.1.evil.example.com:8780", "10.0.0.5:8780", "localhost.evil.example.com"] { assert people_shut(PeopleCall { host: h.clone(), web: false, passed: false, proto: "" }, "", false) == "wrong Host" }
+    assert !people_shut(PeopleCall { host: "127.0.0.1:8780", web: true, passed: false, proto: "" }, "", false).is_empty()
+    // Handed on by a proxy that nobody named, or that got it without TLS.
+    let own = "https://bl.example.com"
+    assert !people_shut(PeopleCall { host: "127.0.0.1:8780", web: false, passed: true, proto: "https" }, "", false).is_empty()
+    assert people_shut(PeopleCall { host: "bl.example.com", web: false, passed: true, proto: "https" }, own, false).is_empty() && people_shut(PeopleCall { host: "BL.example.com:443", web: false, passed: true, proto: "https" }, own, true).is_empty() && people_shut(PeopleCall { host: "127.0.0.1:8780", web: false, passed: true, proto: "https" }, own, false).is_empty()
+    for proto in ["", "http", "http, https"] { assert people_shut(PeopleCall { host: "bl.example.com", web: false, passed: true, proto: proto.clone() }, own, false) == "only over https" }
+    assert !people_shut(PeopleCall { host: "other.example.com", web: false, passed: true, proto: "https" }, own, false).is_empty() && !people_shut(PeopleCall { host: "bl.example.com", web: true, passed: true, proto: "https" }, own, false).is_empty()
+    // Listening to everyone, the name of this computer proves nothing.
+    assert !people_shut(PeopleCall { host: "127.0.0.1:8780", web: false, passed: false, proto: "" }, own, true).is_empty()
+}
+
+test "people: where it listens has to be said in full" {
+    assert people_place("8780") == .Some((http.LOOPBACK, 8780)) && people_place("127.0.0.1:1") == .Some((http.LOOPBACK, 1)) && people_place("0.0.0.0:8780") == .Some((0, 8780))
+    for bad in ["", "0", "65536", "x", "host:80", "1.2.3:80", "1.2.3.256:80", "::1:80", "1.2.3.4"] { assert people_place(bad) is .None }
+    assert people_run_wrong("8780", "").is_empty() && people_run_wrong("0.0.0.0:8780", "https://bl.example.com").is_empty()
+    for bad in [("0.0.0.0:8780", ""), ("8780", "http://bl.example.com"), ("", "https://bl.example.com"), ("8780", "bl.example.com")] { assert !people_run_wrong(bad.0, bad.1).is_empty() }
+    assert service_unit("/b", ["/d"], false, "", ["--control", "8780"]).contains("run \"/d\" \"--control\" \"8780\"\n")
+}
+
+test "people: a token leaves only over TLS or to this computer" {
+    for good in ["https://bl.example.com", "https://bl.example.com:8443/x", "http://127.0.0.1:8780", "http://localhost:8780"] { assert at_wrong(good).is_empty() }
+    for bad in ["http://bl.example.com", "http://127.0.0.1.evil.example.com", "http://127.0.0.1@evil.example.com", "http://localhost.evil.example.com:80", "ftp://x", "bl.example.com", ""] { assert !at_wrong(bad).is_empty() }
+}
+
+test "people: put in, listed and thrown out, with the token shown once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("BLOODLINE_HOME", "/me")
+        assert people_command(["people", "add", "anna", "run", "--until", "30d"])? == 0
+        let token = std.sys.Stdio.Capture.stdout_text()?.trim().lines()[1].clone()
+        let p = people_in("/me")?.people[0]
+        assert token.len() == PEOPLE_TOKEN && p.name == "anna" && p.role == "run" && p.until == "1970-01-31T00:00:00Z" && !std.sys.Fs.read_text("/me/people.json")?.contains(token)
+        let w = PeopleWrong { }
+        assert people_seen(people_in("/me")?.people, token, 1, mut w).who is .Some(_)
+        assert people_command(["people", "add", "anna", "look"])? == 1 && people_command(["people", "add", "bob", "admin"])? == 2 && people_command(["people", "add", "b\nob", "look"])? == 2 && people_command(["people", "add", "bob", "look", "--until", "1960-01-01"])? == 2
+        std.sys.Stdio.Capture.clear_stdout()
+        assert people_command(["people"])? == 0 && !std.sys.Stdio.Capture.stdout_text()?.contains("blt_") && people_command(["people", "remove", "bob"])? == 1
+        assert people_command(["people", "remove", "anna"])? == 0 && people_in("/me")?.people.is_empty()
+    }
+}

@@ -1,0 +1,227 @@
+/// The people who may use a Bloodline that runs for several, each with a token and a role: see `people_control.blood` for what they can do
+/// with it. On one's own computer the system already says who may do what, and a role in a file that everyone there can change would only
+/// look like safety: so these count for the control interface and nowhere else.
+/// `people.json` is in Bloodline's own folder, which only the account that runs it needs to read. It has the digest of each token, never
+/// the token. That has 256 random bits, so that its digest is no help in finding it.
+namespace bloodline
+
+/// `id` is the open part of the token, by which its person is found, and `token` the digest of all of it. `until` is empty for one that
+/// doesn't end.
+@derive(std.Json, Eq)
+struct Person { name: str, role: str, id: str, token: str, since: str = "", @std.Json(omit_empty) until: str = "" }
+
+@derive(std.Json, Eq)
+struct People { people: Vec<Person> = [] }
+
+/// From the one that may least: each may also do what those before it may.
+const PEOPLE_ROLES: [str; 3] = ["look", "run", "change"]
+
+/// What each role is there for: a command that isn't here can't be used through the control interface at all. `history` sends the records
+/// that were there before.
+const PEOPLE_MAY: [(str, str); 16] = [
+    ("status", "look"), ("health", "look"), ("log", "look"), ("versions", "look"), ("contract", "look"), ("audit", "look")
+    ("start", "run"), ("stop", "run"), ("retry", "run"), ("drop", "run"), ("history", "run")
+    ("approve", "change"), ("restore", "change"), ("promote", "change"), ("key", "change"), ("people", "change")]
+
+/// `blt_`, 12 letters and digits of the id, `_` and 43 of what is secret.
+const PEOPLE_MARK: str = "blt_"
+const PEOPLE_TOKEN: u64 = 60
+
+/// Wrong tokens with the id of a person close that id for a while, for the right one too. Nobody else is held up: whoever only guesses has
+/// no id, and is told to wait without closing anything.
+const PEOPLE_TRIES: u64 = 10
+const PEOPLE_SHUT_MS: i64 = 900000
+const PEOPLE_STRANGERS: u64 = 100
+const PEOPLE_MINUTE_MS: i64 = 60000
+
+fn people_file(home: str) -> str { "$home/people.json" }
+
+fn people_rank(role: str) -> u64 {
+    for i in 0..PEOPLE_ROLES.len() { if PEOPLE_ROLES[i] == role { return i + 1 } }
+    0
+}
+
+/// The role that a command needs, or empty when it isn't for here. Writing a contract takes more than reading it, and the trail without an
+/// integration is about the people.
+fn people_need(a: Vec<str>) -> str {
+    if a.is_empty() { return "" }
+    if a[0] == "contract" && a.contains("--set") || a[0] == "audit" && (a.len() < 2 || a[1].starts_with("--")) { return "change" }
+    for m in PEOPLE_MAY { if m.0 == a[0] { return m.1.clone() } }
+    ""
+}
+
+fn people_in(home: str) -> People needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    if !std.sys.Fs.exists(people_file(home))? { return People { } }
+    std.json.decode<People>(std.sys.Fs.read_regular_bounded(people_file(home), MAX_CONTRACT)?.to_str()?)?
+}
+
+fn people_keep(home: str, p: People) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    // Aside first: the running process reads it at every request, and half a file lets nobody in.
+    keep_secret(home, paper(std.json.Value.parse(std.json.encode(p))?), "people.json.new")?
+    std.sys.Fs.rename("${people_file(home)}.new", people_file(home))?
+}
+
+/// When a token ends: `30d` from now, a day or a moment.
+fn people_until(said: str, now: i64) -> Option<i64> { if span_ms(said) is .Some(ms) { .Some(now + ms) } else { runlog_moment(said, now) } }
+
+/// `people`, `people add NAME ROLE [--until WHEN]`, `people remove NAME`
+fn people_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let home = home_folder()
+    let now = now_ms()
+    if a.len() == 1 {
+        let all = people_in(home)?.people
+        if all.is_empty() { return report("nobody may use the control interface yet: bloodline people add NAME look|run|change") }
+        for p in all { say("${p.name}  ${p.role}  since ${p.since}${if p.until.is_empty() { "" } else { ", until ${p.until}" }}${if people_ended(p, now) { ", ENDED" } else { "" }}")? }
+        return 0
+    }
+    std.sys.Fs.make_dir_all(home)?
+    let held = std.sys.Fs.open("$home/people.lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move held)
+    if !lock(held) {
+        note("someone else is changing the people")
+        return 1
+    }
+    let all = people_in(home)?
+    if a.len() == 3 && a[1] == "remove" {
+        let k = all.people.find_index({ p => p.name == a[2] }) ?? {
+            note("there is nobody called ${a[2]}")
+            return 1
+        }
+        all.people = [all.people[i].clone() for i in 0..all.people.len() if i != k]
+        people_keep(home, all)?
+        return report("${a[2]} is out: the token isn't taken any more, from the next request on")
+    }
+    if !(a.len() == 4 || a.len() == 6 && a[4] == "--until") || a[1] != "add" { return usage() }
+    let name = a[2].clone()
+    if name.is_empty() || name != clean(name, 60) || name.starts_with("--") {
+        note("a name has 60 letters at most, and no line breaks")
+        return 2
+    }
+    if people_rank(a[3]) == 0 {
+        note("a role is look, run or change")
+        return 2
+    }
+    if all.people.any({ p => p.name == name }) {
+        note("$name is there already. For another role or a new token: bloodline people remove, then add")
+        return 1
+    }
+    let until = ""
+    if a.len() == 6 {
+        let at = people_until(a[5], now) ?? return usage()
+        if at <= now {
+            note("${a[5]} is over already")
+            return 2
+        }
+        until = moment_text(at)
+    }
+    let token = try { "$PEOPLE_MARK${hex(std.sys.Random.bytes(6)?.view_of())}_${oauth_secret()?}" } catch {
+        std.os.Errno { .. } => {
+            note("this computer gives no random numbers")
+            return 1
+        }
+    }
+    all.people.push(Person { name: name.clone(), role: a[3].clone(), id: token[4..16].clone(), token: digest(token), since: moment_text(now), until })
+    people_keep(home, all)?
+    say("$name may ${match a[3] { "look" => "look, and change nothing", "run" => "look, and retry, drop, start and stop", _ => "do everything, keys and people included" }}. The token, which is shown only now:")?
+    report(token)
+}
+
+fn people_ended(p: Person, now: i64) -> bool {
+    if p.until.is_empty() { return false }
+    // A date that can't be read doesn't let anyone in for ever.
+    let at = std.time.parse_rfc3339(p.until) ?? return true
+    at.ns / 1000000 <= now
+}
+
+// Who comes with a token.
+
+/// The wrong tokens of late: for each id how many and since when, and those that had none that is known.
+struct PeopleWrong { ids: Vec<(str, u64, i64)> = [], strangers: u64 = 0, since: i64 = 0 }
+
+/// Who it is, or the status and the reason why not, with how many seconds to wait.
+struct PeopleSeen { who: Option<Person> = .None, status: u16 = 401, why: str = "", rest_s: i64 = 0 }
+
+const PEOPLE_UNKNOWN: str = "this token isn't known here"
+
+fn people_seen(all: Vec<Person>, token: str, now: i64, mut wrong: PeopleWrong) -> PeopleSeen {
+    if token.is_empty() { return PeopleSeen { why: "a token is needed" } }
+    wrong.ids.retain { x => now - x.2 < PEOPLE_SHUT_MS && now >= x.2 }
+    let id = if token.len() == PEOPLE_TOKEN && token.starts_with(PEOPLE_MARK) && token.is_char_boundary(16) { token[4..16].clone() } else { "" }
+    let k: Option<u64> = if id.is_empty() { .None } else { all.find_index({ p => p.id == id }) }
+    let .Some(i) = k else {
+        if now - wrong.since >= PEOPLE_MINUTE_MS || now < wrong.since {
+            wrong.since = now
+            wrong.strangers = 0
+        }
+        wrong.strangers += 1
+        return if wrong.strangers > PEOPLE_STRANGERS { PeopleSeen { status: 429, why: "too many wrong tokens: wait a minute", rest_s: 60 } } else { PeopleSeen { why: PEOPLE_UNKNOWN } }
+    }
+    let had = wrong.ids.find_index({ x => x.0 == id })
+    if had is .Some(h) && wrong.ids[h].1 >= PEOPLE_TRIES { return PeopleSeen { status: 429, why: "too many wrong tokens: wait a quarter of an hour", rest_s: (wrong.ids[h].2 + PEOPLE_SHUT_MS - now) / 1000 + 1 } }
+    if !std.crypto.ct_eq(std.bytes.of_str(digest(token)), std.bytes.of_str(all[i].token)) {
+        if had is .Some(h) { wrong.ids[h] = (id, wrong.ids[h].1 + 1, wrong.ids[h].2) } else { wrong.ids.push((id, 1, now)) }
+        return PeopleSeen { why: PEOPLE_UNKNOWN }
+    }
+    if people_ended(all[i], now) { return PeopleSeen { why: "this token ended on ${all[i].until}" } }
+    PeopleSeen { who: .Some(all[i].clone()), status: 200 }
+}
+
+// What people hand over.
+
+/// What is typed or piped in, up to an empty line. The question is only for a person at a terminal.
+fn people_typed(question: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t = Talk { }
+    let got: Vec<str> = []
+    let there = std.sys.Stdio.is_tty(0)
+    loop {
+        let line = try { if there { t.ask(if got.is_empty() { question } else { "Another line, or Enter to end >" })? } else { t.answer()? } } catch {
+            Gone { } => {
+                // The last line of a file may end without a break.
+                let rest = (std.bytes.to_str(t.held.view_of()) ?? "").trim()
+                if !rest.is_empty() { got.push(rest) }
+                break
+            }
+            _ => ?
+        }
+        if line.is_empty() { break }
+        got.push(line)
+    }
+    std.text.join(got, "\n")
+}
+
+/// `key DIR [--of to|from|back|tell]`: writes the key for the destination, for the source that is read, or for the source that changes come
+/// back to, or the address that hears of a trouble. It's never an argument, which other people on this computer could see.
+fn key_command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let of = if a.len() == 2 { "to" } else if a.len() == 4 && a[2] == "--of" { a[3].clone() } else { return usage() }
+    let dir = a[1].clone()
+    let (folder, file) = match of { "to" => (dir.clone(), "key"), "from" => (start_folder(dir), "key"), "back" => (back_dir(dir), "key"), "tell" => (dir.clone(), "tell"), _ => return usage() }
+    if !std.sys.Fs.exists("$dir/contract.json")? {
+        note("there is no contract.json in $dir")
+        return 1
+    }
+    let said = people_typed("$KEY_ASK >")?
+    if said.is_empty() || said.len() >= MAX_KEY_FILE {
+        note(if said.is_empty() { "nothing was given, so nothing was changed" } else { "that is too long for a key" })
+        return 1
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    leave_out(dir, [file.clone(), "tokens*"])?
+    keep_secret(folder, "$said\n", file)?
+    report("The $file is written. A running Bloodline uses it from now on")
+}
+
+const KEY_ASK: str = "The key, which shows as you type. A name and a password, or two secrets, go on a line each"
+
+/// `contract DIR [--set FILE] [--yes]`: shows the contract, or puts another one in its place. `-` is what is piped in.
+fn contract_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    if a.len() == 2 { return report(std.text.join([shown(l) for l in std.sys.Fs.read_regular_bounded("${a[1]}/contract.json", MAX_CONTRACT)?.to_str()?.trim().split("\n")], "\n")) }
+    if !(a.len() == 4 || a.len() == 5 && a[4] == "--yes") || a[2] != "--set" { return usage() }
+    version_put(a[1], people_file_text(a[3])?, VersionAsk { called: "what you gave", question: "Put this contract in force?", sure: a.len() == 5 })?
+}
+
+fn people_file_text(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if file != "-" { return std.sys.Fs.read_regular_bounded(file, MAX_CONTRACT)?.to_str()? }
+    let all = std.bytes.Bytes.new()
+    while all.len() < MAX_CONTRACT && std.sys.Stdio.read_in(mut all)? > 0 { }
+    all.to_str()?
+}
