@@ -21,6 +21,9 @@ test "a contract with lists is refused where they can't keep what is promised" {
     }
     assert problems(Contract { each: "lines[]", ..c.clone() }).any({ p => p.contains("doesn't work with each") })
     assert problems(Contract { to: End { method: "PUT", ..c.to.clone() }, ..c.clone() }).any({ p => p.contains("needs POST") })
+    let further = Then { name: "books", to: End { batch: .None, url: "http://127.0.0.1/books", ..c.to.clone() }, fields: [r.clone() for r in c.fields] }
+    assert problems(Contract { then: [further.clone()], ..c.clone() }).any({ p => p.contains("doesn't work with then") })
+    assert problems(Contract { then: [Then { to: c.to.clone(), ..further }], to: End { batch: .None, ..c.to.clone() }, ..c.clone() }).any({ p => p.contains("then books: batch only works") })
     let blind = batch_contract(Batch { results: "", ..b })
     let change = Later { method: "PATCH", url: "http://127.0.0.1/in/{@id}" }
     // A change goes by itself, so it takes nothing from the list.

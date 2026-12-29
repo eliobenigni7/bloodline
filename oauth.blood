@@ -115,6 +115,8 @@ fn oauth_lacks(dir: str, c: Contract, l: Login) -> str needs { std.sys.Fs } {
 
 fn oauth_again(dir: str, c: Contract) -> str {
     // For the source the contract is turned round: see `start_side`.
+    // A further destination has a folder inside the integration's, which isn't one to connect.
+    if (try std.text.rfind(dir, "/then/")) is .Ok(i) { return "${c.to.app} wants you to sign in, in the browser: run `bloodline connect` again on the same two as for ${dir[0..i]}" }
     if c.from.app == c.to.app { "${c.to.app} wants you to sign in, in the browser: run `bloodline connect` again on the same two, for ${std.text.strip_suffix(dir, "/from") ?? dir}" } else { "${c.to.app} wants you to sign in, in the browser: run `bloodline connect ${c.from.app} ${c.to.app} $dir`" }
 }
 

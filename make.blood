@@ -897,6 +897,10 @@ fn show_rules(c: Contract) needs { std.sys.Stdio } fails { std.sys.IoError } {
         say("$mark ${r.to}${if r.said().is_empty() { "" } else { "  <-  ${r.said()}" }}${if r.why.is_empty() { "" } else { "  (${r.why})" }}")?
     }
     say("$ok ready (=), $wait to confirm (?), ${c.fields.len() - ok - wait} left out, $lost of them required (!)")?
+    for i in 1..=c.then.len() {
+        say("then ${c.link_said(i)}")?
+        show_rules(c.link(i))?
+    }
 }
 
 /// What a new integration listens on: the first port that no other has. `busy` are those that something listens on now, or that one of
@@ -977,7 +981,8 @@ fn confirm(dir: str, names: Vec<str>, shown: Option<Contract>) -> Contract needs
     let rules: Vec<std.json.Value> = []
     // The window shows rules only, so what it says yes to are those.
     let too = shown is .None && (names.is_empty() || names.contains("only") && !c.fields.any({ r => r.to == "only" })) && c.only.any({ t => t.status != "ok" })
-    for n in names { if !(too && n == "only") && !c.fields.any({ r => r.to == n && r.status == "confirm" }) { fail NotNow { why: "nothing to confirm for $n" } } }
+    let further = if shown is .None { chain_confirm(mut c, names) } else { [] }
+    for n in names { if !further.contains(n) && !(too && n == "only") && !c.fields.any({ r => r.to == n && r.status == "confirm" }) { fail NotNow { why: "nothing to confirm for $n" } } }
     for i in 0..c.fields.len() {
         let r = c.fields[i]
         if all.get_view("fields") is .Some(list) && list.at_view(i) is .Some(v) { rules.push(v.to_owned()) }
@@ -990,6 +995,7 @@ fn confirm(dir: str, names: Vec<str>, shown: Option<Contract>) -> Contract needs
         for t in mut c.only { t.status = "ok" }
         all = with_key(all, "only", std.json.Value.parse(std.json.encode(c.only))?)
     }
+    if !further.is_empty() { all = with_key(all, "then", std.json.Value.parse(std.json.encode(c.then))?) }
     // Written aside first, so that a change someone saves meanwhile, such as a rule taken away, isn't written over.
     // ponytail: a save in the instant between the look and the rename is still lost; no file system offers both as one.
     let aside = "$dir/contract.json.new"

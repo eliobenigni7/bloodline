@@ -203,6 +203,14 @@ fn Talk.history(mut t: Talk, dir: str, mut c: Contract, to_app: App, to: Side) n
     t.batch(dir, mut c, to_app, to)?
 }
 
+/// Takes the lists out of a contract that got a further destination: from there on each record goes on by itself.
+fn batch_or_chain(dir: str, mut c: Contract) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    if c.then.is_empty() || c.to.batch is .None { return }
+    c.to.batch = .None
+    write_contract(dir, c)?
+    say("  Each record goes on from one app to the next by itself, so they no longer go to ${short_name(c.to.app)} in lists.")?
+}
+
 /// Offers the endpoint that takes many at once for the old records, if the destination has one.
 fn Talk.batch(mut t: Talk, dir: str, mut c: Contract, app: App, to: Side) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     if c.to.batch is .Some(_) { return }

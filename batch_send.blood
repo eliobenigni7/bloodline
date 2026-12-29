@@ -45,6 +45,8 @@ fn batch_with(path: str, c: Contract, busy: Vec<str>, j: Errand) -> Errand needs
         let key = text_at(rows, i, 0)
         if list.len() + 1 >= b.most { break }
         if key == j.key || busy.contains(key) { continue }
+        // Halfway through a chain that was taken out of the contract, it goes on by itself.
+        if !db.query_params("select 1 from chain where record = ? limit 1", [bsqlite.OwnedVal.text(key)])?.is_empty() { continue }
         list.push(Errand { key: key.clone(), record: key, body: text_at(rows, i, 1), used: text_at(rows, i, 2), ..j.clone() })
     }
     Errand { list, ..j.clone() }
@@ -72,7 +74,8 @@ fn batch_open(path: str, c: Contract, busy: Vec<str>, version: i64, now: i64) ->
             all.push(Errand { contract: c.clone(), key: text_at(rows, i, 0), record: text_at(rows, i, 1), body: text_at(rows, i, 5), used: "", tries: number_at(rows, i, 2), again: false, version, alone: true })
         }
         let how: Option<Batch> = (try std.json.decode<Batch>(text_at(open_ones, k, 2))).ok()
-        if !whole || how is .None {
+        // Nor does a list go on to the destinations that were added since.
+        if !whole || how is .None || !c.then.is_empty() {
             let _ = db.exec("begin immediate")?
             batch_over(mut db, id)?
             let _ = db.exec("commit")?

@@ -124,6 +124,12 @@ pub struct Lookup { name: str, url: str, take: str = "", missing: str = "stop" }
 @derive(std.Json, Eq)
 pub struct Start { by: str = "app", every: str = "", url: str = "", items: str = "", key: str = "", since: str = "", pages: str = "", all: bool = false, sign: str = "", type: str = "", types: Vec<str> = [] }
 
+/// One more destination of the same record, after `to` and those before it. `name` is what rules after it call it: `@name.path` is a value of what it
+/// answered, as `@to.path` is one of the first destination's. `only` are its own conditions; one that they leave out doesn't keep the next from going.
+/// Its key is in the file `then/NAME/key`. See `chain.blood`.
+@derive(std.Json, Eq)
+pub struct Then { name: str, to: End, @std.Json(omit_empty) only: Vec<Test> = [], fields: Vec<Rule> }
+
 /// `port` is where the process listens, on this computer only. `at_once` is how many events may be on their way together, and
 /// `keep_days` how long the body of a delivered event is kept: 0 for ever.
 /// `log_days` is how long the run log is kept: see `runlog.blood`. `tell` says who hears of it when something needs a person.
@@ -133,6 +139,7 @@ pub struct Start { by: str = "app", every: str = "", url: str = "", items: str =
 /// `only` are the conditions that a record has to meet, all of them, to be sent. With `each`, a list such as `lines[]`, every item of it
 /// becomes a record of its own; paths that begin with it then mean that item. `each_key`, such as `lines[].id`, tells the items apart;
 /// without it their place in the list does.
+/// `then` are further destinations, in order: see `Then`.
 /// `to.mutation` is the GraphQL request that makes the record; the rules then fill its variables. What it asks of the answer tells whether the record was made: see `is_refused`.
 @derive(std.Json, Eq)
-pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", log_days: u64 = 30, @std.Json(omit_empty) tell: Vec<Tell> = [], start: Option<Start> = .None, back: Option<Back> = .None, @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], @std.Json(omit_empty) each: str = "", @std.Json(omit_empty) each_key: str = "", fields: Vec<Rule> }
+pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", log_days: u64 = 30, @std.Json(omit_empty) tell: Vec<Tell> = [], start: Option<Start> = .None, back: Option<Back> = .None, @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], @std.Json(omit_empty) each: str = "", @std.Json(omit_empty) each_key: str = "", fields: Vec<Rule>, @std.Json(omit_empty) then: Vec<Then> = [] }

@@ -510,8 +510,9 @@ fn Talk.fill_holes(mut t: Talk, mut way: Way) needs { std.sys.Stdio } fails { st
     }
 }
 
-/// Where the destination answers, and what lets a request in. Until that is said, `to.url` holds only the path, if it's known.
-fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+/// Where the destination answers, and what lets a request in. Until that is said, `to.url` holds only the path, if it's known. Without `keep` nothing
+/// is written but the key, which goes into `dir`.
+fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str, keep: bool = true) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     let name = short_name(c.to.app)
     let way = Way { method: c.to.method.clone(), path: c.to.url.clone() }
     say("")?
@@ -550,7 +551,7 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
     c.to.method = way.method.clone()
     c.to.url = "$at${way.path}"
     t.entry(dir, mut c, app, at)?
-    write_contract(dir, c)?
+    if keep { write_contract(dir, c)? }
 }
 
 /// What lets a request in at `at`, which the secret in `dir` goes with.
@@ -619,7 +620,7 @@ fn keep_secret(dir: str, text: str, file: str = "key") needs { std.sys.Fs } fail
 }
 
 /// Asks whether what changes later should change in the destination too, if that has an endpoint for it.
-fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
+fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side, keep: bool = true) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Gone } {
     if c.to.change is .Some(_) || c.to.method != "POST" || !c.to.mutation.is_empty() || !is_url(c.to.url) { return }
     let target = short_name(c.to.app)
     let what = type_name(c.from.type)
@@ -658,7 +659,7 @@ fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side) ne
         if !noted.is_empty() { write_shapes(dir, read_shapes(noted, "from"), read_shapes(noted, "to"), to.leaves, read_shapes(noted, "news"), read_shapes(noted, "back"))? }
     }
     c.to.change = .Some(l)
-    write_contract(dir, c)?
+    if keep { write_contract(dir, c)? }
 }
 
 /// Where the source app changes a record, as the person chooses.
@@ -922,6 +923,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         }
         if o.review && again {
             t.rules(dir, mut c, p, false)?
+            t.further_rules(dir, mut c, p.from)?
             // The app sends what the rules ask for, so its copy changes with them.
             let _ = renew_senders(dir, "", t.forms)?
             return t.over(dir, false)?
@@ -949,6 +951,8 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         }
         t.changes(dir, mut c, to_app, p.from)?
         t.back(dir, mut c, from_app, to_app)?
+        t.further(dir, mut c, from_app, p.from, by, if offer is .Some(x) { x.onward.clone() } else { [] })?
+        batch_or_chain(dir, mut c)?
         // The answers decide what the source app sends.
         if c.start_by() == "app" {
             let own = sender(is_py(p.from.place), c)
@@ -958,6 +962,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         let ready = t.start_or_install(dir, mut c, from_app, to_app, p.from, spot)?
         // The way there doesn't wait for the way back.
         let comes = c.back is .Some(_) && t.install_back(dir, c)?
+        ready = t.further_install(dir, c, from_app, p.from)? && ready
         say("")?
         let wrong = problems(c)
         if !wrong.is_empty() {
@@ -966,12 +971,12 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             return t.over(dir, false)?
         }
         t.history(dir, mut c, to_app, p.to)?
-        if !ready || !lacks(dir, c).is_empty() || !start_lacks(dir, c).is_empty() {
+        if !ready || !lacks_any(dir, c).is_empty() || !start_lacks(dir, c).is_empty() {
             say("The integration is in $dir. When that is done${if t.forms { ", start it" } else { ": bloodline run $dir" }}")?
             return t.over(dir, false)?
         }
-        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}${if comes { ". What changes there comes back" } else { "" }}. The integration is in $dir.")?
-        let whom = if to_app.service is .None { "both apps, so that they run" } else { "$source, so that it runs" }
+        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${c.onward()}${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}${if comes { ". What changes there comes back" } else { "" }}. The integration is in $dir.")?
+        let whom = if !c.then.is_empty() { "the apps, so that they run" } else if to_app.service is .None { "both apps, so that they run" } else { "$source, so that it runs" }
         say("${if c.start_by() == "app" { "Restart $whom the new lines." } else if to_app.service is .None { "Restart $target if lines went into it." } else { "" }} ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
         if t.forms { return t.over(dir, true)? }
         if c.tell.is_empty() { say("To hear about it when something stops: bloodline tell $dir")? }

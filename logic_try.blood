@@ -60,6 +60,7 @@ fn try_event(dir: str, whole: Contract, event: std.json.Value) -> u8 needs { htt
         }
     }
     let _ = std.sync.Mutex.into_inner(move door)
+    if !c.then.is_empty() && !failed && made.len() == 1 { return chain_try(dir, c, event, made[0], mut looks)? }
     if !c.each.is_empty() { std.sys.Stdio.write_out("${pretty(list_of(move made), "")}\n")? } else if !made.is_empty() { std.sys.Stdio.write_out("${pretty(made[0], "")}\n")? }
     if failed { 1 } else { 0 }
 }

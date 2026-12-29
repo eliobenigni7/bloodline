@@ -21,7 +21,7 @@ The plan for covering what an integration platform does, and the seams that let 
 | Conditions, looking values up, one record into many, richer steps | works | logic |
 | Services without code at hand, from their OpenAPI description, as destinations and as sources; OAuth 2, signed requests, more headers, forms, rate limits | works | services |
 | Run log, alerts, versions and rollback, export of metrics, running as a service or container | works | operations |
-| Chains over more than two apps | being built | chains |
+| Chains over more than two apps | works | chains |
 | Files (CSV, JSON lines), SQL databases, mail | being built | data |
 | The records that were there before, and lists in bulk | works | history |
 | People, roles, an audit trail, test and live environments | being built | governance |
@@ -65,18 +65,20 @@ It can't go round: a request of Bloodline carries `Bloodline-Echo`, the name of 
 Each part settles its fields and writes them here; these names are the start.
 
 ```
-Contract.then:   Vec<Then>           chains      Then { name, to: End, only, fields }     further destinations in order; rules read earlier answers as `@to.path` and `@name.path`
+Contract.then:   Vec<Then>           chains      Then { name, to: End, only: Vec<Test>, fields: Vec<Rule> }     further destinations in order; rules read earlier answers as `@to.path` and `@name.path`
 End.kind:        str                 data        "" for an app or a service, or csv, lines, postgres, sqlite, mail
 End.batch:       Option<Batch>       history     Batch { url, items, most, wait, results, match, error }     many records in one request; `match` is `match_by` in the code
 ```
+
+**Chains.** In the code each link is a contract of its own, as if it were the only destination (`Contract.link`), so what works on a contract works on it: rules, problems, sign-in, `attempt`. The first is link 0, called `to`. Its folder is the integration's, that of the others `then/NAME`, laid out the same: `key`, `tokens`, `shapes.txt`, `to/` with the copy of a description. Whoever looks at `c.to` has to ask whether the others matter too: `for i in 1..=c.then.len()`. What arrived is in the table `chain` of `events.db`, one row for each event and link, with only those values of the answer that later rules use (`Contract.link_wanted`). An event is settled once, after its last link. In the run log a link is an `item` that begins with `@`, and its outages are alarms of their own, `down @NAME`: see `CHAIN_ALARMS`. The rest that a link asks for is in `Desk.rests`. `then` doesn't go with `each`.
 
 **Environments** (governance) aren't in the contract: a file beside it holds what differs, addresses, ports, keys and who is told, so that the rules are one and the same everywhere.
 
 **History** adds three columns to `events`: `past` is the lane (0 the day's, 1 an old record that never went out, 2 one that did), `wave` which history brought it, `alone` that it mustn't go in a list. `Desk.next` picks from the lanes, and `next_due` takes the lane as an argument: whoever writes another way to pick has to keep the day's first. `store` with a `wave` puts an event behind the day's, and a later version of one that never went out takes its place. What is asked for is a row in the table `history`, so that a command and the running process needn't talk. Every look at a list goes through `HistoryLook.page`, which says what a page is for: a first look notes it at once in `start_before`, and `history_when` tells news from old by the record's own time. A list that is read in another way than over HTTP has no `date` in its `StartAnswer`; then this computer's clock counts. `Abroad.past` counts and shows for `connect`.
 
-**Lists** are kept in `lists` and `listed` before they leave, with their key and body, until every record in them has a clear answer. `settle_in` settles an event inside a write that has begun. In a chain, `Contract.for_change` shows how to leave `batch` out of a contract for something that goes one by one.
+**Lists** are kept in `lists` and `listed` before they leave, with their key and body, until every record in them has a clear answer. `settle_in` settles an event inside a write that has begun. `batch` doesn't go with `then`, nor in a link of it: a link goes one by one, and a record that is halfway through a chain is never in a list.
 
-**One key per delivery.** For a list it's the key of the list, which is never used for another one. A link of a chain, a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
+**One key per delivery.** For a list it's the key of the list, which is never used for another one. A link of a chain (`KEY/NAME`), a record in a list and an old record that is sent late all go through the queue and `settle`, with an `Idempotency-Key` that stays the same however often they are tried.
 
 ## Who touches what
 
