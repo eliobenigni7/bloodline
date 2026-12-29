@@ -279,3 +279,47 @@ test "what stands beside an artery says what it is when it's pointed at or chose
     let d = City.new(plain)
     for i in 0..plain.lines.len() { assert d.marks(plain.lines[i], i, d.fit(VIEW), VIEW).is_empty() }
 }
+
+test "an event waits for its rule to change, and is there to send again once it has" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/link"
+        let c = shop_contract("shop", "store")
+        lay_queue(dir, c)?
+        let q = "$dir/events.db"
+        let (n, _) = bloodline.version_kept(dir, c)
+        for (k, why) in [("a", "remark: no case for 1"), ("b", "the destination answered 422: ${c.fields[0].to}: too long")] {
+            let _ = bloodline.store(q, k, "{\"id\":1}", 0)?
+            bloodline.settle(q, k, .Failed, 1, bloodline.Reached { status: 422, why: why.clone() }, bloodline.RunlogTry { whole: true, version: n })?
+        }
+        let w = open_world([dir.clone()])
+        assert w.lines[0].stuck.len() == 2 && w.lines[0].stuck.all({ s => s.wants_rule() && s.version == n })
+        assert w.lines[0].stuck[1].reason().contains("then send the event again.") && w.lines[0].cure() == .Rule
+        // Another rule is no help.
+        let at = c.fields.find_index({ r => r.to == "remark" }) ?? 0
+        c.fields[at].steps.push(bloodline.Step { op: "upper" })
+        bloodline.write_contract(dir, c)?
+        let _ = refresh(mut w)
+        assert [(s.key.clone(), s.mended) for s in w.lines[0].stuck] == [("b", false), ("a", true)]
+        assert w.lines[0].stuck[1].reason().ends_with("That rule has changed since, so send the event again.") && w.lines[0].stuck[0].wants_rule()
+        assert w.lines[0].cure() == .Rule
+        // The one at the head put right as well: now all of them can go.
+        c.fields[0].steps.push(bloodline.Step { op: "upper" })
+        bloodline.write_contract(dir, c)?
+        let _ = refresh(mut w)
+        assert w.lines[0].cure() == .All
+        // Put back as it was, the other would stop again, and the one that is ready goes by itself.
+        c.fields[at].steps = []
+        bloodline.write_contract(dir, c)?
+        let _ = refresh(mut w)
+        assert !w.lines[0].stuck[1].mended && w.lines[0].cure() == .One
+    }
+}
+
+test "a refusal is about the value that it names" {
+    assert blamed("service: no case for 1") == "service" && blamed("the destination answered 422: rows[12].code: too long\n{}") == "rows[].code"
+    let l = made_line(0, 0, 1, 1)
+    l.contract.from.type = "order.ts:Order"
+    assert l.event_said("", "11") == "Order 11" && l.event_said("orderNumber BL-7", "x") == "orderNumber BL-7"
+}

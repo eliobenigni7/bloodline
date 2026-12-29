@@ -247,7 +247,12 @@ fn refresh(mut w: World) -> Vec<News> needs { std.sys.Clock, std.sys.Fs } {
         let changed = false
         match look_at_contract(mut w.lines[i]) {
             .Same => ()
-            .Changed => { changed = true }
+            .Changed => {
+                changed = true
+                // The rule that somebody has just put right may be the one that stopped an event.
+                w.lines[i].look_mended()
+                for b in mut w.lines[i].back { b.look_mended() }
+            }
             .Moved => { moved = true }
         }
         if look_at_queue(mut w.lines[i], i, false, mut news) { changed = true }
@@ -479,6 +484,7 @@ fn Line.read_stuck(mut l: Line, mut db: bsqlite.Database) -> bool needs { std.sy
         out.truncate(MAX_STUCK - std.num.min(few.len(), MAX_STUCK))
         for i in 0..few.len() { l.read_one(mut db, few, i, start, mut out)? }
     }
+    l.mend(mut out)
     if out == l.stuck { return false }
     l.stuck = move out
     true
@@ -499,7 +505,20 @@ priv fn Line.read_one(mut l: Line, mut db: bsqlite.Database, rows: bsqlite.RowSe
         name = called(l.contract, body)
     } else { l.look.again = true }
     let (link, why) = l.stopped_where(bloodline.text_at(rows, i, 3))
-    out.push(Stuck { id, key, body, name, link, why, tries: bloodline.number_at(rows, i, 4), received_ms: bloodline.number_at(rows, i, 5), waiting: bloodline.text_at(rows, i, 2) == "pending" })
+    let waiting = bloodline.text_at(rows, i, 2) == "pending"
+    let (version, stopped_ms) = (0i64, 0i64)
+    if !waiting && is_rule_fault(why) {
+        try {
+            let r = db.query_params("select version, at from runlog where key = ? and what = 'stopped' order by id desc limit 1", [bsqlite.OwnedVal.text(key)])?
+            version = bloodline.number_at(r, 0, 0)
+            stopped_ms = bloodline.number_at(r, 0, 1)
+        } catch {
+            // A queue of an older Bloodline has no log yet.
+            bsqlite.Error.NotFound => { version = 0 }
+            e => fail e
+        }
+    }
+    out.push(Stuck { id, key, body, name, link, why, tries: bloodline.number_at(rows, i, 4), received_ms: bloodline.number_at(rows, i, 5), waiting, version, stopped_ms })
 }
 
 /// What people call an event: the first value that a rule copies as it is and whose name says that it's a number or a reference.

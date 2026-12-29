@@ -134,7 +134,7 @@ fn signs(c: City, w: World, cam: Camera, size: ui.Size, pick: Pick, hover: Pick,
         let note = plot_note(t, c.plots[p].hidden)
         let label = shortened(t.name, 40)
         if !note.is_empty() { label.push(" · $note") }
-        put(mut out, busy, cam.show(size, c.plots[p].post), label, .Plot, .Nothing, size, cam.zoom > 8.0)
+        if cam.zoom <= 8.0 || !c.put_beside(mut out, busy, p, label, cam, size) { put(mut out, busy, cam.show(size, c.plots[p].post), label, .Plot, .Nothing, size, cam.zoom > 8.0) }
     }
     for x in c.crowds {
         if now_ns < x.until && w.lines[c.near.tubes[x.tube].line].held_at(c.near.tubes[x.tube].link) == 0 { c.put_count(mut out, busy, w, x.tube, cam, size, now_ns) }
@@ -160,6 +160,51 @@ priv fn put_name(mut out: Vec<Sign>, busy: Vec<(P2, f32)>, c: City, w: World, i:
     let before = out.len()
     put(mut out, busy, foot, text, .Name, .House(place), size, true)
     if detail && out.len() == before { put(mut out, busy, foot, shortened(h.name, 20), .Name, .House(place), size, true) }
+}
+
+/// How a building covers the view: its left, top, right and bottom.
+fn City.covers(c: City, block: u64, cam: Camera, size: ui.Size) -> (f32, f32, f32, f32) {
+    let s = c.blocks[block].body
+    let (left, right, low) = (cam.show(size, seen(s.x0, s.y1, s.z0)).x, cam.show(size, seen(s.x1, s.y0, s.z0)).x, cam.show(size, seen(s.x1, s.y1, s.z0)).y)
+    (std.num.min(left, right), cam.show(size, P2 { x: 0.0, y: c.near.peaks[block] }).y, std.num.max(left, right), low)
+}
+
+/// The name of a district that has none painted on its ground goes to the edge of it, where no building is: below its front, at its sides, or
+/// over the highest roof. Whether there was room.
+priv fn City.put_beside(c: City, mut all: Vec<Sign>, busy: Vec<(P2, f32)>, plot: u64, label: str, cam: Camera, size: ui.Size) -> bool {
+    let (w, h) = (std.f32.round(sign_width(label) * 14.5 + 21.0), 24.0f32)
+    let s = c.plot_body(plot)
+    let corner = [cam.show(size, seen(s.x0, s.y1, PLOT_Z)), cam.show(size, seen(s.x1, s.y1, PLOT_Z)), cam.show(size, seen(s.x1, s.y0, PLOT_Z))]
+    let walls = [c.covers(i, cam, size) for i in 0..c.blocks.len()]
+    let top = size.h
+    for i in 0..walls.len() { if c.blocks[i].place.town == c.plots[plot].town { top = std.num.min(top, walls[i].1) } }
+    let (front, left, right) = (corner[1], corner[0], corner[2])
+    let (a, b) = (P2 { x: (front.x + left.x) * 0.5, y: (front.y + left.y) * 0.5 }, P2 { x: (front.x + right.x) * 0.5, y: (front.y + right.y) * 0.5 })
+    let spots = [
+        P2 { x: a.x - w + 6.0, y: a.y + 5.0 }, P2 { x: b.x - 6.0, y: b.y + 5.0 }, P2 { x: front.x - w * 0.5, y: front.y + 6.0 }
+        P2 { x: left.x - w - 5.0, y: left.y - h * 0.5 }, P2 { x: right.x + 5.0, y: right.y - h * 0.5 }, P2 { x: (left.x + right.x - w) * 0.5, y: top - h - 7.0 }
+    ]
+    let best: Option<Sign> = .None
+    let least: f32 = 1000000.0
+    for p in spots {
+        let (x, y) = (std.f32.round(p.x), std.f32.round(p.y))
+        if x < 6.0 || y < SIGN_TOP || x + w > size.w - 6.0 || y + h > size.h - 2.0 { continue }
+        let sign = Sign { x, y, w, h, foot: P2 { x: x + w * 0.5, y: y + h }, text: "", board: .Plot, pick: .Nothing }
+        if all.any({ o => meet(sign, o) }) { continue }
+        let cost: f32 = 0.0
+        for r in walls {
+            let (over, deep) = (std.num.min(x + w, r.2) - std.num.max(x, r.0), std.num.min(y + h, r.3) - std.num.max(y, r.1))
+            if over > 0.0 && deep > 0.0 { cost += 4.0 + over * deep * 0.05 }
+        }
+        for (q, much) in busy { if q.x > x - 3.0 && q.x < x + w + 3.0 && q.y > y - 3.0 && q.y < y + h + 3.0 { cost += much } }
+        for o in all { if pole_meets(o, sign) { cost += 4.0 } }
+        if cost < least { least = cost; best = .Some(move sign) }
+    }
+    if best is .Some(sign) {
+        all.push(Sign { text: label.clone(), ..sign.clone() })
+        return true
+    }
+    false
 }
 
 /// The one board with the numbers of an artery, over where its events queue: those of a crowd on its way and those that are held.

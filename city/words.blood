@@ -189,6 +189,35 @@ fn reason(all: str) -> str {
     bloodline.shown(if rest.starts_with(case) { "The rule for $path has no case for ${rest[case.len()..rest.len()]}. Say in that rule what it becomes, then send the event again." } else { "$path can't be filled: $rest" })
 }
 
+/// The same for an event whose rule has changed since: what helps now is to send it.
+fn Stuck.reason(s: Stuck) -> str {
+    let all = reason(s.why)
+    if !s.mended { return all }
+    for old in ["Say in that rule what it becomes, then send the event again.", "Change that rule, then send the event again."] {
+        if all.ends_with(old) { return "${all[0..all.len() - old.len()]}That rule has changed since, so send the event again." }
+    }
+    all
+}
+
+/// Whether the event would stop again, since the rule that stopped it is still as it was.
+fn Stuck.wants_rule(s: Stuck) -> bool { !s.waiting && !s.mended && is_rule_fault(s.why) }
+
+/// The value that stopped it, as the rules call it: `rows[].code` for `422: rows[2].code: too long`.
+fn blamed(why: str) -> str {
+    let parts = why.split("\n")[0].split(": ")
+    let answered = "the destination answered "
+    let at = if parts[0].starts_with(answered) { 1u64 } else { 0 }
+    if at >= parts.len() { return "" }
+    let out = ""
+    let inside = false
+    for c in parts[at].chars() {
+        if c == ']' { inside = false }
+        if !inside { std.text.push_scalar(mut out, c) }
+        if c == '[' { inside = true }
+    }
+    out
+}
+
 /// Whether a rule is to blame, so that changing it is what helps.
 fn is_rule_fault(why: str) -> bool { let r = reason(why); r.contains(" that rule") }
 
@@ -219,7 +248,7 @@ fn Line.by_reason(l: Line, waiting: bool) -> Vec<Vec<u64>> {
     let whys: Vec<str> = []
     for k in 0..l.stuck.len() {
         if l.stuck[k].waiting != waiting { continue }
-        let why = reason(l.stuck[k].why)
+        let why = l.stuck[k].reason()
         if whys.find_index({ w => w == why }) is .Some(g) { out[g].push(k) } else {
             whys.push(why)
             out.push([k])
@@ -249,6 +278,16 @@ fn moment(ms: i64) -> str {
 fn laid_out(body: str) -> str {
     let text = std.json.format_pretty(body) catch { std.json.Bad { .. } => body.clone() }
     std.text.join([bloodline.shown(l) for l in text.lines()], "\n")
+}
+
+/// Lines of JSON for the page. Its letters are of different widths, so two spaces are too little to see what lies within what.
+fn stepped(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.split("\n") {
+        let deep = l.len() - std.text.trim_start(l).len()
+        out.push("${std.text.repeat(" ", deep)}$l")
+    }
+    std.text.join(out, "\n")
 }
 
 fn decimals(arg: str) -> str { if arg == "1" { "1 decimal" } else { "$arg decimals" } }
@@ -394,4 +433,11 @@ fn Line.unfinished(l: Line) -> str {
     if missing > 0 { return "${many(missing, "required value has", "required values have")} no rule. What you said so far is kept." }
     let wrong = bloodline.problems(l.contract)
     if wrong.is_empty() { "What you said so far is kept." } else { bloodline.shown("${capital(wrong[0])}.") }
+}
+
+/// What a person calls an event: by its number where it has one that says so itself, or else as `Order 11`.
+fn Line.event_said(l: Line, name: str, key: str) -> str {
+    if !name.is_empty() { return name.clone() }
+    let kind = bloodline.type_plain(l.contract.from.type)
+    if kind.is_empty() { bloodline.shown(key) } else { bloodline.shown("${capital(kind)} $key") }
 }

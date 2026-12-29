@@ -383,7 +383,9 @@ fn draw_said(said: Vec<str>, plain: ui.StyleId, d: Desk, mut v: ui.View<Msg>) {
         let end = i
         while end < said.len() && is_code(said[end]) { end += 1 }
         if end > i {
-            v.col("code $i", ui.Box { gap: 2.0, style: slab }) { mut v => for k in i..end { v.text_box("l $k", laid_line(said[k]), .Fill, .Hug, if goes_out(said[k]) { d.meta } else if said[k].starts_with("    ") { d.code } else { d.strong }) } }
+            // A record keeps its steps, which say what lies within what.
+            let record = said[i] is "{" | "["
+            v.col("code $i", ui.Box { gap: 2.0, style: slab }) { mut v => for k in i..end { v.text_box("l $k", if record { stepped(said[k]) } else { laid_line(said[k]) }, .Fill, .Hug, if record { d.code } else if goes_out(said[k]) { d.meta } else if said[k].starts_with("    ") { d.code } else { d.strong }) } }
             i = end
         } else {
             let odd = said[i].starts_with("? ") || said[i].starts_with("! ")

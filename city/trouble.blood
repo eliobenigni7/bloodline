@@ -96,6 +96,16 @@ fn Line.troubles(l: Line) -> Vec<Trouble> {
 /// The place in the chain of what `bloodline key --of` calls `of`.
 priv fn Line.link_of(l: Line, of: str) -> u64 { for i in 1..=l.contract.then.len() { if l.contract.link_name(i) == of { return i } }; 0 }
 
+/// What helps with what stopped, which is the one button that stands out there: change the rule, send again the event that heads the list, or
+/// all of them. To send again helps nothing while the rule that stopped an event is as it was.
+@derive(Copy, Eq, Show)
+enum Cure { Rule, One, All }
+
+fn Line.cure(l: Line) -> Cure {
+    let top = l.stuck.find_index({ s => !s.waiting }) ?? return if l.failed > 1 { .All } else { .One }
+    if l.stuck[top].wants_rule() { .Rule } else if l.failed == 1 || l.stuck.any({ s => s.wants_rule() }) { .One } else { .All }
+}
+
 /// The one thing that the page of an integration puts first.
 @derive(Copy, Eq)
 enum Lead { Broken, Unfinished, Trouble, Stopped, Returned, Review, Start, PutLive, Calm }

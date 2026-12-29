@@ -339,7 +339,7 @@ priv fn draw_logged(l: Line, i: u64, n: u64, r: Logged, back: bool, d: Desk, mut
     v.col_ix(n, ui.Box { pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.rect("line", ui.Box { h: .Fixed(1.0), style: d.line })
         space(mut v, "gap", 10.0)
-        v.text_box("name", if r.name.is_empty() { key } else { r.name }, .Fill, .Hug, d.code)
+        v.text_box("name", l.event_said(r.name, r.key), .Fill, .Hug, d.code)
         space(mut v, "gap 2", 2.0)
         let when = if r.at_ms > 0 { r.at_ms } else { r.came_ms }
         let how = if r.state == "sent" && r.tries > 1 { ", after ${r.tries} tries" } else { "" }
@@ -474,7 +474,7 @@ priv fn draw_stopped(l: Line, i: u64, back: bool, first: bool, d: Desk, mut v: u
             // Above the list, which may be long.
             if l.failed > 1 && !l.replay() {
                 space(mut v, "all gap", 12.0)
-                press(mut v, d, "all", "Retry all ${grouped(l.failed)}", "all stopped events", if first { d.works } else { d.act }, .SendAgain { line: i, key: "", back })
+                press(mut v, d, "all", "Retry all ${grouped(l.failed)}", "all stopped events", if first && l.cure() == .All { d.works } else { d.act }, .SendAgain { line: i, key: "", back })
                 space(mut v, "all under", 8.0)
             }
             draw_reasons(l, i, false, back, first, "events", d, mut v)
@@ -508,7 +508,9 @@ priv fn draw_reasons(l: Line, i: u64, waiting: bool, back: bool, first: bool, wh
     for g in 0..groups.len() {
         if n >= drawn { break }
         let top = l.stuck[groups[g][0]]
-        let why = reason(top.why)
+        let why = top.reason()
+        // The first one stands for all of them, and has the one button that stands out.
+        let lead = first && g == 0
         v.col("why $g", ui.Box { pad: ui.Insets { left: 0.0, top: if g == 0 { 12.0 } else { 20.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
             if g > 0 {
                 v.rect("line", ui.Box { h: .Fixed(1.0), style: d.line })
@@ -519,8 +521,9 @@ priv fn draw_reasons(l: Line, i: u64, waiting: bool, back: bool, first: bool, wh
             v.text_box("tries", top.tries_said(groups[g].len()), .Fill, .Hug, if waiting { d.quiet } else { d.amber })
             // The rules of the way back are agreed on when the two are connected.
             if !waiting && !l.replay() && is_rule_fault(top.why) {
+                let go: Msg = if back { .Do(.Resume { line: i }) } else { .Do(.Tool { line: i, what: "rules" }) }
                 space(mut v, "rule gap", 8.0)
-                link(mut v, d, "rule", "Change the rule", why, 0u8, if back { .Do(.Resume { line: i }) } else { .Do(.Tool { line: i, what: "rules" }) })
+                if lead && l.cure() == .Rule { press(mut v, d, "rule", "Change the rule", why, d.works, move go) } else { link(mut v, d, "rule", "Change the rule", why, 0u8, move go) }
             }
             let raw = raw_answer(top.why)
             if !raw.is_empty() {
@@ -529,13 +532,13 @@ priv fn draw_reasons(l: Line, i: u64, waiting: bool, back: bool, first: bool, wh
                 fold(mut v, d, "answer", Fold { what: answer.clone(), show: "Show response", hide: "Hide response", about: "from the destination" })
                 if d.open.contains(answer) {
                     space(mut v, "gap 3", 6.0)
-                    v.text_box("raw", raw, .Fill, .Hug, d.code)
+                    v.text_box("raw", stepped(laid_out(raw)), .Fill, .Hug, d.code)
                 }
             }
         }
         for k in groups[g] {
             if n >= drawn { break }
-            draw_event(l, i, l.stuck[k], n, back, first && l.failed == 1, d, mut v)
+            draw_event(l, i, l.stuck[k], n, back, lead && n == 0 && l.cure() == .One, d, mut v)
             n += 1
         }
     }
@@ -552,7 +555,7 @@ priv fn draw_event(l: Line, i: u64, s: Stuck, n: u64, back: bool, first: bool, d
     let slab = v.style(ui.Style { bg: .Some(hex(GROUND)), pad: ui.Insets.xy(12.0, 10.0) })
     let key = bloodline.shown(s.key)
     v.col_ix(n, ui.Box { pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        v.text_box("name", if s.name.is_empty() { key } else { s.name }, .Fill, .Hug, d.code)
+        v.text_box("name", l.event_said(s.name, s.key), .Fill, .Hug, d.code)
         space(mut v, "gap", 2.0)
         v.text_box("came", "Arrived ${moment(s.received_ms)}", .Fill, .Hug, d.quiet)
         if !l.contract.then.is_empty() { v.text_box("where", stopped_at(l, s), .Fill, .Hug, d.quiet) }
@@ -580,7 +583,7 @@ priv fn draw_event(l: Line, i: u64, s: Stuck, n: u64, back: bool, first: bool, d
             let (head, left) = first_part(laid_out(s.body), 1500)
             v.col("slab", ui.Box { gap: 10.0, style: slab }) { mut v =>
                 if !s.name.is_empty() { v.text_box("key", "Key $key", .Fill, .Hug, d.body) }
-                v.text_box("body", if head.is_empty() { "It's empty." } else { head }, .Fill, .Hug, d.code)
+                v.text_box("body", if head.is_empty() { "It's empty." } else { stepped(head) }, .Fill, .Hug, d.code)
                 if left > 0 { v.text_box("left", "${many(left, "more character", "more characters")}. Copy it to read them all.", .Fill, .Hug, d.body) }
                 press(mut v, d, "copy", "Copy payload", "what the event $key carries", d.act, .Copy { text: s.body.clone() })
             }

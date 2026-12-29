@@ -209,3 +209,52 @@ fn with_places(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     }
     out
 }
+
+// What stopped an event, and whether that was put right.
+
+/// The rules that a record goes through on the way to a destination.
+priv fn rules_at(c: bloodline.Contract, link: u64) -> Vec<bloodline.Rule> {
+    let to = c.link(std.num.min(link, c.then.len()))
+    let out = to.fields.clone()
+    if to.to.change is .Some(x) { for r in x.fields { out.push(r.clone()) } }
+    out
+}
+
+/// Notes on each event that stopped at a rule whether that rule has changed since. Then sending it again is what helps, and before that it
+/// would only stop again.
+fn Line.mend(l: Line, mut some: Vec<Stuck>) needs { std.sys.Fs } {
+    let back = l.look.file == "back.db"
+    let kept: Vec<(i64, Option<bloodline.Contract>)> = []
+    for s in mut some {
+        s.mended = false
+        if s.waiting || !is_rule_fault(s.why) { continue }
+        if !kept.any({ k => k.0 == s.version }) {
+            let was: Option<bloodline.Contract> = .None
+            for v in bloodline.versions_in(l.dir) { if v.n == s.version { was = (try std.json.decode<bloodline.Contract>((try v.read()).ok() ?? "")).ok() } }
+            kept.push((s.version, was))
+        }
+        let k = kept.find_index({ k => k.0 == s.version }) ?? continue
+        let .Some(old) = kept[k].1 else {
+            // Of an older Bloodline, or a version that isn't kept any more, only the time tells.
+            s.mended = if bloodline.stamp("${l.dir}/contract.json") is .Some(f) { s.stopped_ms > 0 && f.modified_ns / 1000000 > s.stopped_ms } else { false }
+            continue
+        }
+        // A line that carries something back has the rules for that as its own.
+        let then = if back { if old.back is .Some(b) { b.fields.clone() } else { [] } } else { rules_at(old, s.link) }
+        let today = rules_at(l.contract, s.link)
+        let name = blamed(s.why)
+        let before = [r.clone() for r in then if r.to == name]
+        let now = [r.clone() for r in today if r.to == name]
+        // Where no rule goes by the name that was refused, any of them may be the one.
+        s.mended = if before.is_empty() && now.is_empty() { rules_differ(then, today) } else { rules_differ(before, now) }
+    }
+}
+
+/// What a rule does, without the notes beside it.
+priv fn rules_differ(a: Vec<bloodline.Rule>, b: Vec<bloodline.Rule>) -> bool { [(r.to.clone(), r.from.clone(), r.steps.clone(), r.status == "ok") for r in a] != [(r.to.clone(), r.from.clone(), r.steps.clone(), r.status == "ok") for r in b] }
+
+fn Line.look_mended(mut l: Line) needs { std.sys.Fs } {
+    let some = l.stuck.clone()
+    l.mend(mut some)
+    l.stuck = move some
+}

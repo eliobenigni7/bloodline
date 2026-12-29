@@ -147,9 +147,10 @@ pub struct Look {
 }
 
 /// An event that was refused, or that is being tried again. `body` is what the source app sent, and `name` what people call it,
-/// such as `orderNumber BL-2026-000042`, when it has something like that. `link` is the destination where it stopped.
+/// such as `orderNumber BL-2026-000042`, when it has something like that. `link` is the destination where it stopped, `version` that of the rules it had then,
+/// and `mended` holds once a rule that stopped it has changed since.
 @derive(Eq)
-pub struct Stuck { key: str, why: str, tries: i64, waiting: bool, received_ms: i64, body: str, id: i64 = 0, name: str = "", link: u64 = 0 }
+pub struct Stuck { key: str, why: str, tries: i64, waiting: bool, received_ms: i64, body: str, id: i64 = 0, name: str = "", link: u64 = 0, version: i64 = 0, stopped_ms: i64 = 0, mended: bool = false }
 
 /// What a rule makes of the last real record: `was` and `becomes` are JSON, `why` says what went wrong instead.
 @derive(Eq)
