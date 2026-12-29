@@ -1,0 +1,573 @@
+/// Reads the text of a service's description into one tree, whether it's JSON or YAML. Of YAML it knows the part that such files use:
+/// mappings, lists, texts of every kind, `{..}` and `[..]`, comments, and `&name` with `*name`. Tags, `<<` and several documents in one
+/// file are refused, with the line where they stand: guessing at them could turn one value into another.
+namespace bloodline
+
+/// `Bare` is a text without quotes, such as `true` or `3.10`. `Same` is a `*name`, and `first` is then what it stands for.
+@derive(Copy, Eq, Show)
+enum OasKind { Null, Bare, Text, List, Map, Same }
+
+/// One value: `key` is its name in the mapping that holds it, `first` the first thing inside it and `next` what comes after it, as
+/// places in `OasPaper.nodes`; 0 is nothing.
+struct OasNode { kind: OasKind, line: u64, key: str = "", text: str = "", first: u64 = 0, next: u64 = 0 }
+
+struct OasPaper { nodes: Vec<OasNode> = [], root: u64 = 0 }
+
+/// Why a description can't be read. `line` is 0 when it's about the whole of it.
+@derive(Eq, Show)
+struct OasBad { line: u64, why: str }
+
+/// What lies deeper than this isn't a description, and could exhaust the stack.
+const OAS_DEEPEST: u64 = 250
+
+/// Where the reading is: `start` is where the line begins, and `marks` are the values that `&name` stands before.
+struct OasIn { at: u64 = 0, line: u64 = 1, start: u64 = 0, nodes: Vec<OasNode>, marks: Map<str, u64> }
+
+fn oas_tree(src: str) -> OasPaper fails { OasBad } {
+    let p = OasIn { nodes: [OasNode { kind: .Null, line: 0 }], marks: Map.new() }
+    let b: [u8] = src
+    if b.len() > 2 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf {
+        p.at = 3
+        p.start = 3
+    }
+    p.skip(b, false)?
+    while p.at < b.len() && b[p.at] == '%' && p.column() == 0 {
+        p.to_line_end(b)
+        p.skip(b, false)?
+    }
+    if p.at_marker(b, "---") {
+        p.at += 3
+        p.skip(b, false)?
+    }
+    if p.at >= b.len() { fail OasBad { line: 0, why: "it's empty" } }
+    let root = if b[p.at] == '{' { p.flow(src, b, 0)? } else { p.block(src, b, -1, 0)? }
+    p.skip(b, false)?
+    if p.at_marker(b, "...") {
+        p.at += 3
+        p.skip(b, false)?
+    }
+    if p.at_marker(b, "---") { p.no("a second document starts here, and I read only one in a file")? }
+    if p.at < b.len() { p.no("this isn't part of what comes before it: is it indented as it should be?")? }
+    OasPaper { nodes: move p.nodes, root }
+}
+
+fn OasIn.no(p: OasIn, why: str) fails { OasBad } { fail OasBad { line: p.line, why: why.clone() } }
+
+fn OasIn.column(p: OasIn) -> u64 { p.at - p.start }
+
+fn OasIn.add(mut p: OasIn, kind: OasKind, move text: str, line: u64) -> u64 {
+    p.nodes.push(OasNode { kind, line, text: move text })
+    p.nodes.len() - 1
+}
+
+/// Puts `child` into `parent`, after `last`.
+fn OasIn.link(mut p: OasIn, parent: u64, last: u64, child: u64) { if last == 0 { p.nodes[parent].first = child } else { p.nodes[last].next = child } }
+
+fn oas_ends(b: [u8], at: u64) -> bool { at >= b.len() || (b[at] is ' ' | '\n' | '\r' | '\t') }
+
+/// Whether `---` or `...` stands here, alone at the start of a line.
+fn OasIn.at_marker(p: OasIn, b: [u8], mark: str) -> bool { p.column() == 0 && p.at + 3 <= b.len() && b[p.at] == mark.byte(0) && b[p.at + 1] == mark.byte(0) && b[p.at + 2] == mark.byte(0) && oas_ends(b, p.at + 3) }
+
+fn OasIn.to_line_end(mut p: OasIn, b: [u8]) { while p.at < b.len() && b[p.at] != '\n' { p.at += 1 } }
+
+/// Goes on to the next thing that is written, past comments and empty lines.
+fn OasIn.skip(mut p: OasIn, b: [u8], inside: bool) fails { OasBad } {
+    let tab = false
+    while p.at < b.len() {
+        let c = b[p.at]
+        if c == '\n' {
+            p.at += 1
+            p.line += 1
+            p.start = p.at
+            tab = false
+        } else if c is ' ' | '\r' { p.at += 1 } else if c == '\t' {
+            p.at += 1
+            tab = true
+        } else if c == '#' && (p.at == p.start || oas_ends(b, p.at - 1)) { p.to_line_end(b) } else { break }
+    }
+    if tab && !inside && p.at < b.len() { p.no("this line is indented with tabs, which YAML doesn't allow")? }
+}
+
+/// The rest of the line has to be empty after a value that ends by itself.
+fn OasIn.line_done(mut p: OasIn, b: [u8]) fails { OasBad } {
+    while p.at < b.len() && (b[p.at] is ' ' | '\t' | '\r') { p.at += 1 }
+    if p.at < b.len() && b[p.at] != '\n' && !(b[p.at] == '#' && oas_ends(b, p.at - 1)) { p.no("something follows the value on this line")? }
+}
+
+/// The word after `&` or `*`.
+fn OasIn.mark(mut p: OasIn, src: str, b: [u8]) -> str {
+    let from = p.at + 1
+    p.at = from
+    while !oas_ends(b, p.at) && !(b[p.at] is ',' | ']' | '}') { p.at += 1 }
+    src[from..p.at].clone()
+}
+
+fn OasIn.same(mut p: OasIn, src: str, b: [u8]) -> u64 fails { OasBad } {
+    let line = p.line
+    let name = p.mark(src, b)
+    let to = p.marks.lookup(name) ?? 0
+    if to == 0 { p.no("*$name stands for something that isn't named before this line")? }
+    let k = p.add(.Same, name, line)
+    p.nodes[k].first = to
+    k
+}
+
+// What stands in braces, brackets and quotes: all of JSON, and the same inside YAML.
+
+fn OasIn.flow(mut p: OasIn, src: str, b: [u8], deep: u64) -> u64 fails { OasBad } {
+    if deep > OAS_DEEPEST { p.no("it's nested too deep")? }
+    p.skip(b, true)?
+    if p.at >= b.len() { p.no("it breaks off")? }
+    let line = p.line
+    let c = b[p.at]
+    if c == '{' || c == '[' {
+        let me = p.add(if c == '{' { .Map } else { .List }, "", line)
+        let close: u8 = if c == '{' { '}' } else { ']' }
+        let last: u64 = 0
+        p.at += 1
+        loop {
+            p.skip(b, true)?
+            if p.at >= b.len() { p.no("it breaks off inside what starts on line $line")? }
+            if b[p.at] == close { break }
+            let key = ""
+            let k: u64 = 0
+            if c == '{' {
+                let at = p.line
+                key = if b[p.at] is '"' | '\'' { p.quoted(src, b)? } else { p.flow_bare(src, b)? }
+                p.skip(b, true)?
+                if p.at < b.len() && b[p.at] == ':' {
+                    p.at += 1
+                    p.skip(b, true)?
+                    k = if p.at < b.len() && (b[p.at] is ',' | '}') { p.add(.Null, "", at) } else { p.flow(src, b, deep + 1)? }
+                    // Where a value starts further down, its name is what one looks for.
+                    p.nodes[k].line = at
+                } else { k = p.add(.Null, "", at) }
+            } else { k = p.flow(src, b, deep + 1)? }
+            p.nodes[k].key = move key
+            p.link(me, last, k)
+            last = k
+            p.skip(b, true)?
+            if p.at < b.len() && b[p.at] == ',' { p.at += 1 } else if p.at >= b.len() || b[p.at] != close { p.no("a comma or a bracket is missing here")? }
+        }
+        p.at += 1
+        return me
+    }
+    if c is '"' | '\'' {
+        let text = p.quoted(src, b)?
+        return p.add(.Text, text, line)
+    }
+    if c == '*' { return p.same(src, b)? }
+    if c == '&' {
+        let name = p.mark(src, b)
+        let k = p.flow(src, b, deep + 1)?
+        p.marks.insert(name, k)
+        return k
+    }
+    if c == '!' { p.no("a tag, such as !!str, which I don't know what to do with")? }
+    let text = p.flow_bare(src, b)?
+    if text.is_empty() { p.no("a value is missing here")? }
+    p.add(oas_bare(text), text, line)
+}
+
+fn oas_bare(text: str) -> OasKind { if text is "" | "~" | "null" | "Null" | "NULL" { .Null } else { .Bare } }
+
+fn OasIn.flow_bare(mut p: OasIn, src: str, b: [u8]) -> str fails { OasBad } {
+    let from = p.at
+    while p.at < b.len() {
+        let c = b[p.at]
+        if c is ',' | '[' | ']' | '{' | '}' | '\n' || c == ':' && (oas_ends(b, p.at + 1) || (b[p.at + 1] is ',' | ']' | '}')) || c == '#' && p.at > from && oas_ends(b, p.at - 1) { break }
+        p.at += 1
+    }
+    src[from..p.at].trim()
+}
+
+/// The text in quotes that starts here. In double quotes `\n` and the like are read, and a line break is a space.
+fn OasIn.quoted(mut p: OasIn, src: str, b: [u8]) -> str fails { OasBad } {
+    let quote = b[p.at]
+    let line = p.line
+    p.at += 1
+    let from = p.at
+    while p.at < b.len() && b[p.at] != quote && b[p.at] != '\\' && b[p.at] != '\n' { p.at += 1 }
+    if p.at < b.len() && b[p.at] == quote && !(quote == '\'' && p.at + 1 < b.len() && b[p.at + 1] == '\'') {
+        p.at += 1
+        return src[from..p.at - 1].clone()
+    }
+    let out = src[from..p.at].clone()
+    while p.at < b.len() {
+        let c = b[p.at]
+        if c == quote {
+            if quote == '\'' && p.at + 1 < b.len() && b[p.at + 1] == '\'' {
+                out.push("'")
+                p.at += 2
+                continue
+            }
+            p.at += 1
+            return out
+        }
+        if c == '\\' && quote == '"' {
+            p.escape(b, mut out)?
+        } else if c == '\n' {
+            out = std.text.trim_end(out)
+            let lines: u64 = 0
+            while p.at < b.len() && (b[p.at] is ' ' | '\t' | '\r' | '\n') {
+                if b[p.at] == '\n' {
+                    lines += 1
+                    p.line += 1
+                    p.start = p.at + 1
+                }
+                p.at += 1
+            }
+            if lines == 1 { out.push(" ") } else { for _ in 1..lines { out.push("\n") } }
+        } else {
+            let start = p.at
+            while p.at < b.len() && b[p.at] != quote && b[p.at] != '\n' && !(b[p.at] == '\\' && quote == '"') { p.at += 1 }
+            out.push(src[start..p.at])
+        }
+    }
+    p.line = line
+    p.no("a text in quotes starts here and never ends")?
+    ""
+}
+
+/// One `\..` in double quotes, added to `out`.
+fn OasIn.escape(mut p: OasIn, b: [u8], mut out: str) fails { OasBad } {
+    if p.at + 1 >= b.len() { p.no("it breaks off")? }
+    let c = b[p.at + 1]
+    p.at += 2
+    match c {
+        'n' => out.push("\n")
+        't' | '\t' => out.push("\t")
+        'r' => out.push("\r")
+        '"' => out.push("\"")
+        '\\' => out.push("\\")
+        '/' => out.push("/")
+        ' ' => out.push(" ")
+        '_' => out.push("\u{a0}")
+        'b' | 'f' | 'a' | 'e' | 'v' | '0' => out.push(" ")
+        'N' | 'L' | 'P' => out.push("\n")
+        'x' | 'u' | 'U' => {
+            let code = p.digits(b, if c == 'x' { 2 } else if c == 'u' { 4 } else { 8 })?
+            // Two halves of one character.
+            if code >= 0xd800 && code < 0xdc00 && p.at + 1 < b.len() && b[p.at] == '\\' && b[p.at + 1] == 'u' {
+                p.at += 2
+                let low = p.digits(b, 4)?
+                code = if low >= 0xdc00 && low < 0xe000 { 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00) } else { 0xfffd }
+            }
+            std.text.push_scalar(mut out, if code >= 0xd800 && code < 0xe000 || code > 0x10ffff { 0xfffd } else { code })
+        }
+        '\r' | '\n' => {
+            // A line that goes on in the next one, without a space.
+            p.at -= 1
+            while p.at < b.len() && (b[p.at] is ' ' | '\t' | '\r' | '\n') {
+                if b[p.at] == '\n' {
+                    p.line += 1
+                    p.start = p.at + 1
+                }
+                p.at += 1
+            }
+        }
+        _ => p.no("a \\ before something that it can't stand before")?
+    }
+}
+
+fn OasIn.digits(mut p: OasIn, b: [u8], n: u64) -> u32 fails { OasBad } {
+    let out: u32 = 0
+    for _ in 0..n {
+        if p.at >= b.len() || !std.text.is_ascii_hexdigit(b[p.at]) { p.no("a character written as a number breaks off")? }
+        let c = std.text.ascii_lower(b[p.at])
+        out = out % 0x10000000 * 16 + (if c < 58 { c - 48 } else { c - 87 }).to_u32()
+        p.at += 1
+    }
+    out
+}
+
+// What is told apart by how far it's indented.
+
+fn OasIn.at_dash(p: OasIn, b: [u8]) -> bool { p.at < b.len() && b[p.at] == '-' && oas_ends(b, p.at + 1) }
+
+/// Where the name that starts here ends, when `:` follows it.
+fn OasIn.key_end(p: OasIn, b: [u8]) -> Option<u64> {
+    let i = p.at
+    if b[i] is '"' | '\'' {
+        i += 1
+        // `''` in single quotes is a quote, not the end.
+        while i < b.len() && b[i] != '\n' && (b[i] != b[p.at] || b[i] == '\'' && i + 1 < b.len() && b[i + 1] == '\'') { i += if b[i] == '\\' && b[p.at] == '"' || b[i] == '\'' && b[p.at] == '\'' { 2 } else { 1 } }
+        i += 1
+        while i < b.len() && b[i] == ' ' { i += 1 }
+        return if i < b.len() && b[i] == ':' && oas_ends(b, i + 1) { .Some(i) } else { .None }
+    }
+    while i < b.len() && b[i] != '\n' {
+        if b[i] == ':' && oas_ends(b, i + 1) { return .Some(i) }
+        if b[i] == '#' && i > p.at && oas_ends(b, i - 1) { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// Whatever starts here: a mapping, a list or a text. `parent` is how far what holds it is indented.
+fn OasIn.block(mut p: OasIn, src: str, b: [u8], parent: i64, deep: u64) -> u64 fails { OasBad } {
+    if deep > OAS_DEEPEST { p.no("it's nested too deep")? }
+    if p.at_dash(b) { return p.items(src, b, deep)? }
+    if !(b[p.at] is '{' | '[' | '&' | '*' | '!' | '|' | '>') && (b[p.at] == '?' && oas_ends(b, p.at + 1) || p.key_end(b) is .Some(_)) { return p.names(src, b, deep)? }
+    p.value(src, b, parent, false, deep)?
+}
+
+fn OasIn.items(mut p: OasIn, src: str, b: [u8], deep: u64) -> u64 fails { OasBad } {
+    let col = p.column()
+    let me = p.add(.List, "", p.line)
+    let last: u64 = 0
+    while p.at_dash(b) && p.column() == col {
+        p.at += 1
+        let k = p.value(src, b, col.to_i64(), false, deep + 1)?
+        p.link(me, last, k)
+        last = k
+        p.skip(b, false)?
+    }
+    if p.at < b.len() && p.column() > col { p.no("this is indented further than the list that it follows")? }
+    me
+}
+
+fn OasIn.names(mut p: OasIn, src: str, b: [u8], deep: u64) -> u64 fails { OasBad } {
+    let col = p.column()
+    let me = p.add(.Map, "", p.line)
+    let last: u64 = 0
+    while p.at < b.len() && p.column() == col && !p.at_marker(b, "---") && !p.at_marker(b, "...") {
+        let line = p.line
+        // `? a long name`, and its value on a line of its own.
+        let apart = b[p.at] == '?' && oas_ends(b, p.at + 1)
+        let key = ""
+        if apart {
+            p.at += 1
+            while p.at < b.len() && b[p.at] == ' ' { p.at += 1 }
+            let from = p.at
+            p.to_line_end(b)
+            key = src[from..p.at].trim()
+            if key.is_empty() || (key.byte(0) is '[' | '{' | '|' | '>' | '&' | '*' | '!' | '-') { p.no("a name that isn't a plain text")? }
+            if key.byte(0) is '"' | '\'' {
+                p.at = from
+                key = p.quoted(src, b)?
+            }
+            p.skip(b, false)?
+            if p.at >= b.len() || p.column() != col || b[p.at] != ':' { p.no("the value of the name above is missing")? }
+        } else {
+            let end = p.key_end(b) ?? b.len()
+            if end == b.len() || (b[p.at] is '&' | '*' | '!' | '{' | '[') { p.no("a name and a : should stand here")? }
+            if b[p.at] is '"' | '\'' {
+                key = p.quoted(src, b)?
+                p.at = end
+            } else {
+                key = src[p.at..end].trim()
+                p.at = end
+            }
+            if key == "<<" { p.no("<< copies other values in here, which I don't follow")? }
+        }
+        p.at += 1
+        let k = p.value(src, b, col.to_i64(), !apart, deep + 1)?
+        // Two names may stand for one value, so what has no node of its own gets one.
+        p.nodes[k].key = move key
+        p.nodes[k].line = line
+        p.link(me, last, k)
+        last = k
+        p.skip(b, false)?
+    }
+    if p.at < b.len() && p.column() > col { p.no("this is indented further than what it follows")? }
+    me
+}
+
+/// What follows a `:` or a `-`, on the same line or below it. A list may stand right below its name, without being indented further.
+fn OasIn.value(mut p: OasIn, src: str, b: [u8], parent: i64, named: bool, deep: u64) -> u64 fails { OasBad } {
+    let line = p.line
+    p.skip(b, false)?
+    if p.at >= b.len() { return p.add(.Null, "", line) }
+    let col = p.column().to_i64()
+    if p.line > line {
+        if col <= parent && !(named && col == parent && p.at_dash(b)) || p.at_marker(b, "---") || p.at_marker(b, "...") { return p.add(.Null, "", line) }
+        return p.block(src, b, parent, deep + 1)?
+    }
+    // `- name: x`, whose other names stand below `name`.
+    if !named && parent >= 0 && (p.at_dash(b) || !(b[p.at] is '{' | '[' | '&' | '*' | '!' | '|' | '>') && p.key_end(b) is .Some(_)) { return p.block(src, b, parent, deep + 1)? }
+    match b[p.at] {
+        '&' => {
+            let name = p.mark(src, b)
+            let k = p.value(src, b, parent, named, deep + 1)?
+            p.marks.insert(name, k)
+            k
+        }
+        '*' => {
+            let k = p.same(src, b)?
+            p.line_done(b)?
+            k
+        }
+        '{' | '[' => {
+            let k = p.flow(src, b, deep + 1)?
+            p.line_done(b)?
+            k
+        }
+        '"' | '\'' => {
+            let text = p.quoted(src, b)?
+            p.line_done(b)?
+            p.add(.Text, text, line)
+        }
+        '|' | '>' => {
+            let text = p.lines(src, b, parent)?
+            p.add(.Text, text, line)
+        }
+        '!' => {
+            p.no("a tag, such as !!str, which I don't know what to do with")?
+            0
+        }
+        '@' | '`' | '%' => {
+            p.no("no value can start like this without quotes")?
+            0
+        }
+        _ => {
+            let text = p.bare(src, b, parent)?
+            p.add(oas_bare(text), text, line)
+        }
+    }
+}
+
+/// A text without quotes, which goes on in the lines that are indented further.
+fn OasIn.bare(mut p: OasIn, src: str, b: [u8], parent: i64) -> str fails { OasBad } {
+    let out = ""
+    let gap: u64 = 0
+    loop {
+        let from = p.at
+        let noted = false
+        while p.at < b.len() && b[p.at] != '\n' {
+            if b[p.at] == ':' && oas_ends(b, p.at + 1) { p.no("a : in the middle of a text: such a text has to be in quotes")? }
+            if b[p.at] == '#' && p.at > from && oas_ends(b, p.at - 1) {
+                noted = true
+                break
+            }
+            p.at += 1
+        }
+        if !out.is_empty() { if gap < 2 { out.push(" ") } else { for _ in 1..gap { out.push("\n") } } }
+        out.push(std.text.trim_view(src[from..p.at]))
+        if noted { return out }
+        gap = 0
+        while p.at < b.len() && (b[p.at] is ' ' | '\t' | '\r' | '\n') {
+            if b[p.at] == '\n' {
+                gap += 1
+                p.line += 1
+                p.start = p.at + 1
+            }
+            p.at += 1
+        }
+        if p.at >= b.len() || p.column().to_i64() <= parent || b[p.at] == '#' || p.at_marker(b, "---") || p.at_marker(b, "...") { return out }
+    }
+}
+
+/// The lines after a `|` or a `>`, which joins them.
+fn OasIn.lines(mut p: OasIn, src: str, b: [u8], parent: i64) -> str fails { OasBad } {
+    let fold = b[p.at] == '>'
+    let end: u8 = ' '
+    let indent: u64 = 0
+    p.at += 1
+    while p.at < b.len() && !(b[p.at] is ' ' | '\t' | '\r' | '\n') {
+        let c = b[p.at]
+        if c is '-' | '+' { end = c } else if c > '0' && c <= '9' { indent = (std.num.max(parent, 0)).to_u64() + (c - '0').to_u64() } else { p.no("after | or > only a digit, - or + may stand")? }
+        p.at += 1
+    }
+    p.line_done(b)?
+    p.to_line_end(b)
+    let told = indent > 0
+    let all: Vec<(u64, u64)> = []
+    while p.at < b.len() {
+        // At a line break; what follows is the next line.
+        let next = p.at + 1
+        let i = next
+        while i < b.len() && b[i] == ' ' && !(told && i - next == indent) { i += 1 }
+        let j = i
+        while j < b.len() && (b[j] is ' ' | '\r' | '\t') { j += 1 }
+        let empty = j >= b.len() || b[j] == '\n'
+        if !empty {
+            if !told {
+                if (i - next).to_i64() <= parent { break }
+                indent = i - next
+                told = true
+            } else if i - next < indent { break }
+        }
+        if next >= b.len() {
+            p.at = next
+            break
+        }
+        p.line += 1
+        p.start = next
+        // Spaces beyond the indentation belong to the text, also on a line of their own.
+        p.at = if empty { std.num.min(j, b.len()) } else { i }
+        let from = if empty && !(told && j - next > indent) { p.at } else { i }
+        p.to_line_end(b)
+        let to = p.at
+        while to > from && b[to - 1] == '\r' { to -= 1 }
+        all.push((from, to))
+    }
+    while end != '+' && !all.is_empty() && all[all.len() - 1].0 == all[all.len() - 1].1 { let _ = (try all.pop()).ok() }
+    let out = ""
+    let gap: u64 = 0
+    let before = false
+    for i in 0..all.len() {
+        let line: view str = src[all[i].0..all[i].1]
+        if fold {
+            if line.is_empty() {
+                gap += 1
+                continue
+            }
+            let more = line.byte(0) is ' ' | '\t'
+            if i > 0 { if gap == 0 && !more && !before { if !out.is_empty() { out.push(" ") } } else { for _ in 0..(if gap == 0 || more || before { gap + 1 } else { gap }) { out.push("\n") } } }
+            gap = 0
+            before = more
+        } else if i > 0 { out.push("\n") }
+        out.push(line)
+    }
+    if end != '-' && !all.is_empty() { out.push("\n") }
+    out
+}
+
+// Looking things up.
+
+fn OasPaper.real(p: OasPaper, i: u64) -> u64 {
+    let k = i
+    while p.nodes[k].kind == .Same { k = p.nodes[k].first }
+    k
+}
+
+/// What `name` holds in the mapping `i`, or 0.
+fn OasPaper.at(p: OasPaper, i: u64, name: str) -> u64 {
+    let me = p.real(i)
+    if p.nodes[me].kind != .Map { return 0 }
+    let k = p.nodes[me].first
+    while k != 0 {
+        if p.nodes[k].key == name { return p.real(k) }
+        k = p.nodes[k].next
+    }
+    0
+}
+
+/// The things in a list or a mapping, as they stand there: `OasPaper.real` leads to what a `*name` means.
+fn OasPaper.kids(p: OasPaper, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let me = p.real(i)
+    if !(p.nodes[me].kind is .List | .Map) { return out }
+    let k = p.nodes[me].first
+    while k != 0 {
+        out.push(k)
+        k = p.nodes[k].next
+    }
+    out
+}
+
+/// The text that `name` holds, or nothing.
+fn OasPaper.said(p: OasPaper, i: u64, name: str) -> str {
+    let k = p.at(i, name)
+    if k != 0 && (p.nodes[k].kind is .Text | .Bare) { p.nodes[k].text.clone() } else { "" }
+}
+
+fn OasPaper.holds(p: OasPaper, i: u64, name: str) -> bool { p.at(i, name) != 0 }
+
+fn OasPaper.is_true(p: OasPaper, i: u64, name: str) -> bool { p.said(i, name) == "true" }
+
+/// The texts in the list that `name` holds.
+fn OasPaper.words(p: OasPaper, i: u64, name: str) -> Vec<str> {
+    [p.nodes[p.real(k)].text.clone() for k in p.kids(p.at(i, name)) if p.nodes[p.real(k)].kind is .Text | .Bare]
+}

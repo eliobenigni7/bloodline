@@ -228,8 +228,8 @@ fn found_in(dir: str) -> Found needs { std.sys.Fs } {
 
 /// The app at one end of the integration in `dir`, with the type that only an AI could read, if there is one.
 fn read_end(dir: str, root: str, takes: bool) -> App needs { std.sys.Fs } fails { std.sys.IoError } {
-    let app = read_app(root)?
+    let app = if is_service(root) { read_copy(dir, root, takes)? } else { read_app(root)? }
     let f = found_in(dir)
-    let _ = app.learn(root, if takes { f.to } else { f.from })
+    let _ = app.learn(files_of(dir, root, takes), if takes { f.to } else { f.from })
     app
 }

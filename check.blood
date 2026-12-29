@@ -230,7 +230,7 @@ fn write_shapes(dir: str, from: Vec<Leaf>, to: Vec<Leaf>, change: Vec<Leaf> = []
 }
 
 /// Naming one app checks that end only: whoever changes one app rarely has the other at hand.
-fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let c = load(dir)?
     let noted = std.sys.Fs.exists("$dir/$SHAPES")?
     let text = if noted { std.sys.Fs.read_regular_bounded("$dir/$SHAPES", MAX_CONTRACT)?.to_str()? } else { "" }
@@ -244,7 +244,7 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.
     let both = from.is_empty() && to.is_empty()
     if both || !from.is_empty() {
         let root = if from.is_empty() { c.from.app } else { from }
-        let app = read_end(dir, root, false)?
+        let app = if is_service(root) { read_any(root)? } else { read_end(dir, root, false)? }
         let s = side_of(app, root, c.from.type)
         if s.leaves.is_empty() { return not_found(s) }
         f.add(check_from(c, was_from, s.leaves))
@@ -254,10 +254,11 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.
     }
     if both || !to.is_empty() {
         let root = if to.is_empty() { c.to.app } else { to }
-        let app = read_end(dir, root, true)?
+        let app = if is_service(root) { read_any(root)? } else { read_end(dir, root, true)? }
         let s = goal_of(app, root, c.to.type)
         if s.leaves.is_empty() { return not_found(s) }
         f.add(check_to(c, was_to, s.leaves))
+        if is_service(root) { f.add(check_service(c, read_copy(dir, root, true) ?? App.new(), app)) }
         if !c.to.mutation.is_empty() {
             let now = mutation_text(app, c.to.type, outcomes(c.to.mutation).0)
             if !now.is_empty() && now != c.to.mutation { f.unsure.push("to.mutation isn't what the schema asks for any more, which would be: $now") }
@@ -283,6 +284,7 @@ fn check_apps(dir: str, from: str, to: str, accept: bool) -> u8 needs { std.sys.
         std.sys.Stdio.eprintln("not accepted: ${f.fixable} of these need another rule in contract.json first")
         return 1
     }
+    if is_service(c.to.app) && (both || !to.is_empty()) { keep_copy(copy_folder(dir, true), c.to.app, description_now(if to.is_empty() { c.to.app } else { to })?)? }
     write_shapes(dir, now_from, now_to, now_change)?
     say("accepted: wrote $dir/$SHAPES")?
     0
@@ -293,7 +295,7 @@ fn not_found(s: Side) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-fn check_command(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn check_command(a: Vec<str>) -> u8 needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let from = ""
     let to = ""
     let accept = false

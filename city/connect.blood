@@ -317,7 +317,7 @@ fn draw_folders(j: Join, d: Desk, mut v: ui.View<Msg>) {
         heading(mut v, "title", j.title, d.title)
         space(mut v, "gap", 6.0)
         let what = match j.stage {
-            .Folders => "Choose the folders that hold their code. Nothing in them changes before you have seen every line and said yes."
+            .Folders => "Choose the folders that hold their code. For a service, give the file or the https address of its OpenAPI description. Nothing in them changes before you have seen every line and said yes."
             .Open => "Choose the folder of an integration that was made with bloodline connect or bloodline make: the one that holds contract.json."
             _ => "Choose a JSON file with one record as the source app has it. You see what the destination would get, and nothing is sent."
         }
@@ -331,7 +331,7 @@ fn draw_folders(j: Join, d: Desk, mut v: ui.View<Msg>) {
             v.row("do $box", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 press(mut v, d, "browse", if j.stage == .Record { "Browse files..." } else { "Browse folders..." }, label, d.act, .Do(.Browse { box }))
                 let fine = if box == BOX_FROM { j.fine_from } else { j.fine_to }
-                if two && !j.typed(box).is_empty() { v.text("fine", if fine { "Found" } else { "No such folder yet" }, if fine { d.quiet } else { d.amber }) }
+                if two && !j.typed(box).is_empty() { v.text("fine", if fine { "Found" } else if bloodline.is_remote(j.typed(box)) { "Not an https address yet" } else { "No such folder yet" }, if fine { d.quiet } else { d.amber }) }
             }
             if j.stage != .Record && (j.at == box || j.typed(box).is_empty()) {
                 let some = j.like[box.to_u64()]

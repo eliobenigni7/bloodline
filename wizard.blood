@@ -461,6 +461,7 @@ fn Talk.rules(mut t: Talk, dir: str, mut c: Contract, p: Pair, by_agent: bool, w
 fn Side.name(s: Side) -> str { short_name(s.root) }
 
 fn short_name(root: str) -> str {
+    if is_service(root) { return service_name(root) }
     let p = root.replace("\\", "/")
     while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
     std.path.file_name(p) ?? p
@@ -479,7 +480,7 @@ fn Talk.fill_holes(mut t: Talk, mut way: Way) needs { std.sys.Stdio } fails { st
 }
 
 /// Where the destination answers, and what lets a request in. Until that is said, `to.url` holds only the path, if it's known.
-fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
+fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) needs { Abroad, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Gone } {
     let name = short_name(c.to.app)
     let way = Way { method: c.to.method.clone(), path: c.to.url.clone() }
     say("")?
@@ -510,12 +511,17 @@ fn Talk.address(mut t: Talk, dir: str, mut c: Contract, app: App, base: str) nee
     let at = base.clone()
     while at.is_empty() {
         let likely = base_of(c.to.app, app)
+        if app.service is .Some(s) && s.call_at(way.method, way.path) is .Some(k) && !k.base.is_empty() { likely = k.base.clone() }
         let said = t.put("Where does $name answer? Enter for $likely >", text_form("Where does $name answer?", likely, "Its address, without a path."))?
         let u = if said.is_empty() { likely } else if said.ends_with("/") { said[0..said.len() - 1].clone() } else { said }
         if is_base(u) && u.split("://").len() == 2 { at = u } else { say(if t.forms { "? That isn't one address: write it like https://warehouse.example.com" } else { "  a full address, such as https://warehouse.example.com" })? }
     }
     c.to.method = way.method.clone()
     c.to.url = "$at${way.path}"
+    if app.service is .Some(s) && t.service_rest(dir, mut c, s, at)? {
+        write_contract(dir, c)?
+        return
+    }
     let doors = doors_of(app, c, at)
     if !doors.is_empty() { say("  $name lets people in at ${doors[0].said()}")? }
     loop {
@@ -584,7 +590,9 @@ fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side) ne
     let target = short_name(c.to.app)
     let what = type_name(c.from.type)
     let host = c.to.url.split("/").slice(0, 3)
-    let path = c.to.url[std.text.join(host, "/").len()..c.to.url.len()].clone()
+    // What stands after `?` goes with every request.
+    let whole = c.to.url.split("?")[0].clone()
+    let path = whole[std.text.join(host, "/").len()..whole.len()].clone()
     let ways = change_ways(app, c.to.app, c.to.type, path)
     say("")?
     if ways.is_empty() {
@@ -596,7 +604,8 @@ fn Talk.changes(mut t: Talk, dir: str, mut c: Contract, app: App, from: Side) ne
     if !t.yes("When a $what of ${short_name(c.from.app)} changes, should it change there?", true)? { return }
     let place = if w.id.is_empty() { id_place(app, path, w.hole) } else { w.id.clone() }
     let end = if w.path.ends_with("/") { "/" } else { "" }
-    let l = Later { method: w.method.clone(), url: "${std.text.strip_suffix(c.to.url, "/") ?? c.to.url}/$ITS_ID$end", id: place }
+    let l = Later { method: w.method.clone(), url: "${std.text.strip_suffix(whole, "/") ?? whole}/$ITS_ID$end${c.to.url[whole.len()..c.to.url.len()]}", id: place }
+    if app.service is .Some(s) && s.call_at(w.method, w.path) is .Some(k) && k.body != c.to.body { l.body = if k.body.is_empty() { "json" } else { k.body.clone() } }
     let to = goal_of(app, c.to.app, w.type)
     if !w.type.is_empty() && type_name(w.type) != type_name(c.to.type) && !to.leaves.is_empty() {
         let p = Pair { from: from.clone(), to: to.clone(), links: propose(from.leaves, from.spec, to.leaves, to.spec) }
@@ -731,7 +740,8 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         for s in at { if !s.note.is_empty() || !s.bad.is_empty() { say("? ${s.emit.file}:${s.emit.line}: ${if s.bad.is_empty() { s.note } else { s.bad }}")? } }
         if !lost.is_empty() { say("? What is saved there may lack ${std.text.join(lost, ", ")}, which $name has and the rules use: check, or add it to the record.")? }
     }
-    let guard = guarding(c.to.app, to_app)
+    // Nothing can be put into a service.
+    let guard: Option<Vec<Change>> = if to_app.service is .Some(_) { .Some([]) } else { guarding(c.to.app, to_app) }
     let django = guard is .None
     if django { guard = django_guard(c.to.app, to_app) }
     django = django && guard is .Some(_)
@@ -743,7 +753,7 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
     if send is .Some(xs) { for x in xs { all.push(Change { name: "$source/${x.name}", ..x.clone() }) } }
     if guard is .Some(xs) { for x in xs { all.push(Change { name: "$target/${x.name}", ..x.clone() }) } }
     if !all.is_empty() {
-        say("To connect them, these lines go into your apps, and nothing else:")?
+        say("To connect them, these lines go into ${if to_app.service is .Some(_) { source } else { "your apps" }}, and nothing else:")?
         for x in all { x.show()? }
         if django && all.any({ x => x.name.ends_with("once_per_key.py") }) { say("The guard against repeats makes a table bloodline_done in the database of $target, at the first request from Bloodline.")? }
         if !t.yes("Write them?", true, "", "Write them", "Leave the apps as they are")? {
@@ -757,6 +767,7 @@ fn Talk.install(mut t: Talk, c: Contract, from_app: App, to_app: App, from: Side
         say("Written.")?
     }
     if send is .None { say("The line that sends is yours to add where a new ${type_name(c.from.type)} is complete and saved: step 3 of the integration's README.md has it.")? }
+    if to_app.service is .Some(s) { say(repeats_said(s, c.to))? }
     if guard is .None { say("After a crash Bloodline may repeat a request, with the same Idempotency-Key header: $target should recognise it, see step 4 of the integration's README.md.")? }
     send is .Some(_)
 }
@@ -784,19 +795,24 @@ fn Talk.over(t: Talk, dir: str, ready: bool) -> str needs { std.sys.Stdio } fail
 }
 
 /// Goes through all of it. Gives back the folder of the integration to run, or nothing when it isn't to be run now.
-fn guided(apps: (str, str), folder: str, o: Options) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn guided(apps: (str, str), folder: str, o: Options) -> str needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     guided_from(Talk { forms: o.forms }, apps, folder, o, .None, "")?
 }
 
 /// The same after something was said already: `offer` is what the person took, or else `wish` says it in words.
-fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move offer: Option<Offer>, wish: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move offer: Option<Offer>, wish: str) -> str needs { Abroad, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let (from_root, to_root) = apps.clone()
     let base = o.base.clone()
-    let source = short_name(std.sys.Fs.resolve(from_root) ?? from_root)
-    let target = short_name(std.sys.Fs.resolve(to_root) ?? to_root)
+    let source = short_name(if is_remote(from_root) { from_root } else { std.sys.Fs.resolve(from_root) ?? from_root })
+    let target = short_name(if is_remote(to_root) { to_root } else { std.sys.Fs.resolve(to_root) ?? to_root })
     let dir = if folder.is_empty() { "$source-to-$target" } else { folder.clone() }
-    let from_app = read_end(dir, from_root, false)?
-    let to_app = read_end(dir, to_root, true)?
+    let from_app = if is_service(from_root) { read_any(from_root)? } else { read_end(dir, from_root, false)? }
+    let no = cannot_start(from_app, source)
+    if !no.is_empty() {
+        say("? $no $from_root")?
+        return ""
+    }
+    let to_app = first_look(dir, to_root, true)?
     try {
         let by = if o.model.is_empty() || o.model == NO_HELPER { "" } else { some_helper(o.model) }
         let spot: Option<Emit> = .None
@@ -813,11 +829,11 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             t.mark(step_form("ideas"))?
             if offer is .Some(x) { say("${type_name(x.from)} of $source becomes ${type_name(x.to)} of $target.")? } else {
                 if by.is_empty() && o.model != NO_HELPER { by = t.helper()? }
-                if !by.is_empty() { offer = t.offered((from_root.clone(), source.clone()), mut from_app, (to_root.clone(), target.clone()), mut to_app, by, wish)? }
+                if !by.is_empty() { offer = t.offered((files_of(dir, from_root, false), source.clone()), mut from_app, (files_of(dir, to_root, true), target.clone()), mut to_app, by, wish)? }
                 if offer is .None {
                     // Without what only the AI read, which nothing would keep.
                     from_app = read_app(from_root)?
-                    to_app = read_app(to_root)?
+                    to_app = if is_service(to_root) { read_copy(dir, to_root, true)? } else { read_app(to_root)? }
                 }
             }
             let a = if offer is .Some(x) { x.from.clone() } else { t.pick("What should $source send to $target?", from_app, records(from_app, to_app, ""), { w => records(from_app, to_app, w) })? }
@@ -836,6 +852,8 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             std.sys.Stdio.eprintln("no fields found for ${if from.leaves.is_empty() { from.spec } else { to.spec }}")
             return ""
         }
+        if is_service(to_root) { to.seat = files_of(dir, to_root, true) }
+        if to_app.service is .Some(s) && !again { for n in s.notes { say("? $n.")? } }
         let links = propose(from.leaves, from.spec, to.leaves, to.spec)
         let p = Pair { from, to, links }
         if !again {
@@ -872,7 +890,10 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         t.mark(step_form("values"))?
         if c.fields.any({ r => r.status == "confirm" || r.required && r.status != "ok" }) { t.rules(dir, mut c, p, !by.is_empty())? }
         t.mark(step_form("address"))?
-        if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? }
+        if !is_url(c.to.url) { t.address(dir, mut c, to_app, base)? } else if c.to.login is .Some(l) && !l.kind.is_empty() && !oauth_lacks(dir, c, l).is_empty() {
+            // Tokens that ran out for good, or were never given.
+            if t.signed_in(dir, mut c)? { write_contract(dir, c)? }
+        }
         t.changes(dir, mut c, to_app, p.from)?
         // The answers decide what the source app sends.
         let own = sender(is_py(p.from.place), c)
@@ -891,7 +912,7 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             return t.over(dir, false)?
         }
         say("Done: every new ${type_name(c.from.type)} of $source goes to $target${if c.to.change is .Some(_) { ", and what changes in it later too" } else { "" }}. The integration is in $dir.")?
-        say("Restart both apps, so that they run the new lines. ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
+        say("Restart ${if to_app.service is .Some(_) { source } else { "both apps" }}, so that ${if to_app.service is .Some(_) { "it runs" } else { "they run" }} the new lines. ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
         if t.forms { return t.over(dir, true)? }
         if t.yes("Start it now?", true)? { dir } else { "" }
     } catch {

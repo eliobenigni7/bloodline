@@ -113,18 +113,20 @@ fn last_part(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), p
 
 /// The place of one end of a contract. Its town is there already, or is built.
 fn settle_end(mut w: World, mut apps: Vec<bloodline.App>, dir: str, end: bloodline.End, c: bloodline.Contract, source: bool) -> Place needs { std.sys.Clock, std.sys.Fs } {
-    let found = find_app(dir, end)
+    // A service has no folder: what is known of it is in the integration's own.
+    let service = bloodline.is_service(end.app)
+    let found = if service { Option.Some(end.app.clone()) } else { find_app(dir, end) }
     let root = found.clone() ?? end.app.clone()
     let town = w.towns.find_index({ t => t.root == root }) ?? w.towns.len()
     if town == w.towns.len() {
-        let t = Town { name: last_part(root), root: root.clone(), houses: [] }
+        let t = Town { name: if service { bloodline.short_name(root) } else { last_part(root) }, root: root.clone(), houses: [] }
         let app = bloodline.App.new()
         if found is .None { t.issue = "The folder ${bloodline.clean(end.app, 200)} can't be found. This shows only what the contract says of it." } else {
             try {
-                let (a, cut) = bloodline.read_part(root, MAX_ENTRIES)?
+                let (a, cut) = if service { (bloodline.read_copy(dir, root, !source)?, false) } else { bloodline.read_part(root, MAX_ENTRIES)? }
                 app = move a
                 if !build_houses(mut t, app) || cut { t.issue = "This app is very large: only a part of it is shown." }
-            } catch { std.sys.IoError { .. } => { t.issue = "This folder can't be read. This shows only what the contract says of it." } }
+            } catch { std.sys.IoError { .. } => { t.issue = "This ${if service { "service's description" } else { "folder" }} can't be read. This shows only what the contract says of it." } }
         }
         w.towns.push(move t)
         apps.push(move app)

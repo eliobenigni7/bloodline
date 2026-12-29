@@ -278,6 +278,7 @@ pub fn problems(c: Contract) -> Vec<str> {
     }
     for r in c.fields { if r.required && r.status != "ok" { out.push("${r.to} is required but its rule is \"${r.status}\", not \"ok\"") } }
     for w in login_problems(c) { out.push(w.clone()) }
+    for w in service_problems(c) { out.push(w.clone()) }
     for w in change_problems(c) { out.push(w.clone()) }
     let rules = c.active()
     if rules.is_empty() { out.push("no rule is \"ok\", so there is nothing to send") }
@@ -956,8 +957,9 @@ fn after(status: u16, tries: i64) -> Next {
 
 /// `why` is one line for a person. When that leaves out part of what the destination wrote, its own words are on a second one.
 /// `counts` is what the answer comes down to where that isn't its status, else 0: a GraphQL server also says no with 200.
-/// `who` holds when it's about who asks, not about what. `made` is the id that the destination gave a new record.
-struct Reached { status: u16, why: str, counts: u16 = 0, who: bool = false, made: str = "" }
+/// `who` holds when it's about who asks, not about what. `made` is the id that the destination gave a new record, and `rest_ms` how long it asks
+/// to be left alone.
+struct Reached { status: u16, why: str, counts: u16 = 0, who: bool = false, made: str = "", rest_ms: i64 = 0 }
 
 /// A longer answer isn't looked into, and of a list of faults only the first ones are told.
 const MAX_ANSWER: u64 = 100000
@@ -1069,7 +1071,7 @@ fn fault(x: std.json.Value) -> str {
 }
 
 /// One request; redirects aren't followed.
-fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reached needs { http.Client } {
+fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reached needs { http.Client, std.sys.Clock } {
     let method = match to.method {
         "PUT" => http.Method.Put
         "PATCH" => http.Method.Patch
@@ -1077,22 +1079,22 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reach
     }
     let limit = http.ClientTimeout { connect_ms: REQUEST_TIMEOUT_MS, headers_ms: REQUEST_TIMEOUT_MS, total_ms: REQUEST_TIMEOUT_MS, idle_ms: REQUEST_TIMEOUT_MS }
     let request = http.ClientRequest.new(method, url).with_header("Idempotency-Key", key) catch { e => return Reached { status: 0, why: "the key can't be sent: $e" } }
-    if !to.auth.is_empty() {
-        let .Some(h) = header_of(to.auth, secret) else { return Reached { status: 0, why: "to.auth can't be used" } }
-        if secret.is_empty() { return Reached { status: 0, why: "the destination wants a key, and there's none in the file `key` beside contract.json" } }
-        request = request.with_header(h.0, h.1) catch { e => return Reached { status: 0, why: "the key for the destination can't be sent: $e" } }
-    }
     let graph = !to.mutation.is_empty()
     // This is also how the guards against repeats know that they have to look into the answer.
     if graph { request = request.with_header("Accept", "application/graphql-response+json, application/json") catch { e => return Reached { status: 0, why: "the request can't be sent: $e" } } }
-    let text = if graph { "{\"query\":${std.json.encode(to.mutation)},\"variables\":${body.encode()}}" } else { body.encode() }
+    let text = if graph { "{\"query\":${std.json.encode(to.mutation)},\"variables\":${body.encode()}}" } else if to.body is "form" | "brackets" { form_text(body, to.body == "brackets") } else { body.encode() }
+    let ready = match move to.dressed(request, url, key, secret, text) {
+        .Ok(r) => r
+        .Err(why) => return Reached { status: 0, why }
+    }
     try {
-        let r = http.Client.execute(request.with_json_body(text).with_timeout(limit))?
+        let r = http.Client.execute(ready.with_timeout(limit))?
         let got = if graph { answered_graph(r.status, r.body) } else { answered(r.status, r.body) }
         if to.change is .Some(l) { got.made = id_in(r.body, [(h.name.clone(), std.text.from_utf8_lossy(h.value.view_of())) for h in r.headers.entries()], l.id) }
+        got.rest_ms = rest_in(r.headers.entries(), now_ms())
         got
     } catch {
-        http.ClientError.Response { status, body: said, .. } => answered(status, said)
+        http.ClientError.Response { status, headers, body: said, .. } => Reached { rest_ms: rest_in(headers.entries(), now_ms()), ..answered(status, said) }
         http.ClientError.Request { kind, .. } => Reached { status: 0, why: clean("no answer: $kind", 297) }
     }
 }
@@ -1102,8 +1104,8 @@ fn send(to: End, url: str, key: str, secret: str, body: std.json.Value) -> Reach
 struct Errand { contract: Contract, key: str, record: str, body: str, used: str, tries: i64, again: bool, made: str = "" }
 
 /// What the tasks that deliver share: the contract in force, the records that one of them has in hand, until when there was nothing to
-/// do and when the bodies of old events were last looked at.
-struct Desk { force: InForce, busy: Vec<str> = [], idle_until: i64 = 0, swept: i64 = 0 }
+/// do, when the bodies of old events were last looked at and whether the destination asked for some rest.
+struct Desk { force: InForce, busy: Vec<str> = [], idle_until: i64 = 0, swept: i64 = 0, rest: Rest = Rest { } }
 
 /// The event to send next, now in hand, or `None` when none is due or enough are under way.
 fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
@@ -1113,7 +1115,7 @@ fn Desk.take(mut d: Desk, dir: str, port: u16) -> Option<Errand> needs { std.sys
     if d.idle_until > now && d.idle_until <= now + IDLE_MS { return .None }
     d.force.look_again(dir, port)
     let c = d.force.contract
-    if d.busy.len() >= c.at_once { return .None }
+    if d.busy.len() >= c.at_once || d.rest.holds(now) || d.rest.slow > 0 && !d.busy.is_empty() { return .None }
     if now - d.swept >= SWEEP_MS || now < d.swept {
         // Whatever is left goes at the next look, so that nobody waits long.
         let s = sweep(path, c.keep_days, now)?
@@ -1151,8 +1153,11 @@ fn deliver_one(j: Errand, path: str, desk: std.sync.Mutex<Desk>, door: std.sync.
             let dir = std.text.strip_suffix(path, "/events.db") ?? path
             let own = if to_scope.is_empty() { j.key.clone() } else { "$to_scope:${j.key}" }
             let there = address(to.url, body)?
-            got = if to.login is .None { send(to, there, own, key_in(dir), body) } else { send_as(door, c, dir, there, own, body) }
+            got = if to.login is .None { send(to, there, own, to.secret_in(dir), body) } else { send_as(door, c, dir, there, own, body) }
             next = after(if got.counts == 0 { got.status } else { got.counts }, tries)
+            let (then, counts) = desk.with { mut d => d.rest.after(got, next, now_ms()) }
+            next = then
+            if !counts { tries -= 1 }
             log = if got.why.starts_with("can't sign in") { "not signed in" } else if got.status == 0 { "no answer" } else { "${got.status}${if got.counts == 0 { "" } else { " but refused" }}" }
         }
     } catch {
