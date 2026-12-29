@@ -42,6 +42,17 @@ test "problems of a way back" {
     assert problems(two).any({ p => p.starts_with("back.id must be the same as to.change.id") }) && two.id_wanted() == .Some("code") && c.id_wanted() == .Some("")
 }
 
+test "nothing comes back from a service, which has no code here" {
+    let c = both_ways()
+    c.to.app = "https://parcels.example/openapi.yaml"
+    let said = back_problems(c)
+    assert said.len() == 1 && said[0].starts_with("back needs lines in the code of https://parcels.example/openapi.yaml") && !said[0].contains("\n")
+    // A service that news comes from can still be told what changed.
+    let from = both_ways()
+    from.from.app = "https://parcels.example/openapi.yaml"
+    assert back_problems(from).is_empty()
+}
+
 test "a contract from before there was a way back" {
     let c = std.json.decode<Contract>(r#"{"name":"x","from":{"app":"a","type":"A"},"to":{"app":"b","type":"B"},"fields":[]}"#)?
     assert c.back is .None && std.json.decode<Contract>(std.json.encode(both_ways()))? == both_ways()

@@ -370,6 +370,9 @@ try {
   assert.match(first, /knows a repeated request by its Idempotency-Key/);
   assert.match(first, /^Done: every new Order of shop goes to/m, first);
   assert(!/want a key|let you in/.test(first), first);
+  // Nothing can come back from it, which one line says, and nobody is asked about it.
+  assert.equal(first.match(/^Nothing comes back from .*: that needs lines in its code, and of a service there's only a description\.$/gm)?.length, 1, first);
+  assert.equal(contract('parcels').back, null);
   let c = contract('parcels');
   assert.deepEqual([c.to.app, c.to.url, c.to.headers, c.to.auth], [AT + '/parcels.yaml', AT + '/v2/parcels', ['X-Tenant: main'], 'Authorization: Bearer {key}']);
   assert.deepEqual(c.to.login, { url: AT + '/oauth/token', send: '', token: '', kind: 'client_credentials', scope: 'parcels:write' });
