@@ -427,6 +427,9 @@ try {
   said('a lookup at the service goes with its token and its header; too many of them let everybody wait too, and spend no try');
 
   // A wait is no outage, but one that lasts is told, and is well again after it. Told to stop meanwhile, Bloodline doesn't wait for its end.
+  // The wait for the lookups may have lasted just long enough to be told: then that has to be over first, or this one is no news. Bloodline looks every second.
+  await wait(1200);
+  await until('nothing is left of the wait before', () => { const n = (state) => heard.filter((h) => h.integration === 'parcels' && h.what === 'unreachable' && h.state === state).length; return n('trouble') === n('well'); });
   heard.length = 0;
   await state({ limit: 1, rest: 6, again: 0 });
   order(1);
