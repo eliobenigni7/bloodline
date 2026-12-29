@@ -75,7 +75,8 @@ try {
   assert(ask('health', dir).status === 0 && ask('health', dir, '--ready').status === 1);
   assert(await metric('bloodline_oldest_waiting_seconds{integration="link"}') >= 1);
   assert.equal(await metric('bloodline_events{integration="link",state="waiting"}'), 200);
-  // A restart in the middle doesn't tell it again.
+  // A restart in the middle doesn't tell it again, once Bloodline has noted that it was told.
+  await until('that it is noted', () => log.includes('told the address in tell: unreachable'));
   assert.equal(await end('SIGKILL'), null);
   await start();
   await wait(2500);
