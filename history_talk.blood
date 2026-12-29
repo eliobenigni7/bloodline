@@ -4,13 +4,15 @@ namespace bloodline
 
 /// What a count found: `goes` of the `records` would go, `known` are in the queue or were sent, `out` don't meet the conditions, `elsewhen` lie
 /// outside the time that was asked for, and `lacks` of those that would go lack something that a rule needs. `some` are the first of them, and `by` the value that says when they were.
-struct HistorySum { by: str = "", records: u64 = 0, goes: u64 = 0, known: u64 = 0, out: u64 = 0, elsewhen: u64 = 0, lacks: u64 = 0, why: str = "", some: Vec<std.json.Value> = [], seen: Set<str> = Set.new() }
+/// `days` is when each of those that would go was made, going by `day_by`, as far as they say it: from that a day can be chosen.
+struct HistorySum { by: str = "", records: u64 = 0, goes: u64 = 0, known: u64 = 0, out: u64 = 0, elsewhen: u64 = 0, lacks: u64 = 0, why: str = "", some: Vec<std.json.Value> = [], seen: Set<str> = Set.new(), days: Vec<i64> = [], day_by: str = "" }
 
 /// How many examples a person sees.
 const HISTORY_SHOWN: u64 = 3
 
 fn HistoryLook.count(mut l: HistoryLook, path: str, c: Contract, s: Start, all: Vec<StartRecord>, used: std.json.Value) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     if l.ask.ranged() && l.ask.by.is_empty() && !all.is_empty() { l.ask.by = history_by(s, all[0].whole) }
+    if l.sum.day_by.is_empty() && !all.is_empty() { l.sum.day_by = if l.ask.by.is_empty() { history_by(s, all[0].whole) } else { l.ask.by.clone() } }
     let form = used.encode()
     let db = start_open(path)?
     defer bsqlite.Database.close(move db)
@@ -26,6 +28,7 @@ fn HistoryLook.count(mut l: HistoryLook, path: str, c: Contract, s: Start, all: 
             .Elsewhen => { l.sum.elsewhen += 1 }
             _ => {
                 l.sum.goes += 1
+                if !l.sum.day_by.is_empty() && history_moment(start_text(start_at(r.whole, l.sum.day_by))) is .Some((at, _)) { l.sum.days.push(at) }
                 if l.sum.some.len() < HISTORY_SHOWN { l.sum.some.push(r.whole.clone()) }
                 // With lookups or a record per item only `try` can tell.
                 if !c.lookup.is_empty() || !c.each.is_empty() { continue }
@@ -37,6 +40,38 @@ fn HistoryLook.count(mut l: HistoryLook, path: str, c: Contract, s: Start, all: 
         }
     }
     0
+}
+
+const HISTORY_ALL: str = "all"
+
+/// Which of the old records should go: `all`, those since a day, or nothing for none. Beside each answer stands how many that are. Ten years of
+/// orders that were sent by mistake can't be taken back, so none is the usual one.
+fn Talk.history_which(mut t: Talk, n: HistorySum, now: i64) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+    let options: Vec<Pickable> = [Pickable { say: HISTORY_ALL.clone(), name: "All ${n.goes}" }]
+    let last = n.goes
+    let days: Vec<str> = ["${start_time(now)[0..4]}-01-01", start_time(now - 30 * DAY_MS)[0..10].clone(), start_time(now - 7 * DAY_MS)[0..10].clone()]
+    // In January the year is younger than the last month.
+    days.sort()
+    for day in days {
+        let some = n.since(day)
+        // One that tells nothing apart is no choice.
+        if some == 0 || some >= last { continue }
+        options.push(Pickable { say: day.clone(), name: "The $some since $day" })
+        last = some
+    }
+    options.push(Pickable { say: "n", name: "None, leave them where they are" })
+    loop {
+        let said = std.text.lower(t.put("Send these ${n.goes}, after whatever is new? y for all of them, or a day such as 2026-01-01 for those since then [y/N]", Form { kind: "one", title: "Which of these ${n.goes} should go?", note: "They go behind whatever is new.${if n.day_by.is_empty() { "" } else { " A day goes by ${n.day_by}." }}", options: options.clone(), usual: "n", free: "Only those since another day, such as 2026-01-01" })?)
+        if said is "y" | "yes" | "all" { return HISTORY_ALL }
+        if said is "" | "n" | "no" { return "" }
+        if said.len() == 10 && runlog_moment(said, now) is .Some(_) { return said }
+        say("  all, a day such as 2026-01-01, or nothing for none")?
+    }
+}
+
+fn HistorySum.since(n: HistorySum, day: str) -> u64 {
+    let from = (runlog_moment(day, 0) ?? return 0) * 1000
+    n.days.count { d => d >= from }
 }
 
 /// What becomes of old records that the destination has already, or what else a person should know before saying yes.
@@ -165,6 +200,23 @@ fn history_command(a: Vec<str>, forms: bool = false) -> u8 needs { http.Client, 
         let sum = history_shown(dir, c, ask) ?? return 1
         let n = sum.goes
         if n == 0 { return 0 }
+        // Whoever named a time, or has only one to send, has chosen already.
+        if !sure && !ask.ranged() && !ask.unsure && n > 1 {
+            let t = Talk { forms }
+            let which = try { t.history_which(sum, now_ms())? } catch { Gone { } => return report("Nothing was changed."), e => fail e }
+            if which.is_empty() { return report("Nothing was changed.") }
+            if which != HISTORY_ALL {
+                ask.since = (runlog_moment(which, now_ms()) ?? return 1) * 1000
+                ask.by = sum.day_by.clone()
+                if ask.by.is_empty() {
+                    ask.by = try { t.put("Which value of a record says when it was made? Such as created_at >", text_form("Which value says when a record was made?", "", "Its name as ${short_name(c.from.app)} has it, such as created_at."))? } catch { Gone { } => return report("Nothing was changed."), e => fail e }
+                    if !is_sound(ask.by) { return report("Nothing was changed.") }
+                }
+                sum = history_shown(dir, c, ask) ?? return 1
+                n = sum.goes
+                if n == 0 { return 0 }
+            } else { sure = true }
+        }
         if !agreed(sure, "Send ${if n == 1 { "it" } else { "these $n" }}, after whatever is new?", Talk { forms }, if n == 1 { "Send it" } else { "Send them" })? { return 1 }
         // What the count went by holds for the reading too.
         ask.by = sum.by.clone()
@@ -214,6 +266,7 @@ fn Talk.history(mut t: Talk, dir: str, mut c: Contract, to_app: App, to: Side) n
     if n == 0 { return }
     if !t.yes("Send ${if n == 1 { "it" } else { "these $n" }}, after whatever is new?", true)? {
         c.start = .Some(Start { all: false, ..s.clone() })
+        if n > 1 { say(if t.forms { "Then they stay where they are. To send only those since a day: Records from before, under More on its page." } else { "They stay where they are. To send only those since a day: bloodline history $dir --since DAY" })? }
         return write_contract(dir, c)?
     }
     t.batch(dir, mut c, to_app, to)?

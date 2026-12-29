@@ -295,3 +295,19 @@ test "the trail has what somebody decided about old records, and of what was typ
         assert [(l.what.clone(), l.about.clone()) for l in all] == [("history", "--since 2h --by placed"), ("history", "--pause"), ("history", "--cancel")]
     }
 }
+
+test "which of the old records go is one question, with how many beside each answer" {
+    provide { std.sys.Stdio.Capture } {
+        let now = 1782900000000
+        let day = 86400000
+        // Two from this week, three from this month, four from long ago and one that says nothing.
+        let n = HistorySum { goes: 10, day_by: "createdAt", days: [(now - d * day) * 1000 for d in [1i64, 2, 10, 11, 12, 800, 801, 802, 803]] }
+        typed(["", "next week", "2026-06-20", "y"])
+        let t = Talk { forms: true }
+        assert t.history_which(n, now)? == "" && t.history_which(n, now)? == "2026-06-20" && t.history_which(n, now)? == HISTORY_ALL
+        let f = form_of(std.sys.Stdio.Capture.stdout_text()?.split("\n")[0]) ?? Form { kind: "", title: "" }
+        // Sending none is the usual answer. Since January it's the same five as in a month, so that is said once.
+        assert f.usual == "n" && [o.name.clone() for o in f.options] == ["All 10", "The 5 since 2026-01-01", "The 2 since 2026-06-24", "None, leave them where they are"]
+        assert f.note.contains("createdAt") && n.since("2026-06-20") == 4
+    }
+}

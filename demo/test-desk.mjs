@@ -77,8 +77,8 @@ app('shop', 8031, 'Order', ['customer: string', 'email: string', 'city: string',
 app('warehouse', 8032, 'Shipment', ['orderId: string', 'customer: string', 'city: string'], ['number: string', "status: 'open' | 'shipped'"]);
 app('accounts', 8033, 'Invoice', ['orderId: string', 'customer: string', 'shipmentNumber: string', 'total: number'], ['number: string']);
 app('crm', 8034, 'Customer', ['code: string', 'name: string', 'email: string', 'city: string'], ['createdAt: string']);
-const OLD = 3000;
-write('crm/rows.json', JSON.stringify(Array.from({ length: OLD }, (_, i) => ({ id: String(i + 1), code: `C-${10000 + i}`, name: `Customer ${i}`, email: `c${i}@example.test`, city: 'Roma', createdAt: `2026-0${1 + i % 9}-10T08:00:00Z` }))));
+const OLD = 3000, ago = (days) => new Date(Date.now() - days * 86400000).toISOString();
+write('crm/rows.json', JSON.stringify(Array.from({ length: OLD }, (_, i) => ({ id: String(i + 1), code: `C-${10000 + i}`, name: `Customer ${i}`, email: `c${i}@example.test`, city: 'Roma', createdAt: ago(i < 40 ? i / 10 : i < 100 ? 20 : 40 + i % 900) }))));
 write('inbox/orders-1.csv', 'code;customer;total\nA-1;Rossi;12.50\nA-2;Bianchi;8.00\n');
 const schema = { type: 'object', required: ['id', 'customer', 'city'], properties: { id: { type: 'string' }, customer: { type: 'string' }, city: { type: 'string' }, total: { type: 'number' } } };
 const answered = { 201: { content: { 'application/json': { schema: { $ref: '#/components/schemas/Payment' } } } } };
@@ -264,7 +264,17 @@ try {
   await press('More');
   await press('Records from before');
   const kept = () => books.prepare('select count(*) as n from contacts').get().n;
-  await settle({ 'Send these 3000': (f, p) => { assert(p.some((t) => t.startsWith('3000 records are at')) && p.includes('The first 3 become:') && p.includes('"code": "C-10000",'), p.join('\n')); return 'y'; } });
+  // Only those since a day: counted again, shown again, and left after all.
+  const week = ago(7).slice(0, 10);
+  const left = await settle({
+    'Which of these 3000': (f, p) => { assert(p.some((t) => t.startsWith('3000 records are at')) && p.includes('The first 3 become:') && p.includes('"code": "C-10000",') && f.usual === 'n' && f.note.includes('createdAt'), p.join('\n')); assert(f.options.some((o) => o.say === week && o.name === `The 40 since ${week}`), JSON.stringify(f.options)); return week; },
+    'Send these 40': (f, p) => { assert(p.some((t) => /and 40 of them would go to ledger: 2960 aren't from that time, going by createdAt/.test(t)), p.join('\n')); return 'n'; },
+  });
+  assert.match(left, /^Nothing was changed/);
+  await wait(1200);
+  assert.equal(kept(), 0);
+  await press('More'); await press('Records from before');
+  await settle({ 'Which of these 3000': 'all' });
   await until('some of them', () => kept() > 20);
   await press('Pause');
   await shows('Records from before, paused', /^[\d,]+ of (about )?3,000 delivered. What is new still goes.$/);
