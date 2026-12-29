@@ -268,7 +268,7 @@ fn rule_does(r: bloodline.Rule) -> str {
 /// The cases of its `map` steps, one line each.
 fn rule_cases(r: bloodline.Rule) -> Vec<str> {
     let out: Vec<str> = []
-    for s in r.steps { if s.op == "map" { for c in s.cases { out.push(bloodline.shown(if c.is == "*" { "anything else becomes ${c.then}" } else { "${c.is} becomes ${c.then}" })) } } }
+    for s in r.steps { if s.op == "map" { for c in s.cases { out.push(bloodline.shown(if c.is == "*" { "anything else becomes ${c.then}" } else if c.is_left() { "for ${c.is} nothing goes" } else { "${c.is} becomes ${c.then}" })) } } }
     out
 }
 

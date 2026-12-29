@@ -42,6 +42,21 @@ test "FastAPI's form, and a handler without types" {
     }
 }
 
+test "a sign-in at a route written by hand" {
+    provide { std.sys.MemFs } {
+        let head = "import { createServer } from 'node:http';\nimport { signIn } from './in.ts';\ncreateServer(async (req, res) => {\n  const { pathname } = new URL(req.url ?? '/', 'http://x');\n"
+        let typed = "$head  if (req.method === 'POST' && pathname === '/login') {\n    return send(res, 200, await signIn(await readJson(req)));\n  }\n});\n"
+        let types = "export interface SignIn { email: string; password: string; }\nexport async function signIn(who: SignIn): Promise<string> { return token(who); }\n"
+        let d = doors_in([("src/server.ts", typed), ("src/in.ts", types)], plain_end())?
+        assert [x.said() for x in d] == ["POST /login, with email and password"] && d[0].login.url == "http://h/login"
+    }
+    provide { std.sys.MemFs } {
+        // Without a type the names come from the lines that follow.
+        let bare = "createServer(async (req, res) => {\n  const { pathname } = new URL(req.url ?? '/', 'http://x');\n  if (req.method === 'POST' && pathname === '/session') {\n    const { username, password } = JSON.parse(await text(req));\n    return send(res, 200, token(username, password));\n  }\n});\n"
+        assert [x.said() for x in doors_in([("src/server.ts", bare)], plain_end())?] == ["POST /session, with username and password"]
+    }
+}
+
 test "a mutation that signs in, from the schema that the record's own is in" {
     provide { std.sys.MemFs } {
         let admin = "type Mutation {\n  login(input: LoginInput!, remember: Boolean): LoginResult!\n  add(a: ID!): ID\n  resetPassword(token: String!, password: String!, email: String!): ID\n}\ninput LoginInput { email: String!, password: String!, code: String }\nunion LoginResult = Session | WrongError\ntype Session { user: User, tokens: Tokens, expiresIn: Int }\ntype User { key: String }\ntype Tokens { accessToken: String!, refreshToken: String! }\ntype WrongError { message: String! }\n"

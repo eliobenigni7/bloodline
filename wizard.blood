@@ -6,8 +6,9 @@ namespace bloodline
 @derive(Copy, Show)
 struct Gone { }
 
-/// What the person has typed and wasn't read yet, and whether a window asks the questions: see `forms.blood`. `start` is what they said instead of a line to send from.
-struct Talk { held: Vec<u8> = [], forms: bool = false, start: str = "" }
+/// What the person has typed and wasn't read yet, and whether a window asks the questions: see `forms.blood`. `back` holds while they are
+/// about the way back. `start` is what they said instead of a line to send from.
+struct Talk { held: Vec<u8> = [], forms: bool = false, start: str = "", back: bool = false }
 
 /// One answer, without the spaces around it.
 fn Talk.ask(mut t: Talk, question: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
@@ -53,7 +54,7 @@ fn Rule.plainly(r: Rule) -> str {
             "default" => "$out, or ${s.arg} when there's none"
             "scale" => if s.arg == "0.01" { "$out, divided by 100" } else if s.arg == "0.001" { "$out, divided by 1000" } else { "$out, times ${s.arg}" }
             "round" | "fixed" => "$out, with ${s.arg} decimals"
-            "map" => "$out: ${std.text.join([if c.is == c.then { c.is.clone() } else { "${c.is} is ${c.then}" } for c in s.cases], ", ")}"
+            "map" => "$out: ${std.text.join([if c.is_left() { "nothing for ${c.is}" } else if c.is == c.then { c.is.clone() } else { "${c.is} is ${c.then}" } for c in s.cases], ", ")}"
             "date" => "the day of $out${if s.arg.is_empty() { "" } else { " as ${s.arg}" }}"
             "sum" | "count" | "first" => "${s.op} of $out"
             "upper" => "$out in capitals"
@@ -238,9 +239,12 @@ fn Talk.cases(mut t: Talk, r: Rule, to: Leaf, from: Vec<Leaf>) -> Rule needs { s
             }
             loop {
                 let likely = likely_choice(x, to.choices)
-                let said = t.put("  $x becomes? ${if likely.is_empty() { "Enter if such a record must stop" } else { "Enter for $likely, - if such a record must stop" }} >", Form { kind: "one", title: "What does $x become?", options: [Pickable { say: if i < to.choices.len() { to.choices[i].clone() } else { "-" }, name: if i < to.choices.len() { to.choices[i].clone() } else { "Stop such a record" } } for i in 0..to.choices.len() + 1], usual: likely.clone() })?
+                let said = t.put("  $x becomes? ${if t.back { if likely.is_empty() { "Enter if nothing should come back for it" } else { "Enter for $likely, - if nothing should come back for it" } } else if likely.is_empty() { "Enter if such a record must stop" } else { "Enter for $likely, - if such a record must stop" }} >", Form { kind: "one", title: "What does $x become?", options: [Pickable { say: if i < to.choices.len() { to.choices[i].clone() } else { "-" }, name: if i < to.choices.len() { to.choices[i].clone() } else if t.back { "Nothing comes back for it" } else { "Stop such a record" } } for i in 0..to.choices.len() + 1], usual: likely.clone() })?
                 if said.is_empty() { said = likely }
-                if said.is_empty() || said == "-" { break }
+                if said.is_empty() || said == "-" {
+                    if t.back { step.cases.push(Case { is: x.clone(), leave: .Some(true) }) }
+                    break
+                }
                 if to.choices.contains(said) {
                     step.cases.push(Case { is: x.clone(), then: said })
                     break
@@ -248,7 +252,7 @@ fn Talk.cases(mut t: Talk, r: Rule, to: Leaf, from: Vec<Leaf>) -> Rule needs { s
                 say("  one of ${std.text.join(to.choices, ", ")}")?
             }
         }
-        if step.cases.is_empty() { return Rule { status: "empty", ..r.clone() } }
+        if step.cases.all({ c => c.is_left() }) { return Rule { status: "empty", ..r.clone() } }
     }
     Rule { steps: [step], ..r.clone() }
 }
@@ -960,7 +964,8 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         }
         t.mark(step_form("code"))?
         let ready = t.start_or_install(dir, mut c, from_app, to_app, p.from, spot)?
-        if c.back is .Some(_) { ready = t.install_back(dir, c)? && ready }
+        // The way there doesn't wait for the way back.
+        let comes = c.back is .Some(_) && t.install_back(dir, c)?
         say("")?
         let wrong = problems(c)
         if !wrong.is_empty() {
@@ -968,11 +973,11 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
             say("It can't start yet. ${if t.forms { "What you said is kept: choose Go on when you know more." } else { "To go on from here, run the same command again." }}")?
             return t.over(dir, false)?
         }
-        if !ready || !lacks_any(dir, c).is_empty() || !start_lacks(dir, c).is_empty() {
+        if !ready || !lacks(dir, c).is_empty() || !start_lacks(dir, c).is_empty() {
             say("The integration is in $dir. When that is done${if t.forms { ", start it" } else { ": bloodline run $dir" }}")?
             return t.over(dir, false)?
         }
-        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${if c.to.change is .Some(_) || data_takes_changes(c.to) { ", and what changes in it later too" } else { "" }}${if c.back is .Some(_) { ". What changes there comes back" } else { "" }}. The integration is in $dir.")?
+        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${if c.to.change is .Some(_) || data_takes_changes(c.to) { ", and what changes in it later too" } else { "" }}${if comes { ". What changes there comes back" } else { "" }}. The integration is in $dir.")?
         let whom = if to_app.service is .None { "both apps, so that they run" } else { "$source, so that it runs" }
         say("${if c.start_by() == "app" { "Restart $whom the new lines." } else if to_app.service is .None { "Restart $target if lines went into it." } else { "" }} ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
         if t.forms { return t.over(dir, true)? }
