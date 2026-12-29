@@ -2,10 +2,17 @@
 namespace bloodline
 
 /// What a record would become if every rule and condition that waits were approved. Nothing is sent; lookups are really asked, since the
-/// rules read what they give, and they only read. The records go to the output, and what led to them is told beside it.
-fn try_out(dir: str, file: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+/// rules read what they give, and they only read. With `back` it's what one of the destination brings back. The records go to the output, and what led to them is told beside it.
+fn try_out(dir: str, file: str, back: bool = false) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let c = load(dir)?
-    try_event(dir, c, start_record(c, std.json.Value.parse(std.sys.Fs.read_regular_bounded(file, MAX_FILE)?.to_str()?)?))?
+    let event = std.json.Value.parse(std.sys.Fs.read_regular_bounded(file, MAX_FILE)?.to_str()?)?
+    if back {
+        return try_event(back_dir(dir), c.returning() ?? {
+            note("$dir/contract.json has no way back")
+            return 1
+        }, event)?
+    }
+    try_event(dir, c, start_record(c, event))?
 }
 
 /// The same for a record that is at hand, wherever it came from.

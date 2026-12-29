@@ -28,9 +28,9 @@ const ALERT_MOST: u64 = 10
 @derive(Eq)
 struct Alert { what: str, over: bool, since: i64, n: i64 = 0, why: str = "" }
 
-/// What goes to an address of one's own. `text` is all of it in words.
+/// What goes to an address of one's own. `text` is all of it in words, and `way` is `there` or, about what comes back to the source, `back`.
 @derive(std.Json)
-struct AlertPaper { integration: str, what: str, state: str, since: str, count: i64, text: str }
+struct AlertPaper { integration: str, way: str, what: str, state: str, since: str, count: i64, text: str }
 
 fn tell_problems(c: Contract) -> Vec<str> {
     let out: Vec<str> = []
@@ -57,13 +57,14 @@ fn Alert.text(a: Alert, c: Contract, now: i64) -> str {
     let long = span_text(now - a.since)
     let to = type_name(c.to.type)
     let from = type_name(c.from.type)
+    let me = if c.is_return() { "${c.own_name()}, on the way back" } else { c.name.clone() }
     match a.what {
-        "stopped" => if a.over { "${c.name} is well again: no event is stopped any more." } else { "${c.name}: ${a.n} ${if a.n == 1 { "event has stopped and needs" } else { "events have stopped and need" }} you${if a.why.is_empty() { "" } else { ". The last one: ${a.why}" }}. To see them: bloodline log, with --state stopped." }
-        "test" => "${c.name}: this is where Bloodline will tell you when something needs you."
-        "unreachable" => if a.over { "${c.name} is well again: the destination of $to answers, and what waited is on its way." } else { "${c.name}: the destination of $to hasn't taken anything for $long${if a.why.is_empty() { "" } else { " (${a.why})" }}. ${a.n} ${if a.n == 1 { "event waits" } else { "events wait" }}; Bloodline goes on trying by itself." }
+        "stopped" => if a.over { "$me is well again: no event is stopped any more." } else { "$me: ${a.n} ${if a.n == 1 { "event has stopped and needs" } else { "events have stopped and need" }} you${if a.why.is_empty() { "" } else { ". The last one: ${a.why}" }}. To see them: bloodline log, with --state stopped." }
+        "test" => "$me: this is where Bloodline will tell you when something needs you."
+        "unreachable" => if a.over { "$me is well again: the destination of $to answers, and what waited is on its way." } else { "$me: the destination of $to hasn't taken anything for $long${if a.why.is_empty() { "" } else { " (${a.why})" }}. ${a.n} ${if a.n == 1 { "event waits" } else { "events wait" }}; Bloodline goes on trying by itself." }
         // What the source said may have anything in it, so that stays in `status`.
-        "unreadable" => if a.over { "${c.name} is well again: the list of $from can be read." } else { "${c.name}: the list of $from can't be read for $long. Bloodline goes on trying by itself. To see why: bloodline status." }
-        _ => if a.over { "${c.name} is well again: events come in." } else { "${c.name}: ${match c.start_by() { "poll" => "nothing new or changed was in the list of $from", "webhook" => "no message with a $from has come", _ => "no $from has come from the source app" }} for $long, longer than expected." }
+        "unreadable" => if a.over { "$me is well again: the list of $from can be read." } else { "$me: the list of $from can't be read for $long. Bloodline goes on trying by itself. To see why: bloodline status." }
+        _ => if a.over { "$me is well again: events come in." } else { "$me: ${match c.start_by() { "poll" => "nothing new or changed was in the list of $from", "webhook" => "no message with a $from has come", _ => "no $from has come from the source app" }} for $long, longer than expected." }
     }
 }
 
@@ -73,7 +74,7 @@ fn alert_body(form: str, a: Alert, c: Contract, now: i64) -> str {
     match form {
         "slack" => "{\"text\":${std.json.encode(text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))}}"
         "teams" => "{\"type\":\"message\",\"attachments\":[{\"contentType\":\"application/vnd.microsoft.card.adaptive\",\"contentUrl\":null,\"content\":{\"\u{24}schema\":\"http://adaptivecards.io/schemas/adaptive-card.json\",\"type\":\"AdaptiveCard\",\"version\":\"1.2\",\"body\":[{\"type\":\"TextBlock\",\"text\":${std.json.encode(text)},\"wrap\":true}]}}]}"
-        _ => std.json.encode(AlertPaper { integration: c.name.clone(), what: a.what.clone(), state: if a.over { "well" } else { "trouble" }, since: moment_text(a.since), count: a.n, text })
+        _ => std.json.encode(AlertPaper { integration: c.own_name(), way: c.way(), what: a.what.clone(), state: if a.over { "well" } else { "trouble" }, since: moment_text(a.since), count: a.n, text })
     }
 }
 
@@ -173,7 +174,6 @@ fn alert_noted(path: str, file: str, a: Alert, now: i64) needs { std.sys.Clock, 
 /// Looks every second whether there is something to tell, until it's cancelled or told to stop. An address that doesn't answer holds up
 /// the other addresses for a moment, and deliveries never.
 fn keep_telling(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let path = "$dir/events.db"
     let c = first.clone()
     let seen = stamp("$dir/contract.json")
     let started = now_ms()
@@ -189,7 +189,7 @@ fn keep_telling(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs { 
         }
         for t in c.tell {
             if (hold.lookup(t.file) ?? 0) > now { continue }
-            let wrong = try { tell_one(c, dir, path, t, now, started)? } catch { e => "the queue can't be read: ${bsqlite.error_text(e)}" }
+            let wrong = try { tell_both(c, dir, t, now, started)? } catch { e => "the queue can't be read: ${bsqlite.error_text(e)}" }
             if wrong.is_empty() { let _ = hold.remove(t.file) } else {
                 if hold.lookup(t.file) is .None { note("${c.name}: can't tell the address in ${t.file}, trying again: $wrong") }
                 hold.insert(t.file.clone(), now + ALERT_RETRY_MS)
@@ -197,6 +197,15 @@ fn keep_telling(first: Contract, dir: str, stop: std.sync.Atomic<bool>) needs { 
         }
         std.tasks.sleep(std.time.millis(ALERT_EVERY_MS)) catch { std.tasks.Cancelled { .. } => return }
     }
+}
+
+/// Tells one address about both ways. Of the way back only what is stopped or out of reach: nobody expects changes there.
+fn tell_both(c: Contract, dir: str, t: Tell, now: i64, started: i64) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let wrong = tell_one(c, dir, "$dir/events.db", t, now, started)?
+    if !wrong.is_empty() || !has_back(dir) { return wrong }
+    // What stopped on a way back that was taken out of the contract is still there.
+    let r = c.returning() ?? Contract { name: "${c.name}$BACK", from: c.to.clone(), to: End { url: ITS_KEY, ..c.from.clone() }, back: .None, start: .None, ..c.clone() }
+    tell_one(r, dir, "$dir/back.db", Tell { quiet: "", ..t.clone() }, now, started)?
 }
 
 /// Tells one address what it has to know. Told is only what it took: if this process dies in between, it hears it twice.

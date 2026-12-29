@@ -104,16 +104,16 @@ fn Pass.renew(mut p: Pass, c: Contract, dir: str, old: str) -> Leave needs { htt
 }
 
 /// Sends one event as somebody who signed in. A token that ran out unseen costs one more request, never the event.
-fn send_as(door: std.sync.Mutex<Pass>, c: Contract, dir: str, url: str, key: str, body: std.json.Value) -> Reached needs { http.Client, std.sys.Clock, std.sys.Fs } {
+fn send_as(door: std.sync.Mutex<Pass>, c: Contract, dir: str, url: str, key: str, body: std.json.Value, more: Aside) -> Reached needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let first = door.with { mut p => p.enter(c, dir) }
     if first.token.is_empty() { return first.no }
-    let got = send(c.to, url, key, first.token, body)
+    let got = send(c.to, url, key, first.token, body, more)
     if got.who {
         let next = door.with { mut p => p.renew(c, dir, first.token) }
         if next.token.is_empty() { return next.no }
         if next.token == first.token { return got }
         first = next
-        got = send(c.to, url, key, first.token, body)
+        got = send(c.to, url, key, first.token, body, more)
     }
     if got.status != 0 && !got.who { door.with { mut p => if p.token == first.token { p.worked = true } } }
     got

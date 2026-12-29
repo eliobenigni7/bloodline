@@ -117,6 +117,8 @@ fn start_store(path: str, all: Vec<StartRecord>, used: std.json.Value) -> u64 ne
         // Another message about the same record may have come in between.
         for _ in 0..10 {
             let .Send { version, change } = v else { break }
+            // No sender marks what Bloodline itself wrote in the source.
+            if is_own_write(std.text.strip_suffix(path, "/events.db") ?? ".", r.key, r.text)? && is_no_news(path, r.key, r.text, version, change, text)? { break }
             let got = store(path, r.key, r.text, version, text, change)?
             if got is .New | .Alone { news += 1 }
             if got is .Old {

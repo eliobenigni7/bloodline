@@ -79,10 +79,12 @@ fn id_under(v: std.json.Value, deep: u64) -> str {
 // Finding where the destination takes a change in.
 
 /// An endpoint that changes a record. `path` is as the code has it, `hole` what it calls the record there, `type` what it takes in.
-struct ChangeWay { method: str, path: str, hole: str, type: str, id: str = "" }
+struct ChangeWay { method: str, path: str, hole: str, type: str, id: str = "", file: str = "" }
 
 /// The variable at the end of `path` when the rest of it is `base`, or the end of `base`: a prefix may have been put before it elsewhere.
+/// Where nobody knows the base, `*order` stands for any that ends in orders.
 fn below(path: str, base: str) -> str {
+    if base.starts_with("*") { return below_any(path, base[1..base.len()]) }
     let steps = path.split("/")
     let parts = [p.clone() for p in steps if !p.is_empty()]
     if parts.is_empty() { return "" }
@@ -115,7 +117,7 @@ fn change_ways(app: App, root: str, spec: str, path: str) -> Vec<ChangeWay> need
         for o in app.routes { if o.file == r.file && o.line > r.line && o.line < end { end = o.line } }
         let ty = ""
         for u in app.uses { if ty.is_empty() && !u.out && u.file == r.file && u.line >= r.line && u.line < end { ty = named_in(app, u.ty, r.file) } }
-        out.push(ChangeWay { method: std.text.upper(r.verb), path: r.path.clone(), hole, type: ty })
+        out.push(ChangeWay { method: std.text.upper(r.verb), path: r.path.clone(), hole, type: ty, file: r.file.clone() })
     }
     let s = Shelf { root: root.clone(), files: [f.clone() for f in app.files if !"/$f".contains("/test") && !f.contains("e2e")], read: Map.new() }
     let files = s.files.clone()
@@ -190,7 +192,7 @@ fn django_changes(mut s: Shelf, app: App, file: str, name: str, path: str) -> Ve
         } else if !all.contains(name) { continue }
         let paths = django_ways(mut s, word_from(own, 6))
         for p in paths {
-            let hole = if set && !p.ends_with("}/") && !p.ends_with("}") { if p == path || p.len() > 1 && path.ends_with(p) { "pk" } else { "" } } else { below(p, path) }
+            let hole = if set && !p.ends_with("}/") && !p.ends_with("}") { if p == path || p.len() > 1 && path.ends_with(p) || !below("$p{pk}", path).is_empty() { "pk" } else { "" } } else { below(p, path) }
             if hole.is_empty() { continue }
             out.push(ChangeWay { method: method.clone(), path: if set && !p.ends_with("}/") { "$p{pk}/" } else { p.clone() }, hole, type: named_in(app, if ty.is_empty() { name } else { ty }, file), id: literal_after(own, 0, "lookup_field =", own.len()) ?? "" })
             break

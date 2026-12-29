@@ -1,5 +1,5 @@
 import { findDiscount, findProduct } from './catalog.ts';
-import type { Address, CheckoutRequest } from './types.ts';
+import type { Address, CheckoutRequest, OrderChange } from './types.ts';
 
 export class InvalidCheckout extends Error {}
 
@@ -108,4 +108,8 @@ export function parseCheckout(input: unknown): CheckoutRequest {
       capturedAt: capturedAt(payment),
     },
   };
+}
+
+export function parseChange(input: unknown): OrderChange {
+  return { status: oneOf(object(input, 'body'), 'status', 'body', ['paid', 'shipped'] as const) };
 }

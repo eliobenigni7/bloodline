@@ -59,7 +59,7 @@ export interface Order {
   id: string;
   /** What the customer sees in emails and quotes on the phone, e.g. BL-2026-000042 */
   orderNumber: string;
-  status: 'paid';
+  status: 'paid' | 'shipped';
   customer: Customer;
   /** For pickup orders this is only the customer's home address. */
   deliveryAddress: Address;
@@ -84,6 +84,11 @@ export interface Order {
   createdAt: number;
   /** When the payment was captured, ISO 8601 in UTC. */
   paidAt: string;
+}
+
+/** Body of PATCH /orders/:id. */
+export interface OrderChange {
+  status: Order['status'];
 }
 
 /** Body of POST /checkout. */

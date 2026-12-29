@@ -47,7 +47,11 @@ fn until_told(work: std.sync.Atomic<bool> -> u8 from { work }) -> u8 needs { std
 
 /// `alive` is that this process answers, `able` that events get through as far as it knows. `why` says what is in the way.
 @derive(std.Json)
-struct Health { alive: bool, able: bool, why: Vec<str>, pending: i64, stopped: i64 }
+struct Health { alive: bool, able: bool, why: Vec<str>, pending: i64, stopped: i64, back: Option<HealthBack> = .None }
+
+/// What is on its way back to the source.
+@derive(std.Json, Copy)
+struct HealthBack { pending: i64, stopped: i64 }
 
 /// Whether Bloodline reads the source's list by itself. Of a contract that can't be read now nobody knows: then what was noted counts.
 fn is_polled(dir: str) -> bool needs { std.sys.Fs } {
@@ -79,16 +83,36 @@ fn health_of(dir: str, port: u16) -> Health needs { std.sys.Clock, std.sys.Fs } 
             h.why.push("the queue can't be used now: ${bsqlite.error_text(e)}")
         }
     }
+    if has_back(dir) { h.with_back(dir) }
     // It goes on with the last contract that could be used, so this is worth knowing but no reason to call it unable.
     let said = remark(dir, port)
     if !said.is_empty() { h.why.push(said) }
     h
 }
 
+fn Health.with_back(mut h: Health, dir: str) needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        let db = open("$dir/back.db", LOCK_TRIES)?
+        defer bsqlite.Database.close(move db)
+        let n = counts_in(db.query("select state, n from tally")?)
+        h.back = .Some(HealthBack { pending: n.pending, stopped: n.failed })
+        let down = db.query("select since from alarm where kind = 'down' and over = 0")?
+        if !down.is_empty() && n.pending > 0 {
+            h.able = false
+            h.why.push("the source hasn't taken anything that comes back since ${moment_text(number_at(down, 0, 0))}")
+        }
+    } catch {
+        e => {
+            h.able = false
+            h.why.push("the queue of the way back can't be used now: ${bsqlite.error_text(e)}")
+        }
+    }
+}
+
 /// `/health` is well while the process answers, so that nobody starts it again because the destination is down. `/ready` is well only when
 /// events get through.
 fn running_answer(route: u32, name: str, dir: str, port: u16) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
-    if route == ROUTE_METRICS { return http.Response.text(200, metrics("$dir/events.db", name, now_ms(), is_polled(dir))?) }
+    if route == ROUTE_METRICS { return http.Response.text(200, metrics_all(dir, name, now_ms())?) }
     let h = health_of(dir, port)
     http.Response.json(if route == ROUTE_READY && !h.able { 503 } else { 200 }, h)
 }
@@ -105,7 +129,7 @@ fn health_command(dir: str, ready: bool) -> u8 needs { http.Client, std.sys.Fs, 
         note("$dir isn't running")
         return 1
     }
-    let _ = report("alive, and ${if is.able { "able to deliver" } else { "NOT able to deliver" }}: ${is.pending} waiting, ${is.stopped} stopped${std.text.join(["\n${shown(w)}" for w in is.why], "")}")
+    let _ = report("alive, and ${if is.able { "able to deliver" } else { "NOT able to deliver" }}: ${is.pending} waiting, ${is.stopped} stopped${if is.back is .Some(b) { "; on the way back ${b.pending} waiting, ${b.stopped} stopped" } else { "" }}${std.text.join(["\n${shown(w)}" for w in is.why], "")}")
     if ready && !is.able { 1 } else { 0 }
 }
 
@@ -115,10 +139,10 @@ fn metrics_label(s: str) -> str { shown(s).replace("\\", "\\\\").replace("\"", "
 
 /// The numbers of one integration in the text format of Prometheus. Those that only grow count since the queue was made, so a restart
 /// doesn't set them back.
-fn metrics(path: str, name: str, now: i64, polled: bool = true) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+fn metrics(path: str, name: str, now: i64, polled: bool = true, way: str = "") -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
-    let me = "integration=\"${metrics_label(name)}\""
+    let me = "integration=\"${metrics_label(name)}\"${if way.is_empty() { "" } else { ",way=\"$way\"" }}"
     let out = ""
     let tally = db.query("select state, n from tally order by state")?
     metrics_head(mut out, "events", "gauge", "Events by state. A stopped one needs a person.")
@@ -146,6 +170,21 @@ fn metrics(path: str, name: str, now: i64, polled: bool = true) -> str needs { s
     let blind = polled && !db.query("select 1 from alarm where kind = 'source' and over = 0")?.is_empty()
     metrics_head(mut out, "source_readable", "gauge", "0 while the list that is polled can't be read.")
     out.push("bloodline_source_readable{$me} ${if blind { "0" } else { "1" }}\n")
+    out
+}
+
+/// Those of both ways. What comes back has `way="back"`, and each number has its heading once, as the format wants it.
+fn metrics_all(dir: str, name: str, now: i64) -> str needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let there = metrics("$dir/events.db", name, now, is_polled(dir))?
+    if !has_back(dir) { return there }
+    let back = metrics("$dir/back.db", name, now, false, "back")?.split("# HELP ")
+    let out = ""
+    let all = there.split("# HELP ")
+    for i in 1..all.len() {
+        out.push("# HELP ${all[i]}")
+        // The source is read for the way there only.
+        if i < back.len() && !back[i].starts_with("bloodline_source_readable") { for l in back[i].lines().slice(2, back[i].lines().len()) { out.push("$l\n") } }
+    }
     out
 }
 

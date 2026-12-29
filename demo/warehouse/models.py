@@ -123,5 +123,5 @@ class Shipment(ShipmentIn):
     """A shipment as stored."""
 
     id: int
-    status: Literal["to_prepare"]
+    status: Literal["to_prepare", "shipped"]
     received_at: str

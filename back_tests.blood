@@ -1,0 +1,298 @@
+namespace bloodline
+
+priv fn rule_of(to: str, from: str) -> Rule { Rule { to: to.clone(), status: "ok", required: false, kind: "text", from: [from.clone()] } }
+
+/// A shop that sends orders to a depot, and gets their status back.
+priv fn both_ways() -> Contract {
+    Contract {
+        name: "Shop to depot", scope: "s", from: End { app: "shop", type: "o.ts:Order" }, to: End { app: "depot", type: "p.ts:ParcelIn", method: "POST", url: "http://h:2/parcels" }, fields: [rule_of("city", "town")]
+        back: .Some(Back { from: "p.ts:Parcel", type: "o.ts:OrderPatch", method: "PATCH", url: "http://h:1/orders/{@key}", fields: [rule_of("status", "state")] })
+    }
+}
+
+priv fn its_back(c: Contract, change: Back -> Back) -> Vec<str> { problems(Contract { back: .Some(change(c.back ?? Back { method: "", url: "", fields: [] })), ..c.clone() }) }
+
+test "a way back is a contract with its ends swapped" {
+    let c = both_ways()
+    assert problems(c).is_empty()
+    let r = c.returning() ?? Contract { name: "", from: c.from.clone(), to: c.to.clone(), fields: [] }
+    assert r.name == "Shop to depot back" && r.from.app == "depot" && r.from.type == "p.ts:Parcel" && r.to.app == "shop" && r.to.type == "o.ts:OrderPatch" && r.to.method == "PATCH"
+    assert r.back is .None && r.is_return() && !c.is_return() && r.port == c.port && r.scope == "shop-to-depot-back"
+    assert Contract { back: .None, ..c.clone() }.returning() is .None
+    // Each app sends what the rules of its own way use, to a path of its own.
+    assert r.used().encode() == r#"{"state":true}"# && c.used().encode() == r#"{"town":true}"#
+    for py in [true, false] {
+        let there = sender(py, r).1
+        let here = sender(py, c).1
+        assert there.contains("127.0.0.1:8787/back\"") && !there.contains("/events\"") && here.contains("127.0.0.1:8787/events\"") && there.contains("\"shop-to-depot-back\"")
+        assert is_sender_of(there, r) && !is_sender_of(there, c) && is_sender_of(here, c) && !is_sender_of(here, r) && port_in(there) == .Some(8787)
+    }
+}
+
+test "problems of a way back" {
+    let c = both_ways()
+    assert its_back(c, { b => Back { url: "http://h:1/orders", ..b.clone() } }).any({ p => p.starts_with("back.url must name the record") })
+    assert its_back(c, { b => Back { method: "GET", ..b.clone() } }).any({ p => p.starts_with("back.method must be") })
+    assert its_back(c, { b => Back { from: "", ..b.clone() } }).any({ p => p.starts_with("back.from") })
+    assert its_back(c, { b => Back { fields: [], ..b.clone() } }) == ["back: no rule is \"ok\", so there is nothing to send"]
+    assert its_back(c, { b => Back { id: "a..b", ..b.clone() } }).any({ p => p.starts_with("back.id") })
+    assert its_back(c, { b => Back { auth: "Bearer", ..b.clone() } }).any({ p => p.starts_with("back.auth must be a header") })
+    let two = both_ways()
+    two.to.change = .Some(Later { method: "PATCH", url: "http://h:2/parcels/{@id}", id: "code" })
+    assert problems(two).any({ p => p.starts_with("back.id must be the same as to.change.id") }) && two.id_wanted() == .Some("code") && c.id_wanted() == .Some("")
+}
+
+test "a contract from before there was a way back" {
+    let c = std.json.decode<Contract>(r#"{"name":"x","from":{"app":"a","type":"A"},"to":{"app":"b","type":"B"},"fields":[]}"#)?
+    assert c.back is .None && std.json.decode<Contract>(std.json.encode(both_ways()))? == both_ways()
+}
+
+test "the source's key has a file of its own" {
+    provide { std.sys.MemFs } {
+        let c = both_ways()
+        std.sys.Fs.make_dir_all("d/back")?
+        assert lacks_any("d", c) == ""
+        c.back = .Some(Back { auth: "X-Api-Key: {key}", from: "P", method: "PATCH", url: "http://h/{@key}", fields: [] })
+        assert lacks_any("d", c) == "shop wants a key: write it in d/back/key"
+        std.sys.write_text("d/back/key", "k\n")?
+        assert lacks_any("d", c) == ""
+    }
+}
+
+priv fn delivered(key: str, id: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let _ = store("d/events.db", key, "{}", 1)?
+    settle("d/events.db", key, .Sent, 1, Reached { status: 201, why: "", made: id.clone() })?
+}
+
+priv fn news_of(id: str, version: i64) -> Stored needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } { store("d/back.db", one_spelling(id), "[$version]", version, "", true)? }
+
+test "news of a record waits until it's known which one it is" {
+    let c = both_ways().returning() ?? both_ways()
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        set_up("d/events.db")?
+        open_back("d")?
+        // Python and JavaScript write the same id in two ways.
+        assert news_of("P%2F1%27", 5)? is .Alone && news_of("P%2f1'", 6)? is .Alone && !welcome("d", one_spelling("P%2F1'"))?
+        assert next_due("d/back.db", c, [])? is .None && left_alone("d/back.db")? == 1
+        delivered("order 1", "P/1'")?
+        assert welcome("d", escaped("P/1'"))? && !welcome("d", escaped("P/1'"))? && left_alone("d/back.db")? == 0
+        let j = next_due("d/back.db", c, [])? ?? Errand { contract: c.clone(), key: "", record: "", body: "", used: "", tries: 0, again: false }
+        // The last state counts, and it goes to the source's record.
+        assert j.body == "[6]" && j.addressed("d")?.contract.to.url == "http://h:1/orders/order%201"
+        // From here on it's known, and changes go in their order.
+        assert news_of("P/1'", 7)? is .New && news_of("P/1'", 6)? is .Old
+        settle("d/back.db", j.key, .Sent, 1, Reached { status: 200, why: "" })?
+        let next = next_due("d/back.db", c, [])? ?? j
+        assert next.body == "[7]" && next.again && !next.addressed("d")?.again
+    }
+}
+
+test "news that a killed process left waiting is found at the next start, and forgotten after two days" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        set_up("d/events.db")?
+        open_back("d")?
+        for id in ["1", "2"] { assert news_of(id, 1)? is .Alone }
+        delivered("a", "1")?
+        open_back("d")?
+        assert left_alone("d/back.db")? == 1 && queue("d/back.db", "'pending'")?.counts.pending == 1
+        std.sys.Clock.Test.advance(std.time.seconds(25 * 3600))
+        let _ = sweep("d/back.db", 30, now_ms(), 0, LATE_MS)?
+        delivered("b", "2")?
+        assert welcome("d", "2")? && news_of("3", 1)? is .Alone
+        std.sys.Clock.Test.advance(std.time.seconds(49 * 3600))
+        let _ = sweep("d/back.db", 30, now_ms(), 0, LATE_MS)?
+        delivered("c", "3")?
+        assert !welcome("d", "3")? && left_alone("d/back.db")? == 1
+        // It changes again: that is news once more.
+        assert news_of("3", 2)? is .Alone && welcome("d", "3")?
+    }
+}
+
+test "what Bloodline changed is noted and goes nowhere" {
+    let path = "events.db"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        set_up(path)?
+        // A change of an unknown record isn't even counted, and a new record is news whoever caused it.
+        assert is_no_news(path, "x", "[1]", 1, true)? && left_alone(path)? == 0 && !is_no_news(path, "x", "[1]", 1, false)?
+        assert store(path, "x", "[1]", 1)? is .New
+        settle(path, "x", .Sent, 1, Reached { status: 201, why: "" })?
+        assert is_no_news(path, "x", "[2]", 2, true)? && is_no_news(path, "x", "[2]", 2, false)? && queue(path, "'pending'")?.counts.pending == 0
+        // Saved again as Bloodline left it, it's nothing new; put back by hand as it was, it is.
+        assert store(path, "x", "[2]", 3, "", true)? is .Same && store(path, "x", "[1]", 4, "", true)? is .New
+        // One that comes late doesn't stand for how the record is now.
+        assert is_no_news(path, "x", "[2]", 3, true)? && store(path, "x", "[1]", 5, "", true)? is .Same
+    }
+}
+
+test "the endpoints where a change can come in, whatever stands before them" {
+    assert below("/api/v1/orders/{order_id}", "*order") == "order_id" && below("/orders/:id/status", "*order") == "id" && below("/sale-orders/:id", "*sale order") == "id"
+    assert below("/orders/{id}/items/{item_id}", "*order") == "" && below("/users/{id}", "*order") == "" && below("/{id}", "*order") == "" && below("/orders/{id}/a/b", "*order") == "" && below("/orders", "*order") == ""
+}
+
+/// The ways back into the app in `files`, as `METHOD path type`.
+priv fn back_ways_of(files: Vec<(str, str)>, spec: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        std.sys.Fs.make_dir_all("/b/${folder(f.0)}")?
+        std.sys.write_text("/b/${f.0}", f.1)?
+    }
+    ["${w.method} ${w.path} ${type_name(w.type)}" for w in back_ways(read_app("/b")?, "/b", spec)]
+}
+
+test "ways back in FastAPI, with the prefix that another file puts before them" {
+    provide { std.sys.MemFs } {
+        let router = """
+from fastapi import APIRouter
+from pydantic import BaseModel
+
+class OrderPatch(BaseModel):
+    status: str
+
+class Order(BaseModel):
+    id: int
+    status: str
+
+router = APIRouter(prefix="/orders")
+
+@router.put("/{order_id}/lines/{line_id}")
+def line(order_id: int, line_id: int, change: OrderPatch) -> Order: ...
+
+@router.patch("/{order_id}")
+def patch(order_id: int, change: OrderPatch) -> Order: ...
+"""
+        assert back_ways_of([("app/orders.py", router), ("app/main.py", "from fastapi import FastAPI\nfrom app import orders\n\napp = FastAPI()\napp.include_router(orders.router, prefix=\"/api\")\n")], "app/orders.py:Order")? == ["PATCH /api/orders/{@key} OrderPatch"]
+    }
+}
+
+test "ways back in NestJS, and none by another name than the id" {
+    provide { std.sys.MemFs } {
+        let dto = "export class Order { id: string; status: string; }\nexport class OrderChange { status?: string; }\n"
+        let text = "import { Order, OrderChange } from './order.dto';\n@Controller('orders')\nexport class OrdersController {\n  @Patch(':id')\n  async change(@Param('id') id: string, @Body() change: OrderChange): Promise<Order> { return this.orders.change(id, change); }\n  @Put(':number')\n  async put(@Param('number') number: string, @Body() change: OrderChange): Promise<Order> { return this.orders.put(number, change); }\n}\n"
+        assert back_ways_of([("src/order.dto.ts", dto), ("src/orders.controller.ts", text)], "src/order.dto.ts:Order")? == ["PATCH /orders/{@key} OrderChange"]
+    }
+}
+
+test "a place that calls the record by another id" {
+    let s = Site { emit: Emit { file: "a.ts", line: 1, quote: "", record: "p", key: "p.id" }, lines: ["  await sendToBloodline(p, String(p.id));"] }
+    assert s.known_by("").lines == s.lines && s.known_by("id").lines == s.lines && s.known_by("code").lines == ["  await sendToBloodline(p, String(p.code));"]
+    let py = Site { emit: Emit { file: "a.py", line: 1, quote: "", record: "p", key: "p.id", call: "send_to_bloodline(p, \"id\", P)" }, lines: ["send_to_bloodline(p, \"id\", P)"] }
+    assert py.known_by("code").lines == ["send_to_bloodline(p, \"code\", P)"] && py.known_by("code").emit.key == "p.code"
+}
+
+test "how often a record turns round" {
+    // Many changes on one side are no turn at all, nor is what follows on the same side.
+    assert turns([1, 2, 3, 4, 5, 6, 7, 8, 9], [], false) == 0 && turns([], [], true) == 0 && turns([1, 2, 3], [], true) == 1
+    assert turns([1, 3, 5], [2, 4], true) == 5 && turns([1, 3, 5], [2, 4], false) == 4 && turns([1, 2, 6], [3, 4, 5], false) == 2
+}
+
+test "a record that two apps change for each other is stopped, and goes on when a person says so" {
+    let c = both_ways()
+    let back_way = c.returning() ?? c
+    let ok = Reached { status: 200, why: "" }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        set_up("d/events.db")?
+        open_back("d")?
+        // The test's clock starts at 0, which stands for never.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        delivered("a", "1")?
+        let stopped = Errand { contract: c.clone(), key: "", record: "", body: "", used: "", tries: 0, again: false }
+        let n: u64 = 0
+        while stopped.stop.is_empty() && n < 40 {
+            n += 1
+            let back = n % 2 == 1
+            let path = if back { "d/back.db" } else { "d/events.db" }
+            std.sys.Clock.Test.advance(std.time.seconds(60))
+            let _ = store(path, if back { "1" } else { "a" }, "{\"name\":\"secret\",\"at\":{\"n\":$n}}", n.to_i64() + 1, "", true)?
+            if n == 1 { assert welcome("d", "1")? }
+            let j = next_due(path, if back { back_way } else { c }, [])? ?? stopped.clone()
+            stopped = Errand { stop: goes_round("d", j, back)?, ..j.clone() }
+            if stopped.stop.is_empty() { settle(path, j.key, .Sent, 1, ok)? }
+        }
+        assert n == MOST_ROUND && stopped.stop.starts_with("going round: a of shop and 1 of depot changed each other 20 times") && stopped.stop.contains("at.n of shop, at.n of depot") && !stopped.stop.contains("secret")
+        settle("d/events.db", stopped.key, .Failed, 1, Reached { status: 0, why: stopped.stop.clone() })?
+        // Another record isn't held up.
+        delivered("b", "2")?
+        assert goes_round("d", Errand { key: "b", record: "b", ..stopped.clone() }, false)? == ""
+        let _ = put_back("d/events.db", stopped.key, 0, 1)?
+        assert goes_round("d", stopped, false)? == ""
+        settle("d/events.db", stopped.key, .Sent, 1, ok)?
+        // From there it counts anew.
+        let _ = store("d/back.db", "1", "{}", 100, "", true)?
+        let j = next_due("d/back.db", back_way, [])? ?? stopped
+        assert goes_round("d", j, true)? == ""
+    }
+}
+
+priv fn looked(text: str, form: std.json.Value) -> StartRecord { StartRecord.new("a", std.json.Value.parse(text) ?? .Null, form) }
+
+test "what Bloodline wrote in a source without a sender is known by its values" {
+    let c = both_ways()
+    c.fields = [rule_of("city", "town"), rule_of("status", "status")]
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        write_contract("d", c)?
+        set_up("d/events.db")?
+        open_back("d")?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let path = "d/events.db"
+        let form = c.used()
+        let _ = store(path, "a", r#"{"town":"Rome","status":"open"}"#, 1)?
+        settle(path, "a", .Sent, 1, Reached { status: 201, why: "", made: "1" })?
+        let own = r#"{"town":"Rome","status":"gone"}"#
+        // Nothing was written yet: somebody in the source did this.
+        assert !is_own_write("d", "a", own)?
+        let _ = store("d/back.db", "1", r#"{"state":"gone"}"#, 2, "", true)?
+        assert welcome("d", "1")? && is_own_write("d", "a", own)?
+        settle("d/back.db", "1", .Sent, 1, Reached { status: 200, why: "" })?
+        assert is_own_write("d", "a", own)? && !is_own_write("d", "a", r#"{"town":"gone","status":"open"}"#)? && !is_own_write("d", "a", r#"{"town":"Bari","status":"gone"}"#)? && !is_own_write("d", "a", r#"{"town":"Rome","status":"open"}"#)?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert start_store(path, [looked(own, form)], form)? == 0 && start_store(path, [looked(own, form)], form)? == 0 && queue(path, "'pending'")?.counts.pending == 0
+        // Taken back by hand, it's a change like any other; and so is the same value once more, after that.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert start_store(path, [looked(r#"{"town":"Rome","status":"open"}"#, form)], form)? == 1
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert start_store(path, [looked(own, form)], form)? == 1 && queue(path, "'pending'")?.counts.pending == 2
+    }
+}
+
+test "what the way back refuses, with what to do" {
+    let c = both_ways()
+    let each = Contract { each: "lines[]", ..c.clone() }
+    assert problems(each).any({ p => p.starts_with("back doesn't work with each") && p.contains("Take back or each out") })
+    assert its_back(c, { b => Back { only: [Test { value: "state", is: "is", arg: "gone" }], ..b.clone() } }).any({ p => p.starts_with("back can't have conditions: take only out") })
+    let looked = its_back(c, { b => Back { fields: [rule_of("status", "@x.state")], ..b.clone() } })
+    assert looked.len() == 1 && looked[0].starts_with("back can't look values up")
+    // What is there for the way there only doesn't come along.
+    let more = Contract { only: [Test { value: "town", is: "has_value" }], lookup: [Lookup { name: "x", url: "http://h:3/{town}" }], tell: [Tell { }], start: .Some(Start { by: "poll", every: "5m", url: "http://h:1/orders", key: "id" }), ..c.clone() }
+    let r = more.returning() ?? c
+    assert problems(more).is_empty() && r.only.is_empty() && r.lookup.is_empty() && r.tell.is_empty() && r.each.is_empty() && r.start is .None
+}
+
+test "versions tell what changed on the way back" {
+    let c = both_ways()
+    let b = c.back ?? Back { method: "", url: "", fields: [] }
+    let other = Contract { back: .Some(Back { url: "http://h:9/orders/{@key}", fields: [rule_of("status", "stage")], ..b.clone() }), ..c.clone() }
+    assert version_changes(c, other) == ["back.url: \"http://h:9/orders/{@key}\", it was \"http://h:1/orders/{@key}\"", "status on the way back: stage, it was state"]
+    assert used_back(c) != used_back(other) && used_back(Contract { back: .None, ..c.clone() }) == ""
+}
+
+test "the numbers of both ways, each heading once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("d")?
+        set_up("d/events.db")?
+        assert !metrics_all("d", "x", now_ms())?.contains("way=")
+        open_back("d")?
+        delivered("a", "1")?
+        assert news_of("1", 1)? is .Alone && welcome("d", "1")?
+        let m = metrics_all("d", "x", now_ms())?
+        assert m.contains("bloodline_events{integration=\"x\",state=\"delivered\"} 1\n") && m.contains("bloodline_events{integration=\"x\",way=\"back\",state=\"waiting\"} 1\n")
+        assert m.split("# HELP ").len() == metrics("d/events.db", "x", now_ms())?.split("# HELP ").len() && !m.contains("source_readable{integration=\"x\",way")
+        assert back_hint("d", "1", false)?.contains("--back") && back_hint("d", "2", false)? == "" && one_key("P/1#2") == "P%2F1#2"
+        // An order that never went has nothing to come back to.
+        let _ = store("d/events.db", "out", "{}", 1)?
+        settle("d/events.db", "out", .Left, 1, Reached { status: 0, why: "", made: "7" })?
+        assert news_of("7", 1)? is .Alone && !welcome("d", "7")?
+    }
+}

@@ -125,13 +125,13 @@ fn runlog_sweep(mut db: bsqlite.Database, days: u64, now: i64) -> bool needs { s
 
 // Looking at it.
 
-/// One thing that happened to an event.
+/// One thing that happened to an event. `way` is `there`, or `back` for what comes back to the source.
 @derive(std.Json)
-struct RunlogRow { at: str, key: str, item: str, what: str, try: i64, status: i64, took_ms: i64, version: i64, why: str }
+struct RunlogRow { way: str, at: str, key: str, item: str, what: str, try: i64, status: i64, took_ms: i64, version: i64, why: str }
 
 /// One event, with its last try. `settled` is empty while it waits.
 @derive(std.Json)
-struct RunlogEvent { key: str, record: str, state: str, came: str, settled: str, tries: i64, status: i64, took_ms: i64, version: i64, why: str }
+struct RunlogEvent { way: str, key: str, record: str, state: str, came: str, settled: str, tries: i64, status: i64, took_ms: i64, version: i64, why: str }
 
 /// What to look at: the state as the queue calls it, or empty for all, and the time in which the events came.
 struct RunlogAsk { state: str = "", since: i64 = 0, until: i64 = std.i64.MAX, most: u64 = 0, json: bool = false }
@@ -205,9 +205,26 @@ fn runlog_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.
     }
     let path = "${a[1]}/events.db"
     if !has_queue(path) { return 1 }
+    let ways: Vec<str> = [path.clone()]
+    if has_back(a[1]) { ways.push("${a[1]}/back.db") }
     try {
-        if !key.is_empty() { return runlog_of(path, key, ask.json)? }
-        if ask.state == "replaced" { runlog_replaced(path, ask)? } else { runlog_list(path, ask)? }
+        if !key.is_empty() {
+            // The same key may be a record's on either side, and what came back to the source's record is about it too.
+            let there = runlog_of(path, key, ask.json)?
+            let back = false
+            if ways.len() == 2 {
+                let ids: Vec<str> = [one_spelling(key)]
+                let made = id_given(a[1], key)?
+                if !made.is_empty() && made != ids[0] { ids.push(made) }
+                for id in ids { if runlog_of(ways[1], id, ask.json)? { back = true } }
+            }
+            if there || back { return 0 }
+            note("nothing in the log for $key")
+            return 1
+        }
+        let some = false
+        for p in ways { if if ask.state == "replaced" { runlog_replaced(p, ask)? } else { runlog_list(p, ask)? } { some = true } }
+        if some || ask.json { 0 } else { report("nothing in the log for that") }
     } catch {
         bsqlite.Error.NotFound => {
             note("this queue was made by an older Bloodline: starting the integration brings it up to date")
@@ -217,8 +234,8 @@ fn runlog_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.
     }
 }
 
-/// The events, the latest first, a page at a time so that a long log can go through a pipe.
-fn runlog_list(path: str, ask: RunlogAsk) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+/// The events, the latest first, a page at a time so that a long log can go through a pipe. False when there are none.
+fn runlog_list(path: str, ask: RunlogAsk) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     let before = std.i64.MAX
     let done: u64 = 0
     loop {
@@ -227,13 +244,12 @@ fn runlog_list(path: str, ask: RunlogAsk) -> u8 needs { std.sys.Clock, std.sys.F
         let out: Vec<str> = []
         // Closed again before anything is written: whoever reads the pipe may take their time.
         let last = runlog_page(path, ask, before, page, mut out)?
-        if !out.is_empty() && report(std.text.join(out, "\n")) != 0 { return 1 }
+        if !out.is_empty() && report(std.text.join(out, "\n")) != 0 { return true }
         done += out.len()
         before = last
         if out.len() < page { break }
     }
-    if done == 0 && !ask.json { return report("nothing in the log for that") }
-    0
+    done > 0
 }
 
 fn runlog_page(path: str, ask: RunlogAsk, before: i64, page: u64, mut out: Vec<str>) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
@@ -245,7 +261,7 @@ fn runlog_page(path: str, ask: RunlogAsk, before: i64, page: u64, mut out: Vec<s
     for i in 0..rows.len() {
         last = number_at(rows, i, 0)
         let key = text_at(rows, i, 1)
-        let e = RunlogEvent { key: key.clone(), record: text_at(rows, i, 2), state: runlog_called(text_at(rows, i, 3)), came: moment_text(number_at(rows, i, 4)), settled: "", tries: number_at(rows, i, 5), status: number_at(rows, i, 6), took_ms: 0, version: 0, why: "" }
+        let e = RunlogEvent { way: way_of(path), key: key.clone(), record: text_at(rows, i, 2), state: runlog_called(text_at(rows, i, 3)), came: moment_text(number_at(rows, i, 4)), settled: "", tries: number_at(rows, i, 5), status: number_at(rows, i, 6), took_ms: 0, version: 0, why: "" }
         let run = db.query_params("select at, what, took, version, why from runlog where key = ? and what <> 'came' and item = '' order by id desc limit 1", [bsqlite.OwnedVal.text(key)])?
         if !run.is_empty() {
             if e.state != "waiting" { e.settled = moment_text(number_at(run, 0, 0)) }
@@ -260,44 +276,41 @@ fn runlog_page(path: str, ask: RunlogAsk, before: i64, page: u64, mut out: Vec<s
 
 fn RunlogEvent.line(e: RunlogEvent) -> str {
     let times = if e.tries == 0 { "" } else if e.tries == 1 { ", 1 try" } else { ", ${e.tries} tries" }
-    shown("${e.came}  ${e.key}  ${if e.state == "left" { "left out" } else { e.state }}${if e.state == "left" { "" } else { times }}${if e.settled.is_empty() { "" } else { ", ${e.settled}" }}${if e.version == 0 { "" } else { ", version ${e.version}" }}${if e.why.is_empty() { "" } else { ": ${e.why}" }}")
+    shown("${e.came}  ${if e.way == "back" { "back  " } else { "" }}${e.key}  ${if e.state == "left" { "left out" } else { e.state }}${if e.state == "left" { "" } else { times }}${if e.settled.is_empty() { "" } else { ", ${e.settled}" }}${if e.version == 0 { "" } else { ", version ${e.version}" }}${if e.why.is_empty() { "" } else { ": ${e.why}" }}")
 }
 
 /// Those that a later version of the same record overtook: they're only in the log.
-fn runlog_replaced(path: str, ask: RunlogAsk) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+fn runlog_replaced(path: str, ask: RunlogAsk) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     let limit = if ask.most == 0 { "" } else { " limit ${ask.most}" }
     let rows = db.query("select at, key, what, try, status, took, version, why, item from runlog where what = 'replaced' and at >= ${ask.since} and at <= ${ask.until} order by id desc$limit")?
-    if rows.is_empty() && !ask.json { return report("nothing in the log for that") }
-    runlog_print(rows, ask.json, true)
+    if !rows.is_empty() { let _ = runlog_print(rows, ask.json, true, way_of(path)) }
+    !rows.is_empty()
 }
 
-/// All that happened to one event, and to the later versions of its record.
-fn runlog_of(path: str, key: str, json: bool) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+/// All that happened to one event, and to the later versions of its record. False when there's nothing.
+fn runlog_of(path: str, key: str, json: bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     let db = open(path, LOCK_TRIES)?
     defer bsqlite.Database.close(move db)
     let mine = bsqlite.OwnedVal.text(key)
     let rows = db.query_params("select at, key, what, try, status, took, version, why, item from runlog where key = ? or key in (select key from events where record = ?) order by id", [mine.clone(), mine])?
-    if rows.is_empty() {
-        note("nothing in the log for $key")
-        return 1
-    }
-    runlog_print(rows, json, false)
+    if !rows.is_empty() { let _ = runlog_print(rows, json, false, way_of(path)) }
+    !rows.is_empty()
 }
 
-priv fn runlog_print(rows: bsqlite.RowSet, json: bool, named: bool) -> u8 needs { std.sys.Stdio } {
+priv fn runlog_print(rows: bsqlite.RowSet, json: bool, named: bool, way: str) -> u8 needs { std.sys.Stdio } {
     let out: Vec<str> = []
     let same = true
     for i in 1..rows.len() { if text_at(rows, i, 1) != text_at(rows, 0, 1) { same = false } }
     for i in 0..rows.len() {
-        let r = RunlogRow { at: moment_text(number_at(rows, i, 0)), key: text_at(rows, i, 1), item: text_at(rows, i, 8), what: text_at(rows, i, 2), try: number_at(rows, i, 3), status: number_at(rows, i, 4), took_ms: number_at(rows, i, 5), version: number_at(rows, i, 6), why: text_at(rows, i, 7) }
+        let r = RunlogRow { way: way.clone(), at: moment_text(number_at(rows, i, 0)), key: text_at(rows, i, 1), item: text_at(rows, i, 8), what: text_at(rows, i, 2), try: number_at(rows, i, 3), status: number_at(rows, i, 4), took_ms: number_at(rows, i, 5), version: number_at(rows, i, 6), why: text_at(rows, i, 7) }
         if json {
             out.push(std.json.encode(r))
             continue
         }
         let said = match r.what { "sent" => "delivered", "waits" => "no clear answer, it goes again", "back" => "back in the queue", "left" => "left out", "replaced" => "a later version of the record arrived, so this one won't go", w => w }
-        out.push(shown("${r.at}  ${if same && !named { "" } else { "${r.key}  " }}${if r.item.is_empty() { "" } else { "item ${r.item}: " }}$said${if r.try == 0 { "" } else { ", try ${r.try}, ${span_text(r.took_ms)}" }}${if r.version == 0 { "" } else { ", version ${r.version}" }}${if r.why.is_empty() { "" } else { ": ${r.why}" }}"))
+        out.push(shown("${r.at}  ${if way == "back" { "back  " } else { "" }}${if same && !named { "" } else { "${r.key}  " }}${if r.item.is_empty() { "" } else { "item ${r.item}: " }}$said${if r.try == 0 { "" } else { ", try ${r.try}, ${span_text(r.took_ms)}" }}${if r.version == 0 { "" } else { ", version ${r.version}" }}${if r.why.is_empty() { "" } else { ": ${r.why}" }}"))
     }
     if out.is_empty() { 0 } else { report(std.text.join(out, "\n")) }
 }

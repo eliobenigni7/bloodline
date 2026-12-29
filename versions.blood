@@ -52,6 +52,15 @@ fn keep_version(dir: str, c: Contract) -> i64 needs { std.sys.Clock, std.sys.Fs,
     }
 }
 
+/// The number of the contract in force, or 0 when it isn't kept.
+fn version_now(dir: str, c: Contract) -> i64 needs { std.sys.Fs } {
+    let all = versions_in(dir)
+    if all.is_empty() { return 0 }
+    let last = all[all.len() - 1]
+    let was: Option<Contract> = (try std.json.decode<Contract>((try last.read()).ok() ?? "")).ok()
+    if was is .Some(w) && w == c { last.n } else { 0 }
+}
+
 // The difference between two, in plain words.
 
 fn version_changes(a: Contract, b: Contract) -> Vec<str> {
@@ -63,12 +72,15 @@ fn version_changes(a: Contract, b: Contract) -> Vec<str> {
     let la = if a.to.change is .Some(l) { l.fields.clone() } else { [] }
     let lb = if b.to.change is .Some(l) { l.fields.clone() } else { [] }
     version_rules(la, lb, " when a record changes", mut out)
+    let ba = if a.back is .Some(x) { x.fields.clone() } else { [] }
+    let bb = if b.back is .Some(x) { x.fields.clone() } else { [] }
+    version_rules(ba, bb, " on the way back", mut out)
     out
 }
 
 /// Whatever isn't a rule, by the name that it has in the file: so this also tells of settings that come later.
 fn version_values(a: std.json.Value, b: std.json.Value, path: str, mut out: Vec<str>) {
-    if a == b || path is "fields" | "to.change.fields" { return }
+    if a == b || path is "fields" | "to.change.fields" | "back.fields" { return }
     if a is .Object { keys: ka, .. } && b is .Object { keys: kb, .. } {
         let names: Vec<str> = [k.clone() for k in ka.view_of()]
         for k in kb.view_of() { if !names.contains(k) { names.push(k.clone()) } }
@@ -147,7 +159,7 @@ fn restore_command(dir: str, n: str, sure: bool) -> u8 needs { std.sys.Clock, st
     old = version_with(old, "port", std.json.Value.from_u64(now.port.to_u64()))
     let c = std.json.decode<Contract>(old.encode())?
     let wrong = problems(c)
-    let missing = lacks(dir, c)
+    let missing = lacks_any(dir, c)
     if !missing.is_empty() { wrong.push(missing) }
     let wanting = start_lacks(dir, c)
     if !wanting.is_empty() { wrong.push(wanting) }
@@ -168,7 +180,7 @@ fn restore_command(dir: str, n: str, sure: bool) -> u8 needs { std.sys.Clock, st
     std.sys.Fs.write_durable(aside, std.bytes.of_str(paper(old)), .Stable)?
     std.sys.Fs.rename(aside, "$dir/contract.json")?
     say("Done. A running Bloodline takes it at once, and gives it a number of its own.")?
-    if c.start_by() == "app" && c.used() != now.used() { say("Its rules use other values of the record: bloodline sender $dir")? }
+    if c.start_by() == "app" && c.used() != now.used() || used_back(c) != used_back(now) { say("Its rules use other values of the record: bloodline sender $dir")? }
     if (std.sys.Fs.exists("$dir/events.db") ?? false) { say("What had stopped stays so until you send it again: bloodline retry $dir")? }
     0
 }

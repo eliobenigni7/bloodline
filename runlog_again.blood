@@ -1,14 +1,15 @@
 /// Sending events again, also delivered ones, and giving up on those that will never go through.
 namespace bloodline
 
-/// What `retry` was asked for. Without a key or a time it's everything that stopped.
-struct AgainAsk { key: str = "", since: i64 = 0, until: i64 = std.i64.MAX, delivered: bool = false, sure: bool = false }
+/// What `retry` was asked for. Without a key or a time it's everything that stopped, either way. With them it's about the way there or,
+/// with `back`, the way back: an order and a parcel may have the same key.
+struct AgainAsk { key: str = "", since: i64 = 0, until: i64 = std.i64.MAX, delivered: bool = false, sure: bool = false, back: bool = false }
 
 /// Only the latest version of a record goes again: an earlier one would undo it.
 /// Where every item is a record, only the first version: of a later one it isn't known any more which of its items it sent, and under which key.
 const AGAIN_LATEST: str = "(record = '' or id = (select max(id) from events later where later.record = events.record)) and (key = record or record not in (select record from items))"
 
-/// `retry DIR [KEY] [--since WHEN] [--until WHEN] [--delivered] [--yes]`
+/// `retry DIR [KEY] [--since WHEN] [--until WHEN] [--delivered] [--back] [--yes]`
 fn again_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let dir = a[1].clone()
     if a.len() == 2 { return retry(dir) }
@@ -22,6 +23,7 @@ fn again_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.S
         match a[i] {
             "--delivered" => { ask.delivered = true }
             "--yes" => { ask.sure = true }
+            "--back" => { ask.back = true }
             "--since" | "--until" if i + 1 < a.len() && ask.key.is_empty() => {
                 let at = runlog_moment(a[i + 1], now_ms()) ?? return usage()
                 if a[i] == "--since" { ask.since = at } else { ask.until = at }
@@ -35,8 +37,9 @@ fn again_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.S
         note("say which delivered events: a KEY, or --since")
         return 2
     }
-    let path = "$dir/events.db"
+    let path = if ask.back { "$dir/back.db" } else { "$dir/events.db" }
     if !has_queue(path) { return 1 }
+    if ask.back && !ask.key.is_empty() { ask.key = one_key(ask.key) }
     try { again(dir, path, ask)? } catch {
         std.sys.IoError { .. } => 1
         e => refused(path, e)
@@ -52,7 +55,7 @@ fn again(dir: str, path: str, ask: AgainAsk) -> u8 needs { std.sys.Clock, std.sy
             return 1
         }
         if state != "failed" && state != "sent" {
-            note(match state { "" => "no event ${ask.key} in $dir", "left" => "${ask.key} was left out by the conditions. Once those are changed: bloodline retry $dir --left", "pending" => "${ask.key} is waiting already: Bloodline tries it by itself", s => "${ask.key} is ${runlog_called(s)}: there's nothing left of it to send" })
+            note(match state { "" => "no event ${ask.key} in $dir${back_hint(dir, ask.key, ask.back)?}", "left" => "${ask.key} was left out by the conditions. Once those are changed: bloodline retry $dir --left", "pending" => "${ask.key} is waiting already: Bloodline tries it by itself", s => "${ask.key} is ${runlog_called(s)}: there's nothing left of it to send" })
             return 1
         }
     }
@@ -63,6 +66,7 @@ fn again(dir: str, path: str, ask: AgainAsk) -> u8 needs { std.sys.Clock, std.sy
     if stopped + sent == 0 { return report("nothing to send again") }
     if sent > 0 {
         let c: Option<Contract> = try load(dir)
+        if ask.back && c is .Some(x) { c = x.returning() }
         say(again_warning(sent, c))?
         if !agreed(ask.sure, "Send ${if sent == 1 { "it" } else { "them" }} again?")? { return 1 }
     }
@@ -126,27 +130,28 @@ fn again_put(path: str, ask: AgainAsk, which: str) -> i64 needs { std.sys.Clock,
     }
 }
 
-/// `drop DIR KEY --why REASON [--yes]`: a person gives up on a stopped event. Its body goes, and the log keeps the reason.
+/// `drop DIR KEY --why REASON [--back] [--yes]`: a person gives up on a stopped event. Its body goes, and the log keeps the reason.
 fn drop_command(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let why = ""
     let sure = false
+    let back = false
     let i: u64 = 3
     while i < a.len() {
-        if a[i] == "--yes" { sure = true } else if a[i] == "--why" && i + 1 < a.len() {
+        if a[i] == "--yes" { sure = true } else if a[i] == "--back" { back = true } else if a[i] == "--why" && i + 1 < a.len() {
             i += 1
             why = clean(a[i], 300)
         } else { return usage() }
         i += 1
     }
     if why.is_empty() { return usage() }
-    let (dir, key) = (a[1].clone(), a[2].clone())
-    let path = "$dir/events.db"
+    let (dir, key) = (a[1].clone(), if back { one_key(a[2]) } else { a[2].clone() })
+    let path = if back { "$dir/back.db" } else { "$dir/events.db" }
     if !has_queue(path) { return 1 }
     try {
         runlog_ready(path)?
         let state = event_state(path, key)?
         if state != "failed" {
-            note(if state.is_empty() { "no event $key in $dir" } else { "$key is ${runlog_called(state)}: only a stopped event can be dropped" })
+            note(if state.is_empty() { "no event $key in $dir${back_hint(dir, key, back)?}" } else { "$key is ${runlog_called(state)}: only a stopped event can be dropped" })
             return 1
         }
         if !agreed(sure, "Drop $key? It will never be sent, and its values are erased.")? { return 1 }

@@ -4,7 +4,9 @@
 // after a restart. Two processes of the same app can share the folder.
 // When a record changes, `sendToBloodline.change` sends it again: one that never went as a new record is left alone.
 // Bloodline integration: storefront-warehouse
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
@@ -25,6 +27,12 @@ let last = 0;
 const held = new Set<string>();
 const ends = new WeakMap<object, Promise<boolean>>();
 
+// What Bloodline itself changes here must not come back to it as news. Its requests name the sender that this is about, and what the app
+// saves while it answers one of them is marked: Bloodline takes note of it and sends it nowhere.
+const asked = new AsyncLocalStorage<boolean>();
+const requests = channel("http.server.request.start");
+requests.subscribe((message: any) => asked.enterWith(message.request?.headers["bloodline-echo"] === "storefront-warehouse"));
+
 /** `trx` is the transaction of Knex, Prisma or TypeORM that saves the record, or a repository inside it, if there is one: the record goes when that is over, and only if it stays. */
 export async function sendToBloodline(record: unknown, key: string, trx?: unknown): Promise<void> {
   await keep(record, key, trx, false);
@@ -39,10 +47,11 @@ async function keep(record: unknown, key: string, trx: unknown, change: boolean)
     return;
   }
   const version = (last = Math.max(Date.now() * 1000, last + 1));
+  const echo = asked.getStore() === true;
   const kept = stays(trx);
   try {
     const all = JSON.stringify(await record, plain());
-    const text = JSON.stringify({ key, version, change, used, record: only(all === undefined ? null : JSON.parse(all), used) });
+    const text = JSON.stringify({ key, version, change, echo, used, record: only(all === undefined ? null : JSON.parse(all), used) });
     // People's data doesn't belong in version control.
     if (await mkdir(folder, { recursive: true })) await writeFile(join(folder, ".gitignore"), "*\n");
     const file = join(folder, `${version}-${randomUUID()}`);
@@ -272,11 +281,11 @@ async function sendWaiting(): Promise<void> {
     while (again) {
       again = false;
       for (const file of await waiting()) {
-        const { key, version = 0, change, used, record } = JSON.parse(await readFile(file, "utf8"));
+        const { key, version = 0, change, echo, used, record } = JSON.parse(await readFile(file, "utf8"));
         const sent = used ? JSON.stringify(used).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : "";
         const answer = await fetch("http://127.0.0.1:8787/events", {
           method: "POST",
-          headers: { "content-type": "application/json", "bloodline-for": "storefront-warehouse", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(change ? { "bloodline-change": "1" } : {}), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
+          headers: { "content-type": "application/json", "bloodline-for": "storefront-warehouse", "idempotency-key": encodeURIComponent(key), "bloodline-version": String(version), ...(change ? { "bloodline-change": "1" } : {}), ...(echo ? { "bloodline-echo": "1" } : {}), ...(sent && sent.length < 6000 ? { "bloodline-used": sent } : {}) },
           body: JSON.stringify(record),
           signal: AbortSignal.timeout(5000),
         });

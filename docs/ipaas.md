@@ -16,7 +16,7 @@ The plan for covering what an integration platform does, and the seams that let 
 |---|---|---|
 | Record to record, with rules, changes, retries, order, repeats recognised | works | |
 | Finding apps, proposing what to connect, mapping with an AI | works | |
-| The destination's news back in the source record | first wave | return |
+| The destination's news back in the source record | works | return |
 | Starting from a schedule, from polling an API, from a signed webhook | works | triggers |
 | Conditions, looking values up, one record into many, richer steps | works | logic |
 | Services without code at hand, from their OpenAPI description; OAuth 2, signed requests, more headers | first wave | services |
@@ -34,7 +34,7 @@ Not planned: hosting it for others, and a catalogue of hand-made connectors. A s
 Each part owns the types below and adds them to `contract.blood` with these names. Fields may be added while building; what is here isn't renamed without telling the others, in the pull request.
 
 ```
-Contract.back:   Option<Back>        return      Back { type, method, url, id: str = "", fields: Vec<Rule> }
+Contract.back:   Option<Back>        return      Back { from, type, method, url, auth, login, id: str = "", fields: Vec<Rule> }
 Contract.start:  Option<Start>       triggers    Start { by: "app" | "poll" | "webhook", every: str, url, items, key, since, pages, all: bool, sign, type, types: Vec<str> }
 Contract.only:   Vec<Test>           logic       Test { value: str, is: str, arg: str, status: "ok" | "confirm" }     all must hold
 Contract.lookup: Vec<Lookup>         logic       Lookup { name, url, take, missing: "stop" | "empty" }
@@ -47,7 +47,9 @@ Contract.tell:   Vec<Tell>           operations  Tell { form: "json" | "slack" |
 Contract.log_days: u64                operations  how long the run log is kept
 ```
 
-**Return.** The destination app gets a sender as the source app has one, for changes only. It hands the changed record to the same port, at a path of its own. Bloodline knows which source record it became, since it keeps the id the destination gave, and changes that one at `back.url`, where `{@key}` is the source's key. The way back has a queue of its own, `back.db`, with the same functions as `events.db`.
+**Return.** The destination app gets a sender as the source app has one, for changes only. It hands the changed record to the same port, at a path of its own. Bloodline knows which source record it became, since it keeps the id the destination gave, and changes that one at `back.url`, where `{@key}` is the source's key. The way back has a queue of its own, `back.db`, with the same functions as `events.db`. In the code it is a contract with its ends swapped (`Contract.returning`), so what works on a contract works on it. `from` is the type that the destination hands over, `type` what the source takes in; the source's own key or login goes with `auth` and `login`, and its secret is in `back/key`.
+
+It can't go round: a request of Bloodline carries `Bloodline-Echo`, the name of the sender that must not take it for news. The sender marks what the app saves while it answers that request, and Bloodline notes it without sending it on. Nothing has to be remembered for it, so a crash changes nothing. Two apps that save after they have answered lose the mark: a record that went back and forth 20 times within an hour, going by the times in both queues, is stopped. Whoever writes another sender or another way to send has to keep both halves.
 
 **Triggers** put events into `events.db` through `store`, as the listener does. Nothing after the queue knows where an event came from. What lets Bloodline into the source is in `Contract.from`, an `End` like the destination, with its key in `from/key`: `Contract.start_side` turns the contract round, so that `login.blood` works for both. `start_ask` is the source's counterpart of `send`, and what `End` gets for signing and headers has to go in there too.
 

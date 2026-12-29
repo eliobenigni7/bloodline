@@ -40,6 +40,14 @@ pub struct Later { type: str = "", method: str, url: str, id: str = "", fields: 
 @derive(std.Json, Eq)
 pub struct Login { url: str, send: str, token: str = "" }
 
+/// How a change in the destination comes back to the record that it was made from. `from` is the type that the destination hands over, and
+/// `fields` fill `type`, which the source takes in at `url`: `{@key}` in it is the key that the source gave the record. `id` says where the
+/// destination's answer to a new record has the id by which it calls it from then on, as in `Later`. `auth` and `login` are for the source, as in
+/// `End`; its secret is in the file `back/key`. `only` and `lookup` are there to be refused: they don't work
+/// on the way back, and whoever writes them has to be told.
+@derive(std.Json, Eq)
+pub struct Back { from: str = "", type: str = "", method: str, url: str, auth: str = "", login: Option<Login> = .None, id: str = "", @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], fields: Vec<Rule> }
+
 /// Who hears of it when an event stops, when the destination has been out of reach, or a polled source couldn't be read, for as long as `down` says, and when nothing has come for
 /// as long as `quiet` says; and again when it's well. Both are a number and `s`, `m`, `h` or `d`, or empty for never. The address is a secret,
 /// as whoever has it can write there: it's in the file `file` beside the contract. `form` is what goes there: `json`, `slack` or `teams`.
@@ -85,4 +93,4 @@ pub struct Start { by: str = "app", every: str = "", url: str = "", items: str =
 /// without it their place in the list does.
 /// `to.mutation` is the GraphQL request that makes the record; the rules then fill its variables. What it asks of the answer tells whether the record was made: see `is_refused`.
 @derive(std.Json, Eq)
-pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", log_days: u64 = 30, @std.Json(omit_empty) tell: Vec<Tell> = [], start: Option<Start> = .None, @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], @std.Json(omit_empty) each: str = "", @std.Json(omit_empty) each_key: str = "", fields: Vec<Rule> }
+pub struct Contract { format: u64 = 1, name: str, from: End, to: End, port: u16 = 8787, at_once: u64 = 8, keep_days: u64 = 30, scope: str = "", log_days: u64 = 30, @std.Json(omit_empty) tell: Vec<Tell> = [], start: Option<Start> = .None, back: Option<Back> = .None, @std.Json(omit_empty) only: Vec<Test> = [], @std.Json(omit_empty) lookup: Vec<Lookup> = [], @std.Json(omit_empty) each: str = "", @std.Json(omit_empty) each_key: str = "", fields: Vec<Rule> }
