@@ -21,7 +21,7 @@ fn draw_line(w: World, i: u64, d: Desk, mut v: ui.View<Msg>) {
                 v.text_box("meanwhile", "The running process goes on with the last rules it could use.", .Fill, .Hug, d.body)
             }
             space(mut v, "gap 2", 6.0)
-            v.text_box("where", bloodline.shown(l.dir), .Fill, .Hug, d.meta)
+            v.text_box("where", at_slashes(bloodline.shown(l.dir), PATH_WIDE), .Fill, .Hug, d.meta)
         }
     }
     if named { draw_route(l, d, mut v) }

@@ -114,6 +114,25 @@ fn Line.issue_title(l: Line) -> str {
     else { "The queue has a problem" }
 }
 
+/// A path or an address in lines of at most `wide` letters that end after a `/`, so that no name in it is cut in two. A name that is longer
+/// than a line by itself is left to the page.
+fn at_slashes(text: str, wide: u64) -> str {
+    if text.len() <= wide || !text.contains("/") { return text.clone() }
+    let out = ""
+    let line: u64 = 0
+    let steps = text.split("/")
+    for i in 0..steps.len() {
+        let step = if i + 1 == steps.len() { steps[i].clone() } else { "${steps[i]}/" }
+        if line > 0 && line + step.len() > wide {
+            out.push("\n")
+            line = 0
+        }
+        out.push(step)
+        line += step.len()
+    }
+    out
+}
+
 /// Its contract, with the whole path.
 fn Line.paper(l: Line) -> str { bloodline.shown(std.path.join(l.dir, "contract.json")) }
 

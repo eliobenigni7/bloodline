@@ -88,11 +88,11 @@ fn Talk.show_logic(t: Talk, c: Contract, p: Pair) needs { std.sys.Stdio } fails 
 fn logic_rows(c: Contract, p: Pair) -> Vec<Pickable> {
     let what = type_name(c.from.type)
     let out: Vec<Pickable> = []
-    for i in 0..c.only.len() { out.push(Pickable { say: "only ${i + 1}", name: "Only when", note: c.only[i].plainly(), near: true }) }
-    out.push(Pickable { say: "only", name: if c.only.is_empty() { "Which ones" } else { "And only" }, note: if c.only.is_empty() { "every $what goes, unless you say which" } else { "one more condition" }, near: true })
-    for l in c.lookup { if !is_answer(l) { out.push(Pickable { say: "lookup ${l.name}", name: "@${l.name}", note: "looked up at ${l.url}${if l.take.is_empty() { "" } else { ", in ${l.take}" }}${if l.missing == "empty" { ", or nothing" } else { "" }}", near: true }) } }
-    if !c.is_further() && (!c.each.is_empty() || p.from.leaves.any({ l => depth(l.path) > 0 })) { out.push(Pickable { say: "each", name: "Records", note: if c.each.is_empty() { "one for each $what" } else { "one for each item of ${c.each}, told apart by ${if c.each_key.is_empty() { "their place in it" } else { c.each_key }}" }, near: true }) }
-    out.push(Pickable { say: "lookup", name: "Look up", note: "get ${if c.lookup.all({ l => is_answer(l) }) { "a" } else { "another" }} value from an endpoint first", near: true })
+    for i in 0..c.only.len() { out.push(Pickable { say: "only ${i + 1}", name: "Only when", note: c.only[i].plainly(), near: true, whole: true }) }
+    out.push(Pickable { say: "only", name: if c.only.is_empty() { "Which ones" } else { "And only" }, note: if c.only.is_empty() { "every $what goes, unless you say which" } else { "one more condition" }, whole: true })
+    for l in c.lookup { if !is_answer(l) { out.push(Pickable { say: "lookup ${l.name}", name: "@${l.name}", note: "looked up at ${l.url}${if l.take.is_empty() { "" } else { ", in ${l.take}" }}${if l.missing == "empty" { ", or nothing" } else { "" }}", near: true, whole: true }) } }
+    if !c.is_further() && (!c.each.is_empty() || p.from.leaves.any({ l => depth(l.path) > 0 })) { out.push(Pickable { say: "each", name: "Records", note: if c.each.is_empty() { "one for each $what" } else { "one for each item of ${c.each}, told apart by ${if c.each_key.is_empty() { "their place in it" } else { c.each_key }}" }, near: !c.each.is_empty(), whole: true }) }
+    out.push(Pickable { say: "lookup", name: "Look up", note: "get ${if c.lookup.all({ l => is_answer(l) }) { "a" } else { "another" }} value from an endpoint first", whole: true })
     out
 }
 

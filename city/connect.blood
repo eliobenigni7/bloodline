@@ -378,7 +378,7 @@ fn draw_said(said: Vec<str>, plain: ui.StyleId, d: Desk, mut v: ui.View<Msg>) {
         let end = i
         while end < said.len() && (said[end].starts_with("  ") || said[end].contains("  ←  ")) { end += 1 }
         if end > i {
-            v.col("code $i", ui.Box { gap: 2.0, style: slab }) { mut v => for k in i..end { v.text_box("l $k", if said[k].starts_with("  ") { said[k][2..said[k].len()] } else { said[k] }, .Fill, .Hug, if goes_out(said[k]) { d.meta } else if said[k].starts_with("    ") { d.code } else { d.strong }) } }
+            v.col("code $i", ui.Box { gap: 2.0, style: slab }) { mut v => for k in i..end { v.text_box("l $k", laid_line(said[k]), .Fill, .Hug, if goes_out(said[k]) { d.meta } else if said[k].starts_with("    ") { d.code } else { d.strong }) } }
             i = end
         } else {
             let odd = said[i].starts_with("? ") || said[i].starts_with("! ")
@@ -388,6 +388,12 @@ fn draw_said(said: Vec<str>, plain: ui.StyleId, d: Desk, mut v: ui.View<Msg>) {
         }
         space(mut v, "after said $i", 8.0)
     }
+}
+
+/// A line of the slab. One that is only a path may be broken after a `/`.
+fn laid_line(line: str) -> str {
+    let l = if line.starts_with("  ") { line[2..line.len()].clone() } else { line.clone() }
+    if l.contains(" ") { l } else { at_slashes(l, 56) }
 }
 
 /// Whether it's a line of code that is taken out: `13 - const ..`.
@@ -695,9 +701,10 @@ fn draw_rules(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
         space(mut v, "gap 5", 12.0)
     }
     let all = matching(f, typed)
+    draw_whole([o.clone() for o in all if o.whole], !typed.is_empty(), d, mut v)
     let some = [o.clone() for o in all if o.alert]
-    for o in all { if o.near && !o.alert { some.push(o.clone()) } }
-    let idle = [o.clone() for o in all if !o.near && !o.alert]
+    for o in all { if o.near && !o.alert && !o.whole { some.push(o.clone()) } }
+    let idle = [o.clone() for o in all if !o.near && !o.alert && !o.whole]
     let n = d.batch("rules", some.len())
     if !f.usual.is_empty() {
         v.row("heads", ui.Box { gap: 16.0, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
@@ -720,6 +727,27 @@ fn draw_rules(j: Join, f: bloodline.Form, d: Desk, mut v: ui.View<Msg>) {
     let m = d.batch("idle", idle.len())
     v.col("others", ui.Box {}) { mut v => for k in 0..m { rule_row(mut v, d, k, idle[k]) } }
     more(mut v, d, "idle", m, idle.len())
+}
+
+/// What is about all of a record: which ones go, how many each becomes, what is looked up first. Only what is set stands there, the rest is
+/// behind one line.
+fn draw_whole(all: Vec<bloodline.Pickable>, looking: bool, d: Desk, mut v: ui.View<Msg>) {
+    if all.is_empty() { return }
+    let set = [o.clone() for o in all if o.near]
+    if !set.is_empty() {
+        v.text_box("whole head", "The record as a whole", .Fill, .Hug, d.meta)
+        space(mut v, "whole gap", 4.0)
+        v.col("whole", ui.Box {}) { mut v => for k in 0..set.len() { rule_row(mut v, d, k, set[k]) } }
+        space(mut v, "whole gap 2", 10.0)
+    }
+    let rest = [o.clone() for o in all if !o.near]
+    if rest.is_empty() { return }
+    if !looking { fold(mut v, d, "whole more", Fold { what: "whole more", show: if set.is_empty() { "Send only some, or look a value up first" } else { "Add to that" }, hide: "Hide that", about: "the record as a whole" }) }
+    if looking || d.open.contains("whole more") {
+        space(mut v, "whole gap 3", 6.0)
+        v.col("whole rest", ui.Box {}) { mut v => for k in 0..rest.len() { rule_row(mut v, d, k, rest[k]) } }
+    }
+    space(mut v, "whole gap 4", 18.0)
 }
 
 const NAME_W: f32 = 178.0

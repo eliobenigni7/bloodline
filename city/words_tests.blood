@@ -86,3 +86,9 @@ test "a value says which integration uses it, and whether it does yet" {
     assert w.lines[1].uses(Place { town: 2, house: 0 }, "deliveryAddress.line_1") == ["fills consignee.line_1 in fatturaufficio, once approved"]
     assert w.lines[1].uses(Place { town: 0, house: 0 }, "orderNumber").is_empty()
 }
+
+test "a path breaks after a slash and never inside a name" {
+    assert at_slashes("/home/ada/Bloodline/shop-to-warehouse", 24) == "/home/ada/Bloodline/\nshop-to-warehouse"
+    assert at_slashes("/short", 24) == "/short" && at_slashes("a-name-that-is-longer-than-a-line", 10) == "a-name-that-is-longer-than-a-line"
+    assert at_slashes("/a/a-name-that-is-longer-than-a-line/b", 10) == "/a/\na-name-that-is-longer-than-a-line/\nb"
+}

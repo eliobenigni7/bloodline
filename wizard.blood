@@ -33,9 +33,10 @@ fn Talk.answer(mut t: Talk) -> str needs { std.sys.Stdio } fails { std.sys.IoErr
     }
 }
 
-fn Talk.yes(mut t: Talk, question: str, usual: bool, title: str = "", yes: str = "Yes", no: str = "No") -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
+/// `title` is the question as a window has it, and `note` what else it says there, below it in small.
+fn Talk.yes(mut t: Talk, question: str, usual: bool, title: str = "", yes: str = "Yes", no: str = "No", note: str = "") -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Gone } {
     loop {
-        match std.text.lower(t.put("$question ${if usual { "[Y/n]" } else { "[y/N]" }}", yes_form(if title.is_empty() { question } else { title }, usual, yes, no))?) {
+        match std.text.lower(t.put("$question ${if usual { "[Y/n]" } else { "[y/N]" }}", yes_form(if title.is_empty() { question } else { title }, usual, yes, no, note))?) {
             "" => return usual
             "y" | "yes" => return true
             "n" | "no" => return false
@@ -831,6 +832,12 @@ fn Talk.offered(mut t: Talk, from: (str, str), mut a: App, to: (str, str), mut b
     if t.yes("Is that what you want?", true)? { .Some(o) } else { .None }
 }
 
+/// Where the integration is, for the window: a path stands on a line of its own there, since it may be long.
+fn Talk.lies_in(t: Talk, dir: str, more: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("The integration is in this folder.${if more.is_empty() { "" } else { " $more" }}")?
+    say("  $dir")?
+}
+
 /// Tells the window that nothing is left to ask. It starts the integration itself.
 fn Talk.over(t: Talk, dir: str, ready: bool) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
     if ready { t.mark(step_form("start"))? }
@@ -985,10 +992,11 @@ fn guided_from(move t: Talk, apps: (str, str), folder: str, o: Options, move off
         }
         t.history(dir, mut c, to_app, p.to)?
         if !ready || !lacks_any(dir, c).is_empty() || !start_lacks(dir, c).is_empty() {
-            say("The integration is in $dir. When that is done${if t.forms { ", start it" } else { ": bloodline run $dir" }}")?
+            if t.forms { t.lies_in(dir, "When that is done, start it.")? } else { say("The integration is in $dir. When that is done: bloodline run $dir")? }
             return t.over(dir, false)?
         }
-        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${c.onward()}${if c.to.change is .Some(_) || data_takes_changes(c.to) { ", and what changes in it later too" } else { "" }}${if comes { ". What changes there comes back" } else { "" }}. The integration is in $dir.")?
+        say("Done: every new ${type_name(c.from.type)} of $source${c.which()} goes to $target${c.onward()}${if c.to.change is .Some(_) || data_takes_changes(c.to) { ", and what changes in it later too" } else { "" }}${if comes { ". What changes there comes back" } else { "" }}.${if t.forms { "" } else { " The integration is in $dir." }}")?
+        if t.forms { t.lies_in(dir, "")? }
         let whom = if !c.then.is_empty() { "the apps, so that they run" } else if to_app.service is .None { "both apps, so that they run" } else { "$source, so that it runs" }
         say("${if c.start_by() == "app" { "Restart $whom the new lines." } else if to_app.service is .None { "Restart $target if lines went into it." } else { "" }} ${if t.forms { "" } else { "To start Bloodline later: bloodline run $dir" }}")?
         if t.forms { return t.over(dir, true)? }
